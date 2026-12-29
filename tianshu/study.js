@@ -9,7 +9,7 @@ function studyLabel(row,i){
   const lapse=row.invalidated?esc(row.invalidation_date)+" · "+esc(row.invalidation_reason):
     row.invalidated===false?"已核后续判定，未触发失效":"后续风险未核全";
   return `<article class="check">
-    <div class="section-head"><button class="text-link" data-sample="${i}">${esc(row.name)} · ${esc(code(row))} →</button>
+    <div class="section-head"><button class="text-link" data-sample="${i}">${esc(row.name||"证券名称待核")} · ${esc(code(row))} →</button>
       <span>${badge(row.status)}　${maturity[row.state]} · ${executionLabel[row.execution]}</span></div>
     <p>原判 ${studyQuote(row.price)} · ${esc(stamp(row.as_of))}　后验涨跌 ${researchPct(row.gross_pct)}
       　模拟净收益 ${researchPct(row.net_pct)}　压力成本 ${researchPct(row.stress_pct)}</p>

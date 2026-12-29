@@ -7,7 +7,7 @@ from fractions import Fraction
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, STOCK, normalized_id
-from .pipeline import _scheduled_closure
+from .pipeline import _scheduled_closure, _text
 from .chart_evidence import _chain
 
 _CONDITION = {"entity_id", "trade_date", "source", "evidence_ref", "known_at", "trade_status",
@@ -175,7 +175,9 @@ def _execution(result, quotes, conditions, costs):
         if condition is None:
             missing.append(label)
             continue
-        state = _limit(condition, quotes.get((entity, day)))
+        # A code alone cannot bind a limit or quote to this security.
+        price = result["entry_price" if field == "buyable" else "exit_price"]
+        state = _limit(condition, quotes.get((entity, day)) if price is not None else None)
         if condition["trade_status"] != "traded":
             return "blocked", f"{label}日未正常交易"
         if state == limit or condition[field] is False:
@@ -232,7 +234,9 @@ def _label(origin, horizon, calendar, quotes, conditions, costs):
              if valid_start and segments[day] == segments[start]]
     enough = len(dates) == horizon
     contiguous = valid_start and (enough or segments[start] == segments.get(cutoff))
-    result = {k: row[k] for k in ("entity_id", "name", "signal_id", "snapshot_id", "price", "status")}
+    result = {k: row[k] for k in ("entity_id", "signal_id", "snapshot_id", "price", "status")}
+    result["name"] = row.get("name")
+    same_security = _text(result["name"])
     result.update({k: run[k] for k in ("mode", "trade_date", "version", "as_of")})
     result.update(horizon=horizon, state="unknown", entry_date=dates[0] if dates else None,
                   exit_date=dates[-1] if dates and enough else None, entry_price=None, exit_price=None,
@@ -273,8 +277,14 @@ def _label(origin, horizon, calendar, quotes, conditions, costs):
             coherent = risk_covered = False
             continue
         subsequent, later, observed = quote
-        chain.append((subsequent, later))
         known = max(known, observed)
+        # Reusing the original name later cannot prove continuity over a gap.
+        if not same_security or later.get("name") != result["name"]:
+            same_security = coherent = risk_covered = False
+            result["state"] = "unknown"
+            issues.append("证券名称缺失或变化，身份延续待核")
+            continue
+        chain.append((subsequent, later))
         price, low = _prices(later)
         action = condition and condition["corporate_action"] is True
         if later.get("adjustment") and (later["adjustment"]["action"] != "none") != bool(action):

@@ -11,6 +11,7 @@ from tests.test_events import event_fixture, revision
 from tests.test_workbench import fixture
 from tianshu.archive import backup, list_runs, save
 from tianshu.events import ingest_events
+from tianshu.outcomes import evaluate_outcomes
 from tianshu.pipeline import analyze
 from tianshu.study import public_studies, save_study
 
@@ -86,6 +87,45 @@ class StudyTests(unittest.TestCase):
             con.execute("UPDATE study_reports SET digest='bad'")
         with self.assertRaises(ValueError):
             backup(restored, self.db.with_suffix(".rejected"))
+
+    def test_name_break_inside_the_window_keeps_prior_risk_and_the_failed_sample(self):
+        late = "2020-01-06T15:45:00+08:00"
+        for changed in (1, 2):
+            with self.subTest(changed=changed):
+                db = self.db.with_name(f"changed-{changed}.db")
+                batches, spec, grant = study_fixture()
+                for i, (data, ref, permit) in enumerate(batches):
+                    stock, = data["evidence"]
+                    if i == 1:
+                        stock["sector_risk"]["blocked"] = True
+                    if i == changed:
+                        master = permit["master"]["securities"][stock["entity_id"]]
+                        stock["name"] = master["name"] = "同码另一证券"
+                        data["decision_at"] = ref["as_of"]
+                        ref["as_of"] = data["observations"][0]["received_time"] = late
+                    save(db, analyze(data, ref, self.now, permit), self.now)
+                before = list_runs(db, self.now)
+                key, _, counts = save_study(db, spec, grant, self.now)
+                report = public_studies(db, self.now, False, key)
+                label = report["outcomes"]["rows"][1]
+                self.assertEqual((counts["total"], counts["eligible"], counts["simulated"]), (3, 3, 0))
+                self.assertEqual((label["state"], label["execution"], label["known_at"]), ("unknown", "unknown", late))
+                self.assertEqual(label["entry_price"], "100" if changed == 2 else None)
+                self.assertEqual(label["invalidation_date"], "2020-01-03" if changed == 2 else None)
+                self.assertIn("身份延续待核", label["reason"])
+                for k in ("exit_price", "observed_pct", "gross_pct", "net_pct", "stress_pct", "close_mae_pct"):
+                    self.assertIsNone(label[k])
+                day = next(d for d in report["evaluation"]["daily"] if d["horizon"] == 2)
+                self.assertEqual((day["eligible"], day["missing"], day["net_pct"]), (1, 1, None))
+                self.assertEqual(list_runs(db, self.now), before)
+
+    def test_missing_name_in_an_older_receipt_is_not_inferred_from_the_code(self):
+        runs = list_runs(self.db, self.now)
+        runs[1]["rows"][0].pop("name")
+        row = evaluate_outcomes(runs, self.spec, self.now)["rows"][1]
+        self.assertEqual((row["state"], row["entry_price"], row["exit_price"], row["net_pct"]),
+                         ("unknown", None, None, None))
+        self.assertIn("身份延续待核", row["reason"])
 
     def test_unauthorized_data_and_future_analysis_never_write_a_report(self):
         for edit in ({"mode": "daily"}, {"sources": []}, {"through_date": "2020-01-03"},
