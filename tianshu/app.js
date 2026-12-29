@@ -73,6 +73,7 @@ const pages={
   tracking:["关注与持仓","/api/tracking",renderTracking],
   outbox:["私密通知","/api/outbox",renderOutbox],
   review:["复盘与次日计划","/api/reviews",renderReview],
+  learning:["学习日报","/api/studies",renderStudies],
 };
 let workspaceRequest, workspaceTimer;
 function navigate(key,prior=null){
@@ -97,7 +98,8 @@ async function workspacePage(url,display,refresh=false,saved=null){
     if(!res.ok)throw Error();
     const data=await res.json();
     if(request.signal.aborted)return;
-    const interval=display(area,data);
+    const interval=await display(area,data);
+    if(request.signal.aborted)return;
     restoreScroll(saved);
     if(interval>0)workspaceTimer=setTimeout(()=>workspacePage(url,display,true),conserve()?interval*3:interval);
   }catch{

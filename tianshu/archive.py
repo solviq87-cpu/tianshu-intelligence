@@ -208,6 +208,8 @@ def backup(db: Path, destination: Path) -> None:
                 check_outbox(dest)
                 from .review import check_reviews
                 check_reviews(dest)
+                from .study import check_studies
+                check_studies(dest)
             # Publish only the verified snapshot. link fails if the target exists.
             os.link(temp, destination)
     except (sqlite3.Error, OSError) as exc:

@@ -121,3 +121,11 @@
  .num{font-size:12px}
  .spread{font-size:13px}
 }
+.study summary{padding:6px 0;color:var(--teal)}
+.study details p{margin:8px 0}
+.study .section-head{align-items:center}
+.study .calendar,.review-picker select,.review-picker label{max-width:100%}
+#study-report .figures strong{font-size:20px}
+#study-daily{padding:12px 14px;background:#f4f8fa;border-radius:7px}
+#study-daily p+p{margin-top:6px}
+@media(max-width:620px){.study .calendar{width:100%}}

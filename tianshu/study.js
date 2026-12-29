@@ -1,0 +1,131 @@
+"use strict";
+let studyChoice, labelChoice, factorChoice;
+const maturity={mature:"已成熟",pending:"待成熟",unknown:"缺少证据"};
+const executionLabel={simulated:"可模拟",not_selected:"原判未选",blocked:"不可执行",pending:"待成熟",unknown:"无法核实"};
+const researchPct=value=>value==null?"—":signed(value);
+const studyQuote=value=>value==null?"缺证":price(value)+" 元";
+function studyLabel(row,i){
+  const reasons=row.reason?`<p>${esc(row.reason)}</p>`:"";
+  const lapse=row.invalidated?esc(row.invalidation_date)+" · "+esc(row.invalidation_reason):
+    row.invalidated===false?"已核后续判定，未触发失效":"后续风险未核全";
+  return `<article class="check">
+    <div class="section-head"><button class="text-link" data-sample="${i}">${esc(row.name)} · ${esc(code(row))} →</button>
+      <span>${badge(row.status)}　${maturity[row.state]} · ${executionLabel[row.execution]}</span></div>
+    <p>原判 ${studyQuote(row.price)} · ${esc(stamp(row.as_of))}　后验涨跌 ${researchPct(row.gross_pct)}
+      　模拟净收益 ${researchPct(row.net_pct)}　压力成本 ${researchPct(row.stress_pct)}</p>
+    <p>${lapse}</p>${reasons}
+    <details><summary>价格、风险与时点</summary>
+    <p>次日收盘 ${esc(row.entry_date||"待定")} · ${studyQuote(row.entry_price)}
+     　到期收盘 ${esc(row.exit_date||"待定")} · ${studyQuote(row.exit_price)}</p>
+    <p>原判后最大不利变化 · 盘中低点 ${researchPct(row.mae_pct)}　收盘口径 ${researchPct(row.close_mae_pct)}</p>
+    <small>${row.adjusted?"已核连续复权链，报价保留原价":"原价口径"} · 标签依据最晚可知 ${esc(stamp(row.known_at))}</small></details>
+  </article>`;
+}
+function factorReport(f){
+  return `<div class="check"><h3>${esc(f.group)} · ${esc(f.name)}　${esc(f.state)}</h3>
+    <p>已知 ${f.observed} / ${f.total}　命中 ${f.hits}　原入选可模拟 ${f.executable} / ${f.eligible}</p>
+    <p>样本外净增益 ${researchPct(f.gain_pct)}　压力净增益 ${researchPct(f.stress_gain_pct)}
+    　正增益窗口 ${f.positive_folds} / ${f.valid_folds} 个可比窗口</p>
+    <p>${esc(f.failures.join(" · "))}</p></div>
+    ${f.folds.map(w=>`<details class="check"><summary>测试 ${esc(w.test_start)} 至 ${esc(w.test_end)}　${w.failures.length?"不可判定":researchPct(w.gain_pct)}</summary>
+      <p>训练 ${esc(w.train_start)} 至 ${esc(w.train_end)} · 隔离 ${w.purged} 个交易日</p>
+      <p>训练命中 ${w.train_hits} / ${w.train_n}　测试命中 ${w.hits} / ${w.test_n}　迟到标签 ${w.late}</p>
+      ${w.failures.length?`<p>${esc(w.failures.join(" · "))} ${esc(w.duplicate_of||"")}</p>`:
+        `<p>基线 ${researchPct(w.baseline_pct)}　命中组 ${researchPct(w.net_pct)}　剔除命中组 ${researchPct(w.without_pct)}
+       　压力成本后 ${researchPct(w.stress_pct)}</p>
+         ${w.lower_n!=null?`<p>下调门槛 ${w.lower_n} 条 · ${researchPct(w.lower_pct)}　上调门槛 ${w.upper_n} 条 · ${researchPct(w.upper_pct)}</p>`:""}`}
+    </details>`).join("")}`;
+}
+function showResearch(area,report){
+  const {outcomes:o,evaluation:e,settings:s,costs}=report,c=o.counts;
+  const measure=(k,v,h)=>`<div><small>${k}</small><strong>${v}</strong><small>${h}</small></div>`;
+  const bps=key=>costs[key]==null?"缺证":esc(costs[key])+" 基点";
+  area.innerHTML=`<div class="panel figures">
+    ${measure("原判信号",o.signal_count,report.mode==="historical"?"历史回放":"日线留档")}
+    ${measure("成熟标签",c.mature+" / "+c.total,"待成熟 "+c.pending+" · 缺证 "+c.unknown)}
+    ${measure("原入选可模拟",c.simulated+" / "+c.eligible,"不可执行 "+c.blocked+" 条")}
+    ${measure("失效标签",c.invalidated,"含退市 "+c.delisted+" 条")}</div>
+    <section class="panel data-panel study">
+      <div class="section-head"><h2>原判与后验</h2><label class="calendar"><select id="cohort" aria-label="原判日及持有期"></select></label></div>
+      <div id="study-daily"></div><div id="study-labels"></div>
+    </section>
+    <section class="panel data-panel study">
+      <div class="section-head"><h2>因子评价</h2><label class="calendar"><select id="factor" aria-label="评价因子"></select></label></div>
+      <p class="muted">原判区间 ${esc(report.start_date)} 至 ${esc(report.end_date)} · 仅比较同版、同持有期的原入选等权样本</p>
+      <div id="factor-view"></div>
+      <details class="check"><summary>冻结的研究假设</summary>
+        <p>收盘判定，下一交易日收盘模拟买入，买入当日不卖出。到期按收盘价模拟卖出。每个原信号和持有期单独统计，非组合实绩。</p>
+        <p>买入费用 ${bps("buy_bps")}　卖出费用 ${bps("sell_bps")}　单边滑点 ${bps("slippage_bps")}　额外压力滑点 ${bps("stress_bps")}</p>
+        <p>训练 ${s.train_days} 日，测试 ${s.test_days} 日，单组至少 ${s.min_samples} 条，至少 ${s.min_folds} 个可比窗口。
+           训练相关去重阈值 ${s.correlation_pct}%，门槛扰动 ±${s.shift_points} 分。</p>
+      </details>
+    </section>`;
+  const daily=[...e.daily].reverse(), cohort=$("cohort"), factor=$("factor");
+  const dayKey=d=>JSON.stringify([d.trade_date,d.horizon,d.version]);
+  cohort.replaceChildren(...daily.map((d,i)=>new Option(d.trade_date+" · "+d.horizon+" 日 · 规则 "+d.version,i)));
+  cohort.selectedIndex=Math.max(0,daily.findIndex(d=>dayKey(d)===labelChoice));
+  function change(){
+    const day=daily[cohort.selectedIndex];
+    labelChoice=dayKey(day);
+    $("study-daily").innerHTML=`<p>${esc(day.summary)}</p><p class="muted">成熟 ${day.mature} / ${day.total}，原入选可模拟 ${day.executable} / ${day.eligible}
+      　等权净收益 ${researchPct(day.net_pct)}　压力情形 ${researchPct(day.stress_pct)}</p>`;
+    const labels=o.rows.filter(r=>dayKey(r)===labelChoice);
+    const box=$("study-labels");
+    let limit=60;
+    const draw=()=>{box.innerHTML=labels.slice(0,limit).map(studyLabel).join("")+
+      (limit<labels.length?'<button class="expand-results" id="more-labels">显示更多原判 ↓</button>':"");};
+    box.onclick=event=>{
+      if(event.target.id==="more-labels"){limit+=60;draw();return;}
+      const target=event.target.closest("[data-sample]");
+      if(!target)return;
+      const item=labels[Number(target.dataset.sample)];
+      const [batch,row]=locateSignal(item.mode,item.signal_id);
+      if(row&&row.snapshot_id===item.snapshot_id&&batch.trade_date===item.trade_date)openStock(batch,row);
+      else $("caption").textContent="原批次未在本次读取范围内，请重新读取留档。";
+    };
+    draw();
+    const factors=e.factors.filter(f=>f.version===day.version&&f.horizon===day.horizon);
+    const key=f=>f.group+" · "+f.name;
+    factor.replaceChildren(...factors.map((f,i)=>new Option(key(f),i)));
+    factor.selectedIndex=Math.max(0,factors.findIndex(f=>key(f)===factorChoice));
+    factor.onchange=()=>{
+      const f=factors[factor.selectedIndex];
+      factorChoice=f?key(f):null;
+      $("factor-view").innerHTML=f?factorReport(f):'<p class="muted">未留存可评价的因子证据。</p>';
+    };
+    factor.onchange();
+  }
+  cohort.onchange=change;change();
+}
+async function renderStudies(area,reports){
+  $("mode").textContent="研究模拟";
+  $("caption").textContent="只读当时判定 · 未调整正式权重 · 模拟收益不代表实际成交";
+  if(!reports.length){
+    area.innerHTML='<p class="empty panel">暂无学习报告。需先有原日线、获准日历、后续价格和研究设置。</p>';return;
+  }
+  area.innerHTML='<div class="panel data-panel review-picker"><label>报告留档<select id="study-time"></select></label><span class="muted">每份报告独立，不跨报告叠加样本</span></div><div id="study-report"></div>';
+  const menu=$("study-time"), content=$("study-report");
+  menu.replaceChildren(...reports.map((r,i)=>new Option(stamp(r.recorded_at).slice(0,19)+(r.mode==="historical"?" · 历史":" · 日线"),i)));
+  menu.selectedIndex=Math.max(0,reports.findIndex(r=>r.id===studyChoice));
+  let last;
+  const page=workspaceRequest;
+  menu.onchange=async()=>{
+    last?.abort();
+    const request=last=new AbortController();
+    const stop=()=>request.abort();
+    page.signal.addEventListener("abort",stop,{once:true});
+    const id=studyChoice=reports[menu.selectedIndex].id;
+    content.textContent="正在核对原判与研究留档…";
+    try{
+      const res=await fetch("/api/studies?"+new URLSearchParams({report:id}),{signal:request.signal,cache:"no-store"});
+      if(!res.ok)throw Error();
+      const report=await res.json();
+      if(request.signal.aborted||!content.isConnected)return;
+      if(report?.id!==id)throw Error();
+      showResearch(content,report);
+    }catch{
+      if(!request.signal.aborted)content.textContent="研究报告读取失败，请核对原始证据和留档。";
+    }finally{page.signal.removeEventListener("abort",stop);}
+  };
+  await menu.onchange();
+}
