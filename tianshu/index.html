@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>天枢智策 · 日线工作台</title>
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/market.css">
+  <script defer src="/market.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -17,7 +19,7 @@
     </svg>
     <div>天枢智策<small>TIANSHU INTELLIGENCE</small></div>
   </div>
-  <nav><button id="home" class="active">日线选股</button><button id="history">收盘留档</button></nav>
+  <nav><button id="home" class="active">日线选股</button><button id="market">市场板块</button><button id="history">收盘留档</button></nav>
   <span class="lock"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg>私密通知未启用</span>
 </div></header>
 <main class="shell">
@@ -34,6 +36,7 @@
     </div>
   </section>
   <section id="archives" class="panel" hidden></section>
+  <section id="market-view" hidden></section>
   <div id="screen" hidden>
     <section id="summary" aria-label="按结果筛选" class="panel"></section>
     <div class="workspace">

@@ -45,7 +45,7 @@ function recordSummary(batch){
 }
 const mode = r => r.mode==="synthetic"?"合成样例":r.mode==="historical"?"历史回放":r.expired?"历史留档":"盘后日线";
 const origin = r => r.mode==="synthetic"?"合成数据":r.source;
-const tabNames = ["策略依据", "风险审核", "行情证据"];
+const tabNames = ["策略依据", "风险审核", "行情证据", "图表"];
 const attribution = proof => proof ? esc(proof.source)+(proof.known_at?" · 可知于 "+esc(stamp(proof.known_at)):"") : "原留档未记录来源";
 function riskEvidence(r,name,reason){
   if(name==="市场"){
@@ -63,15 +63,18 @@ function riskEvidence(r,name,reason){
     "<br>"+(reason===event.title?"":esc(event.title)+" · ")+"发布 "+esc(stamp(event.published_at))+
     " · 首次可知 "+esc(stamp(event.known_at))).join("");
 }
-let runs=[], run, selected, filter="all", tab=0, archiving=false;
+let runs=[], run, selected, filter="all", tab=0, archiving=false, showingMarket=false;
 function reset(){
   selected=null; tab=0; filter="all"; $("search").value="";
 }
 function render(){
+  clearChart();
+  $("market-view").hidden=!showingMarket || !run;
+  $("market").classList.toggle("active",showingMarket);
   $("history").classList.toggle("active",archiving);
-  $("home").classList.toggle("active",!archiving);
-  $("title").textContent=archiving?"收盘留档":"日线选股";
-  $("screen").hidden=archiving || !run;
+  $("home").classList.toggle("active",!archiving && !showingMarket);
+  $("title").textContent=archiving?"收盘留档":showingMarket?"市场与板块":"日线选股";
+  $("screen").hidden=archiving || showingMarket || !run;
   $("archives").hidden=!archiving || !run;
   $("batch").parentElement.hidden=archiving || !run;
   $("mode").textContent=run && !archiving ? mode(run) : "";
@@ -92,6 +95,7 @@ function render(){
   $("caption").textContent="判定于 "+clock(run.as_of)+"（北京） · "+(run.mode==="synthetic"?
     "虚构证券与行情，非实时":origin(run)+" · 仅显示本批次覆盖范围")+(result.note?" · "+result.note:"");
   $("batch").value=String(runs.indexOf(run));
+  if(showingMarket){renderMarket(run);return;}
   $("summary").innerHTML=Object.entries(labels).map(([key,label])=>
     `<button class="metric ${key} ${filter===key?'active':''}" aria-pressed="${filter===key}" data-filter="${key}">
     <i>${icon(key)}</i><span>${key==="eligible"?result.label:label}<strong>${key==="eligible"?result.value:count(run,key)}</strong></span></button>`).join("");
@@ -112,6 +116,7 @@ function renderList(){
   renderDetails();
 }
 function renderDetails(){
+  clearChart();
   const r=selected;
   if(!r){$("details").innerHTML='<p class="empty">选择证券查看判定依据</p>';return;}
   const amount=yuan(r.amount);
@@ -139,6 +144,8 @@ function renderDetails(){
   } else if(tab===1){
     $("evidence").innerHTML=r.risk.map(([name,state,reason])=>
       `<div class="check"><b>${esc(name)}</b><span class="badge ${state==="block"?"blocked":state==="clear"?"eligible":"observe"}">${state==="block"?"拦截":state==="clear"?"通过":"资料不足"}</span><p>${esc(reason)}</p><small>${riskEvidence(r,name,reason)}</small></div>`).join("");
+  } else if(tab===3){
+    renderChart(run,r);
   } else {
     const values={"数据用途":mode(run),"行情来源":origin(run),"交易日期":run.trade_date,"报价时间":stamp(r.source_time),"接收时间":stamp(r.received_time),"判定时间":stamp(run.as_of),
       ...(run.benchmark_source?{"核价来源":run.benchmark_source,"核价源时间":stamp(run.benchmark_time)}:{}),
@@ -159,8 +166,9 @@ function openRun(i){
   run=runs[i];archiving=false;reset();render();
 }
 $("batch").onchange=e=>openRun(Number(e.target.value));
-$("history").onclick=()=>{archiving=true;render();};
-$("home").onclick=()=>{archiving=false;render();};
+$("history").onclick=()=>{archiving=true;showingMarket=false;render();};
+$("home").onclick=()=>{archiving=showingMarket=false;render();};
+$("market").onclick=()=>{archiving=false;showingMarket=true;render();};
 $("archives").onclick=e=>{const b=e.target.closest("[data-run]");if(b)openRun(Number(b.dataset.run));};
 $("summary").onclick=e=>{
   const b=e.target.closest("[data-filter]");

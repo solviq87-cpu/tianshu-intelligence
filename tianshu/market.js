@@ -1,0 +1,151 @@
+"use strict";
+// Rendering only. All figures and window membership come from the same frozen view.
+let chartRequest, period="day";
+function clearChart(){
+  if(chartRequest)chartRequest.abort();
+  chartRequest=null;
+}
+function moneyShort(s){
+  if(s==null)return "缺失";
+  const n=Number(s);
+  if(!Number.isFinite(n))return String(s)+" 元";
+  return n>=1e8?(n/1e8).toFixed(2)+" 亿":n>=1e4?(n/1e4).toFixed(2)+" 万":price(n)+" 元";
+}
+function renderMarket(batch){
+  const v=batch.market_view, m=batch.breadth, c=batch.context;
+  const data=v.sectors, view=$("market-view");
+  const metric=(name,value,hint)=>'<div><small>'+esc(name)+'</small><strong>'+esc(value)+'</strong><small>'+esc(hint)+'</small></div>';
+  const balance=(up,flat,down,total)=>'<svg class="balance" viewBox="0 0 100 2" preserveAspectRatio="none" aria-hidden="true">'+
+    (total?'<rect width="100" height="2" fill="#178978"/><rect width="'+((up+flat)*100/total)+'" height="2" fill="#c3cdd7"/><rect width="'+(up*100/total)+'" height="2" fill="#d54c54"/>':'')+'</svg>';
+  const counts=m?[m.qualified_up,m.qualified_flat,m.qualified_down,m.qualified_observed]:[v.up,v.flat,v.down,v.count];
+  const limits=(g)=>g.limit_count?g.sealed+" / "+g.opened+" · 已核 "+g.limit_count+" 家":"限价缺证";
+  view.innerHTML='<div class="market-grid"><section class="panel breadth"><div class="section-head"><h2>'+
+    (m?'全市场宽度':'本批涨跌分布')+'</h2><small>'+ (m?'合格 '+m.qualified_observed+' / '+m.universe_size+' 家':'仅本批 '+v.count+' 家 · 全市场分母未提供')+'</small></div>'+
+    '<div class="distribute"><b class="up">上涨 '+counts[0]+'</b><span>平盘 '+counts[1]+'</span><b class="down">下跌 '+counts[2]+'</b></div>'+
+    balance(...counts)+'<p class="muted">'+(m?'宽度 '+(m.score===null?'覆盖不足，未计分':esc(m.score)+' 分')+' · '+attribution(m):esc(origin(batch))+' · '+esc(stamp(batch.as_of)))+'</p></section>'+
+    '<section class="panel figures">'+metric("本批等权涨跌",v.mean_pct+"%",v.count+" 只已核价")+
+    metric("本批成交额",moneyShort(v.amount),"覆盖 "+v.amount_count+" / "+v.count+" 只")+
+    metric("风险拦截",v.blocked+" 只","观察 "+v.observed+" 只")+
+    metric("收盘涨停 / 触板未封",v.limit_count?v.sealed+" / "+v.opened:"—",v.limit_count?"涨停价覆盖 "+v.limit_count+" 只":"无涨停价依据")+
+    '</section></div>'+
+    (c?.indexes.length?'<section class="panel indexes">'+c.indexes.map(i=>metric(i.name,price(i.close)+" · "+i.pct+"%",moneyShort(i.amount))).join("")+'</section>':"")+
+    '<section class="panel sector-panel"><div class="section-head"><h2>板块表现</h2><small>本批成分等权 · 不外推至全板块</small></div>'+
+    (c?'<p class="muted">成分生效 '+esc(stamp(c.membership_at))+' · '+attribution(c)+'</p>':'')+
+    '<div class="sector-line head"><span>板块 / 覆盖</span><span>平均涨跌</span><span>涨 · 平 · 跌</span><span>成交额</span><span>涨停 / 触板未封</span><span>本批涨幅领先</span></div>'+
+    data.map((g,i)=>{
+      const leader=batch.rows.find(s=>s.entity_id===g.leader);
+      return '<details><summary class="sector-line"><b>'+esc(g.name)+'<small>'+g.count+" / "+(g.size??"分母未知")+'</small></b>'+
+        '<strong class="'+(Number(g.mean_pct)>0?"up":Number(g.mean_pct)<0?"down":"")+'">'+esc(g.mean_pct)+'%</strong>'+
+        '<span>'+g.up+' · '+g.flat+' · '+g.down+balance(g.up,g.flat,g.down,g.count)+'</span><span>'+esc(moneyShort(g.amount))+'</span>'+
+        '<span>'+esc(limits(g))+'</span><span>'+esc(leader?.name??"未认定")+icon("down")+'</span></summary>'+
+        '<div class="sector-members"><small>相对本批均值 '+esc(g.relative_pct)+' 个百分点 · '+esc(limits(g))+'</small>'+
+        batch.rows.filter(r=>g.members.includes(r.entity_id)).map(r=>'<button data-sector-stock="'+batch.rows.indexOf(r)+'">'+
+          esc(r.name)+' · '+esc(r.pct)+'% '+badge(r.status)+'</button>').join("")+'</div></details>';
+    }).join("")+'</section>';
+  view.onclick=e=>{
+    const target=e.target.closest("[data-sector-stock]");
+    if(!target||batch!==run)return;
+    const row=batch.rows[Number(target.dataset.sectorStock)];
+    openStock(batch,row,3);
+  };
+}
+function openStock(batch,row,t=0){
+  if(!runs.includes(batch)||!batch.rows.includes(row))return;
+  run=batch;reset();selected=row;tab=t;showingMarket=archiving=false;render();
+  $("details").scrollIntoView({block:"nearest"});
+}
+const periods={intraday:"分时","5m":"5分","15m":"15分","30m":"30分","60m":"60分",day:"日",week:"周",month:"月",quarter:"季",year:"年"};
+function renderChart(batch,row){
+  clearChart();
+  const requested=period, holder=$("evidence"), request=new AbortController();
+  chartRequest=request;
+  holder.innerHTML='<div class="periods">'+Object.entries(periods).map(([key,name])=>
+    '<button data-period="'+key+'" aria-pressed="'+(key===requested)+'">'+name+'</button>').join("")+'</div><div id="plot" aria-live="polite"><p class="muted">读取同一证券的留档…</p></div>';
+  const output=$("plot");
+  holder.querySelector(".periods").onclick=e=>{
+    if(e.target.dataset.period){period=e.target.dataset.period;renderChart(batch,row);}
+  };
+  const query=new URLSearchParams({signal:row.signal_id,snapshot:row.snapshot_id,period:requested});
+  fetch("/api/chart?"+query,{cache:"no-store",signal:request.signal}).then(response=>{
+    if(!response.ok)throw Error();
+    return response.json();
+  }).then(series=>{
+    if(chartRequest!==request||!holder.isConnected)return;
+    if(series.entity_id!==row.entity_id||series.period!==requested||series.trade_date!==batch.trade_date||
+        series.as_of!==batch.as_of||series.mode!==batch.mode)throw Error();
+    drawSeries(series,output,batch,row);
+  }).catch(()=>{if(chartRequest===request)output.textContent="本批图表读取失败，请重新读取留档。";});
+}
+function drawSeries(series,output,batch,row){
+  const notes=series.notes.map(t=>'<p class="muted">'+esc(t)+'</p>').join("");
+  if(!series.points.length){output.innerHTML=notes||'<p class="empty">暂无可用记录</p>';return;}
+  const minute=series.period==="intraday"||series.period.endsWith("m");
+  const all=series.points, n=all.length;
+  let offset=Math.max(0,n-(minute?240:90));
+  const sector=batch.market_view.sectors.find(g=>g.name===row.sector);
+  const comparison=(batch.context?.indexes||[]).map(i=>esc(i.name)+" "+esc(i.pct)+"%").join(" · ");
+  output.innerHTML='<p class="muted">当日收盘对照 · 本股 '+esc(row.pct)+'% · 板块样本 '+esc(sector.mean_pct)+'%'+
+    (comparison?' · '+comparison:'')+'</p><div class="chart-head"><small>不复权 · 元</small><span><button id="earlier">更早</button> <button id="later">更近</button></span></div>'+
+    '<div id="chart-svg"></div><div id="chart-values"></div>'+notes;
+  function paint(){
+    const data=all.slice(offset,offset+(minute?240:90)), size=data.length;
+    $("earlier").disabled=offset===0;$("later").disabled=offset+size>=n;
+    const values=data.flatMap(p=>[p.high,p.low,p.close,p.ma5,p.ma10,p.ma20]).filter(v=>v!==null).map(Number);
+    let low=Math.min(...values),high=Math.max(...values);
+    const padding=Math.max((high-low)*0.08,0.01);
+    high+=padding;low-=padding;
+    const peak=Math.max(1,...data.map(p=>Number(p.volume)));
+    const x=i=>6+(i+.5)*408/size, y=v=>8+160*(high-v)/(high-low), w=Math.min(12,300/size);
+    const label=t=>minute?clock(t).slice(0,5):stamp(t).slice(0,10);
+    let html='<svg viewBox="0 0 498 248" role="img" aria-label="'+periods[series.period]+'线价格，按左右键查看各期明细" tabindex="0">';
+    for(let i=0;i<=4;i++){
+      const pos=8+i*40;
+      html+='<path d="M6 '+pos+'H414" stroke="#e9eff4"/><text x="493" y="'+(pos+4)+'" text-anchor="end">'+price(high-i*(high-low)/4)+'</text>';
+    }
+    html+='<text x="6" y="241">'+label(data[0].time)+'</text><text x="414" y="241" text-anchor="end">'+label(data[size-1].time)+'</text>';
+    const line=(field,color,onlyClose)=>{
+      let d="",link=false;
+      for(const [i,p] of data.entries()){
+        if(p[field]==null||(onlyClose&&p.open!==null&&series.period!=="intraday")){link=false;continue;}
+        d+=(link&&!p.break_before?"L":"M")+x(i)+" "+y(p[field]);
+        link=true;
+      }
+      return '<path d="'+d+'" stroke="'+color+'" stroke-width="1.7" fill="none"/>';
+    };
+    for(const [i,p] of data.entries()){
+      const color=p.open==null?"#167489":Number(p.close)>=Number(p.open)?"#c53741":"#068366";
+      if(p.open===null||series.period==="intraday"||!p.complete){
+        html+='<circle cx="'+x(i)+'" cy="'+y(p.close)+'" r="'+(p.complete?2.5:3)+'" fill="'+(p.complete?"#167489":"#fff")+'" stroke="#167489"/>';
+      }else{
+        html+='<path stroke="'+color+'" d="M'+x(i)+' '+y(p.high)+'V'+y(p.low)+'"/><rect x="'+(x(i)-w/2)+'" width="'+w+'" y="'+Math.min(y(p.open),y(p.close))+'" height="'+Math.max(1,Math.abs(y(p.open)-y(p.close)))+'" fill="'+color+'"/>';
+      }
+      if(p.volume!==null)html+='<rect fill="'+color+'" opacity=".52" x="'+(x(i)-w/2)+'" width="'+w+'" y="'+(221-38*p.volume/peak)+'" height="'+(38*p.volume/peak)+'"/>';
+    }
+    html+=line("close","#167489",true)+line("ma5","#ca8621")+line("ma10","#496aec")+line("ma20","#9858b2")+
+      '<path id="cross" d="M0 6V222" stroke="#8291a0" stroke-dasharray="3,4"/></svg>';
+    $("chart-svg").innerHTML=html;
+    let current=-1;
+    function show(i){
+      i=Math.min(size-1,Math.max(0,i));
+      if(i===current)return;
+      current=i;
+      const p=data[i], f=s=>s==null?"—":price(s);
+      $("cross").setAttribute("transform","translate("+x(i)+" 0)");
+      $("chart-values").innerHTML='<b>'+esc(stamp(p.time))+(p.complete?"":" · 区间不完整")+'</b><p>开 '+f(p.open)+' · 高 '+f(p.high)+' · 低 '+f(p.low)+' · 收 '+f(p.close)+'</p>'+
+        '<p>量 '+(p.volume==null?"缺失":esc(p.volume)+" 股")+' · 额 '+esc(moneyShort(p.amount))+'</p>'+
+        '<p class="averages"><span>MA5 '+f(p.ma5)+'</span><span>MA10 '+f(p.ma10)+'</span><span>MA20 '+f(p.ma20)+'</span></p>'+
+        '<small>来源 '+esc(p.source)+' · '+esc(stamp(p.source_time))+'<br>接收 '+esc(stamp(p.received_time))+
+        (p.close_source&&p.close_source!==p.source?'<br>核准收盘 '+esc(p.close_source)+' · '+esc(stamp(p.close_source_time)):'')+'</small>';
+    }
+    const canvas=$("chart-svg").firstChild;
+    canvas.onpointermove=canvas.onpointerdown=e=>{
+      const box=canvas.getBoundingClientRect();
+      show(Math.floor((((e.clientX-box.left)/box.width)*498-6)*size/408));
+    };
+    canvas.onkeydown=e=>{if(["ArrowLeft","ArrowRight"].includes(e.key)){e.preventDefault();show(current+(e.key==="ArrowLeft"?-1:1));}};
+    show(size-1);
+  }
+  $("earlier").onclick=()=>{offset=Math.max(0,offset-90);paint();};
+  $("later").onclick=()=>{offset=Math.min(Math.max(n-90,0),offset+90);paint();};
+  paint();
+}

@@ -5,15 +5,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from math import ceil
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA
+from tools.verify_daily import CHINA, _exchange_close
 from .archive import daily_deadline, list_runs
+from .charts import PERIODS, chart_series
+from .market import overview
 from .pipeline import _fingerprint
 
 STATIC = Path(__file__).parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
+          "/market.js": ("market.js", "text/javascript"), "/market.css": ("market.css", "text/css"),
           "/app.js": ("app.js", "text/javascript")}
 
 
@@ -49,6 +52,8 @@ def _project_evidence(run):
         stock = stocks[entity]
         if _fingerprint([quotes[entity], stock, market]) != row["snapshot_id"]:
             raise ValueError("证券证据与冻结快照不符")
+        if "bar" not in row and "raw_close" in quotes[entity]:
+            row["bar"] = _exchange_close(quotes[entity])[1]["bar"]
         row["stock_evidence"] = {"source": _source(stock["source"]), "known_at": stock["known_at"]}
         notices = stock.get("announcements") or {}
         state, reason = {name: (status, text) for name, status, text in row["risk"]}["公告"]
@@ -64,7 +69,7 @@ def _project_evidence(run):
         row["announcement_evidence"] = {"source": _source(notices.get("source")), "events": events}
 
 
-def public_runs(db, now, demo):
+def public_runs(db, now, demo, *, minutes=False):
     public = []
     for run in list_runs(db, now):
         if (run["mode"] == "synthetic") != demo:
@@ -83,6 +88,10 @@ def public_runs(db, now, demo):
         if run["mode"] == "daily" and not run["expired"]:
             run["refresh_after_ms"] = ceil((end - now).total_seconds() * 1000)
         _project_evidence(run)
+        if not minutes:
+            for row in run["rows"]:
+                row.pop("minutes", None)
+        run["market_view"] = overview(run)
         public.append(run)
     return public
 
@@ -106,6 +115,23 @@ def handler(db, demo):
             self.end_headers()
             self.wfile.write(content)
 
+        def send_json(self, data):
+            self.reply(200, "application/json", json.dumps(data, ensure_ascii=False, allow_nan=False).encode())
+
+        def chart(self, query):
+            fields = parse_qs(query, keep_blank_values=True)
+            if fields.keys() != {"signal", "snapshot", "period"} or any(len(v) != 1 for v in fields.values()):
+                return self.reply(400, "text/plain", b"Invalid chart request")
+            period = fields["period"][0]
+            if period not in PERIODS:
+                return self.reply(400, "text/plain", b"Unknown period")
+            runs = public_runs(db, datetime.now(timezone.utc), demo, minutes=True)
+            for run in runs:
+                for row in run["rows"]:
+                    if (row["signal_id"], row["snapshot_id"]) == (fields["signal"][0], fields["snapshot"][0]):
+                        return self.send_json(chart_series(runs, run, row["entity_id"], period))
+            self.reply(404, "text/plain", b"Snapshot not found")
+
         def do_GET(self):
             try:
                 if not demo:
@@ -118,9 +144,9 @@ def handler(db, demo):
                     name, mime = ASSETS[path]
                     return self.reply(200, mime, (STATIC / name).read_bytes())
                 if path == "/api/runs":
-                    rows = public_runs(db, datetime.now(timezone.utc), demo)
-                    return self.reply(200, "application/json",
-                                      json.dumps(rows, ensure_ascii=False, allow_nan=False).encode())
+                    return self.send_json(public_runs(db, datetime.now(timezone.utc), demo))
+                if path == "/api/chart":
+                    return self.chart(urlsplit(self.path).query)
                 return self.reply(404, "text/plain", b"Not found")
             except (ValueError, OSError, TypeError, KeyError, AttributeError, ArithmeticError, RecursionError):
                 self.reply(500, "text/plain", "读取失败，请检查本地留档。".encode())

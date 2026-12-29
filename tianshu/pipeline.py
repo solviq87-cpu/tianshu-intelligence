@@ -1,5 +1,6 @@
 """One daily run, from a frozen data export to auditable decisions."""
 
+from collections import Counter
 from datetime import datetime, time
 from decimal import Context, Decimal, localcontext
 from fractions import Fraction
@@ -12,6 +13,8 @@ from contracts.daily_eligibility import RISK_REASONS, DailyFacts, RiskReview, Sn
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, daily_measures, normalized_id, verify_daily
 from .strategy import evaluate, observed_breadth
+from .market import context_evidence, daily_bar
+from .charts import validate_minutes
 
 VERSION = "1.0.0"
 _LOW_COVERAGE = "全市场合格覆盖不足 80%，无法核实市场宽度"
@@ -169,9 +172,13 @@ def _authorize(data, reference, permit, day, now, cutoff):
     mode = data["mode"]
     _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
     sources = {data["calendar_source"], data["master_source"], reference["source"]}
-    if "breadth" in data["market"]:
-        sources.update(_packet_sources(data["market"]["breadth"]))
+    for field in ("breadth", "context"):
+        if field in data["market"]:
+            sources.update(_packet_sources(data["market"][field]))
     for stock in data["evidence"]:
+        for field in ("bar", "minutes"):
+            if field in stock:
+                sources.update(_packet_sources(stock[field]))
         extra = stock.get("measurements", {})
         _check(isinstance(extra, dict) and extra.keys() <= {"turnover_pct", "volume_ratio"},
                "补充行情仅接受换手率和量比")
@@ -250,6 +257,16 @@ def _market_breadth(market, scores, quotes, close, verified, known, replay):
     return scores | {"breadthScore": score}, evidence
 
 
+def _bar(ev, price, amount, native, close, verified, known, replay):
+    packet = ev["bar"]
+    fields = {"open", "high", "low", "close", "volume", "currency", "price_basis", "volume_unit"}
+    options = {"upper_limit", "lower_limit", "float_cap_cny", "total_cap_cny", "limit_pct"}
+    fields.update(options.intersection(packet["payload"]))
+    payload = _bound_payload(packet, ev, ev["entity_id"], fields, close, verified, known, replay)
+    return daily_bar(payload, price, amount, native) | {
+        k: packet[k] for k in ("source", "source_time", "received_time")}
+
+
 def _measurements(ev, turnover, close, verified, known, replay):
     """Bind each supplemental reading before it can enter the existing rules."""
     values = {"turnover_pct": turnover, "volume_ratio": ev.get("volume_ratio")}
@@ -320,7 +337,8 @@ def _run(data, ref, now, permit):
            "证券证据重复、缺失或超出核对范围")
     _authorize(data, ref, permit, day.isoformat(), now, cutoff)
     market = data["market"]
-    _check(market.keys() <= {"trade_date", "batch_id", "known_at", "source", "scores", "risk", "breadth"},
+    _check(market.keys() <= {"trade_date", "batch_id", "known_at", "source", "scores", "risk",
+                             "breadth", "context"},
            "市场证据含未核验字段")
     market_time = _proof(market, day.isoformat(), batch, cutoff)
     _check(market_time >= close_time, "未收盘的市场统计不能用于收盘判定")
@@ -328,6 +346,15 @@ def _run(data, ref, now, permit):
     market_scores = market.get("scores", {})
     _check(isinstance(market_scores, dict), "市场分项格式有误")
     breadth = None
+    context = None
+    if "context" in market:
+        packet = market["context"]
+        payload = _bound_payload(packet, market, "CN:market:A", ("indexes", "membership_at", "sector_sizes"),
+                                 close_time, verified, market_time, "decision_at" in data)
+        context = context_evidence(payload, Counter(e["sector"] for e in records),
+                                   parse_timestamp(payload["known_at"]))
+        context.update({k: packet[k] for k in ("source", "source_time", "received_time")})
+        context["known_at"] = payload["known_at"]
     if "breadth" in market:
         market_scores, breadth = _market_breadth(
             market, market_scores, quotes, close_time, verified, market_time, "decision_at" in data)
@@ -343,7 +370,7 @@ def _run(data, ref, now, permit):
         ev = by_key[entity]
         _check(ev.keys() <= {"entity_id", "trade_date", "batch_id", "known_at", "source",
                              "name", "sector", "turnover_pct", "turnover_bp", "volume_ratio",
-                             "amount", "amount_unit", "amount_parts", "measurements",
+                             "amount", "amount_unit", "amount_parts", "measurements", "bar", "minutes",
                              "is_st", "tradable", "factors", "sector_risk", "announcements"},
                "个股证据含未核验字段")
         known = _proof(ev, day.isoformat(), batch, cutoff)
@@ -368,6 +395,15 @@ def _run(data, ref, now, permit):
                            ev.get("tradable"), turnover, amount,
                            "CNY" if native else ev.get("amount_unit"), factors.get("riskScore"),
                            name=ev["name"])
+        chart = {}
+        bar = native.get("bar", {})
+        valid_amount = amount if facts.amount_unit == "CNY" and type(amount) in (int, Decimal) else None
+        if "bar" in ev:
+            bar = _bar(ev, price, valid_amount, bar, close_time, verified, known, "decision_at" in data)
+            chart["bar"] = bar
+        if "minutes" in ev:
+            chart["minutes"] = validate_minutes(ev["minutes"], ev, verified, known, "decision_at" in data,
+                                                price=price, amount=valid_amount, bar=bar or None)
         sector, sector_reason = _risk(ev.get("sector_risk"))
         announcements, ann_reason = _announcements(ev.get("announcements"), entity, known)
         review = RiskReview(key, market_state, sector, announcements)
@@ -386,6 +422,7 @@ def _run(data, ref, now, permit):
             "signal_id": _fingerprint([data["mode"], entity, day.isoformat(), "close"]),
             "snapshot_id": key.snapshot_id, "source_time": obs["source_time"],
             "received_time": obs["received_time"], "status": result.status,
+            **chart,
             **({"measurements": measurements} if measurements else {}),
             "reasons": reasons, "rules": rules, "price": str(price), "prior": str(prior),
             "pct": f"{Decimal(pct.numerator) / pct.denominator:+.2f}",
@@ -399,6 +436,7 @@ def _run(data, ref, now, permit):
         "trade_date": day.isoformat(), "batch_id": batch, "source": ref["source"],
         "mode": data["mode"], "as_of": decision_at, "expires_at": data["expires_at"],
         **({"breadth": breadth} if breadth else {}),
+        **({"context": context} if context else {}),
         **({"verified_at": ref["as_of"]} if "decision_at" in data else {}),
         **({"benchmark_source": ref["benchmark"]["source"],
             "benchmark_time": ref["benchmark"]["source_time"]} if data["mode"] != "synthetic" else {}),
