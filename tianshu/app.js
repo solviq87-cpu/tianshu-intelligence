@@ -29,6 +29,20 @@ const changeClass = r => Number(r.pct)>0 ? "up" : Number(r.pct)<0 ? "down" : "";
 const hits = r => r.rules.filter(x=>x.hit);
 const code = r => r.entity_id.replace(":stock:", " ");
 const count = (run, status) => run.rows.filter(x=>status==="all" || x.status===status).length;
+function selection(batch){
+  const confirmed=count(batch,"eligible"), pending=count(batch,"observe");
+  if(pending)return {label:"确认入选",value:confirmed||"—",note:pending+" 只证据不足，仅观察"};
+  let note="";
+  if(batch.rows.every(r=>r.status==="no_match" && r.rules.length===5)){
+    note=batch.rows.some(r=>hits(r).length)?"有单项命中，组合均未达标":"本批五项策略均未命中";
+  }
+  return {label:"入选",value:confirmed,note};
+}
+function recordSummary(batch){
+  const {label,value,note}=selection(batch);
+  const verdict=value==="—"?"暂无确认入选":label+" "+value+" 只";
+  return ["共 "+batch.rows.length+" 只",verdict,"拦截 "+count(batch,"blocked")+" 只",note].filter(Boolean).join(" · ");
+}
 const mode = r => r.mode==="synthetic"?"合成样例":r.mode==="historical"?"历史回放":r.expired?"历史留档":"盘后日线";
 const origin = r => r.mode==="synthetic"?"合成数据":r.source;
 const tabNames = ["策略依据", "风险审核", "行情证据"];
@@ -53,23 +67,24 @@ function render(){
     $("archives").innerHTML='<div class="toolbar"><h2>已保存批次</h2><span class="muted">共 '+runs.length+' 批</span></div>'+
       runs.map((r,i)=>`<button class="record" data-run="${i}">
         <strong>${esc(r.trade_date)}</strong><span>${mode(r)}</span>
-        <span>共 ${r.rows.length} 只 · 入选 ${count(r,"eligible")} 只 · 拦截 ${count(r,"blocked")} 只 · 观察 ${count(r,"observe")} 只</span>
+        <span>${recordSummary(r)}</span>
         <span class="muted">${esc(origin(r))} · 判定于 ${clock(r.as_of)}</span><span class="open">查看留档 →</span></button>`).join("");
     return;
   }
+  const result=selection(run);
   $("caption").textContent="判定于 "+clock(run.as_of)+"（北京） · "+(run.mode==="synthetic"?
-    "虚构证券与行情，非实时":origin(run)+" · 仅显示本批次覆盖范围");
+    "虚构证券与行情，非实时":origin(run)+" · 仅显示本批次覆盖范围")+(result.note?" · "+result.note:"");
   $("batch").value=String(runs.indexOf(run));
   $("summary").innerHTML=Object.entries(labels).map(([key,label])=>
     `<button class="metric ${key} ${filter===key?'active':''}" aria-pressed="${filter===key}" data-filter="${key}">
-    <i>${icon(key)}</i><span>${label}<strong>${count(run,key)}</strong></span></button>`).join("");
+    <i>${icon(key)}</i><span>${key==="eligible"?result.label:label}<strong>${key==="eligible"?result.value:count(run,key)}</strong></span></button>`).join("");
   renderList();
 }
 function renderList(){
   const search=$("search").value.toLowerCase().trim();
   const rows=run.rows.filter(r=>(filter==="all"||filter===r.status)&&[r.name,code(r),r.sector].some(t=>t.toLowerCase().includes(search)));
   if(!rows.includes(selected)) {selected=rows[0];tab=0;}
-  $("list").innerHTML='<div class="row columns"><span>证券</span><span>所属板块</span><span>收盘价</span><span>涨跌幅</span><span>策略命中</span><span>结果</span></div>'+
+  $("list").innerHTML='<div class="row columns"><span>证券</span><span>所属板块</span><span>收盘价</span><span>涨跌幅</span><span>单项命中</span><span>结果</span></div>'+
     (rows.length?rows.map(r=>`<button class="row ${r===selected?"selected":""}" aria-pressed="${r===selected}" data-stock="${run.rows.indexOf(r)}">
       <span><strong>${esc(r.name)}</strong><small>${esc(code(r))}</small></span>
       <span>${esc(r.sector)}</span><span class="num">${price(r.price)}</span>
