@@ -1,5 +1,6 @@
 """Same-origin, read-only view over the local archive."""
 from datetime import datetime, timezone
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from math import ceil
@@ -9,10 +10,58 @@ from urllib.parse import urlsplit
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
 from .archive import daily_deadline, list_runs
+from .pipeline import _fingerprint
 
 STATIC = Path(__file__).parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/app.js": ("app.js", "text/javascript")}
+
+
+def _source(name):
+    # An old local file may have used a request URL instead of a provider name.
+    if not isinstance(name, str) or not name:
+        return "来源未记录"
+    if not all(c.isalnum() or c in " ._-()（）·" for c in name):
+        return "来源详见本机留档"
+    return name
+
+
+def _project_evidence(run):
+    """Read only attribution and times from the same snapshot, never score it again."""
+    frozen = run.pop("frozen_inputs", None)
+    if not frozen:
+        return
+    ref, data = json.loads(frozen, parse_float=Decimal)
+    market = data["market"]
+    stocks = {s["entity_id"]: s for s in data["evidence"]}
+    quotes = {q["entity_id"]: q for q in data["observations"]}
+    if (market["trade_date"], market["batch_id"]) != (run["trade_date"], run["batch_id"]):
+        raise ValueError("市场证据与留档批次不符")
+    run["market_evidence"] = {"source": _source(market["source"]), "known_at": market["known_at"]}
+    if "benchmark_source" in run:
+        check = ref["benchmark"]
+        if (check["source"], check["source_time"]) != (run["benchmark_source"], run["benchmark_time"]):
+            raise ValueError("核价证据与留档记录不符")
+        run["benchmark_received"] = check["received_time"]
+        run["benchmark_known"] = check["known_at"]
+    for row in run["rows"]:
+        entity = row["entity_id"]
+        stock = stocks[entity]
+        if _fingerprint([quotes[entity], stock, market]) != row["snapshot_id"]:
+            raise ValueError("证券证据与冻结快照不符")
+        row["stock_evidence"] = {"source": _source(stock["source"]), "known_at": stock["known_at"]}
+        notices = stock.get("announcements") or {}
+        state, reason = {name: (status, text) for name, status, text in row["risk"]}["公告"]
+        # Keep the same scope as the frozen verdict. A hard block lists only
+        # the triggering notices, not every title in the private input.
+        events = []
+        for item in notices.get("items", []):
+            title = item.get("title")
+            if (state in ("block", "clear") and item.get("blocked") is (state == "block")
+                    and isinstance(title, str) and title and title in reason):
+                events.append({"title": title, "published_at": item["published_at"],
+                               "known_at": item["known_at"]})
+        row["announcement_evidence"] = {"source": _source(notices.get("source")), "events": events}
 
 
 def public_runs(db, now, demo):
@@ -20,7 +69,6 @@ def public_runs(db, now, demo):
     for run in list_runs(db, now):
         if (run["mode"] == "synthetic") != demo:
             continue
-        run.pop("frozen_inputs", None)
         run.pop("authorization_ref", None)
         run.pop("session_evidence", None)
         end = parse_timestamp(run["expires_at"])
@@ -34,6 +82,7 @@ def public_runs(db, now, demo):
                           or any(row["notification"] == "已过期" for row in run["rows"]))
         if run["mode"] == "daily" and not run["expired"]:
             run["refresh_after_ms"] = ceil((end - now).total_seconds() * 1000)
+        _project_evidence(run)
         public.append(run)
     return public
 
@@ -73,7 +122,7 @@ def handler(db, demo):
                     return self.reply(200, "application/json",
                                       json.dumps(rows, ensure_ascii=False, allow_nan=False).encode())
                 return self.reply(404, "text/plain", b"Not found")
-            except (ValueError, OSError, TypeError, KeyError):
+            except (ValueError, OSError, TypeError, KeyError, AttributeError, ArithmeticError, RecursionError):
                 self.reply(500, "text/plain", "读取失败，请检查本地留档。".encode())
 
     return Workbench

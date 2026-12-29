@@ -235,6 +235,29 @@ class WorkbenchTests(unittest.TestCase):
                 self.ingest(data, ref, permit | {"master": disputed}, expected=1)
         self.assertFalse(self.db.exists())
 
+    def test_workbench_links_only_the_frozen_risk_evidence(self):
+        data, ref, permit = fixture()
+        stock, = data["evidence"]
+        data["market"]["source"] = "fixture-market"
+        stock["source"] = "https://example.invalid/private-test-stock"
+        permit["sources"].extend(["fixture-market", stock["source"], "fixture-notices"])
+        trigger = dict(title="测试风险公告", published_at="2020-01-02T06:00:00.123456Z",
+                       known_at="2020-01-02T14:07:00+08:00")
+        stock["announcements"].update(source="fixture-notices", items=[
+            dict(trigger, entity_id=stock["entity_id"], blocked=True),
+            dict(trigger, entity_id=stock["entity_id"], blocked=False, title="private-test-unrelated"),
+        ])
+        self.ingest(data, ref, permit)
+        with self.serve(self.db) as port:
+            body = self.request(port)
+        self.assertNotIn("private-test-", body)
+        run, = json.loads(body)
+        row, = run["rows"]
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(run["market_evidence"], dict(source="fixture-market", known_at=ref["as_of"]))
+        self.assertEqual(row["stock_evidence"], dict(source="来源详见本机留档", known_at=stock["known_at"]))
+        self.assertEqual(row["announcement_evidence"], dict(source="fixture-notices", events=[trigger]))
+
     def test_historical_download_keeps_original_cutoff_and_later_receipt(self):
         data, ref, permit = fixture()
         data["decision_at"] = ref["as_of"]
@@ -251,6 +274,7 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual((run["as_of"], run["verified_at"]), (data["decision_at"], ref["as_of"]))
         self.assertEqual((run["benchmark_source"], run["benchmark_time"]),
                          (ref["benchmark"]["source"], ref["benchmark"]["source_time"]))
+        self.assertEqual((run["benchmark_known"], run["benchmark_received"]), (data["decision_at"], later))
         self.assertEqual((row["received_time"], row["notification"]), (later, "不发送"))
         self.assertEqual(row["status"], "eligible")
         # A later retrieval cannot authorise using information first known after the decision.
