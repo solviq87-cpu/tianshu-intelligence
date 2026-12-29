@@ -60,6 +60,45 @@ function openStock(batch,row,t=0){
 const periods={intraday:"分时","5m":"5分","15m":"15分","30m":"30分","60m":"60分",day:"日",week:"周",month:"月",quarter:"季",year:"年"};
 let chartBasis="unadjusted";
 const basisNames={unadjusted:"不复权",forward:"前复权",backward:"后复权"};
+function wireLaterPrices(batch,row){
+  const panel=$("later-quotes"), box=$("price-progress");
+  let request=null;
+  const alive=()=>panel.isConnected&&panel.open&&row===selected&&batch===run&&section==="home";
+  const point=(label,item)=>`<p><b>${label} · ${price(item.price)} 元</b>　当日 ${signed(item.day_pct)}
+      ${item.change_pct!=null?"<br>入选后原价变化 "+signed(item.change_pct):""}</p>
+      <small>${esc(item.source)} · 源 ${esc(stamp(item.source_time))} · 接收 ${esc(stamp(item.received_time))}</small>
+      ${item.unavailable?"<p>暂不比较 · "+esc(item.unavailable)+"</p>":""}`;
+  async function read(){
+    if(!alive())return;
+    const own=new AbortController();
+    request=workspaceRequest=own;
+    box.textContent="正在核对同股后续原价…";
+    try{
+      const query=new URLSearchParams({signal:row.signal_id,snapshot:row.snapshot_id});
+      const response=await apiFetch("/api/session?"+query,{signal:own.signal,cache:"no-store"});
+      if(!response.ok)throw Error();
+      const data=await response.json();
+      if(!alive()||own.signal.aborted)return;
+      if(data.entity_id!==row.entity_id||data.signal_id!==row.signal_id||data.snapshot_id!==row.snapshot_id||
+         data.trade_date!==batch.trade_date||data.mode!==batch.mode)throw Error();
+      const later=data.close, tape=data.observation;
+      const source=data.mode==="daily"?"后续已核收盘":data.mode==="historical"?"历史后续收盘":"合成后续收盘";
+      box.innerHTML=`<p class="muted">原判 ${esc(stamp(batch.as_of))} · 不复权价格对照，仅供复核</p>
+        ${tape?point(tape.kind==="matched"?"开盘撮合":"盘中成交",tape)+
+          `<p>${esc(tape.phase)} · ${esc(clock(tape.checked_at))} 核对 · ${tape.timely?"当时已核时效":"仅供基础观察"}</p>
+           ${tape.reasons.length?"<p>"+esc(tape.reasons.join(" · "))+"</p>":""}`:""}
+        ${data.session_note?"<p>"+esc(data.session_note)+"</p>":""}
+        ${later?point(source,later):'<p class="muted">暂无可对照的后续收盘价。</p>'}`;
+    }catch{
+      if(alive()&&!own.signal.aborted)box.textContent="无法核对后续报价。请检查留档，重新展开查看。";
+    }
+  }
+  panel.ontoggle=()=>{
+    request?.abort();
+    box.replaceChildren();
+    if(panel.open)read();
+  };
+}
 function renderChart(batch,row){
   clearChart();
   const requested=period, basis=chartBasis, holder=$("evidence"), request=new AbortController();

@@ -210,7 +210,17 @@ def handler(db, demo, required_bytes=None):
                 if path == "/api/events":
                     return self.send_json(public_events(db, datetime.now(timezone.utc), demo))
                 if path == "/api/session":
-                    return self.send_json(public_session(db, datetime.now(timezone.utc), demo))
+                    fields = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if not fields:
+                        return self.send_json(public_session(db, datetime.now(timezone.utc), demo))
+                    if fields.keys() != {"signal", "snapshot"} or any(len(v) != 1 for v in fields.values()):
+                        return self.reply(400, "text/plain", b"Invalid price reference")
+                    from .price_progress import read_progress
+                    result = read_progress(db, datetime.now(timezone.utc), demo,
+                                           fields["signal"][0], fields["snapshot"][0])
+                    if not result:
+                        return self.reply(404, "text/plain", b"Snapshot not found")
+                    return self.send_json(result)
                 if path == "/api/rotation":
                     return self.chart(urlsplit(self.path).query, sectors=True)
                 if path == "/api/chart":

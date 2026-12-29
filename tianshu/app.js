@@ -202,12 +202,16 @@ function renderDetails(){
     <small>${esc(r.sector)}</small></div>
     <div class="price"><b>${price(r.price)}</b><span class="${changeClass(r)}">${esc(r.pct)}%</span></div></div>
     <div class="numbers"><div><small>参考前收</small><b>${price(r.prior)}</b></div><div><small>换手率</small><b>${turnover}</b></div><div><small>成交额</small><b>${amount}</b></div></div>
+    <details id="later-quotes" class="check"><summary class="section-head">${(r.original_status||r.status)==="eligible"?
+      "入选价 "+price(r.price)+" 元 · 查看后续变化":"查看后续报价"} ${icon("down")}</summary>
+      <div id="price-progress" role="status"></div></details>
     ${ongoingRisk(r)}<div class="verdict ${r.original_status||r.status}">${r.original_status?"原判 · "+labels[r.original_status]+"　":""}${esc(r.reasons.join("；"))}</div>
     <div class="tabbar">${tabNames.map((name,i)=>`<button class="${tab===i?"active":""}" data-tab="${i}" aria-pressed="${tab===i}">${name}</button>`).join("")}</div>
     <div id="evidence"></div>
     <div class="tail"><span>行情时点 ${clock(r.source_time)}</span><span>私密通知 · ${esc(r.notification)}${r.delivery_state?" · 此前"+esc(r.delivery_state):""}</span></div>
     <button class="back" id="back">↑ 返回证券清单</button></div>`;
   $("back").onclick=()=>$("stocks").scrollIntoView();
+  wireLaterPrices(run,r);
   if(tab===0){
     $("evidence").innerHTML='<div class="check muted">个股因子 · '+attribution(r.stock_evidence)+
       '<br>市场分项 · '+attribution(run.market_evidence)+'</div>'+
