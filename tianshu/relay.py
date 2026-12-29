@@ -14,12 +14,12 @@ from operator import add
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from .auction import _JUNK, _roles
+from .auction import _JUNK
 from .daily_patterns import _bars, _count, _fmt, _number, _positive
 from .frontier import _SCAN, _bins, _predict_scan
 from .pipeline import _check, _fingerprint, _text
 from .pool_filters import _board
-from .pool_receipt import identities, market_receipt, sequence
+from .pool_receipt import identities, market_receipt, sequence, sector_roles
 from .wash import _rounded
 
 
@@ -110,7 +110,7 @@ def _adjust(base, board, role, sector_count, mood, height, strength, inflow):
 
 def _themes(boards):
     """Use the effective group and theme at that close, including the original tie order."""
-    roles = _roles((k, b["group"], b["streak"], b["amount"]) for k, b in boards.items())
+    roles = sector_roles((k, b["group"], b["streak"], b["amount"]) for k, b in boards.items())
     weights, rules, themes = defaultdict(int), {}, defaultdict(list)
     for b in boards.values():
         group, rule = b["group"], b["sector_scope"]
@@ -327,9 +327,14 @@ def relay_scan(run, packet, *, session, member, histories, frontier, model_recei
         role, _, count = roles[key]
         strength, inflow = themes[board["theme"]]
         top = board["group"] in leaders or board["theme"] in leaders
-        why.append(f"{board['group']}封板 {count} 只，{role}，{board['theme']}主线强度 {strength}")
+        why.append(f"{board['group']}封板 {count} 只，{role or '角色待核'}，{board['theme']}主线强度 {strength}")
         if not top and strength < 40:
             why.append("未入主流前五且主线强度不足 40")
+            continue
+        if role is None:
+            why.append("同板块关键量额并列，无法确认角色加分")
+            fact["hit"] = None
+            gaps[pool] += 1
             continue
         bars = _window(run, row, histories.get(key))
         if not (exposure and table is not None and bars and board["cap"] and board["turnover"] is not None):

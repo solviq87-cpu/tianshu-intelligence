@@ -175,6 +175,17 @@ class Catchup(TestCase):
             s["streak"] = 1
         self.assertEqual(project(run, packet, _CATCH)[0], ["s3"])
 
+    def test_equal_leaders_preserve_height_and_score_without_assigning_identity(self):
+        g = group("示例板块", [level(0, 2), level(1, 2)], range(3))
+        run, packet = sample(3, [0, 1], sectors=listed([g]))
+        for _ in range(2):
+            result, _ = catchup_projection(run, packet, member=_member)
+            item, = result[_CATCH][0]
+            self.assertEqual(item["signal_id"], "s2")
+            self.assertIn("最高 2 板，同高同额，龙头待核", item["reasons"][0])
+            self.assertNotIn("合成证券", item["reasons"][0])
+            g["seals"]["items"].reverse()
+
     def test_preserve_eight_ten_and_twelve_cuts_without_backfill(self):
         groups = [group(f"板块{i}", [level(12*i, 1)], range(12*i, 12*i+12)) for i in range(9)]
         run, packet = sample(108, range(0, 108, 12), sectors=listed(groups))

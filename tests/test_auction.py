@@ -186,6 +186,24 @@ class OpeningRanking(TestCase):
         self.assertIn("强势分 62", ranking[0][1][0])
         self.assertIn("强势分 39", ranking[1][1][0])
 
+    def test_roles_are_independent_of_tie_order_and_do_not_assign_unearned_points(self):
+        tied = [("a", "板块", 3, 8), ("b", "板块", 3, 8), ("c", "板块", 2, 7),
+                ("d", "板块", 1, 7), ("e", "板块", 1, 6)]
+        roles = _roles(tied)
+        self.assertEqual(roles, _roles(tied[::-1]))
+        self.assertEqual([roles[k][0] for k in "abcde"], [None, None, None, None, "跟风"])
+        with self.assertRaisesRegex(_Missing, "角色待核"):
+            _composite(None, 1, [1]*5, 4, roles["d"])
+        data, live, history = opening_inputs(2)
+        seals = []
+        for k in history:
+            history[k][-1].update(upper_limit="10")
+            seals.append(dict(entity_id=k, sector="样本板块", streak=2, amount_cny=10000000))
+        for order in (seals, seals[::-1]):
+            data["prior_seals"]["seals"] = listed(order)
+            with self.assertRaisesRegex(_Missing, "角色待核"):
+                opening_ranking(data, live, history)
+
     def test_only_previous_seal_role_and_observed_reversal_affect_strength(self):
         data, live, history = opening_inputs(1)
         previous_bar = history[stock(0)][-1]

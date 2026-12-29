@@ -7,7 +7,6 @@ Only a completed opening match is supported. No indication-only preview,
 new history, role prediction, probabilities, order or notification.
 """
 
-from collections import defaultdict
 from datetime import date, timedelta
 from fractions import Fraction
 from math import floor
@@ -17,7 +16,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
 from .daily_patterns import _bars, _count, _number, _positive
 from .pipeline import _check, _text
-from .pool_receipt import identities, market_receipt, missing, projection, sequence
+from .pool_receipt import identities, market_receipt, missing, projection, sequence, sector_roles as _roles
 from .wash import _profile, _rounded, _volumes
 
 
@@ -69,23 +68,6 @@ def smooth_score(raw, entity_id, at, prior):
     return dict(score=_points(value), ema=str(value))
 
 
-def _roles(records):
-    # Each group preserves original publication order for ties.
-    groups, result = defaultdict(list), {}
-    for key, name, height, amount in records:
-        _check(type(height) is int and height > 0 and amount and name and name != "未知", "封板梯队缺少原始依据")
-        groups[name].append((key, height, amount))
-    for group in groups.values():
-        group.sort(key=lambda item: item[1:], reverse=True)
-        leader, *rest = group
-        deputy = rest.pop(0) if rest and rest[0][1] >= 2 else None
-        middle = max(rest, key=lambda item: item[2], default=None)
-        for item in group:
-            role = "龙头" if item == leader else "龙二" if item == deputy else "中军" if item == middle else "跟风"
-            result[item[0]] = role, item[1], len(group)
-    return result
-
-
 def _reversal(points, prior, day, capture, matched):
     if points is None or isinstance(points, list) and len(points) < 4:
         raise _Missing("缺原竞价前四十只的完整指示价轨迹")
@@ -121,6 +103,7 @@ def _strength(gain, quantile, main, net, reversal, role, cap):
         points -= 22
     if role:
         title, height, count = role
+        _need(title, "前日封板关键量额并列，竞价强势角色待核")
         points += min(12, 3 * count) + {"龙头": 14, "龙二": 10, "中军": 8, "跟风": 0}[title]
         points += min(16, (height - 1) * 6) - (8 if count < 2 else 0)
     premium = next((v for c, v in ((5e11, -16), (2e11, -14), (1e11, -13), (3e10, -12)) if cap >= c),
@@ -325,7 +308,8 @@ def _composite(auction, rank, flows, change, role):
     score -= min(10, drawdown * 10)
     score += min(12, max(0, (auction[1] if auction else change) * 2))
     if role:
-        score += {"龙头": 8, "龙二": 5, "中军": 3, "跟风": 1}[role[0]]
+        title = _need(role[0], "当日封板关键量额并列，竞价共振角色待核")
+        score += {"龙头": 8, "龙二": 5, "中军": 3, "跟风": 1}[title]
     return _points(score)
 
 
