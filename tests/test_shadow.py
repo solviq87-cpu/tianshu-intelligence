@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from tests.test_workbench import fixture
 from tianshu.archive import _transaction, save
@@ -118,6 +119,26 @@ class ShadowTests(unittest.TestCase):
         ready, = public_shadows(self.db, now, False)
         self.assertEqual((ready["verified_days"], ready["ready"], ready["active"]), (60, True, False))
         self.assertEqual(public_shadows(self.db, now, True), [])
+        # A correction can leave a previously verified report readable but
+        # no longer reproducible. Neither side may rely on the old ready flag.
+        for mode in ("historical", "daily"):
+            def failed_replay(con, report, recorded):
+                if report["spec"]["mode"] == mode:
+                    raise ValueError("旧报告无法复现")
+
+            with self.subTest(mode=mode), patch("tianshu.shadow.reproduce_study", side_effect=failed_replay):
+                stale, = public_shadows(self.db, now, False)
+                self.assertEqual((stale["ready"], stale["active"], stale["state"]), (False, False, "复验待核"))
+                with self.assertRaisesRegex(ValueError, "无法复现"):
+                    verify_shadow(self.db, self.key, key, now)
+                with self.assertRaisesRegex(ValueError, "无法复现"):
+                    shadow_target(self.db, self.key, "shadow_approve", now)
+                with patch("tianshu.owner.consume_confirmation") as consume:
+                    with self.assertRaisesRegex(ValueError, "无法复现"):
+                        decide_shadow(self.db, self.key, "shadow_approve", "unused", now)
+                    consume.assert_not_called()
+                self.assertTrue(shadow_target(self.db, self.key, "shadow_reject", now))
+        self.assertEqual(public_shadows(self.db, now, False), [ready])
         password = secrets.token_urlsafe(24)
         initialize(self.db, password, now)
         action = "shadow_approve"
@@ -143,7 +164,6 @@ class ShadowTests(unittest.TestCase):
                 check_shadows(con)
 
     def test_interrupted_research_does_not_discard_daily_or_gain_credit(self):
-        from unittest.mock import patch
         run = _run("daily", "2026-01-19", 0)
         now = datetime.fromisoformat(run["as_of"])
         with patch("tianshu.shadow.capture_shadow", side_effect=ValueError("候选验证中断")):
