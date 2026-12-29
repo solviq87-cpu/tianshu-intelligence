@@ -484,6 +484,12 @@ def _run(data, ref, now, permit):
         "session_evidence": _canonical([permit["calendar"], permit["master"]])
         if data["mode"] != "synthetic" else None,
     }
+    if data["mode"] == "daily":
+        # Preserve the original decision window in frozen_inputs. Every live
+        # consumer shares the shorter business / permission deadline.
+        run["authorization_until"] = permit["valid_until"]
+        if parse_timestamp(permit["valid_until"]) < expires:
+            run["expires_at"] = permit["valid_until"]
     if "rotation" in market:
         packet = market["rotation"]
         payload = _bound_payload(packet, market, "CN:market:A", ROTATION_FIELDS, close_time,

@@ -1,6 +1,7 @@
 """Owner opt-in on disposable fixtures only, with all external access blocked."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+import json
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -43,6 +44,62 @@ class PreferenceTests(TestCase):
         self.c = single.DeliveryTests()
         self.addCleanup(self.c.doCleanups)
         self.c.setUp()
+
+    def test_deadline_of_daily_permission_applies_to_all_versions_and_in_flight_approval(self):
+        c = self.c
+        data, ref, permit, c.now = with_next()
+        c.bind(topics=["closing", "plan"])
+        until = c.now + timedelta(seconds=1)
+        permit["valid_until"] = until.astimezone(timezone.utc).isoformat()
+        run = analyze(data, ref, c.now, permit)
+        self.assertEqual(run["expires_at"], permit["valid_until"])
+        self.assertEqual(json.loads(run["frozen_inputs"])[1]["expires_at"], data["expires_at"])
+        with self.assertRaisesRegex(ValueError, "许可期限"):
+            save(c.db, run | {"expires_at": data["expires_at"]}, c.now)
+        with self.assertRaisesRegex(ValueError, "授权已到期"):
+            save(c.db, run, until)
+        save(c.db, run, c.now)
+        view = single.public_runs(c.db, c.now, False, focus="latest")[0]
+        self.assertEqual(view["refresh_after_ms"], 1000)
+        self.assertNotIn("authorization_until", view)
+        self.assertEqual(select(c, "closing")["state"], "待审核")
+        self.assertEqual(select(c, "plan")["state"], "待审核")
+        approval = c.approve()
+        c.now = until - timedelta(milliseconds=100)
+        with self.assertRaisesRegex(ValueError, "过期"):
+            c.dispatch(approval)
+        c.auth.assert_not_called()
+        c.send.assert_not_called()
+        for at in (until, until - timedelta(microseconds=1)):
+            c.now = at
+            jobs = [r for r in c.view()["items"] if r["trade_date"] == run["trade_date"]]
+            self.assertEqual(len(jobs), 3)
+            self.assertTrue(all(r["state"] == "已过期" and datetime.fromisoformat(r["expires_at"]) == until
+                                for r in jobs))
+            original = single.public_runs(c.db, at, False, focus="latest")[0]
+            self.assertTrue(original["expired"])
+            self.assertNotIn("refresh_after_ms", original)
+            self.assertEqual(original["rows"][0]["status"], "eligible")
+
+    def test_previous_records_without_daily_permission_end_are_not_dispatchable(self):
+        c = self.c
+        data, ref, permit, c.now = with_next()
+        c.bind(topics=["closing"])
+        run = analyze(data, ref, c.now, permit)
+        self.assertEqual(run["expires_at"], data["expires_at"])
+        del run["authorization_until"]
+        save(c.db, run, c.now)
+        rows = [r for r in c.view()["items"] if r["trade_date"] == run["trade_date"]]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["state"], "许可期限待核")
+        archived = single.public_runs(c.db, c.now, False, focus="latest")[0]
+        self.assertTrue(archived["expired"])
+        self.assertEqual(archived["rows"][0]["notification"], "许可期限待核")
+        c.selection = run["trade_date"], run["rows"][0]["entity_id"], 1
+        with self.assertRaisesRegex(ValueError, "许可期限"):
+            c.approve()
+        c.auth.assert_not_called()
+        c.send.assert_not_called()
 
     def test_zero_selections_without_inventing_eligibility_or_sending(self):
         c = self.c

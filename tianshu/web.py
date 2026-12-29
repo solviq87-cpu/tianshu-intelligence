@@ -85,6 +85,7 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
             apply_delivery(con, runs, now, db)
     for run in runs:
         run.pop("authorization_ref", None)
+        licensed = run.pop("authorization_until", None)
         run.pop("session_evidence", None)
         run["session_scope"] = session_scope(run)
         run.pop("next_session", None)
@@ -95,6 +96,13 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
             if now < parse_timestamp(run["as_of"]):
                 continue
             end = daily_deadline(run["trade_date"], end)
+            if not licensed:
+                # Legacy decisions are still readable. Their original permits
+                # did not record an enforceable deadline for a live action.
+                end = min(end, now)
+                for row in run["rows"]:
+                    if row["notification"] in ("待审核", "已入队"):
+                        row["notification"] = "许可期限待核"
         run["expired"] = (end <= now or now.astimezone(CHINA).date().isoformat() != run["trade_date"]
                           or any(row["notification"] == "已过期" for row in run["rows"]))
         if run["mode"] == "daily" and not run["expired"]:

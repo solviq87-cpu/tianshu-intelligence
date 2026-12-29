@@ -225,8 +225,12 @@ def public_outbox(db, now, demo):
     if binding:
         result.update(enabled=True, reason="已绑定本人私聊，仍需终端逐条确认")
     with _transaction(db, now) as (con, instant):
-        for _ in _checked_runs(con):
-            pass
+        unproven = set()
+        legacy = set()
+        for run in _checked_runs(con):
+            if run["mode"] == "daily" and not run.get("authorization_until"):
+                unproven.update(r["signal_id"] for r in run["rows"])
+                legacy.add((run["trade_date"], run["batch_id"]))
         capture_reviews(con, instant)
         steps = check_outbox(con)
         check_events(con)
@@ -250,6 +254,8 @@ def public_outbox(db, now, demo):
                 state = "已占用，结果待核"
             elif last and (not expired or last != "已入队"):
                 state = last if updated <= instant else "暂停待核"
+            if key in unproven and state in ("待审核", "已入队"):
+                state = "许可期限待核"
             item = dict(signal_id=key, entity_id=entity, trade_date=day, version=version,
                         known_at=known, expires_at=end, kind=_LABELS[kind], state=state,
                         last_state=last if last and updated <= instant else None,
@@ -258,7 +264,7 @@ def public_outbox(db, now, demo):
                 item["origin"] = origin
             latest[signal] = item
             result["items"].append(item)
-        result["items"].extend(notice_topics.public_items(con, instant, binding, holds, claims, steps))
+        result["items"].extend(notice_topics.public_items(con, instant, binding, holds, claims, steps, legacy))
         result["items"].sort(key=lambda r: (r["known_at"], r["version"]), reverse=True)
     return result
 

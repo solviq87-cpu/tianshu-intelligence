@@ -76,7 +76,8 @@ def _enqueue(con, binding, now, kind, run_id, run, scope, origin, deadline=None)
     now = _utc(now)
     end = min(end, binding["valid_until"], _utc(deadline) if deadline else end)
     if (mode != "daily" or not start <= now < end or kind not in binding["topics"]
-            or not all(run.get(k) for k in ("frozen_inputs", "authorization_ref", "session_evidence", "benchmark_source"))):
+            or not all(run.get(k) for k in ("frozen_inputs", "authorization_ref", "authorization_until",
+                                             "session_evidence", "benchmark_source"))):
         return
     _enable(con, now)
     topic = _key(kind, day, scope)
@@ -223,15 +224,16 @@ def _live(con, kind, origin, run_id, holds):
     return True
 
 
-def public_items(con, instant, binding, holds, claims, steps):
+def public_items(con, instant, binding, holds, claims, steps, legacy):
     from .notice_log import public_steps
     if not _exists(con):
         return
-    for row in con.execute("""SELECT t.*,e.kind,e.known_at,d.state,d.updated,
+    for row in con.execute("""SELECT t.*,r.batch_id,e.kind,e.known_at,d.state,d.updated,
             (SELECT max(version) FROM notice_topics WHERE topic=t.topic)
             FROM notice_topics t JOIN notice_events e ON e.id=t.event
+            JOIN runs r ON r.id=t.run_id
             LEFT JOIN notice_status d ON d.event=e.id WHERE e.known_at<=?""", (instant,)):
-        event, key, version, day, run_id, origin, end, expired, revision, kind, known, last, stamp, latest = row
+        event, key, version, day, run_id, origin, end, expired, revision, batch, kind, known, last, stamp, latest = row
         if last and last != "已入队":
             state = last if stamp <= instant else "暂停待核"
         elif action_id(key, version) in claims:
@@ -240,6 +242,8 @@ def public_items(con, instant, binding, holds, claims, steps):
             state = "已过期"
         elif version != latest or not _live(con, kind, origin, run_id, holds):
             state = "已被更新"
+        elif (day, batch) in legacy:
+            state = "许可期限待核"
         elif not binding or revision != binding["revision"] or kind not in binding.get("topics", ()):
             state = "订阅失效"
         else:
@@ -255,7 +259,7 @@ def public_items(con, instant, binding, holds, claims, steps):
         elif kind == "learning":
             item["report_id"] = origin
         else:
-            item["batch_id"], = con.execute("SELECT batch_id FROM runs WHERE id=?", (run_id,)).fetchone()
+            item["batch_id"] = batch
         yield item
 
 
