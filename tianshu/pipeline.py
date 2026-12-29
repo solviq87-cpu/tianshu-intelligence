@@ -8,18 +8,19 @@ import json
 import re
 import unicodedata
 
-from contracts.daily_eligibility import RISK_REASONS, DailyFacts, RiskReview, SnapshotKey, assess_daily
+from contracts.daily_eligibility import RISK_REASONS, DailyFacts, RiskReview, SnapshotKey, assess_daily, valid_score
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, daily_measures, normalized_id, verify_daily
-from .strategy import evaluate
+from .strategy import evaluate, observed_breadth
 
 VERSION = "1.0.0"
+_LOW_COVERAGE = "全市场合格覆盖不足 80%，无法核实市场宽度"
 
 _RISK_MARKERS = {
     "停牌", "不可交易", "风险警示证券", "触发硬风险", "存在已确认的公告风险",
     "证券简称含风险警示或退市标记", "风险警示状态未知", "交易资格未知",
     "成交额不足500万元", "个股风险分达到85", "个股风险分缺失或无效",
-    "风险证据缺失或快照不符",
+    "风险证据缺失或快照不符", normalized_id(_LOW_COVERAGE),
 } | {reason for states in RISK_REASONS.values() for reason in states.values()}
 
 # Published mainland A-share closures (month, first day, last day), inclusive.
@@ -158,18 +159,24 @@ def _simulated_source(name):
                 or re.search(r"(?<!\w)(?:模拟|仿真|演示|示例|测试)(?!\w)", label))
 
 
+def _packet_sources(packet):
+    validate_observation(packet)
+    _check(packet["quality"] == "available", "补充行情不可用")
+    return packet["source"], packet["payload"]["upstream"]
+
+
 def _authorize(data, reference, permit, day, now, cutoff):
     mode = data["mode"]
     _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
     sources = {data["calendar_source"], data["master_source"], reference["source"]}
+    if "breadth" in data["market"]:
+        sources.update(_packet_sources(data["market"]["breadth"]))
     for stock in data["evidence"]:
         extra = stock.get("measurements", {})
         _check(isinstance(extra, dict) and extra.keys() <= {"turnover_pct", "volume_ratio"},
                "补充行情仅接受换手率和量比")
         for packet in extra.values():
-            validate_observation(packet)
-            _check(packet["quality"] == "available", "补充行情不可用")
-            sources.update((packet["source"], packet["payload"]["upstream"]))
+            sources.update(_packet_sources(packet))
     for record in [data["market"], *data["evidence"]]:
         sources.add(record.get("source"))
         announcements = record.get("announcements")
@@ -199,24 +206,56 @@ def _authorize(data, reference, permit, day, now, cutoff):
     _check_session(data, reference, permit, day, cutoff)
 
 
+def _bound_payload(packet, owner, entity, fields, close, verified, known, replay):
+    payload = packet["payload"]
+    _check(payload.keys() == {"entity_id", "trade_date", "batch_id", "upstream",
+                              "evidence_ref", "known_at", *fields}
+           and packet["entity_id"] == payload["entity_id"] == entity
+           and payload["trade_date"] == owner["trade_date"] and payload["batch_id"] == owner["batch_id"]
+           and _text(payload["evidence_ref"]), "补充行情的身份、日期、批次或凭据不符")
+    _check(all(not set("/?#@").intersection(normalized_id(name))
+               for name in (packet["source"], payload["upstream"])),
+           "补充行情须用不含请求地址的来源名和上游名")
+    source = parse_timestamp(packet["source_time"])
+    receipt = parse_timestamp(packet["received_time"])
+    available = parse_timestamp(payload["known_at"])
+    _check(close <= source <= available <= known and receipt <= verified
+           and (replay or receipt <= available), "补充行情时点不符")
+    return payload
+
+
+def _market_breadth(market, scores, quotes, close, verified, known, replay):
+    packet = market["breadth"]
+    fields = ("universe_size", "qualified_observed", "qualified_up", "qualified_down", "qualified_flat")
+    payload = _bound_payload(packet, market, "CN:market:A", fields, close, verified, known, replay)
+    counts = {key: payload[key] for key in fields}
+    score = observed_breadth(**counts)
+    # Overlap can disprove a claimed partition, never supply its denominator.
+    directions = {"qualified_up": 0, "qualified_down": 0, "qualified_flat": 0}
+    for observation, _ in quotes.values():
+        quote = observation["payload"]
+        price, prior = quote["close_cny_unadjusted"], quote["reference_close_cny"]
+        key = "qualified_up" if price > prior else "qualified_down" if price < prior else "qualified_flat"
+        directions[key] += 1
+    unobserved = counts["universe_size"] - counts["qualified_observed"]
+    _check(sum(max(0, n - counts[k]) for k, n in directions.items()) <= unobserved,
+           "市场覆盖与本批收盘涨跌方向冲突")
+    if score is not None and "breadthScore" in scores:
+        direct = scores["breadthScore"]
+        _check(valid_score(direct) and score == direct, "市场宽度分与合格覆盖复算结果冲突")
+    evidence = dict(counts, source=packet["source"], source_time=packet["source_time"],
+                    received_time=packet["received_time"], known_at=payload["known_at"],
+                    score=str(score) if score is not None else None)
+    # A direct score cannot override an explicitly insufficient denominator.
+    return scores | {"breadthScore": score}, evidence
+
+
 def _measurements(ev, turnover, close, verified, known, replay):
     """Bind each supplemental reading before it can enter the existing rules."""
     values = {"turnover_pct": turnover, "volume_ratio": ev.get("volume_ratio")}
     evidence = {}
     for field, packet in ev.get("measurements", {}).items():
-        payload = packet["payload"]
-        _check(payload.keys() == {"entity_id", "trade_date", "batch_id", "upstream",
-                                 "evidence_ref", "known_at", field}
-               and packet["entity_id"] == payload["entity_id"] == ev["entity_id"]
-               and payload["trade_date"] == ev["trade_date"] and payload["batch_id"] == ev["batch_id"]
-               and _text(payload["evidence_ref"]), "补充行情的证券、日期、批次或凭据不符")
-        _check(all(not any(c in name for c in "/?#@") for name in (packet["source"], payload["upstream"])),
-               "补充行情须用不含请求地址的来源名和上游名")
-        source = parse_timestamp(packet["source_time"])
-        receipt = parse_timestamp(packet["received_time"])
-        available = parse_timestamp(payload["known_at"])
-        _check(close <= source <= available <= known and receipt <= verified
-               and (replay or receipt <= available), "补充行情时点不符")
+        payload = _bound_payload(packet, ev, ev["entity_id"], (field,), close, verified, known, replay)
         value = payload[field]
         # A zero can be a provider's no-data sentinel on a traded day.
         _check(type(value) in (int, Decimal), "补充行情数值格式有误")
@@ -281,13 +320,19 @@ def _run(data, ref, now, permit):
            "证券证据重复、缺失或超出核对范围")
     _authorize(data, ref, permit, day.isoformat(), now, cutoff)
     market = data["market"]
-    _check(market.keys() <= {"trade_date", "batch_id", "known_at", "source", "scores", "risk"},
+    _check(market.keys() <= {"trade_date", "batch_id", "known_at", "source", "scores", "risk", "breadth"},
            "市场证据含未核验字段")
     market_time = _proof(market, day.isoformat(), batch, cutoff)
     _check(market_time >= close_time, "未收盘的市场统计不能用于收盘判定")
     market_state, market_reason = _risk(market.get("risk"))
     market_scores = market.get("scores", {})
     _check(isinstance(market_scores, dict), "市场分项格式有误")
+    breadth = None
+    if "breadth" in market:
+        market_scores, breadth = _market_breadth(
+            market, market_scores, quotes, close_time, verified, market_time, "decision_at" in data)
+        if breadth["score"] is None and market_state == "clear":
+            market_state, market_reason = "unknown", _LOW_COVERAGE
     # Delivery order is not part of the identity of a batch.
     data = data | {field: sorted(data[field], key=lambda r: r["entity_id"])
                    for field in ("observations", "evidence")}
@@ -353,6 +398,7 @@ def _run(data, ref, now, permit):
     return {
         "trade_date": day.isoformat(), "batch_id": batch, "source": ref["source"],
         "mode": data["mode"], "as_of": decision_at, "expires_at": data["expires_at"],
+        **({"breadth": breadth} if breadth else {}),
         **({"verified_at": ref["as_of"]} if "decision_at" in data else {}),
         **({"benchmark_source": ref["benchmark"]["source"],
             "benchmark_time": ref["benchmark"]["source_time"]} if data["mode"] != "synthetic" else {}),
