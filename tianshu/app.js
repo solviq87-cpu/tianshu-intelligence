@@ -70,6 +70,7 @@ const pages={
   pools:["选股池",poolQuery,renderPools],
   events:["新闻与公告","/api/events",renderEvents],
   tracking:["关注与持仓","/api/tracking",renderTracking],
+  outbox:["私密通知","/api/outbox",renderOutbox],
 };
 let workspaceRequest, workspaceTimer;
 function navigate(key){

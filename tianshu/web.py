@@ -12,6 +12,7 @@ from tools.verify_daily import CHINA, _exchange_close
 from .archive import daily_deadline, _checked_runs, _transaction
 from .events import apply_events, public_events
 from .tracking import public_tracking
+from .outbox import public_outbox
 from .charts import PERIODS, chart_series
 from .market import overview
 from .pipeline import _fingerprint
@@ -22,6 +23,7 @@ STATIC = Path(__file__).parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/market.js": ("market.js", "text/javascript"), "/market.css": ("market.css", "text/css"),
           "/session.js": ("session.js", "text/javascript"), "/pools.js": ("pools.js", "text/javascript"),
+          "/outbox.js": ("outbox.js", "text/javascript"),
           "/tracking.js": ("tracking.js", "text/javascript"),
           "/events.js": ("events.js", "text/javascript"),
           "/app.js": ("app.js", "text/javascript")}
@@ -161,6 +163,8 @@ def handler(db, demo):
                         return self.reply(400, "text/plain", b"Invalid batch")
                     return self.send_json(public_pools(db, datetime.now(timezone.utc), demo,
                                                        fields["signal"][0], fields["snapshot"][0]))
+                if path == "/api/outbox":
+                    return self.send_json(public_outbox(db, datetime.now(timezone.utc), demo))
                 if path == "/api/tracking":
                     return self.send_json(public_tracking(db, datetime.now(timezone.utc), demo))
                 if path == "/api/events":
