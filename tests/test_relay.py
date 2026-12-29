@@ -33,7 +33,7 @@ def fields(records):
                                 evidence_ref="private-buckets", buckets=listed([])))
 
 
-def sample(levels):
+def sample(levels, *, tied=False):
     run, packet, tape, histories = example(len(levels))
     records = []
     for i, (r, q, n) in enumerate(zip(run["rows"], tape["rows"], levels)):
@@ -51,10 +51,11 @@ def sample(levels):
             for j in range(n, len(h)):
                 h[-1-j].update(prior=str(prior), low=str(prior), high=str(prior), close=str(prior),
                                open=str(prior), upper_limit=str(round(prior*1.1, 2)))
-        h[-1].update(close="11", open="10", high="11", upper_limit="11", amount=300_000_000,
+        amount = 300_000_000 if tied else 300_000_000 + i
+        h[-1].update(close="11", open="10", high="11", upper_limit="11", amount=amount,
                      turnover=4, float_cap_cny=5_000_000_000, snapshot_id=f"snapshot-{i}")
         r.update(price="11", bar=h[-1], snapshot_id=h[-1]["snapshot_id"],
-                 amount="300000000", turnover="4", patterns=[])
+                 amount=str(amount), turnover="4", patterns=[])
         relay = dict(confirmed_close=True, sealed=True, streak=n, previous_streak=n-1, sector_streak=max(levels),
                      amount_cny=r["amount"], seal_shares=10_000_000, breaks=0, first_at=at("10:00:00"))
         q.update(status="观察", kind="close", price="11", source_time=at("15:00:00"),
@@ -129,6 +130,19 @@ class ClosingRelay(TestCase):
         self.assertIn("超出前 6", relay["screen"][-2]["reasons"][-1])
         self.assertIn("仅核首板", relay["screen"][-1]["reasons"][-1])
         self.assertNotIn("private-", str(pools))
+
+    def test_equal_seals_do_not_take_each_others_roles_or_affect_an_independent_pool(self):
+        data = sample([1, 2, 2], tied=True)
+        for _ in range(2):
+            result = views(*data)
+            self.assertEqual(result["一进二"]["state"], "ready")
+            for name in ("连板接力", "二进三"):
+                self.assertEqual((result[name]["state"], result[name]["members"]), ("missing", []))
+            for item in result["连板接力"]["screen"]:
+                self.assertIsNone(item["hit"])
+                self.assertIn("角色待核", " ".join(item["reasons"]))
+            for field in ("boards", "current_seals"):
+                data[1]["payload"][field]["items"].reverse()
 
     def test_role_and_mainline_filter_higher_board_penalty_and_exact_floor(self):
         data = sample([3])

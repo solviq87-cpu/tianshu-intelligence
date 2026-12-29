@@ -11,7 +11,7 @@ import re
 from .daily_patterns import _count, _number, _positive
 from .market import _change
 from .pipeline import _check
-from .pool_receipt import identities, market_receipt, missing, projection, sequence
+from .pool_receipt import identities, market_receipt, missing, projection, sequence, sector_roles
 
 
 CATCHUP_FIELDS = ("sectors",)
@@ -56,8 +56,10 @@ def _sectors(groups, rows, sealed, prior):
                 return None
             _check(height > 0, "封板证券须有正连板数")
             _check(key not in prior or height == prior[key] + 1, "连板高度与昨日证据冲突")
-            leaders.append((height, amount, key))
-        height, _, leader = max(leaders, key=lambda x: x[:2])
+            leaders.append((key, name, height, amount))
+        roles = sector_roles(leaders)
+        height = max(v[1] for v in roles.values())
+        leader = next((key for key, role in roles.items() if role[0] == "龙头"), None)
         ranked.append((10 * len(upper) + 20 * height, leader, height, len(upper), flow, members))
     if found != required:
         return None
@@ -88,7 +90,7 @@ def _within_sector(rows, members, sealed):
 
 
 def catchup_projection(run, packet, *, member):
-    """Preserve original sector, membership and leader tie order at each cut."""
+    """Use the confirmed sector height. No bonus depends on the leader identity."""
     if packet is None:
         return {}, {}
     receipt = market_receipt(run, packet, CATCHUP_FIELDS)
@@ -110,7 +112,9 @@ def catchup_projection(run, packet, *, member):
             score = max(30, min(92, int(raw + Fraction(1, 2))))
             if cap < 3_500_000_000 and height < 2 and score < 80:
                 continue
-            why = [f"{row['sector']}封板 {count} 只，龙头 {rows[leader]['name']}（{leader.replace(':stock:', ' ')}）为 {height} 板", f"原规则分 {score}，非概率"]
+            basis = (f"龙头 {rows[leader]['name']}（{leader.replace(':stock:', ' ')}）为 {height} 板"
+                     if leader else f"最高 {height} 板，同高同额，龙头待核")
+            why = [f"{row['sector']}封板 {count} 只，{basis}", f"原规则分 {score}，非概率"]
             scores.append((score, row, why))
     scores.sort(key=lambda v: v[0], reverse=True)
     return projection(_NAME, [(row, why) for _, row, why in scores[:12]], member,
