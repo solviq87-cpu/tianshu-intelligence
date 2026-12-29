@@ -1,6 +1,7 @@
-"""Consume a finite inbox of authorized local intraday arrivals. No feed client."""
+"""One intraday scheduler for local arrivals and authorised live adapters."""
 
 from collections import defaultdict
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
@@ -17,6 +18,7 @@ from .session_store import _decode, _exists, _other_quotes, ingest_session
 
 _FAILURES = {"timeout", "rate_limit", "zero_fields", "conflict"}
 _ROUTES = ("primary", "fallback")
+_MALFORMED = (ValueError, KeyError, TypeError, ArithmeticError, RecursionError, AttributeError)
 
 
 def _latest(con):
@@ -199,8 +201,8 @@ class _Round:
                        digest TEXT NOT NULL, frozen TEXT NOT NULL, PRIMARY KEY(trade_date,batch_id))""")
         con.execute("INSERT OR REPLACE INTO local_refresh VALUES(?,?,?,?)", (*self.scope, self.digest, frozen))
 
-    def _commit(self, packets, now):
-        if not packets:
+    def _commit(self, packets, now, *, screen=None):
+        if not packets and screen is None:
             with _transaction(self.db, now) as (con, _):
                 self._write(con, _fingerprint([self.snapshot, self.permit]), now)
             return
@@ -209,6 +211,8 @@ class _Round:
             refresh=self.budget | dict(after=self.data["after"], failures=self.data["failures"].copy()))
         # A price refresh is never another ranking publication.
         snapshot.pop("screen", None)
+        if screen is not None:
+            snapshot["screen"] = screen
         self.view = analyze_session(snapshot, self.permit, now, history=self.history)
         expected = _fingerprint([snapshot, self.permit])
         _check(ingest_session(self.db, snapshot, self.permit, now,
@@ -281,18 +285,122 @@ class _Round:
         self.stats["accepted"] += len(packets)
         self._commit(packets, now)
 
-    def _batch(self, lane, route, entities, arrivals):
+    def _screen(self, packet):
+        """Bind the original market scan to already received quotes, never future ones."""
+        from .session_selection import validate_screen
+
+        now = self.now()
+        previous = self.view
+        try:
+            screen = deepcopy(packet)
+            p = screen["payload"]
+            p.setdefault("known_at", screen["received_time"])
+            validate_screen(self.snapshot | {"screen": screen}, set(self.permit["sources"]), now)
+            captured = parse_timestamp(p["captured_at"])
+            _check(self.phase == market_phase(captured) and now < parse_timestamp(p["valid_until"])
+                   and _millis(now - parse_timestamp(screen["received_time"])) < self.policy["timeout_ms"],
+                   "筛选窗口已过期")
+            rows = {r["entity_id"]: r for r in self.view["rows"]}
+            opening = p["kind"] == "opening"
+            group = p["opening" if opening else "quotes"]
+            for item in (group or {}).get("items", []):
+                row = rows[item["entity_id"]]
+                quote = row["auction"]["matched"] if opening else row
+                _check(parse_timestamp(quote["received_time"]) <= captured, "筛选时尚未收到该报价")
+                _check(item.setdefault("observation_id", quote["observation_id"]) == quote["observation_id"],
+                       "筛选与本机原件不符")
+                if not opening:
+                    _check(parse_timestamp(item.setdefault("received_time", quote["received_time"]))
+                           == parse_timestamp(quote["received_time"]), "成交实收时刻冲突")
+            self._commit([], now, screen=screen)
+        except _MALFORMED:
+            self.view = previous
+            self.stats["rejected"] += 1
+        else:
+            self.stats["screens"] += 1
+
+    def _incoming(self, packets, route, now, *, requested=(), since=None):
+        """Reject unrelated replies per security. A new receipt cannot re-date an event."""
+        arrivals, events, screens = defaultdict(list), [], []
+        if not isinstance(packets, (list, tuple)):
+            self.stats["rejected"] += 1
+            return arrivals, None
+        pair = self.routes[route]
+        requested = set(requested)
+        for packet in packets:
+            try:
+                validate_observation(packet)
+                receipt = parse_timestamp(packet["received_time"])
+                payload = packet["payload"]
+                _check(packet["source"] == pair["source"] and payload and payload["upstream"] == pair["upstream"]
+                       and (since is None or since <= receipt) and receipt <= now, "批次实收或来源不符")
+                if packet["entity_id"] == "CN:market:A":
+                    _check(route == "primary" and _millis(now - receipt) < self.policy["timeout_ms"],
+                           "原筛选来源或时效不符")
+                    screens.append(packet)
+                    continue
+                item = dict(pair, trade_date=self.scope[0], batch_id=self.scope[1],
+                            received_time=packet["received_time"], observations=[packet])
+                _, (entry,) = _unpack(item, self.routes, self.permit, now)
+                entity, _, reason, _, _ = entry
+                if not reason and payload["kind"] in _EVENTS:
+                    _check(route == "primary", "异动须来自主来源")
+                    identity = _original(packet)
+                    if identity in self.originals:
+                        self.stats["discarded"] += 1
+                    elif self._fresh(entry, now):
+                        events.append(entry)
+                        self.originals.add(identity)
+                else:
+                    _check(entity in requested, "回包包含未请求的证券")
+                    arrivals[route, entity].append(entry)
+            except _MALFORMED:
+                self.stats["rejected"] += 1
+        self._events(events)
+        if len(screens) > 1:
+            self.stats["rejected"] += len(screens)
+        return arrivals, screens[0] if len(screens) == 1 else None
+
+    def _pull(self, fetch, route, entities):
+        start = self.now()
+        reason, packets = None, []
+        try:
+            packets = fetch(route, entities.copy())
+        except ConnectionRefusedError:
+            reason = "rate_limit"
+        except OSError:
+            reason = "timeout"
+        except _MALFORMED:
+            reason = "conflict"
+        now = self.now()
+        if _millis(now - start) >= self.policy["timeout_ms"]:
+            reason = "timeout"
+        if reason == "timeout":
+            self.stats["cancelled"] += len(entities)
+        if reason:
+            return defaultdict(list), None, reason
+        arrivals, screen = self._incoming(packets, route, now, requested=entities, since=start)
+        return arrivals, screen, None
+
+    def _batch(self, lane, route, entities, arrivals, fetch=None):
         now = self.now()
         circuit = self.data["circuits"][route]
         phase = _circuit(circuit, self.policy, now)
         if phase == "熔断":
             return
         by_id = {r["entity_id"]: r for r in self.view["rows"]}
+        if route == "fallback":
+            entities = [e for e in entities if by_id[e]["status"] in ("缺失", "过期", "阶段不符")]
+        if phase == "试探" and fetch is not None:
+            entities = entities[:self.policy["probe_size"]]
+        if not entities:
+            return
+        if fetch is not None:
+            arrivals, screen, failure = self._pull(fetch, route, entities)
+            now = self.now()
         touched, errors, packets, receipts = [], {}, [], []
         for entity in entities:
             row = by_id[entity]
-            if route == "fallback" and row["status"] not in ("缺失", "过期", "阶段不符"):
-                continue
             newest = self.history.get(entity, {}).get("latest")
             if row["source_time"]:
                 stamp = parse_timestamp(row["source_time"])
@@ -310,6 +418,9 @@ class _Round:
                     continue
                 candidates.append(entry)
             if not candidates:
+                if fetch is not None:
+                    touched.append(entity)
+                    errors[entity] = failure or "conflict"
                 continue
             touched.append(entity)
             for _, at, reason, packet, key in candidates:
@@ -318,6 +429,12 @@ class _Round:
                 if reason:
                     errors[entity] = reason
                 else:
+                    if fetch is not None:
+                        original = _original(packet)
+                        if original in self.originals:
+                            self.stats["discarded"] += 1
+                            continue
+                        self.originals.add(original)
                     packets.append(packet)
             if phase == "试探" and len(touched) >= self.policy["probe_size"]:
                 break
@@ -334,7 +451,7 @@ class _Round:
                 errors = dict.fromkeys(touched, "conflict")
                 packets = []
         now = self.now()
-        if (_millis(now - min(receipts)) >= self.policy["timeout_ms"]
+        if ((receipts and _millis(now - min(receipts)) >= self.policy["timeout_ms"])
                 or any(parse_timestamp(p["payload"]["valid_until"]) <= now for p in packets)):
             self.stats["cancelled"] += len(receipts)
             errors, packets = dict.fromkeys(touched, "timeout"), []
@@ -356,12 +473,23 @@ class _Round:
         self.stats["accepted"] += len(packets)
         self.stats["batches"].append(dict(lane=lane, route=route, source=self.routes[route]["source"],
             entities=touched, status=reason or "ok", accepted=len(packets), probe=phase == "试探",
-            received_time=max(receipts).isoformat(), oldest_age_ms=_millis(now-min(receipts))))
+            received_time=max(receipts).isoformat() if receipts else None,
+            oldest_age_ms=_millis(now-min(receipts)) if receipts else None))
         self._commit(packets, now)
+        if fetch is not None and screen is not None:
+            self._screen(screen)
 
-    def run(self, inbox):
-        events, arrivals = self._inbox(inbox)
-        self._events(events)
+    def run(self, inbox=None, *, fetch=None, events=()):
+        if fetch is None:
+            events, arrivals = self._inbox(inbox)
+            self._events(events)
+        else:
+            self.stats.update(active=True, screens=0)
+            self.originals = {_original(p) for p in self.snapshot["observations"]
+                              if p["payload"] and p["quality"] == "available"}
+            arrivals, screen = self._incoming(events, "primary", self.now())
+            if screen is not None:
+                self._screen(screen)
         now = self.now()
         self.view = analyze_session(self.snapshot, self.permit, now, history=self.history)
         # An unfilled primary failure must not hold back an independent arrival.
@@ -385,13 +513,38 @@ class _Round:
         for batch in plan["batches"]:
             for route in self.routes:
                 entities = [e for e in batch["entities"] if e not in plan["cancelled"]]
-                self._batch(batch["lane"], route, entities, arrivals)
+                self._batch(batch["lane"], route, entities, arrivals, fetch)
         covered = {entity for batch in self.stats["batches"] for entity in batch["entities"]}
         self.stats["waiting"] = sorted(set(plan["waiting"]) | (selected - covered))
         final = self.now()
         self.view = analyze_session(self.snapshot, self.permit, final, history=self.history)
         self._commit([], final)
         return self.stats
+
+
+def _original(packet):
+    """A new receipt or extended deadline alone cannot revive the same source fact."""
+    p = packet["payload"]
+    return (packet["entity_id"], parse_timestamp(packet["source_time"]), p["kind"],
+            p.get("reason"), p.get("price_cny_unadjusted"), _fingerprint(p["board"]) if "board" in p else None)
+
+
+def refresh_source(db, policy, fetch, *, clock=None, events=()):
+    """Run once under the caller's writer lock. The adapter owns I/O and hard timeouts.
+
+    fetch(route, entities) returns actual v0 receipts. A primary event subscription
+    may also supply its current receipts before the shared planner allocates lanes.
+    """
+    _check(db.exists() and callable(fetch), "缺有效盘中批次或已授权采集入口")
+    try:
+        cycle = _Round(db, policy, clock or (lambda: datetime.now(timezone.utc)))
+        independent = {_source_id(cycle.permit[key][k]) for key in ("clock_policy", "market_roster")
+                       if key in cycle.permit for k in ("source", "upstream")}
+        _check(not any(_source_id(v) in independent for pair in cycle.routes.values() for v in pair.values()),
+               "行情来源不得复用独立校时或核对名册的上游")
+        return cycle.run(fetch=fetch, events=events)
+    except (KeyError, OSError, TypeError, AttributeError, ArithmeticError, RecursionError) as exc:
+        raise ValueError("主动采集参数或回包不符") from exc
 
 
 def refresh_local(db, policy, inbox, *, clock=None):

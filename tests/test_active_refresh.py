@@ -1,0 +1,198 @@
+"""Virtual feed requests. No sockets, real data, credentials or user devices."""
+
+from contextlib import closing
+from datetime import timedelta
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+from tests.test_refresh import Clock, controls, seed
+from tests.test_session import A, B, C, DAY, packet, ts
+from tests.test_session_selection import history, save_close, screen_fixture
+from tianshu.pool_archive import _previous
+from tianshu.refresh import check_refresh, public_refresh, refresh_source
+from tianshu.session_store import ingest_session, public_session
+
+
+def opening_source(db):
+    """A previously received opening match and a distinct, later market scan."""
+    save_close(db, _previous(DAY))
+    snapshot, permit, _ = screen_fixture(True)
+    screen = snapshot.pop("screen")
+    screen["payload"].pop("known_at")
+    for item in screen["payload"]["opening"]["items"]:
+        item.pop("observation_id")
+    snapshot.update(as_of=ts("09:25:52"), focus=[])
+    return snapshot, permit, Clock("09:26:01"), controls(), screen
+
+
+class ActiveRefreshTests(TestCase):
+    def setUp(self):
+        folder = self.enterContext(TemporaryDirectory())
+        self.db = Path(folder) / "session.sqlite"
+        self.policy, self.clock = controls(), Clock()
+        self.calls = []
+
+    def quote(self, entity, price=101, *, route="primary", stamp="10:00:01", kind="trade"):
+        q = packet(entity, stamp, kind, price)
+        q.update(source=self.policy[route]["source"], received_time=self.clock().isoformat())
+        q["payload"]["upstream"] = self.policy[route]["upstream"]
+        return q
+
+    def process(self, fetch, events=()):
+        def source(route, entities):
+            self.calls.append((route, entities))
+            return fetch(route, entities)
+        return refresh_source(self.db, self.policy, source, clock=self.clock, events=events)
+
+    def test_subscription_priority_merging_and_no_repeat_before_due(self):
+        data, permit, now = seed()
+        data.update(observations=[], focus=[B, C])
+        ingest_session(self.db, data, permit, now)
+        event = self.quote(C, "原始事件", kind="move", stamp="10:00:00")
+        self.assertEqual(self.process(lambda r, ids: [self.quote(ids[0])], [event])["accepted"], 4)
+        self.assertEqual(self.calls, [("primary", [e]) for e in (C, B, A)])
+        self.calls.clear()
+        report = self.process(None, [event | dict(received_time=self.clock().isoformat())])
+        self.assertEqual((self.calls, report["accepted"], report["discarded"]), ([], 0, 1))
+        self.clock.time += timedelta(seconds=9)
+        report = self.process(lambda r, ids: [self.quote(ids[0], stamp="10:00:10") for _ in range(2)])
+        self.assertEqual(self.calls, [("primary", [C])])
+        self.assertEqual((report["accepted"], report["discarded"]), (1, 1))
+
+    def test_only_missing_symbols_fill_and_prior_batch_already_visible(self):
+        data, permit, now = seed()
+        data.update(observations=[], focus=[])
+        data["refresh"].update(batch_size=3, limits=dict(market=3, focus=1, event=1))
+        ingest_session(self.db, data, permit, now)
+
+        def fetch(route, ids):
+            if route == "primary":
+                return [self.quote(A), self.quote(B, 0), self.quote(C, route="fallback")]
+            seen = public_session(self.db, self.clock(), False)
+            self.assertEqual([r["price"] for r in seen["rows"]], ["101", None, None])
+            return [self.quote(e, 103, route=route) for e in ids]
+
+        stats = self.process(fetch)
+        self.assertEqual(self.calls, [("primary", [A, B, C]), ("fallback", [B, C])])
+        self.assertEqual((stats["accepted"], stats["rejected"], stats["batches"][0]["status"]),
+                         (3, 1, "zero_fields"))
+        self.assertEqual(public_refresh(self.db, self.clock(), False), stats)
+
+    def test_rate_limit_backoff_and_small_probe_use_original_scheduler_after_restart(self):
+        data, permit, now = seed()
+        data.update(observations=[], focus=[])
+        data["refresh"].update(batch_size=2, limits=dict(market=3, focus=1, event=1))
+        self.policy.update(trip_after=1)
+        del self.policy["fallback"]
+        ingest_session(self.db, data, permit, now)
+
+        def limited(route, entities):
+            raise ConnectionRefusedError("not permitted to record this detail")
+
+        report = self.process(limited)
+        self.assertEqual((report["batches"][0]["status"], report["batches"][0]["received_time"]),
+                         ("rate_limit", None))
+        self.assertEqual(report["circuits"]["primary"]["state"], "熔断")
+        self.assertNotIn("permitted", str(report))
+        self.assertTrue(self.process(None)["backoff"])
+        self.assertEqual(self.calls, [("primary", [A, B])])
+        self.clock.time += timedelta(seconds=3)
+        restored = self.process(lambda r, ids: [self.quote(e, stamp="10:00:04") for e in ids])
+        self.assertTrue(restored["batches"][0]["probe"])
+        self.assertEqual(self.calls[1], ("primary", [A]))
+        self.assertEqual(restored["circuits"]["primary"]["state"], "正常")
+
+    def test_deadline_timeout_does_not_stall_other_lanes_or_replace_good_quotes(self):
+        ingest_session(self.db, *seed())
+
+        def fetch(route, ids):
+            if ids == [A]:
+                self.clock.time += timedelta(milliseconds=self.policy["timeout_ms"])
+                return [self.quote(A, 108)]
+            return [self.quote(ids[0], 104, stamp="10:00:06")]
+
+        report = self.process(fetch)
+        self.assertEqual((report["cancelled"], report["batches"][0]["status"]), (1, "timeout"))
+        self.assertEqual(self.calls, [("primary", [e]) for e in (A, B, C)])
+        result = public_session(self.db, self.clock(), False)
+        self.assertEqual([r["price"] for r in result["rows"]], ["109", "104", "104"])
+
+    def test_no_requests_without_rights_and_no_late_delivery_after_phase_change(self):
+        data, permit, now = seed()
+        ingest_session(self.db, data, permit, now)
+        self.policy["primary"]["source"] = "other"
+        with self.assertRaises(ValueError):
+            self.process(None)
+        self.assertFalse(self.calls)
+        self.policy = controls()
+
+        def hop(route, ids):
+            quote = self.quote(ids[0])
+            self.clock.time = Clock("11:30:01").time
+            return [quote]
+
+        with self.assertRaisesRegex(ValueError, "交易阶段"):
+            self.process(hop)
+        self.assertEqual(self.calls, [("primary", [A])])
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM captures").fetchone(), (1,))
+
+    def test_expired_quote_cannot_be_retimed_or_restored_by_a_new_receipt(self):
+        data, permit, now = seed()
+        original = data["observations"][-1]
+        original["payload"]["valid_until"] = ts("10:00:01")
+        data.update(focus=[B], observations=[original])
+        data["refresh"]["limits"]["market"] = 0
+        ingest_session(self.db, data, permit, now)
+        del self.policy["fallback"]
+
+        def replay(route, ids):
+            return [self.quote(B, 102, stamp="09:59:39"), self.quote(B, 103, stamp="09:59:38")]
+
+        report = self.process(replay)
+        self.assertEqual((self.calls, report["accepted"], report["discarded"]), ([("primary", [B])], 0, 2))
+        row = public_session(self.db, self.clock(), False)["rows"][1]
+        self.assertEqual((row["price"], row["status"], row["received_time"]), (None, "过期", ts("09:59:39")))
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM captures").fetchone(), (1,))
+
+    def test_original_opening_scan_freezes_only_against_received_matches(self):
+        data, rights, self.clock, self.policy, screen = opening_source(self.db)
+        ingest_session(self.db, data, rights, self.clock())
+        screen["received_time"] = self.clock().isoformat()
+        wrong = screen["payload"]["opening"]["items"][0]
+        wrong["observation_id"] = "wrong"
+        self.assertEqual(self.process(None, [screen])["rejected"], 1)
+        del wrong["observation_id"]
+        self.assertEqual(self.process(None, [screen])["screens"], 1)
+        self.assertEqual(self.process(None, [screen])["screens"], 0)
+        result = public_session(self.db, self.clock(), False)
+        self.assertFalse(self.calls)
+        self.assertEqual(result["screens"][0]["count"], 1)
+        entry = result["rows"][0]["screens"][0]
+        self.assertEqual((entry["first_price"], entry["formal"]), ("10.2", False))
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM session_screens").fetchone(), (1,))
+            check_refresh(con)
+
+    def test_momentum_joins_automatic_receipts_without_fetching_them_again(self):
+        history(self.db)
+        data, permit, now = screen_fixture()
+        screen, quotes = data.pop("screen"), data["observations"]
+        data.update(observations=[], focus=[], as_of=ts("09:59:51"))
+        data["refresh"]["batch_size"] = data["refresh"]["limits"]["market"] = 2
+        self.clock = Clock("09:59:51")
+        ingest_session(self.db, data, permit, self.clock())
+        self.process(lambda r, ids: [q | dict(received_time=self.clock().isoformat()) for q in quotes])
+        self.clock.time = now + timedelta(seconds=1)
+        screen["received_time"] = self.clock().isoformat()
+        del screen["payload"]["known_at"]
+        for quote in screen["payload"]["quotes"]["items"]:
+            del quote["observation_id"], quote["received_time"]
+        self.assertEqual(self.process(None, [screen])["screens"], 1)
+        self.assertEqual(self.calls, [("primary", [A, B])])
+        result = public_session(self.db, self.clock(), False)
+        self.assertEqual(result["screens"][0]["order"], [A, B])
+        self.assertFalse(any(row["screens"][0]["formal"] for row in result["rows"]))

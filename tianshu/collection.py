@@ -66,7 +66,9 @@ def validate(plan):
     flags = {"automated_collection", "local_analysis_and_archive", "no_added_cost"}
     keys = flags | {"evidence_ref", "batch_id", "valid_from", "valid_until", "sources",
                     "timeout_ms", "max_bytes", "routes", "daily_at", "retry_seconds"}
-    _check(plan.keys() == keys and all(plan[k] is True for k in flags)
+    if "daily" not in plan["routes"] and "intraday" in plan:
+        keys.remove("daily_at")
+    _check(plan.keys() - {"intraday"} == keys and all(plan[k] is True for k in flags)
            and _text(plan["evidence_ref"]) and _text(plan["batch_id"])
            and all(type(plan[k]) is int and 0 < plan[k] < 2**31
                    for k in ("timeout_ms", "max_bytes", "retry_seconds"))
@@ -76,14 +78,26 @@ def validate(plan):
     _check(isinstance(sources, list) and sources and all(_text(s) and not _simulated_source(s)
            for s in sources) and len(set(sources)) == len(sources), "许可缺少明确的实际来源及上游")
     routes = plan["routes"]
-    _check(routes.keys() == {"context", "daily", "reference"}, "缺少日历名册、日线或核价来源")
+    required = {"context"}
+    if "daily_at" in keys:
+        required.update({"daily", "reference"})
+    optional = set()
+    if "intraday" in plan:
+        from .auto_session import validate_settings
+        required.add("primary")
+        optional.update({"moves", "fallback"})
+        validate_settings(plan)
+    _check(required <= routes.keys() <= required | optional, "采集能力与核准来源不符")
     budgets = {}
     for route in routes.values():
         _endpoint(route, set(sources))
         upstream = _source_id(route["upstream"])
         key = (route["daily_limit"], route["min_interval_ms"])
         _check(budgets.setdefault(upstream, key) == key, "同上游请求额度须统一")
-    _independent(routes["daily"], routes["reference"])
+    if "daily" in routes:
+        _independent(routes["daily"], routes["reference"])
+    if "fallback" in routes:
+        _independent(routes["primary"], routes["fallback"])
 
 
 def _independent(left, right):

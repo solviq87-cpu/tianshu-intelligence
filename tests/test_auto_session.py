@@ -1,0 +1,153 @@
+"""Whole worker, real loopback HTTP and fictitious trading clock. No inbox or session import."""
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest.mock import patch
+from unittest import TestCase
+
+from contracts.observation import parse_timestamp
+from tests.test_active_refresh import opening_source
+from tests.test_collection import feeds, inputs, endpoint
+from tests.test_refresh import Clock, seed
+from tests.test_session import A, B, C, packet, ts
+from tianshu.pipeline import _canonical
+from tianshu.scheduler import run
+from tianshu.session_store import public_session
+
+
+def wire(p):
+    return {k: v for k, v in p.items() if k != "received_time"}
+
+
+def live_profile(url, snapshot, permit):
+    plan, _, _ = inputs(url)
+    plan.update(batch_id=permit["batch_id"], sources=sorted(set(plan["sources"] + permit["sources"])),
+                valid_from=ts("08:00:00"), valid_until=ts("18:00:00"))
+    plan["routes"].update(context=endpoint(url+"context", "unit-book", "unit-book"),
+                          primary=endpoint(url+"primary", "unit-quote", "unit-origin"),
+                          fallback=endpoint(url+"fallback", "unit-fill", "unit-other"))
+    plan["intraday"] = dict(prepare_at="09:00", tick_seconds=1, context_seconds=600,
+                       trip_after=3, base_seconds=2, probe_size=1,
+                       focus=snapshot["focus"], refresh=snapshot["refresh"])
+    if "clock_policy" in permit:
+        plan["intraday"]["clock_policy"] = permit["clock_policy"]
+    return plan
+
+
+class SessionWorkerTests(TestCase):
+    def setUp(self):
+        self.db = Path(self.enterContext(TemporaryDirectory())) / "local.sqlite"
+        self.values, self.calls = {}, []
+        self.url = self.enterContext(feeds(self.values, self.calls))
+        data, self.permit, _ = seed()
+        data["refresh"].update(batch_size=3, limits={"event": 2, "focus": 2, "market": 3})
+        self.plan = live_profile(self.url, data, self.permit)
+        self.clock = Clock("10:00:02")
+        self.values.update(context=self.metadata, primary=self.primary, fallback=self.fallback)
+
+    def metadata(self, query):
+        p = self.permit
+        result = dict(calendar=dict(p["calendar"], phase=query["phase"][0]), master=p["master"])
+        if "market_roster" in p:
+            result["market_roster"] = p["market_roster"]
+            result["clock_samples"] = self.samples
+        return result
+
+    def quote(self, e, price, backup=False, stamp=None):
+        at = stamp or (self.clock.time-timedelta(seconds=1)).strftime("%H:%M:%S")
+        p = wire(packet(e, at, "trade", price))
+        p["source"] = "unit-fill" if backup else "unit-quote"
+        p["payload"]["upstream"] = "unit-other" if backup else "unit-origin"
+        return p
+
+    def primary(self, query):
+        return [self.quote(e, 105) for e in query["entity_id"] if e != C]
+
+    def fallback(self, query):
+        return [self.quote(e, 102, True) for e in query["entity_id"]]
+
+    def cycle(self):
+        return run(self.db, self.plan, clock=self.clock, once=True)
+
+    def test_wake_without_an_initial_file_priority_merge_only_missing_and_lunch(self):
+        self.plan["routes"]["moves"] = endpoint(self.url+"moves", "unit-quote", "unit-origin")
+        self.clock = Clock("09:05:00")
+        self.assertEqual(self.cycle()["session"]["state"], "prepared")
+        self.assertEqual([k for k,_ in self.calls], ["context"])
+        self.clock = Clock("10:00:02")
+        move = wire(packet(A, "10:00:01", "move", "合成异动"))
+        move["source"] = "unit-quote"
+        move["payload"]["upstream"] = "unit-origin"
+        self.values["moves"] = [move]
+        first = self.cycle()["session"]
+        self.assertEqual((first["accepted"], first["formal"]), (4, False))
+        self.assertEqual([(k,q.get("entity_id")) for k,q in self.calls[1:]],
+                         [("context", None), ("moves", None), ("primary", [A]),
+                          ("primary", [B]), ("primary", [C]), ("fallback", [C])])
+        view = public_session(self.db, self.clock(), False)
+        self.assertEqual([r["price"] for r in view["rows"]], ["105", "105", "102"])
+        self.assertFalse(any(r["timely"] for r in view["rows"]))
+        self.assertGreater(parse_timestamp(view["rows"][0]["received_time"]), datetime.fromisoformat(ts("10:00:02")))
+        self.calls.clear()
+        self.assertEqual(self.cycle()["session"]["accepted"], 0)
+        self.assertEqual([k for k,_ in self.calls], ["moves"])
+        self.clock.time += timedelta(seconds=8)
+        self.cycle()
+        self.assertEqual([q["entity_id"] for k,q in self.calls if k=="primary"], [[B]])
+        self.calls.clear()
+        self.clock = Clock("12:01:00")
+        self.assertEqual(self.cycle(), {"state":"pause"})
+        self.assertFalse(self.calls)
+        self.clock = Clock("13:00:04")
+        self.values["moves"] = []
+        self.assertEqual(self.cycle()["session"]["accepted"], 3)
+        self.assertEqual(self.calls[0][1]["phase"], ["下午连续竞价"])
+
+    def test_opening_match_collected_then_separately_published_screen(self):
+        data, self.permit, self.clock, _, screen = opening_source(self.db)
+        self.plan = live_profile(self.url, data, self.permit)
+        self.plan["intraday"]["refresh"].update(batch_size=2, limits=dict(market=2, focus=2, event=1))
+        self.plan["routes"]["moves"] = endpoint(self.url+"moves", "unit-quote", "unit-origin")
+        self.samples = data["clock_samples"]
+        self.values["moves"] = []
+        self.values["primary"] = _canonical([wire(p) for p in data["observations"]]).encode()
+        self.clock = Clock("09:25:54")
+        self.assertEqual(self.cycle()["session"]["accepted"], 2)
+        self.values["moves"] = _canonical([wire(screen)]).encode()
+        self.clock = Clock("09:26:01")
+        result = self.cycle()["session"]
+        self.assertEqual((result["screens"], result["formal"]), (1, False))
+        view = public_session(self.db, self.clock(), False)
+        self.assertEqual(sum(1 for k,q in self.calls if k=="primary"), 1)
+        self.assertEqual(view["screens"][0]["count"], 1)
+        self.assertFalse(view["rows"][0]["screens"][0]["formal"])
+
+    def test_intraday_only_loop_crosses_lunch_and_never_calls_daily(self):
+        del self.plan["daily_at"], self.plan["routes"]["daily"], self.plan["routes"]["reference"]
+        self.clock = Clock("11:30:03")
+        seen, stop = [], Event()
+
+        def report(item):
+            seen.append(item)
+            if "session" in item:
+                stop.set()
+
+        def advance(seconds):
+            self.assertGreater(seconds, 5000)
+            self.clock.time += timedelta(seconds=seconds)
+
+        with patch.object(stop, "wait", advance):
+            run(self.db, self.plan, clock=self.clock, stop=stop, report=report)
+        self.assertEqual(seen[0], {"state": "pause"})
+        self.assertEqual(seen[1]["session"]["phase"], "下午连续竞价")
+        self.calls.clear()
+        self.clock = Clock("15:20:00")
+        self.assertEqual(self.cycle(), {"state":"finished"})
+        self.assertFalse(self.calls)
+
+    def test_not_a_quote_source_without_intraday_rights_or_phase_confirmation(self):
+        self.values["context"] = {"calendar": self.permit["calendar"] | {"is_open":False}}
+        self.assertEqual(self.cycle()["session"]["state"], "closed")
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(self.db.exists())
