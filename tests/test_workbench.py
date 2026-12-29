@@ -292,15 +292,21 @@ class WorkbenchTests(unittest.TestCase):
         self.assertFalse(self.db.exists())
 
     def test_warning_name_overrides_false_flag_and_high_scores(self):
-        for name in ("ST测试", "*ST合成", "Ｓ＊ＳＴ测试", "测试退市"):
+        names = ("ST测试", "*ST合成", "Ｓ＊ＳＴ测试", "测试退市", "测试退",
+                 "XＤ*ＳＴ合成", "XRST合成", "dr *st合成")
+        for i, name in enumerate(names):
             with self.subTest(name=name):
                 data, ref, permit = fixture("daily")
                 ev, = data["evidence"]
                 ev["name"] = permit["master"]["securities"][ev["entity_id"]]["name"] = name
-                row, = analyze(data, ref, AS_OF, permit)["rows"]
-                self.assertTrue(all(rule["hit"] for rule in row["rules"]))
+                run = analyze(data, ref, AS_OF, permit)
+                row, = run["rows"]
+                self.assertEqual(sum(rule["hit"] for rule in row["rules"]), 5)
                 self.assertEqual(row["status"], "blocked")
                 self.assertIn("简称", row["reasons"][0])
+                db = self.directory / f"blocked-{i}.sqlite"
+                save(db, run, AS_OF)
+                self.assertEqual(public_runs(db, AS_OF, False)[0]["rows"][0]["notification"], "不发送")
         data, ref, permit = fixture("daily")
         with self.assertRaises(ValueError):
             analyze(data, ref, AS_OF, permit | {"evidence_ref": "未知"})

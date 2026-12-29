@@ -113,8 +113,12 @@ def assess_daily(facts: DailyFacts, review: RiskReview | None,
     elif facts.trade_status != "traded":
         missing.append("当日成交状态未确认")
     # A stale negative flag must not erase an explicit warning in the dated name.
-    name = unicodedata.normalize("NFKC", facts.name).strip() if isinstance(facts.name, str) else ""
-    if re.search(r"^(?:S\*?ST|\*+\s*ST|ST)|退市", name, re.IGNORECASE):
+    name = unicodedata.normalize("NFKC", facts.name) if isinstance(facts.name, str) else ""
+    name = "".join(name.split()).upper()
+    # Do not let a leading ex-rights / ex-dividend tag hide an explicit ST.
+    # Shenzhen uses a trailing 退 during delisting, Shanghai prefixes 退市.
+    warning = re.match(r"(?:XD|XR|DR)?(?:S\*?ST|\*+ST|ST)", name)
+    if warning or "退市" in name or (key.entity_id.startswith("SZ:") and name.endswith("退")):
         hard.append("证券简称含风险警示或退市标记")
     elif facts.is_st is True:
         hard.append("风险警示证券")

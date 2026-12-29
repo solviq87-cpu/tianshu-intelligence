@@ -88,6 +88,19 @@ class DailyEligibilityTests(unittest.TestCase):
                 facts = replace(self.facts, **patch)
                 self.assertEqual(assess_daily(facts, self.clear, self.strong).status, "observe")
 
+    def test_market_specific_warning_names_do_not_match_unrelated_text(self):
+        for market, name, expected in (
+            ("SZ", "合成退", "blocked"), ("SH", "合成退", "eligible"),
+            ("SH", "退市合成", "blocked"), ("SH", "XD*ST合成", "blocked"),
+            ("SH", "XR合成", "eligible"), ("SZ", "合成ST", "eligible"),
+            ("SZ", "合成退换", "eligible"), ("SH", "DR测试", "eligible"),
+        ):
+            with self.subTest(market=market, name=name):
+                key = replace(self.key, entity_id=f"{market}:stock:990001")
+                facts = replace(self.facts, key=key, name=name)
+                result = assess_daily(facts, replace(self.clear, key=key), replace(self.strong, key=key))
+                self.assertEqual(result.status, expected)
+
     def test_hard_risk_survives_high_score_and_missing_evidence(self):
         for field in ("market", "sector", "announcement"):
             with self.subTest(field=field):
