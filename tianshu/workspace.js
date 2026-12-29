@@ -30,7 +30,7 @@ function restoreScroll(saved){
   window.scrollTo(0,saved.y);
 }
 function syncNavigation(){
-  const group={market:"overview",session:"overview",events:"overview",pools:"home",outbox:"tracking",history:"review",learning:"review"}[section]||section;
+  const group={market:"overview",session:"overview",events:"overview",pools:"home",outbox:"tracking",history:"review",learning:"review",shadows:"review"}[section]||section;
   for(const el of document.querySelectorAll("#main-nav button,#sections button,#outbox")){
     const active=(el.dataset.route||el.id)===(el.closest("#main-nav")?group:section);
     el.classList.toggle("active",active);

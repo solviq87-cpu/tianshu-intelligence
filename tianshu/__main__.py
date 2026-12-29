@@ -14,6 +14,7 @@ from .refresh import refresh_local
 from .web import serve
 from .study import save_study
 from .owner_cli import owner_command, confirm_tracking
+from .shadow_cli import shadow_arguments, shadow_command
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = Path("private/tianshu.sqlite")
@@ -58,7 +59,8 @@ def main():
     study.add_argument("authorization", type=Path)
     owner = commands.add_parser("owner", help="在本人交互终端管理身份、配对设备、撤权与恢复")
     owner.add_argument("operation", choices=("init", "pair", "devices", "revoke", "recover", "audit"))
-    for cmd in (view, process, session, events, track, refresh, study, owner):
+    shadow = shadow_arguments(commands)
+    for cmd in (view, process, session, events, track, refresh, study, owner, shadow):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
     copy = commands.add_parser("backup", help="备份或恢复到全新路径")
     copy.add_argument("source", type=Path)
@@ -82,6 +84,8 @@ def main():
             print(("已留存" if added else "复用已有") + f"学习报告 {key}")
             print(f"后验 {counts['total']} 条，成熟 {counts['mature']}，可模拟 {counts['simulated']}。"
                   "研究不修改原判、正式权重或通知。")
+        elif args.command == "shadow":
+            shadow_command(args)
         elif args.command == "owner":
             owner_command(args.db, args.operation)
         elif args.command == "track":

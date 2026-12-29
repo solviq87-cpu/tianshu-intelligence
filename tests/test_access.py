@@ -29,7 +29,7 @@ class AccessTests(unittest.TestCase):
             locked = json.loads(c.request(port, "/api/access", Cookie=""))
             self.assertEqual(locked, {"state": "locked"})
             for resource in ("runs", "chart", "pools", "session", "rotation", "events", "tracking",
-                             "outbox", "reviews", "studies"):
+                             "outbox", "reviews", "studies", "shadows"):
                 c.request(port, "/api/" + resource, expected=401, Cookie="")
             grant = owner.pairing_code(c.db, c.test_password, "临时浏览器", datetime.now(timezone.utc))
             body = json.dumps(dict(code=grant))

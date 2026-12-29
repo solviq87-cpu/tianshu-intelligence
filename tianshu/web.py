@@ -17,6 +17,7 @@ from .tracking import public_tracking
 from .outbox import public_outbox
 from .review import public_reviews
 from .study import public_studies
+from .shadow import public_shadows
 from .charts import PERIODS
 from .chart_evidence import BASES, chart_series
 from .rotation import rotation
@@ -30,6 +31,7 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/rotation.js": ("rotation.js", "text/javascript"),
           "/market.js": ("market.js", "text/javascript"), "/market.css": ("market.css", "text/css"),
           "/session.js": ("session.js", "text/javascript"), "/pools.js": ("pools.js", "text/javascript"),
+          "/shadow.js": ("shadow.js", "text/javascript"),
           "/study.js": ("study.js", "text/javascript"),
           "/review.js": ("review.js", "text/javascript"),
           "/outbox.js": ("outbox.js", "text/javascript"),
@@ -195,6 +197,8 @@ def handler(db, demo):
                         return self.reply(400, "text/plain", b"Invalid batch")
                     return self.send_json(public_pools(db, datetime.now(timezone.utc), demo,
                                                        fields["signal"][0], fields["snapshot"][0]))
+                if path == "/api/shadows":
+                    return self.send_json(public_shadows(db, datetime.now(timezone.utc), demo))
                 if path == "/api/studies":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     if query and (query.keys() != {"report"} or len(query["report"]) != 1):

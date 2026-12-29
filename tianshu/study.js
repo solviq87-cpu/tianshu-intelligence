@@ -1,5 +1,5 @@
 "use strict";
-let studyChoice, labelChoice, factorChoice;
+let studyChoice, labelChoice, factorChoice, preferredHorizon;
 const maturity={mature:"已成熟",pending:"待成熟",unknown:"缺少证据"};
 const executionLabel={simulated:"可模拟",not_selected:"原判未选",blocked:"不可执行",pending:"待成熟",unknown:"无法核实"};
 const researchPct=value=>value==null?"—":signed(value);
@@ -63,7 +63,8 @@ function showResearch(area,report){
   const daily=[...e.daily].reverse(), cohort=$("cohort"), factor=$("factor");
   const dayKey=d=>JSON.stringify([d.trade_date,d.horizon,d.version]);
   cohort.replaceChildren(...daily.map((d,i)=>new Option(d.trade_date+" · "+d.horizon+" 日 · 规则 "+d.version,i)));
-  cohort.selectedIndex=Math.max(0,daily.findIndex(d=>dayKey(d)===labelChoice));
+  cohort.selectedIndex=Math.max(0,daily.findIndex(d=>preferredHorizon?d.horizon===preferredHorizon:dayKey(d)===labelChoice));
+  preferredHorizon=null;
   function change(){
     const day=daily[cohort.selectedIndex];
     labelChoice=dayKey(day);

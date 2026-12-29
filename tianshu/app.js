@@ -74,6 +74,7 @@ const pages={
   outbox:["私密通知","/api/outbox",renderOutbox],
   review:["复盘与次日计划","/api/reviews",renderReview],
   learning:["学习日报","/api/studies",renderStudies],
+  shadows:["候选与审批","/api/shadows",renderShadows],
 };
 let workspaceRequest, workspaceTimer;
 function navigate(key,prior=null){
