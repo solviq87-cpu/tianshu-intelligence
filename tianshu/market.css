@@ -111,3 +111,12 @@ nav{min-width:0;overflow-x:auto;scrollbar-width:thin}
 .notice-record{border-top:1px solid var(--line);padding:18px 0}
 .notice-record summary{margin:8px 0;color:var(--sub)}
 .notice-record details{background:#f6f9fb;padding:3px 12px;border-radius:8px}
+.review-picker,.review-picker label{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.review-picker label{gap:8px;min-height:36px;color:var(--sub)}
+.review-picker select{font-weight:600;background:#f4f8fb;border-radius:7px;padding:7px}
+.review-picker .muted{margin-left:auto}
+.review-summary{margin-top:18px}
+.review-summary p,#review-content details{margin:8px 0}
+#review-content summary{color:var(--teal)}
+#review-content .check{padding:18px 0}
+@media(max-width:680px){.review-picker .muted{margin-left:0}}

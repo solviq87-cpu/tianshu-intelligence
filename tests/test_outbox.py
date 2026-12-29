@@ -64,7 +64,8 @@ class OutboxTests(unittest.TestCase):
     def test_review_migration_aggregation_and_privacy(self):
         self.prepare()
         self.prepare()
-        save(self.db, self.run_data | {"mode": "historical"}, AS_OF)
+        data, ref, grant = fixture("historical")
+        save(self.db, analyze(data, ref, AS_OF, grant), AS_OF)
         self.assertFalse(public_outbox(self.db, AS_OF, True)["items"])
         view = public_outbox(self.db, AS_OF, False)
         item, = view["items"]

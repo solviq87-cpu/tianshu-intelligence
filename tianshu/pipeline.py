@@ -172,7 +172,7 @@ def _authorize(data, reference, permit, day, now, cutoff):
     mode = data["mode"]
     _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
     sources = {data["calendar_source"], data["master_source"], reference["source"]}
-    for field in ("breadth", "context"):
+    for field in ("breadth", "context", "next_session"):
         if field in data["market"]:
             sources.update(_packet_sources(data["market"][field]))
     for stock in data["evidence"]:
@@ -341,7 +341,7 @@ def _run(data, ref, now, permit):
     _authorize(data, ref, permit, day.isoformat(), now, cutoff)
     market = data["market"]
     _check(market.keys() <= {"trade_date", "batch_id", "known_at", "source", "scores", "risk",
-                             "breadth", "context"},
+                             "breadth", "context", "next_session"},
            "市场证据含未核验字段")
     market_time = _proof(market, day.isoformat(), batch, cutoff)
     _check(market_time >= close_time, "未收盘的市场统计不能用于收盘判定")
@@ -350,6 +350,13 @@ def _run(data, ref, now, permit):
     _check(isinstance(market_scores, dict), "市场分项格式有误")
     breadth = None
     context = None
+    next_session = None
+    if "next_session" in market:
+        from .review import project_next_session
+        packet = market["next_session"]
+        _bound_payload(packet, market, "CN:market:A", ("calendar", "securities"),
+                       close_time, verified, market_time, "decision_at" in data)
+        next_session = project_next_session(packet, by_key)
     if "context" in market:
         packet = market["context"]
         payload = _bound_payload(packet, market, "CN:market:A", ("indexes", "membership_at", "sector_sizes"),
@@ -444,6 +451,7 @@ def _run(data, ref, now, permit):
         "mode": data["mode"], "as_of": decision_at, "expires_at": data["expires_at"],
         **({"breadth": breadth} if breadth else {}),
         **({"context": context} if context else {}),
+        **({"next_session": next_session} if next_session else {}),
         **({"verified_at": ref["as_of"]} if "decision_at" in data else {}),
         **({"benchmark_source": ref["benchmark"]["source"],
             "benchmark_time": ref["benchmark"]["source_time"]} if data["mode"] != "synthetic" else {}),

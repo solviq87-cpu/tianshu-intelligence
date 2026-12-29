@@ -1,6 +1,5 @@
 """Fictitious announcements and isolated local archives, never a transport."""
 
-from copy import deepcopy
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
@@ -145,8 +144,10 @@ class EventTests(unittest.TestCase):
 
     def test_mode_isolation_and_no_new_opportunity(self):
         for mode in ("synthetic", "historical"):
-            run = deepcopy(self.run)
-            run["mode"] = mode
+            data, ref, rights = fixture(mode)
+            if mode == "synthetic":
+                ref["source"] = data["observations"][0]["source"] = "synthetic"
+            run = analyze(data, ref, self.now, rights)
             save(self.db, run, self.now)
             data, permit = event_fixture(run)
             data["events"][0]["impact"] = "catalyst"
