@@ -298,7 +298,12 @@ def _coverage(session, demo, market_entities, stages):
         total = len(market_entities)
         if session["mode"] == "intraday" and market_phase(now) in ("上午连续竞价", "下午连续竞价"):
             covered = recent == ids == market_entities
-    return dict(roster=len(rows), available=summary["available"], received_10m=len(recent),
+    market = summary.get("market")
+    if market:
+        if market_entities is not None:
+            raise ValueError("同批不能重复指定独立名册")
+        total, covered = market["total"], market["covered_10m"]
+    return dict(roster=len(rows), market=market, timely=summary.get("timely"), available=summary["available"], received_10m=len(recent),
                 market_total=total, market_covered_10m=covered, focus=summary["focus"],
                 focus_received=sum(r["focus"] and r["entity_id"] in recent for r in rows),
                 failed=summary["failed"])
@@ -314,6 +319,10 @@ def operations_status(db, *, demo=False, session=None, required_bytes=None, samp
     if type(demo) is not bool:
         raise ValueError("阶段测量用途须明确")
     stages = {k: [] for k in (*_LOCAL, "source_to_receive", "source_age", "focus_interval", "clock_offset")}
+    if session and session.get("time_proof", {}).get("offsets_ms"):
+        if clock_offsets_ms:
+            raise ValueError("同批不能重复指定独立校时记录")
+        clock_offsets_ms = session["time_proof"]["offsets_ms"]
     stages["clock_offset"].extend(abs(_measure(v, signed=True)) for v in clock_offsets_ms)
     for key, value in _samples(samples):
         stages[key].append(value)

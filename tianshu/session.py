@@ -9,6 +9,7 @@ import unicodedata
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _price
 from .pipeline import _check, _fingerprint, _scheduled_closure, _simulated_source, _text
+from .session_proof import corroborate
 
 # Ordinary Shanghai / Shenzhen A shares only. The dated calendar must
 # independently confirm an ordinary session and the phase at the cutoff.
@@ -55,7 +56,7 @@ def _scope(snapshot, permit, now):
            "用途、交易日或批次时刻不符")
     if mode == "intraday":
         _check(local.date() == now.astimezone(CHINA).date(), "跨日仅允许获准历史回放")
-    _check(set(permit) == {"mode", "trade_date", "batch_id", "sources", "evidence_ref",
+    _check(set(permit) - {"clock_policy", "market_roster"} == {"mode", "trade_date", "batch_id", "sources", "evidence_ref",
                            "local_analysis_and_archive", "valid_until", "calendar", "master"}
            and (permit["mode"], permit["trade_date"], permit["batch_id"]) == (mode, day, batch)
            and (mode == "synthetic" or permit["local_analysis_and_archive"] is True)
@@ -65,7 +66,7 @@ def _scope(snapshot, permit, now):
     calendar, master = permit["calendar"], permit["master"]
     metadata = {"source", "trade_date", "known_at"}
     _check(set(calendar) == metadata | {"is_open", "ordinary_session", "phase", "rules_version", "session_close"}
-           and set(master) == metadata | {"securities"}, "交易日历或名册含未核验字段")
+           and set(master) - {"upstream"} == metadata | {"securities"}, "交易日历或名册含未核验字段")
     for record in (calendar, master):
         _source(record["source"], sources, mode)
         _check(record["trade_date"] == day and parse_timestamp(record["known_at"]) <= cutoff,
@@ -75,6 +76,8 @@ def _scope(snapshot, permit, now):
            and all(c.isalnum() or c in " ._-" for c in calendar["rules_version"])
            and parse_timestamp(calendar["session_close"]) == datetime.combine(local.date(), time(15), CHINA),
            "日历未确认普通交易时段、版本或实际阶段")
+    if "upstream" in master:
+        _source(master["upstream"], sources, mode)
     stocks = master["securities"]
     _check(isinstance(stocks, dict) and stocks, "缺少当日证券范围")
     for entity, stock in stocks.items():
@@ -384,7 +387,7 @@ def analyze_session(snapshot, permit, now, *, decision_time=None):
     """
     try:
         _check(set(snapshot) <= {"mode", "trade_date", "batch_id", "as_of", "observations",
-                                 "focus", "suspected", "refresh"}, "盘中批次含未核验字段")
+                                 "focus", "suspected", "refresh", "clock_samples"}, "盘中批次含未核验字段")
         mode, day, batch, cutoff, sources, stocks = _scope(snapshot, permit, now)
         current = now if mode == "intraday" else cutoff
         if decision_time is not None:
@@ -414,7 +417,9 @@ def analyze_session(snapshot, permit, now, *, decision_time=None):
                 delays.append(_millis(reading[1] - reading[0]))
         focus, suspected = set(focus), set(suspected)
         rows = [_row(e, stocks[e], groups[e], current, e in focus, e in suspected) for e in sorted(stocks)]
-        coverage = dict(total=len(rows), available=sum(r["price"] is not None for r in rows),
+        proof, market = corroborate(snapshot, permit, cutoff, current, rows, market_phase, _source)
+        coverage = dict(total=len(rows), market=market,
+                        timely=sum(r["timely"] for r in rows) if proof["valid"] else None, available=sum(r["price"] is not None for r in rows),
                         missing=sum(r["status"] == "缺失" for r in rows),
                         stale=sum(r["status"] == "过期" for r in rows),
                         paused=sum(r["status"] == "暂停" for r in rows),
@@ -423,7 +428,7 @@ def analyze_session(snapshot, permit, now, *, decision_time=None):
                         focus=sum(r["focus"] for r in rows), fresh=sum(r["fresh"] for r in rows),
                         delays_ms=sorted(delays), failed=failed)
         return dict(mode=mode, trade_date=day, batch_id=batch, as_of=snapshot["as_of"],
-                    phase=market_phase(current), rows=rows, coverage=coverage, formal=False,
+                    phase=market_phase(current), rows=rows, coverage=coverage, formal=False, time_proof=proof,
                     rules_version=permit["calendar"]["rules_version"],
                     refresh=_refresh(rows, snapshot.get("refresh"), current))
     except (TypeError, KeyError, AttributeError, ArithmeticError, OverflowError, RecursionError) as exc:

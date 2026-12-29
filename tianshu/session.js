@@ -1,8 +1,16 @@
 "use strict";
+function marketWindow(m){
+  if(!m)return "缺少独立完整名册，无法判断市场覆盖。";
+  if(!m.valid)return esc(m.scope)+" 独立名册已过期。";
+  const count=esc(m.scope)+" · 独立名册 "+m.total+" 只 · 本批缺 "+m.absent+" 只，范围外 "+m.outside+" 只。";
+  if(m.covered_10m==null)return count+"仅在校时有效的当日连续竞价阶段核对十分钟覆盖。";
+  return count+"近十分钟有效 "+m.received_10m+" 只，"+(m.covered_10m?"此窗口收齐，持续轮次待验。":"此窗口未覆盖完整范围。");
+}
 function sessionEvidence(row){
   const auction=row.auction, relay=row.relay;
   const fields=[];
   if(row.source)fields.push(["行情证据",esc(row.source)+" · 源 "+esc(clock(row.source_time))+" · 接收 "+esc(clock(row.received_time))]);
+  if(row.price!=null)fields.push(["证据时效",row.timely?"核对时已校时且在 15 秒内，仍待规则和风险核实":"仅供基础观察"]);
   if(auction.indicative)fields.push(["竞价指示",price(auction.indicative.price)+" 元 · "+esc(clock(auction.indicative.source_time))+" · 仅供观察"]);
   if(auction.matched)fields.push(["开盘撮合",price(auction.matched.price)+" 元 · 相对前收 "+esc(auction.gap_pct)+"%"]);
   if(relay.touched){
@@ -39,6 +47,9 @@ function renderSession(area,data){
     ["暂停",c.paused],["无有效载荷的回包",c.failed]].filter(([,n])=>n).map(([k,n])=>k+" "+n);
   const why={timeout:"超时",rate_limit:"限流",zero_fields:"字段为空",conflict:"冲突"};
   area.innerHTML=`<div class="panel figures">${statistics.map(([k,v])=>`<div><small>${k}</small><strong>${v}</strong></div>`).join("")}</div>
+    <div class="panel data-panel"><h2>时点与覆盖</h2>
+      <p>${esc(data.time_proof.state)}${data.time_proof.measured_at?" · 测于 "+esc(clock(data.time_proof.measured_at))+"，偏差 "+data.time_proof.offsets_ms.at(-1)+" 毫秒":""}。${data.time_proof.valid?"核对时满足报价时效 "+c.timely+" 只。":"即时资格暂停。"}</p>
+      <p class="muted">${marketWindow(c.market)}</p></div>
     <div class="panel data-panel"><div class="section-head"><h2>竞价、封板与异动</h2>
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>
     ${data.rows.map(r=>`<details data-entity="${esc(r.entity_id)}" ${open.has(r.entity_id)?"open":""}>

@@ -72,7 +72,7 @@ function operationSummary(report){
   return batch+capacityText+`<h3>盘中接收 · ${label}</h3>
     <p>${report.unavailable?esc(report.unavailable):c.roster==null?"无可核对的盘中观测":
       `名册 ${c.roster} 只，报价可见 ${count(c.available)}，失败 ${count(c.failed)}。观测时近十分钟内有效 ${count(c.received_10m)} 只，重点 ${count(c.focus_received)} / ${count(c.focus)}。`}</p>
-    <p class="muted">本批名册不能证明全市场覆盖。未核独立时钟或网关实收时不估算。</p>
+    <p class="muted">${marketWindow(c.market)} ${report.clock_state?esc(report.clock_state)+"。":""}未核网关实收时不估算。</p>
     <h3>本机与观测 · 毫秒</h3>${table(durations,s)}
     <h3>本页 · 毫秒</h3>${table(browser,measurements)}
     <p class="muted">P50 和 P95 为按耗时从小到大排列的第 50 和 95 百分位。本页每项最多保留最近 256 次，关闭页面后清除。</p>`;
