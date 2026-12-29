@@ -1,36 +1,65 @@
-# 天枢智策 · 架构边界与当前版本计划
+# 天枢智策 · 模块接口与原规则对照
 
-本文件是唯一版本计划。当前只交付第一阶段的日线闭环。采用模块化单体，表中每行表示职责，无需单独建服务或目录。沿用现有基础工程，语言、存储和部署方式按验证结果决定。
+[Issue #2](https://github.com/solviq87-cpu/tianshu-intelligence/issues/2) 唯一维护版本状态。这里定义新工程接口和可复现的行为差异。旧源码只作核验参考，旧接口、默认值和评分分母均不构成新产品设计要求。主工程负责接线及 dev 集成，评审分支维护契约与独立核对。各自经 PR 交给 dev。合入 main、发布或部署须本人批准，遵守[安全门禁](security.md)。
 
-主工程会话负责实现、接线、开发测试、提交和集成。评审会话负责边界、独立验收、质量及交付判定。动手前核对远端分支和在途 PR，同一文件只由一方修改。各自从 dev 建分支，所有变更经 PR 交给 dev。main 只保留稳定版本。未经本人单独批准，不合入 main，不部署。
+## 日线数据流
 
-## 从来源到复盘
+模块化单体，呈现层只读应用输出。应用协调输入、时钟和事务，核心规则只处理显式参数，不读系统时间、不联网、不发消息。适配层提供授权数据、日历、名册、存储和版本。下表是逻辑接口，不要求增建服务、存储或另一套策略实现。
 
-| 唯一职责 | 输入 | 可供下游使用的输出 |
+| 唯一写入方 | 消费 | 产出及失败语义 |
 |---|---|---|
-| 数据接入与标准化 | 已核实使用权限的日历、证券主档、行情、市场与板块、公告 | 交易时段、稳定证券身份、统一报价和事件，保留来源、源时刻、接收时刻、质量与版本。同一数据只拉取一次 |
-| 市场与策略 | 同一时点可知的行情和事件、已审查的原策略与因子 | 市场和板块背景、规则版本、因子值、命中原因。只计算一次 |
-| 风险审核 | 命中、证券状态、市场和板块背景、公告事实及覆盖情况 | 通过、否决或资料不足，附原因。硬风险一票否决，必需资料缺失不得当作无风险 |
-| 统一信号 | 命中记录和对应风险结论 | 可追溯的信号标识、证券、时点、报价引用、理由、风险和状态。否决或资料不足不得当作可用信号 |
-| 工作台与私密通知 | 同一份信号和报价 | 页面显示中文证据与限制。唯一通知出口按信号和接收目标去重，区分发送、失败和实际送达。内部诊断仅供排查 |
-| 跟踪复盘与评估 | 当时的信号、风险、通知结果及后续行情 | 可重开的收盘记录，保留当时证据。更正另记版本，新闻事实与解读分开。评估只提建议 |
+| 行情与事件接入 | 合法来源、有效日历与主档、当时可知事件 | 冻结快照引用，绑定市场与代码、交易日、批次、源时刻、接收时刻、来源、口径、质量和版本。迟到旧价不得覆盖新价，冲突隔离。事实与解读分离，更正追加 |
+| 市场与策略 | 快照、点时板块成分、市场分母及覆盖、原规则版本 | 各策略独立记录命中、未命中或资料不足，保留因子值、单位、窗口、反证和快照引用。只在实际完成的覆盖内报告零命中 |
+| 风险审核 | 同股、同日、同批的命中和市场、板块、个股及公告证据 | 独立输出否决、资料不足或通过及原因。已确认硬风险优先，其次必需证据缺失只观察，评分不抵销风险 |
+| 信号服务 | 命中与资格、判定时刻、适用窗口 | 同股同窗口相容事件共享信号标识，保留每个原命中引用。冻结首次时点、入选价、理由、风险及失效条件。更正、撤回另记版本 |
+| 应用与收盘记录 | 同一信号版本及报价引用 | 工作台用中文显示日期、价格、依据、风险与通知状态，区分历史、观察、未完成及真实零命中。按交易日幂等留档，重启后仍能查回原判断 |
+| 通知服务 | 同事务写入的信号事件和发件箱 | 按事件版本和目标防重，发送前重核授权、有效性和时效。未授权只待审，过期不补发，受理与实收分开，送达未知不盲重试 |
 
-统一报价按证券、交易日、时点和价格口径匹配。按到达顺序处理，迟到数据不得倒退当前报价。缺失、过期、失败与真实可用分开；观察、研究、历史记录不得混入当前信号。不得自动交易或操作资金。
+[日线核对格式](../contracts/observation.md)只投影身份、时点和价格等核对字段。业务快照还须保留规则依赖的量额、换手、证券状态及证据来源。不得用收盘价推测成交额、将旧日线冒充实时或自动操作资金。
 
-## 当前交付判据
+## 原动量候选的可复现依据
 
-在同一个固定提交上，用允许使用的真实数据走完以下路径。任何合成验证都不能代替实跑。
+只读对照[旧公开源码固定版本](https://github.com/solviq87-cpu/v6-stock-system/tree/9afcee50a5de318aa48b6bfa10e152120ec534f1/V6_BO)。下列路径相对 V6_BO。未发现覆盖这些业务文件的仓库级许可，两个包清单均标为 private。该标识只涉及包发布，不能证明复用授权。确认权属与公开许可前只作行为对照，不搬代码、旧配置、数据或通道。
 
-- **行情可核对**。用独立日历和证券主档核对最近已完成的交易日、休市边界和至少两只不同证券的收盘价。交错返回、错日、缺数或过期时不得串股、沿用旧价冒充当前，日线明确标注日期和口径。首个核对入口见[日线契约](../contracts/observation.md)。
-- **选股可解释**。在工作台打开真实命中，能沿同一信号查回原策略版本、因子、市场及板块背景、公告风险和原始时点。核对高分遇硬风险被拦截、公告覆盖未知时不误报安全、无命中与运行失败可分辨。
-- **提醒与复盘一致**。在本人确认的新私密通道实收并与页面逐项核对，重试不重发，失败不冒充送达。重启后按交易日重开收盘记录，核对同一信号和当时证据。
+- 原输入见 `src/strategy/strategy-input-provenance.js:29–36` 和 `snapshot-normalizer.js:9–42`。同名评分有直接观测时优先，包括真实零。别名冲突要隔离。缺少直接评分时，动量及收盘强度分别用 50 加涨幅百分点的 6 倍及 5 倍，限制到 0–100。换手率在 2% 至 20% 闭区间得 70，否则 45。缺失默认值不作实测。涨幅须核对当日参考前收、收盘价及精度，不能从界面舍入值倒推。
+- `strategies/a-share-strategy-pack.json:37–68` 的 1.0.0 动量候选由 `src/core/strategy-engine.js:50–89` 计算。动量、收盘强度、换手质量分别达到 60、55、50 时贡献 30、20、15 分，合计至少 50 才命中。重复条件或非法权重不能保留部分得分。
+- `src/strategy/risk-filter.js:2–58` 的严格路径要求可核实的人民币成交额。4,999,999 元时宽松路径仅提示，严格路径拦截。风险分达到 85、ST、停牌或明确不可交易均否决。缺换手时旧动量仍可得 50 分，保留原命中证据，依赖该缺项的正式判断只观察。
+- `src/core/multi-strategy-engine.js:21–50` 的组合分依赖其他策略、市场权重及风险扣分。原组合与单独动量的分母不同。`src/strategy/strategy-service.js:15–63` 另有扩展因子、行情校验和风险门。不得以单策略输出冒充组合通过，也不得把组合分当作最终资格。
+- `src/core/market-regime.js:25–61` 的六项市场输入缺失时，旧计算可能用 50 占位，应核对真实覆盖及 observedRegime。`src/strategy/daily-sector-strength.js` 的板块研究结果不直接授予资格。`src/strategy/universe-scanner.js:20–43` 在关联公告前判定 tradable。令公告源失效、其余条件通过，该值仍可为真。须另核 `src/strategy/issuer-event-linkage.js` 对应证券的公告覆盖、发布时间、首次可知时间与更正链；无文档不能证明无风险。
 
-当前阻塞以 dev 实物为准。基础工程尚缺可核验授权的数据接入、经审查的原策略与因子、可运行的工作台及收盘链路、全新私密通道的送达验证。实际接通后在此删去对应阻塞。
+### 隔离复算
 
-只对受影响路径做定向回归。影响交易判断、数据一致性、安全或正常使用的缺陷当期修复，其余后移。交付前完整回归，独立验收通过后固定提交和上一个可用回退点，发布遵守[安全门禁](security.md)。只在授权、来源和秘密检查通过后接入可公开的有效代码；不迁入旧配置或私密资料，不增加费用。
+[合成对照输入与预期值](../tests/fixtures/momentum_parity.json)只用于回归。每例将 patch 覆盖在 base 上。下例在已核对上述 SHA 的隔离旧源码 V6_BO 目录运行，首个参数是新仓库合成 JSON 的绝对路径。仅调用纯计算函数，不启动旧服务。主工程可对同一输入比较原始命中和硬风险，缺证据降级另验。
 
-## 后续边界
+```sh
+node - /path/to/tests/fixtures/momentum_parity.json "$(git rev-parse HEAD)" <<'JS'
+const assert = require('node:assert/strict')
+const f = require(process.argv[2])
+assert.equal(process.argv[3], f.revision)
+assert.equal(f.synthetic, true)
+const {normalizeStock} = require('./src/strategy/snapshot-normalizer')
+const {prepareCandidateRisk} = require('./src/strategy/risk-filter')
+const {evaluateStrategy} = require('./src/core/strategy-engine')
+const {evaluateMultiStrategy} = require('./src/core/multi-strategy-engine')
+const {strategies} = require('./strategies/a-share-strategy-pack.json')
+const momentum = strategies.find(s => s.name === 'momentum')
+for (const c of f.cases) {
+  const raw = {...f.base, ...c.patch}
+  const stock = normalizeStock(raw)
+  const rule = evaluateStrategy(stock, momentum, {retainRuleEvidence:true})
+  assert.deepEqual([rule.score, rule.pass], [c.score, c.hit])
+  for (const strict of [false, true]) {
+    const {risk} = prepareCandidateRisk(stock, raw, {requireLiquidityEvidence:strict})
+    assert.equal(risk.hardBlock, strict ? c.strictBlock : c.looseBlock)
+  }
+}
+const e = f.baseEnsemble
+for (const [list, expected] of [[strategies,e.full], [[momentum],e.momentumOnly]]) {
+  const r = evaluateMultiStrategy({snapshot:normalizeStock(f.base), market:e.market, strategies:list})
+  assert.equal(r.regime.observationStatus, e.observationStatus)
+  assert.deepEqual({finalScore:r.finalScore, pass:r.pass}, expected)
+}
+JS
+```
 
-实时须实测覆盖范围和源端延迟后才能标识。全市场分批目标 10 分钟，重点股 5–10 秒，即时信号从源端起 15 秒，不阻塞日线交付。
-第二阶段按可独立使用的批次补全 22 池、竞价与晋级、实时选股、图表、板块主线、消息催化、预警、自选持仓、次日计划及移动端。各池复用命中记录，跟踪等状态型池独立保存状态。
-第三阶段在真实点时样本上进行复盘、评估、回测和影子研究，独立验证和权重审批后才可调整正式策略。60 个交易日观察不阻塞已有功能。新增想法默认留给下一版。
+空市场输入时，原五策略组合得 31.01 分未通过，缩为动量一项得 95.60 分通过。两者的市场状态均为未知，均不能证明真实正式信号成立。

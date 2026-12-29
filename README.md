@@ -1,12 +1,12 @@
 # 天枢智策 · TIANSHU INTELLIGENCE
 
-当前推进**第一阶段日线闭环**。本仓库已有基础数据契约和离线核对工具，尚无可用的选股工作台或真实提醒。
+[Issue #2](https://github.com/solviq87-cpu/tianshu-intelligence/issues/2) 是唯一共享台账，交付范围、在途分工和验收结论均以该处为准。
 
 本仓库从空白建立，不包含其他项目的代码、历史数据、账户配置或部署凭据。所有通用基础设施均可在架构定版时调整；不预设策略、行情源、存储、前端或生产运行方式。
 
-## 当前范围
+## 工程入口
 
-- [唯一版本计划与模块边界](docs/architecture.md)
+- [模块接口与原规则对照](docs/architecture.md)
 - [数据契约与日线核对样例](contracts/observation.md)
 - [权限隔离与发布控制](docs/security.md)
 - [基础契约检查示例](contracts/observation.py) 与 [本地测试](tests/test_foundation.py)

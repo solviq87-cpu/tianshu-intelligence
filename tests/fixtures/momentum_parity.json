@@ -1,0 +1,23 @@
+{
+  "synthetic": true,
+  "revision": "9afcee50a5de318aa48b6bfa10e152120ec534f1",
+  "base": {"pctChange": 2, "turnoverRate": 3, "amount": 5000000, "amountUnit": "CNY", "riskScore": 20},
+  "cases": [
+    {"patch": {},                     "score": 65, "hit": true,  "strictBlock": false, "looseBlock": false},
+    {"patch": {"pctChange": 1.66},    "score": 35, "hit": false, "strictBlock": false, "looseBlock": false},
+    {"patch": {"pctChange": 1.67},    "score": 65, "hit": true,  "strictBlock": false, "looseBlock": false},
+    {"patch": {"momentumScore": 0},   "score": 35, "hit": false, "strictBlock": false, "looseBlock": false},
+    {"patch": {"turnoverRate": null}, "score": 50, "hit": true,  "strictBlock": false, "looseBlock": false},
+    {"patch": {"amount": 4999999},    "score": 65, "hit": true,  "strictBlock": true,  "looseBlock": false},
+    {"patch": {"amount": 0},          "score": 65, "hit": true,  "strictBlock": true,  "looseBlock": true},
+    {"patch": {"amountUnit": "kCNY"}, "score": 65, "hit": true,  "strictBlock": true,  "looseBlock": true},
+    {"patch": {"isST": true},         "score": 65, "hit": true,  "strictBlock": true,  "looseBlock": true},
+    {"patch": {"riskScore": 85},      "score": 65, "hit": true,  "strictBlock": true,  "looseBlock": true}
+  ],
+  "baseEnsemble": {
+    "market": {},
+    "observationStatus": "unknown",
+    "full": {"finalScore": 31.01, "pass": false},
+    "momentumOnly": {"finalScore": 95.6, "pass": true}
+  }
+}

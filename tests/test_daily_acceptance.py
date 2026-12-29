@@ -20,7 +20,8 @@ def observation(key, price):
         "source_time": "2020-01-02T07:00:00Z",
         "received_time": "2020-01-02T15:00:01+08:00",
         "quality": "available",
-        "payload": {"entity_id": key, "trade_date": "2020-01-02",
+        "payload": {"batch_id": "sample-A", "trade_status": "traded",
+                    "reference_close_cny": 9 if key == SH else 12, "entity_id": key, "trade_date": "2020-01-02",
                     "close_cny_unadjusted": price},
     }
 
@@ -30,7 +31,8 @@ class DailyAcceptanceTests(unittest.TestCase):
         self.ref = {
             "session_close": "2020-01-02T15:00:00+08:00",
             "as_of": "2020-01-02T07:05:00Z", "source": "synthetic",
-            "closes": {SH: 10, SZ: 11},
+            "closes": {SH: 10, SZ: 11}, "batch_id": "sample-A",
+            "reference_closes": {SH: 9, SZ: 12},
         }
         self.sh = observation(SH, 10)
         self.sz = observation(SZ, 11)
@@ -48,6 +50,47 @@ class DailyAcceptanceTests(unittest.TestCase):
     def test_match_by_identity_in_any_order(self):
         verify_daily(self.ref, [self.sz, self.sh])
         verify_daily(self.ref, [self.sh, self.sz])
+
+    def test_single_security_reference_and_empty_batch(self):
+        one = self.ref | {"closes": {SH: 10}, "reference_closes": {SH: 9}}
+        verify_daily(one, [self.sh])
+        with self.assertRaises(ValueError):
+            verify_daily(self.ref | {"closes": {}, "reference_closes": {}}, [])
+
+    def test_same_close_is_insufficient(self):
+        for patch in [
+            {"batch_id": "sample-B"}, {"trade_status": "suspended"},
+            {"trade_status": "unknown"}, {"reference_close_cny": 10},
+            {"reference_close_cny": None}, {"quality": "conflict"},
+            {"adjustment": "forward"}, {"unit": "fen"},
+        ]:
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                row = self.sh | {"payload": self.sh["payload"] | patch}
+                verify_daily(self.ref, [row, self.sz])
+        for key in ("reference_close_cny", "batch_id", "trade_status"):
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                payload = self.sh["payload"].copy()
+                del payload[key]
+                verify_daily(self.ref, [self.sh | {"payload": payload}, self.sz])
+
+    def test_inconsistent_reference_even_if_both_prices_agree(self):
+        for patch in [{"reference_closes": {SH: 9}}, {"batch_id": " "},
+                      {"reference_closes": {SH: 9, SZ: 12, "BJ:stock:000000": 10}}]:
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                verify_daily(self.ref | patch, [self.sh, self.sz])
+        for bad in [0, -1, True, Decimal("NaN")]:
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                ref = self.ref | {"reference_closes": {SH: bad, SZ: 12}}
+                row = self.sh | {"payload": self.sh["payload"] | {"reference_close_cny": bad}}
+                verify_daily(ref, [row, self.sz])
+
+    def test_historical_import_preserves_quote_day(self):
+        stamp = "2020-01-02T16:00:00Z"  # Next day in China.
+        ref = self.ref | {"as_of": stamp}
+        row = self.sh | {"received_time": stamp}
+        verify_daily(ref, [row, self.sz])
+        with self.assertRaises(ValueError):
+            verify_daily(ref, [row | {"source_time": stamp}, self.sz])
 
     def test_incomplete_or_conflicting_batch(self):
         other = observation("BJ:stock:000000", 11)
