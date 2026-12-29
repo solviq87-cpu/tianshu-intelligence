@@ -61,7 +61,7 @@ function renderTracking(area,data){
     <p class="muted">同用途且全部持仓均有同日市值时才显示占比。可卖量仅按本人申报显示，不从持有数量推算。</p>
     </section><section class="panel data-panel"><div class="section-head"><h2>提醒记录</h2><small>未外发</small></div>
     ${alerts.map((a,i)=>`<button class="reminder" data-alert="${i}"><small>${esc(stamp(a.known_at))}</small>
-      <b>${esc(a.name)}</b>　${esc(a.title)}<small>关联收盘价 ${cash(a.price)} · 查看原判 →</small></button>`).join("")||'<p class="empty">暂未记录新的变化</p>'}</section></div>`;
+      <b>${esc(a.name)}</b>　${esc(a.title)}<small>${a.intraday?"盘中实收 · 源时刻 "+esc(clock(a.source_time))+" · ":"关联收盘价 "}${cash(a.price)} · 查看原判 →</small></button>`).join("")||'<p class="empty">暂未记录新的变化</p>'}</section></div>`;
   area.onclick=e=>{
     const b=e.target.closest("[data-held],[data-alert],[data-held-news]");
     if(!b)return;

@@ -92,16 +92,22 @@ def _bind(data, quotes):
            "证券、名称、用途或获知时间不匹配原判定")
 
 
-def _changes(con, quotes):
-    history = {}
-    for mode, key, signal, at, raw, digest in con.execute("SELECT * FROM tracking_changes ORDER BY rowid"):
+def _declarations(con, *, daily=False):
+    scope = " WHERE mode='daily'" if daily else ""
+    for mode, key, signal, at, raw, digest in con.execute("SELECT * FROM tracking_changes" + scope + " ORDER BY rowid"):
         _check(digest == _fingerprint([at, raw]), "跟踪申报内容或留档时间已改变")
         data = json.loads(raw, parse_float=Decimal)
         _validate(data, parse_timestamp(at))
-        _bind(data, quotes)
         _check((mode, key, signal) == (data["mode"], data["change_id"], data["signal_id"]),
                "跟踪记录与原始申报不一致")
-        history.setdefault((mode, data["entity_id"]), []).append(data | {"recorded_at": at})
+        yield data | {"recorded_at": at}, digest
+
+
+def _changes(con, quotes):
+    history = {}
+    for data, _ in _declarations(con):
+        _bind(data, quotes)
+        history.setdefault((data["mode"], data["entity_id"]), []).append(data)
     return history
 
 
@@ -173,12 +179,17 @@ def _triggers(state, old, row):
     watch = active.get("watch")
     if not watch or not watch["active"]:
         return
+    for kind, reason in crossings(watch, old, row):
+        yield kind, active["change_id"], "收盘价" + reason
+
+
+def crossings(watch, old, row):
     before, after = Decimal(old["price"]), Decimal(row["price"])
     high, low = watch["above"], watch["below"]
     if high is not None and before < high <= after:
-        yield "above", active["change_id"], f"收盘价上穿 {high} 元"
+        yield "above", f"上穿 {high} 元"
     if low is not None and before > low >= after:
-        yield "below", active["change_id"], f"收盘价下穿 {low} 元"
+        yield "below", f"下穿 {low} 元"
 
 
 def record_tracking(con, run, now):
@@ -236,7 +247,10 @@ def check_tracking(con):
         return
     try:
         quotes = _quotes(con)
-        list(_alerts(con, quotes, _changes(con, quotes)))
+        history = _changes(con, quotes)
+        list(_alerts(con, quotes, history))
+        from .watch import intraday_alerts
+        list(intraday_alerts(con, history))
     except (KeyError, TypeError, OverflowError, RecursionError) as exc:
         raise ValueError("跟踪档案损坏或缺少关联信号") from exc
 
@@ -291,6 +305,9 @@ def public_tracking(db, now, demo):
         alerts = result["alerts"]
         alerts.extend(a for a in _alerts(con, quotes, history)
                       if (a["mode"] == "synthetic") == demo and a["known_at"] <= instant)
+        if not demo:
+            from .watch import intraday_alerts
+            alerts.extend(a for a in intraday_alerts(con, history) if a["known_at"] <= instant)
         holds = {}
         if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='news_events'").fetchone():
             from .events import event_holds, events_for_connection

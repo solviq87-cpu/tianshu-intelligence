@@ -16,6 +16,7 @@ _COLUMNS = {
     "pool_bars": "run_id mode entity_id trade_date as_of bar",
     "news_events": "mode signal_id event_id previous_id root_id document imported_at hold record authorization digest",
     "tracking_changes": "mode change_id signal_id recorded_at record digest",
+    "watch_ticks": "mode change_id capture_mode trade_date batch_id as_of checked_at kind sample digest",
     "tracking_alerts": "mode signal_id previous_id kind change_id known_at",
     "notice_events": "id signal version kind digest known_at",
     "notice_jobs": "event target",
