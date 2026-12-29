@@ -6,7 +6,8 @@ from pathlib import Path
 import sys
 
 from .bundle import create_bundle, restore_bundle
-from .operations import operations_status, record_timings, verify_archive
+from .operations import _read, distribution, operations_status, record_timings, verify_archive
+from .notice_log import measurements
 from .session_store import public_session
 
 
@@ -23,6 +24,10 @@ def status(db, now, demo, required_bytes=None):
     report = operations_status(db, demo=demo, session=session, required_bytes=required_bytes)
     if demo:
         report.pop("capacity")
+    elif Path(db).exists():
+        with _read(db) as con:
+            for stage, samples in measurements(con, now).items():
+                report["stages"][stage] = distribution(samples)
     report["mode"] = (session or {}).get("mode")
     report["clock_state"] = (session or {}).get("time_proof", {}).get("state")
     report["unavailable"] = (session or {}).get("unavailable")

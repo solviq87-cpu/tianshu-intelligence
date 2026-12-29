@@ -1,0 +1,79 @@
+"""Explicit, local owner actions. No secret arguments and no bulk-send command."""
+from datetime import date
+from pathlib import Path
+
+from tools.verify_daily import STOCK, _load
+from . import owner
+from .delivery import confirm_receipt, dispatch, preview, receipt_target
+from .notice_binding import active_binding, binding_terms, replace_binding
+from .owner_cli import _terminal, now, read_secret, verify
+from .pipeline import _check, _fingerprint
+
+
+def arguments(commands):
+    command = commands.add_parser("notice", help="本人在本机终端核对私密通道及单条通知")
+    verbs = command.add_subparsers(dest="operation", required=True)
+    verbs.add_parser("bind", help="核对新的本人私聊和转发许可").add_argument("policy", type=Path)
+    verbs.add_parser("unbind", help="撤销绑定与未使用的通道授权")
+    for verb, help_text in (("send", "核对并授权单条发送"), ("receipt", "凭对应消息内的核对码确认本人实收")):
+        entry = verbs.add_parser(verb, help=help_text)
+        entry.add_argument("trade_date")
+        entry.add_argument("entity_id")
+        entry.add_argument("version", type=int)
+    return command
+
+
+def _consent(db, action, target, phrase):
+    _check(input(f"确认请完整输入“{phrase}”　") == phrase, "未确认，操作已取消")
+    return owner.challenge(db, read_secret("请再次输入本人口令　"), action, target, now())
+
+
+def _destination():
+    return read_secret("新自建应用标识（隐藏）　"), read_secret("本人在该应用中的 Open ID（隐藏）　")
+
+
+def execute(args):
+    db = args.db
+    _terminal()
+    verify(db)
+    op = args.operation
+    if op == "bind":
+        policy = _load(args.policy)
+        app, recipient = _destination()
+        _check(recipient == read_secret("再次输入本人的 Open ID　"), "收件人不一致")
+        terms = binding_terms(policy, app, recipient, now())
+        print("仅限本人新私聊，收件人尾号", recipient[-6:], "每日上限", terms["daily_limit"],
+              "静默时段（北京时间）", terms["quiet_hours"], "到期（UTC）", terms["valid_until"])
+        print("须已确认真实数据允许经该平台私密转发且零新增费用。此操作不会发送消息。")
+        code = _consent(db, "notice_bind", _fingerprint(terms), "仅绑定本人新私聊")
+        replace_binding(db, policy, app, recipient, code, now())
+        print("本人私聊已绑定。每条仍须本人确认。")
+        return
+    if op == "unbind":
+        current = active_binding(db, now())
+        _check(current, "没有有效的私密通道")
+        code = _consent(db, "notice_unbind", current["revision"], "撤销本人私聊")
+        replace_binding(db, None, None, None, code, now())
+        print("本人私聊已撤销，原通知记录保留。")
+        return
+    selection = args.trade_date, args.entity_id, args.version
+    if op == "receipt":
+        _check(STOCK.fullmatch(args.entity_id) and date.fromisoformat(args.trade_date).isoformat() == args.trade_date
+               and args.version > 0, "请核对交易日、证券和版本")
+        print("仅确认本人确已收到的消息", *selection)
+        witness = read_secret("请输入本人私聊中该条消息的实收核对码　")
+        code = _consent(db, "notice_receipt", receipt_target(selection, witness), "本人已实收此版本")
+        confirm_receipt(db, selection, witness, code, now())
+        print("已确认该版实收。确认时点不能证明网关送达时刻。")
+        return
+    _check(op == "send", "未知的本人操作")
+    app, recipient = _destination()
+    notice = preview(db, selection, app, recipient, now())
+    print("将通过飞书发送至新绑定的本人私聊。收件人尾号", recipient[-6:])
+    print(notice["text"])
+    print("另附单条实收核对码。请先核实本人许可、转发权与当前可用免费额度。")
+    secret = read_secret("新应用密钥（仅本次使用，隐藏）　")
+    target = notice["target"]
+    code = _consent(db, "notice_send", target, "仅授权本条零费用发给本人")
+    print("本次状态", dispatch(db, selection, app, recipient, secret, target, code, now))
+    print("受理仍待本人实收，结果未知不得重新派发。")

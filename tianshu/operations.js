@@ -49,7 +49,10 @@ function operationSummary(report){
   const count=v=>v==null?"待测":String(v);
   const durations={load:"读取文件",analyze:"日线核验与规则",archive:"池与留档事务",
     session:"盘中核验与入库",source_age:"观测时源端年龄",source_to_receive:"源端到实收",
-    focus_interval:"重点实收间隔",clock_offset:"时钟偏差"};
+    focus_interval:"重点实收间隔",clock_offset:"时钟偏差",
+    source_to_decision:"通知原件至判定",decision_to_queue:"判定至待审入队",
+    queue_to_dispatch:"入队至派发（含人工）",dispatch_to_gateway:"派发至网关受理",
+    gateway_to_confirmation:"受理至本人核对（含人工）"};
   const browser={read:"读取批次",render:"首页数据渲染",home_ready:"首次读取至首页可见",first_paint:"浏览器首次内容绘制"};
   const table=(labels,data)=>`<table><thead><tr><th>阶段</th><th>次数</th><th>P50</th><th>P95</th><th>超 1 秒</th></tr></thead>
     <tbody>${Object.entries(labels).map(([key,name])=>{
@@ -72,7 +75,7 @@ function operationSummary(report){
   return batch+capacityText+`<h3>盘中接收 · ${label}</h3>
     <p>${report.unavailable?esc(report.unavailable):c.roster==null?"无可核对的盘中观测":
       `名册 ${c.roster} 只，报价可见 ${count(c.available)}，失败 ${count(c.failed)}。观测时近十分钟内有效 ${count(c.received_10m)} 只，重点 ${count(c.focus_received)} / ${count(c.focus)}。`}</p>
-    <p class="muted">${marketWindow(c.market)} ${report.clock_state?esc(report.clock_state)+"。":""}未核网关实收时不估算。</p>
+    <p class="muted">${marketWindow(c.market)} ${report.clock_state?esc(report.clock_state)+"。":""}本人核对用时含人工操作，不推算实际送达延迟。</p>
     <h3>本机与观测 · 毫秒</h3>${table(durations,s)}
     <h3>本页 · 毫秒</h3>${table(browser,measurements)}
     <p class="muted">P50 和 P95 为按耗时从小到大排列的第 50 和 95 百分位。本页每项最多保留最近 256 次，关闭页面后清除。</p>`;
