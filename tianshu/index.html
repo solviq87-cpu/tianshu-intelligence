@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>天枢智策 · 日线工作台</title>
+  <title>天枢智策 · 研究工作台</title>
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/market.css">
   <script defer src="/rotation.js"></script>
@@ -14,6 +14,8 @@
   <script defer src="/outbox.js"></script>
   <script defer src="/review.js"></script>
   <script defer src="/pools.js"></script>
+  <link rel="stylesheet" href="/workspace.css">
+  <script defer src="/workspace.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -26,10 +28,22 @@
     </svg>
     <div>天枢智策<small>TIANSHU INTELLIGENCE</small></div>
   </div>
-  <nav aria-label="工作台"><button id="home" class="active">日线选股</button><button id="market">市场板块</button><button id="pools">选股池</button><button id="session">盘中观察</button><button id="events">情报</button><button id="tracking">关注</button><button id="review">复盘计划</button><button id="history">收盘留档</button></nav>
+  <nav id="main-nav" aria-label="工作台">
+    <button id="overview" class="active"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10H3ZM9 20v-7h6v7"/></svg>首页</button>
+    <button id="home"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4v3m0 8v5m7-15v6m0 6v4m7-18v3m0 7v6"/><rect x="3" y="7" width="4" height="8" rx="1"/><rect x="10" y="11" width="4" height="6" rx="1"/><rect x="17" y="6" width="4" height="7" rx="1"/></svg>选股</button>
+    <button id="lookup"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></svg>搜索</button>
+    <button id="tracking"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 2 3 6.4 7 .9-5.2 5 1.5 7.2-6.3-3.6-6.3 3.6 1.5-7.2-5.2-5 7-.9Z"/></svg>关注</button>
+    <button id="review"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5q5-2 9 1 4-3 9-1v15q-5-2-9 1-4-3-9-1ZM12 6v15M6 9h3m-3 4h3m6-4h3m-3 4h3"/></svg>复盘</button>
+  </nav>
   <button class="lock" id="outbox"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg>私密通知未启用</button>
 </div></header>
 <main class="shell">
+  <div id="sections">
+    <div data-group="overview"><button data-route="overview">综合概览</button><button id="market">市场板块</button><button id="session">盘中观察</button><button id="events">新闻公告</button></div>
+    <div data-group="home" hidden><button data-route="home">日线判定</button><button id="pools">选股池</button></div>
+    <div data-group="tracking" hidden><button data-route="tracking">关注与持仓</button><button data-route="outbox">通知记录</button></div>
+    <div data-group="review" hidden><button data-route="review">复盘与计划</button><button id="history">收盘留档</button></div>
+  </div>
   <section class="heading">
     <div><div class="title"><h1 id="title">日线选股</h1><span id="mode"></span></div>
       <p id="caption" role="status">正在读取收盘记录…</p>
@@ -42,6 +56,7 @@
       <button class="reload" id="reload" title="重新读取留档" aria-label="重新读取留档"><svg viewBox="0 0 24 24"><path d="M20 5v5h-5M4 19v-5h5M20 10a8 8 0 0 0-15-2m-1 6a8 8 0 0 0 15 2"/></svg></button>
     </div>
   </section>
+  <button class="text-link" id="return-page" hidden></button>
   <section id="archives" class="panel" hidden></section>
   <section id="market-view" hidden></section>
   <section id="workspace-view" hidden></section>
@@ -59,7 +74,7 @@
       <section class="panel" id="details" aria-label="判定详情" tabindex="-1"></section>
     </div>
   </div>
-  <footer>日线 · 不复权 · 人民币元 <span>仅供研究，不执行交易</span></footer>
+  <footer>北京时间 · 原判价格不复权 · 人民币元 <span>仅供研究，不执行交易</span></footer>
 </main>
 </body>
 </html>

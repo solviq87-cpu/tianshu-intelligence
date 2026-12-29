@@ -2,7 +2,7 @@
 const eventLabel={official:"官方事实",report:"媒体报道",rumor:"传闻待核",analysis:"研究解读"};
 const actionLabel={publish:"发布",correct:"更正",withdraw:"撤回",resolve:"明确解除"};
 const impactLabel={risk:"风险",catalyst:"催化",unknown:"影响待核",resolved:"风险解除"};
-let newsFilter=null;
+let newsFilter=null,currentNewsFilter=null;
 function newsCard(e){
   const state=e.hold==="block"?"blocked":"observe";
   const hold=e.hold==="block"?" · 风险拦截持续":e.hold?" · 等待复核":"";
@@ -58,7 +58,7 @@ function locateSignal(mode,signal){
   return [];
 }
 function renderEvents(area,timeline){
-  const filter=newsFilter;
+  const filter=currentNewsFilter=newsFilter;
   newsFilter=null;
   $("caption").textContent="按首次可知时间查看 · 事实、报道、传闻与解读分开 · 仅显示有来源的本机事件";
   const groups=new Map();

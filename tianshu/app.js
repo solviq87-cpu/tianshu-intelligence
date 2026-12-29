@@ -63,8 +63,9 @@ function riskEvidence(r,name,reason){
     "<br>"+(reason===event.title?"":esc(event.title)+" · ")+"发布 "+esc(stamp(event.published_at))+
     " · 首次可知 "+esc(stamp(event.known_at))).join("");
 }
-let runs=[], run, selected, filter="all", tab=0, section="home";
+let runs=[], run, selected, filter="all", tab=0, section="overview";
 const pages={
+  overview:["市场概览"],lookup:["证券搜索"],
   home:["日线选股"],market:["市场与板块"],history:["收盘留档"],
   session:["盘中观察","/api/session",renderSession],
   pools:["选股池",poolQuery,renderPools],
@@ -74,10 +75,14 @@ const pages={
   review:["复盘与次日计划","/api/reviews",renderReview],
 };
 let workspaceRequest, workspaceTimer;
-function navigate(key){
-  if(Object.hasOwn(pages,key)){section=key;render();}
+function navigate(key,prior=null){
+  if(!Object.hasOwn(pages,key))return;
+  section=key;priorPage=prior;render();
+  window.scrollTo(0,0);
+  if(section==="lookup")$("query")?.focus({preventScroll:true});
 }
-async function workspacePage(url,display,refresh=false){
+const conserve=()=>navigator.connection?.saveData||["2g","slow-2g"].includes(navigator.connection?.effectiveType);
+async function workspacePage(url,display,refresh=false,saved=null){
   const area=$("workspace-view"), request=new AbortController();
   workspaceRequest?.abort();
   workspaceRequest=request;
@@ -93,7 +98,8 @@ async function workspacePage(url,display,refresh=false){
     const data=await res.json();
     if(request.signal.aborted)return;
     const interval=display(area,data);
-    if(interval>0)workspaceTimer=setTimeout(()=>workspacePage(url,display,true),interval);
+    restoreScroll(saved);
+    if(interval>0)workspaceTimer=setTimeout(()=>workspacePage(url,display,true),conserve()?interval*3:interval);
   }catch{
     if(request.signal.aborted)return;
     $("mode").textContent="";
@@ -102,27 +108,30 @@ async function workspacePage(url,display,refresh=false){
   }
 }
 function reset(){
-  selected=null; tab=0; filter="all"; $("search").value="";
+  listLimit=80;selected=null; tab=0; filter="all"; $("search").value="";
 }
-function render(){
+function render(saved=null){
   clearChart();
   workspaceRequest?.abort();
   clearTimeout(workspaceTimer);
   const [title,url,display]=pages[section];
   const showingMarket=section==="market", archiving=section==="history";
   $("market-view").hidden=!showingMarket || !run;
-  for(const key of Object.keys(pages))$(key).classList.toggle("active",section===key);
+  syncNavigation();
   $("title").textContent=title;
   $("screen").hidden=section!=="home" || !run;
   $("archives").hidden=!archiving || !run;
-  $("workspace-view").hidden=!url;
+  const area=$("workspace-view");
+  area.hidden=!url&&section!=="overview"&&section!=="lookup";
+  area.onclick=null;
+  area.replaceChildren();
   const bound=typeof url==="function";
-  $("batch").parentElement.hidden=(!bound && !!url) || archiving || !run;
+  $("batch").parentElement.hidden=!!priorPage || (!bound && !!url) || archiving || !run;
   $("mode").textContent=run && !archiving && (!url || bound) ? mode(run) : "";
-  if(url && !bound){workspacePage(url,display);return;}
-  if(bound)$("workspace-view").replaceChildren();
+  if(url && !bound){workspacePage(url,display,false,saved);return;}
   if(!run){
     $("caption").textContent="暂无留档，请先在本机运行获授权的日线批次。";
+    if(section==="overview")renderOverview(area,run);
     return;
   }
   if(archiving){
@@ -138,8 +147,15 @@ function render(){
   $("caption").textContent="判定于 "+clock(run.as_of)+"（北京） · "+(run.mode==="synthetic"?
     "虚构证券与行情，非实时":origin(run)+" · 仅显示本批次覆盖范围")+(result.note?" · "+result.note:"");
   $("batch").value=String(runs.indexOf(run));
-  if(bound){workspacePage(url(run),display);return;}
-  if(showingMarket){renderMarket(run);return;}
+  if(bound){workspacePage(url(run),display,false,saved);return;}
+  if(showingMarket){renderMarket(run);restoreScroll(saved);return;}
+  if(section==="overview"){renderOverview(area,run);restoreScroll(saved);return;}
+  if(section==="lookup"){renderLookup(area);restoreScroll(saved);return;}
+  if(priorPage&&selected){
+    $("title").textContent="个股详情";
+    $("caption").textContent=stamp(run.as_of)+" · "+origin(run)+" · 原批次";
+    renderDetails();return;
+  }
   renderNewsSummary(run);
   $("summary").innerHTML=Object.entries(labels).map(([key,label])=>
     `<button class="metric ${key} ${filter===key?'active':''}" aria-pressed="${filter===key}" data-filter="${key}">
@@ -148,16 +164,18 @@ function render(){
 }
 function renderList(){
   const search=$("search").value.toLowerCase().trim();
-  const rows=run.rows.filter(r=>(filter==="all"||filter===r.status)&&[r.name,code(r),r.sector].some(t=>t.toLowerCase().includes(search)));
+  const indices=new Map(run.rows.map((r,i)=>[r,i]));
+  const rows=run.rows.filter(r=>(filter==="all"||filter===r.status)&&localSearch(r,search));
   if(!rows.includes(selected)) {selected=rows[0];tab=0;}
+  const visible=rows.slice(0,listLimit);
   $("list").innerHTML='<div class="row columns"><span>证券</span><span>所属板块</span><span>收盘价</span><span>涨跌幅</span><span>单项命中</span><span>结果</span></div>'+
-    (rows.length?rows.map(r=>`<button class="row ${r===selected?"selected":""}" aria-pressed="${r===selected}" data-stock="${run.rows.indexOf(r)}">
+    (rows.length?visible.map(r=>`<button class="row ${r===selected?"selected":""}" aria-pressed="${r===selected}" data-stock="${indices.get(r)}">
       <span><strong>${esc(r.name)}</strong><small>${esc(code(r))}</small></span>
       <span>${esc(r.sector)}</span><span class="num">${price(r.price)}</span>
       <span class="num ${changeClass(r)}">${esc(r.pct)}%</span>
       <span>${r.rules.length===5?hits(r).length+' / 5':'资料不足'}</span>${badge(r.status)}</button>`).join(""):
       '<p class="empty">'+(search?"没有符合搜索条件的证券":filter==="eligible"&&count(run,"observe")?"暂无确认入选，仍有证券资料不足":"本批次没有此类结果")+'</p>');
-  $("foot").innerHTML=`<span>显示 ${rows.length} / ${run.rows.length} 只</span><span>收盘价为判定时价格</span>`;
+  $("foot").innerHTML=`<span>显示 ${visible.length} / ${rows.length} 只</span>${rows.length>listLimit?'<button class="text-link" id="more-stocks">显示更多 ↓</button>':"<span>收盘价为判定时价格</span>"}`;
   renderDetails();
 }
 function renderDetails(){
@@ -216,12 +234,15 @@ function openRun(i){
 }
 $("batch").onchange=e=>openRun(Number(e.target.value));
 for(const key of Object.keys(pages))$(key).onclick=()=>navigate(key);
+for(const b of document.querySelectorAll("[data-route]"))b.onclick=()=>navigate(b.dataset.route);
+$("return-page").onclick=restorePage;
+$("foot").onclick=e=>{if(e.target.id==="more-stocks"){listLimit+=80;renderList();}};
 $("archives").onclick=e=>{const b=e.target.closest("[data-run]");if(b)openRun(Number(b.dataset.run));};
 $("summary").onclick=e=>{
   const b=e.target.closest("[data-filter]");
-  if(b){filter=b.dataset.filter;tab=0;selected=null;render();}
+  if(b){listLimit=80;filter=b.dataset.filter;tab=0;selected=null;render();}
 };
-$("search").oninput=renderList;
+$("search").oninput=()=>{listLimit=80;renderList();};
 $("list").onclick=e=>{
   const b=e.target.closest("[data-stock]");
   if(!b)return;
@@ -233,16 +254,22 @@ $("details").onclick=e=>{
   const b=e.target.closest("[data-tab]");
   if(b){tab=Number(b.dataset.tab);renderDetails();}
 };
-let expiryTimer, nextRead=Infinity;
+let expiryTimer, loadRequest, nextRead=Infinity;
 async function load(keepSelection=false){
+  const request=new AbortController();
+  loadRequest?.abort();
+  loadRequest=request;
   clearTimeout(expiryTimer);
   nextRead=Infinity;
   const started=Date.now();
   $("reload").disabled=true;
   try{
-    const res=await fetch("/api/runs",{cache:"no-store"});
+    const res=await fetch("/api/runs",{cache:"no-store",signal:request.signal});
     if(!res.ok)throw Error();
-    runs=await res.json();
+    const received=await res.json();
+    if(request.signal.aborted)return;
+    runs=received;
+    keepSelection=keepSelection||!!priorPage||section==="lookup";
     const next=runs.find(r=>run && r.batch_id===run.batch_id && r.trade_date===run.trade_date && r.mode===run.mode);
     // Manual reload opens the latest decision. A deadline refresh keeps
     // the batch being inspected without changing the selected security.
@@ -250,7 +277,7 @@ async function load(keepSelection=false){
     $("batch").replaceChildren(...runs.map((r,i)=>new Option(r.trade_date+" · "+mode(r)+(runs.length>1?" "+clock(r.as_of):""),i)));
     if(keepSelection && next){
       selected=next.rows.find(r=>selected && r.signal_id===selected.signal_id);
-    }else reset();
+    }else{priorPage=null;reset();}
     render();
     // Re-read the archive once at the nearest server deadline. No client
     // eligibility calculation, market polling or notification dispatch.
@@ -259,9 +286,10 @@ async function load(keepSelection=false){
     }
     if(Number.isFinite(nextRead))expiryTimer=setTimeout(()=>load(true),Math.max(1,nextRead-Date.now()));
   }catch{
-    runs=[];run=null;render();
+    if(request.signal.aborted)return;
+    runs=[];run=null;priorPage=null;render();
     $("caption").textContent="收盘记录读取失败，请检查工作台服务或本地留档后重试。";
-  }finally{$("reload").disabled=false;}
+  }finally{if(!request.signal.aborted)$("reload").disabled=false;}
 }
 document.addEventListener("visibilitychange",()=>{
   if(!document.hidden && Date.now()>=nextRead)load(true);
