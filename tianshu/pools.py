@@ -162,7 +162,15 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
         for name in ("异动轨迹", "重点跟踪", "涨停图谱"):
             values[name] = _session_members(rows, session, name)
 
-    archives, annotations = relay_projections(run, session, relay_reviews, _member)
+    if market and "relay" in market:
+        if relay_reviews:
+            raise ValueError("同批不能混用已发布接力归档与原始重算")
+        from .relay import relay_scan
+        archives, annotations = relay_scan(
+            run, market["relay"], session=session, member=_member, histories=histories or {},
+            frontier=frontier, model_receipt=market.get("frontier"))
+    else:
+        archives, annotations = relay_projections(run, session, relay_reviews, _member)
     values.update(archives)
     if wash:
         values.update(wash[0])

@@ -20,7 +20,7 @@ from .rotation import ROTATION_FIELDS, rotation_evidence
 
 VERSION = "1.0.0"
 _POOL_PACKETS = ("frontier", "shortline", "preseal", "catchup", "system_picks", "reserve", "auction",
-                 "momentum", "wash_pool")
+                 "momentum", "wash_pool", "relay")
 _LOW_COVERAGE = "全市场合格覆盖不足 80%，无法核实市场宽度"
 
 _RISK_MARKERS = {
