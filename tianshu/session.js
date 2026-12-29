@@ -28,6 +28,9 @@ function sessionEvidence(row){
   const auction=row.auction, relay=row.relay;
   const fields=[];
   if(row.source)fields.push(["行情证据",esc(row.source)+" · 源 "+esc(clock(row.source_time))+" · 接收 "+esc(clock(row.received_time))]);
+  const earlier=row.previous_quote;
+  if(earlier)fields.push(["前批较新报价",price(earlier.price)+" 元 · "+esc(earlier.source)+" · 源 "+
+    esc(clock(earlier.source_time))+" · 接收 "+esc(clock(earlier.received_time))+" · 仅供对照"]);
   if(row.price!=null)fields.push(["证据时效",row.timely?"核对时已校时且在 15 秒内，仍待规则和风险核实":"仅供基础观察"]);
   if(auction.indicative)fields.push(["竞价指示",price(auction.indicative.price)+" 元 · "+esc(clock(auction.indicative.source_time))+" · 仅供观察"]);
   if(auction.matched)fields.push(["开盘撮合",price(auction.matched.price)+" 元 · 相对前收 "+esc(auction.gap_pct)+"%"]);

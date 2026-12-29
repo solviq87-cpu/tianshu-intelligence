@@ -164,6 +164,11 @@ def _reading(packet, stock, day, batch, mode, sources, cutoff):
     return at, receipt, kind, packet["quality"], end, info
 
 
+def _different(left, right):
+    return (left[2] != right[2] or Decimal(left[5]["price"]) != Decimal(right[5]["price"])
+            or left[5].get("relay") != right[5].get("relay"))
+
+
 def _timeline(readings, current):
     """Order by source time, never by arrival; quarantine same-time contradictions."""
     events, prices = [], []
@@ -182,8 +187,7 @@ def _timeline(readings, current):
         events.extend(changes.values())
         if values:
             first = values[0]
-            conflict = any(v[2] != first[2] or Decimal(v[5]["price"]) != Decimal(first[5]["price"])
-                           or v[5].get("relay") != first[5].get("relay") for v in values[1:])
+            conflict = any(_different(v, first) for v in values[1:])
             # Identical retransmission does not restart the freshness clock.
             preferred = next((v for v in values if v[3] == "available"), first)
             prices.append((preferred, conflict))
@@ -246,7 +250,54 @@ def _focus_history(prices, events, focus):
     return intervals
 
 
-def _row(entity, stock, readings, current, focus, suspected):
+def _guard_prices(row, prices, history, current):
+    """Keep each receipt in its own batch. A newer one may be shown separately."""
+    if not history:
+        return
+    peers, newest = history["quotes"], history["latest"]
+    reasons = row["reasons"]
+    matched = row["auction"].get("matched")
+    bad_open = matched and history["opening"] - {Decimal(matched["price"])}
+    if history["conflict"]:
+        row["auction"] = {}
+    elif bad_open:
+        for key in ("matched", "gap_pct", "low_open"):
+            row["auction"].pop(key, None)
+        reasons.append("跨批开盘撮合价冲突")
+    status = "冲突"
+    if history["conflict"]:
+        reasons.append("跨批名册冲突，需更新证券或交易状态依据")
+    elif not prices or not newest:
+        return
+    elif bad_open and prices[-1][0][2] == "matched":
+        reasons.append("本批开盘价不能采用")
+    elif prices[-1][0][0] > newest:
+        return
+    elif history["blocked"] or any(current >= until for _, until, _ in peers):
+        status = "过期"
+        reasons.append("同刻或更新批次的许可已过期，待新报价")
+    else:
+        current_tick = prices[-1][0]
+        tick = min((item[0] for item in peers), key=lambda item: (item[1], item[5]["observation_id"]))
+        if any(_different(old, tick) or not comparable for old, _, comparable in peers) or (
+                newest == current_tick[0] and _different(current_tick, tick)):
+            reasons.append("跨批同一源时刻的报价、口径或封板证据冲突")
+        elif any(current >= old[4] or old[3] != "available" for old, _, _ in peers):
+            status = "过期"
+            reasons.append("已有同刻或更新的回包，不能用旧价或重传延长有效期")
+        elif current_tick[0] == newest:
+            return
+        else:
+            status = "过期"
+            reasons.append("本批报价迟到，未覆盖源时刻更新的原件")
+            if row["status"] == "观察" and market_phase(newest) == market_phase(current):
+                row["previous_quote"] = {k: tick[5][k] for k in ("source", "price", "source_time", "received_time")}
+    if row["status"] not in ("暂停", "风险拦截"):
+        row["status"] = status
+    row.update(price=None, fresh=False, relay={})
+
+
+def _row(entity, stock, readings, current, focus, suspected, history):
     prior = stock["reference_close_cny"]
     events, prices = _timeline(readings, current)
     intervals = _focus_history(prices, events, focus)
@@ -302,6 +353,7 @@ def _row(entity, stock, readings, current, focus, suspected):
     elif warning:
         row["status"] = "风险拦截"
         row["fresh"] = False
+    _guard_prices(row, prices, history, current)
     if row["auction"].get("low_open"):
         reasons.append("实际撮合低于当日适用前收")
     if row["suspected"]:
@@ -378,7 +430,7 @@ def _refresh(rows, policy, current):
     return plan
 
 
-def analyze_session(snapshot, permit, now, *, decision_time=None):
+def analyze_session(snapshot, permit, now, *, decision_time=None, history=None):
     """Evaluate one complete, immutable local capture at its stated decision time.
 
     The caller supplies the authenticated clock, permission file and snapshot.
@@ -419,7 +471,9 @@ def analyze_session(snapshot, permit, now, *, decision_time=None):
                 groups[entity].append(reading)
                 delays.append(_millis(reading[1] - reading[0]))
         focus, suspected = set(focus), set(suspected)
-        rows = [_row(e, stocks[e], groups[e], current, e in focus, e in suspected) for e in sorted(stocks)]
+        history = history or {}
+        rows = [_row(e, stocks[e], groups[e], current, e in focus, e in suspected, history.get(e))
+                for e in sorted(stocks)]
         proof, market = corroborate(snapshot, permit, cutoff, current, rows, market_phase, _source)
         coverage = dict(total=len(rows), market=market,
                         timely=sum(r["timely"] for r in rows) if proof["valid"] else None, available=sum(r["price"] is not None for r in rows),

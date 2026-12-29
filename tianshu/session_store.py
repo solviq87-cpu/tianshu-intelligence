@@ -7,7 +7,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
 from .archive import _transaction, _utc
 from .pipeline import _canonical, _check, _fingerprint
-from .session import analyze_session
+from .session import _EVENTS, _reading, analyze_session
 
 
 def _exists(con):
@@ -27,6 +27,59 @@ def check_sessions(con):
     if _exists(con):
         from .session_selection import check_screens
         check_screens(con, _decode)
+
+
+def _other_quotes(con, snapshot, permit, through):
+    """Compare only overlapping live securities. Each batch is cumulative.
+
+    A different batch can veto a late or contradictory tick, never supply a
+    missing price, a screen input, a clock measurement or an alert sample.
+    """
+    if snapshot["mode"] != "intraday":
+        return {}
+    day, batch = snapshot["trade_date"], snapshot["batch_id"]
+    current = permit["master"]
+    history = {}
+    for record in con.execute("""SELECT c.* FROM captures c JOIN (
+            SELECT batch_id,max(as_of) AS as_of FROM captures
+            WHERE mode='intraday' AND trade_date=? AND batch_id<>? AND as_of<=?
+            GROUP BY batch_id
+        ) USING(batch_id,as_of) WHERE c.mode='intraday' AND c.trade_date=?""",
+                              (day, batch, _utc(through), day)):
+        earlier, rights = _decode(record)
+        master = rights["master"]
+        authorized_until = parse_timestamp(rights["valid_until"])
+        sources = set(rights["sources"])
+        cutoff = parse_timestamp(earlier["as_of"])
+        overlap = master["securities"].keys() & current["securities"].keys()
+        for key in overlap:
+            old, new = master["securities"][key], current["securities"][key]
+            entry = history.setdefault(key, dict(latest=None, quotes=[], opening=set(), conflict=False))
+            if old != new and parse_timestamp(master["known_at"]) >= parse_timestamp(current["known_at"]):
+                entry["conflict"] = True
+        for packet in earlier["observations"]:
+            key = packet["entity_id"]
+            if key not in overlap or not packet["payload"] or packet["payload"]["kind"] in _EVENTS:
+                continue
+            entry = history[key]
+            at = parse_timestamp(packet["source_time"])
+            if packet["payload"]["kind"] == "matched":
+                entry["opening"].add(packet["payload"]["price_cny_unadjusted"]
+                                     if through < authorized_until else None)
+            if entry["latest"] and at < entry["latest"]:
+                continue
+            if at != entry["latest"]:
+                entry.update(latest=at, quotes=[], blocked=False)
+            if through >= authorized_until:
+                # Keep only the high-water mark. Expiry must not revive an older price.
+                entry["blocked"] = True
+                continue
+            stock = master["securities"][key]
+            reading = _reading(packet, stock, day, earlier["batch_id"], "intraday", sources, cutoff)
+            comparable = (stock == current["securities"][key]
+                          and rights["calendar"]["rules_version"] == permit["calendar"]["rules_version"])
+            entry["quotes"].append((reading, authorized_until, comparable))
+    return history
 
 
 def ingest_session(db, snapshot, permit, now, *, demo=False, on_commit=None, guarded=False, required_bytes=None):
@@ -85,6 +138,13 @@ def _persist(db, snapshot, permit, view, now, on_commit):
                 if new != stock:
                     _check(parse_timestamp(permit["master"]["known_at"]) >
                            parse_timestamp(rights["master"]["known_at"]), "名册更正须有更新的时点")
+        if view["mode"] == "intraday":
+            last = con.execute("SELECT max(as_of) FROM captures WHERE mode='intraday' AND trade_date=?",
+                               (scope[1],)).fetchone()[0]
+            _check(not last or cutoff >= last, "拒绝用较早盘中批次覆盖新记录")
+            history = _other_quotes(con, snapshot, permit, now)
+            if history:
+                view = analyze_session(snapshot, permit, now, history=history)
         con.execute("INSERT INTO captures VALUES(?,?,?,?,?,?)",
                     (*scope, cutoff, digest, _canonical([snapshot, permit])))
         if "screen" in snapshot:
@@ -112,7 +172,8 @@ def session_for_run(con, run):
     data, rights = _decode(record)
     if parse_timestamp(rights["valid_until"]) <= cutoff:
         return None
-    view = analyze_session(data, rights, cutoff, decision_time=cutoff)
+    view = analyze_session(data, rights, cutoff, decision_time=cutoff,
+                           history=_other_quotes(con, data, rights, cutoff))
     from .session_selection import apply_screens
     apply_screens(con, view, cutoff)
     view["mode"] = run["mode"]
@@ -145,8 +206,9 @@ def session_at(con, now, demo):
     if not _exists(con):
         return None
     record = con.execute("""SELECT * FROM captures WHERE (mode='synthetic')=? AND as_of<=?
-                            ORDER BY as_of DESC, mode='intraday' DESC, rowid DESC LIMIT 1""",
-                         (demo, instant)).fetchone()
+                            ORDER BY (mode='intraday' AND trade_date=?) DESC, as_of DESC,
+                                     mode='intraday' DESC, rowid DESC LIMIT 1""",
+                         (demo, instant, now.astimezone(CHINA).date().isoformat())).fetchone()
     if record is None:
         return None
     data, rights = _decode(record)
@@ -159,7 +221,7 @@ def session_at(con, now, demo):
     last = last_refresh(con, record, rights, now)
     if now >= parse_timestamp(rights["valid_until"]):
         return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
-    result = analyze_session(data, rights, now)
+    result = analyze_session(data, rights, now, history=_other_quotes(con, data, rights, now))
     result["checked_at"] = now.isoformat() if data["mode"] == "intraday" else result["as_of"]
     result["last_refresh"] = last
     from .session_selection import apply_screens

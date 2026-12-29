@@ -13,7 +13,7 @@ from .archive import _transaction, _utc
 from .pipeline import _canonical, _check, _fingerprint, _text
 from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source,
                       analyze_session, market_phase)
-from .session_store import _decode, _exists, ingest_session
+from .session_store import _decode, _exists, _other_quotes, ingest_session
 
 _FAILURES = {"timeout", "rate_limit", "zero_fields", "conflict"}
 _ROUTES = ("primary", "fallback")
@@ -148,9 +148,10 @@ class _Round:
             self.scope = tuple(record[1:3])
             self.data, self.digest = _state(con, self.scope)
             self._check_clock(con, start)
+            self.history = _other_quotes(con, self.snapshot, self.permit, start)
         self.routes = _routes(policy, self.permit)
         self.phase = self.permit["calendar"]["phase"]
-        self.view = analyze_session(self.snapshot, self.permit, start)
+        self.view = analyze_session(self.snapshot, self.permit, start, history=self.history)
         self.budget = self.snapshot.get("refresh")
         _check(self.budget and self.phase not in ("盘前", "午休", "收盘及盘后")
                and self.phase == market_phase(start), "未提供分组预算或不在已确认的交易阶段")
@@ -208,7 +209,7 @@ class _Round:
             refresh=self.budget | dict(after=self.data["after"], failures=self.data["failures"].copy()))
         # A price refresh is never another ranking publication.
         snapshot.pop("screen", None)
-        self.view = analyze_session(snapshot, self.permit, now)
+        self.view = analyze_session(snapshot, self.permit, now, history=self.history)
         expected = _fingerprint([snapshot, self.permit])
         _check(ingest_session(self.db, snapshot, self.permit, now,
                               on_commit=lambda con: self._write(con, expected, now)), "本批已经处理")
@@ -271,7 +272,7 @@ class _Round:
         # Quarantine contradictory focus changes instead of blocking other lanes.
         trial = self.snapshot | dict(as_of=now.isoformat(), observations=self.snapshot["observations"] + packets)
         try:
-            analyze_session(trial, self.permit, now)
+            analyze_session(trial, self.permit, now, history=self.history)
         except ValueError:
             self.stats["rejected"] += len(packets)
             return
@@ -292,6 +293,10 @@ class _Round:
             row = by_id[entity]
             if route == "fallback" and row["status"] not in ("缺失", "过期", "阶段不符"):
                 continue
+            newest = self.history.get(entity, {}).get("latest")
+            if row["source_time"]:
+                stamp = parse_timestamp(row["source_time"])
+                newest = max(stamp, newest) if newest else stamp
             candidates = []
             for entry in arrivals[route, entity]:
                 _, at, reason, packet, key = entry
@@ -300,8 +305,7 @@ class _Round:
                 if ((circuit.get("resumed_at") and at <= parse_timestamp(circuit["resumed_at"]))
                         or (phase == "试探" and (at <= parse_timestamp(circuit["at"])
                                                    or _circuit(circuit, self.policy, at) == "熔断"))
-                        or (not reason and row["source_time"]
-                            and parse_timestamp(packet["source_time"]) < parse_timestamp(row["source_time"]))):
+                        or (not reason and newest and parse_timestamp(packet["source_time"]) < newest)):
                     self.stats["discarded"] += 1
                     continue
                 candidates.append(entry)
@@ -322,7 +326,7 @@ class _Round:
         if packets:
             trial = self.snapshot | dict(as_of=now.isoformat(), observations=self.snapshot["observations"] + packets)
             try:
-                view = analyze_session(trial, self.permit, now)
+                view = analyze_session(trial, self.permit, now, history=self.history)
                 for row in view["rows"]:
                     if row["entity_id"] in touched and row["status"] == "冲突":
                         errors[row["entity_id"]] = "conflict"
@@ -359,7 +363,7 @@ class _Round:
         events, arrivals = self._inbox(inbox)
         self._events(events)
         now = self.now()
-        self.view = analyze_session(self.snapshot, self.permit, now)
+        self.view = analyze_session(self.snapshot, self.permit, now, history=self.history)
         # An unfilled primary failure must not hold back an independent arrival.
         failures = self.data["failures"].copy()
         for row in self.view["rows"]:
@@ -385,7 +389,7 @@ class _Round:
         covered = {entity for batch in self.stats["batches"] for entity in batch["entities"]}
         self.stats["waiting"] = sorted(set(plan["waiting"]) | (selected - covered))
         final = self.now()
-        self.view = analyze_session(self.snapshot, self.permit, final)
+        self.view = analyze_session(self.snapshot, self.permit, final, history=self.history)
         self._commit([], final)
         return self.stats
 
