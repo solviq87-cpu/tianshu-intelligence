@@ -127,6 +127,11 @@ def _clock_progress(con, instant):
     return con.execute("SELECT seen FROM capture_clock").fetchone()[0] == instant
 
 
+def session_scope(record):
+    mode = "intraday" if record["mode"] == "daily" else record["mode"]
+    return _fingerprint([mode, record["trade_date"], record["batch_id"]])
+
+
 def public_session(db, now, demo):
     if not db.exists():
         return None
@@ -159,6 +164,7 @@ def session_at(con, now, demo):
     result["last_refresh"] = last
     from .session_selection import apply_screens
     apply_screens(con, result, now if data["mode"] == "intraday" else parse_timestamp(result["as_of"]))
+    result["session_scope"] = session_scope(result)
     result.pop("batch_id")
     for row in result["rows"]:
         for detail in (row, *row["events"], row["auction"].get("indicative", {}), row["auction"].get("matched", {})):

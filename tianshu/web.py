@@ -22,7 +22,7 @@ from .chart_evidence import BASES
 from .market import overview
 from .pipeline import _fingerprint
 from .evidence import project_evidence
-from .session_store import public_session
+from .session_store import public_session, session_scope
 from .pool_archive import public_pools
 from .maintenance import status
 from .operations import service, capacity
@@ -86,6 +86,7 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
     for run in runs:
         run.pop("authorization_ref", None)
         run.pop("session_evidence", None)
+        run["session_scope"] = session_scope(run)
         run.pop("next_session", None)
         end = parse_timestamp(run["expires_at"])
         if run["mode"] == "daily":

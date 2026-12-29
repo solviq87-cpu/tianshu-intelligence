@@ -1,9 +1,11 @@
 "use strict";
 // Only the layout changes on small screens. Identity, evidence and state all come
 // from the same archived run, including when the search crosses trading dates.
-let lookupText="", lookupArchive=false, lookupLimit=60, listLimit=80, priorPage=null;
+let lookupText="", lookupScope="current", lookupLimit=60, listLimit=80, priorPage=null;
 function rememberPage(){
   return {section,batch:run&&[run.mode,run.trade_date,run.batch_id],y:window.scrollY,
+    tape:section==="session"||section==="lookup"&&lookupScope==="session"?
+      {scope:$("workspace-view").dataset.scopeRef,keys:[...document.querySelectorAll("#workspace-view [data-entity][open]")].map(e=>e.dataset.entity)}:null,
     expanded:[...document.querySelectorAll("#market-view .sector-panel details, #workspace-view details")].map(d=>d.open),
     news:section==="events"?{filter:currentNewsFilter,kind:$("news-kind")?.querySelector("[aria-pressed=true]")?.dataset.kind,
       search:$("news-search")?.value}:null};
@@ -25,7 +27,8 @@ function restoreScroll(saved){
     $("news-kind").querySelector('[data-kind="'+saved.news.kind+'"]')?.click();
   }
   document.querySelectorAll("#market-view .sector-panel details, #workspace-view details").forEach((d,i)=>{
-    if(saved.expanded[i]!=null)d.open=saved.expanded[i];
+    if(saved.tape)d.open=$("workspace-view").dataset.scopeRef===saved.tape.scope&&saved.tape.keys.includes(d.dataset.entity);
+    else if(saved.expanded[i]!=null)d.open=saved.expanded[i];
   });
   window.scrollTo(0,saved.y);
 }
@@ -48,22 +51,56 @@ function localSearch(r,q){
 function signed(value){
   return `<b class="${changeClass({pct:value})}">${Number(value)>0&&!String(value).startsWith("+")?"+":""}${esc(value)}%</b>`;
 }
-function renderLookup(area){
+function renderLookup(area,saved){
+  if(!run)lookupScope="session";
+  let tape=null, issue="正在读取本机盘中观测…", daily=new Map();
   area.innerHTML=`<section class="panel lookup">
     <div class="lookup-tools">
     <label class="search"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
     <input type="search" id="query" placeholder="输入证券名称、代码或板块" autocomplete="off" aria-label="搜索留档" enterkeyhint="search"></label>
-    <div class="periods"><button data-scope="current">当前批次</button><button data-scope="archive">全部留档</button></div>
+    <div class="periods"><button data-scope="current">当前批次</button><button data-scope="archive">全部留档</button><button data-scope="session">盘中观测</button></div>
     </div><div class="lookup-count muted" id="lookup-count" role="status"></div><div id="matches"></div></section>`;
   const field=$("query");
   field.value=lookupText;
   function match(){
     const q=lookupText.toLowerCase().trim(), rows=[];
+    for(const b of area.querySelectorAll("[data-scope]")){
+      b.disabled=!run&&b.dataset.scope!=="session";
+      b.setAttribute("aria-pressed",b.dataset.scope===lookupScope);
+    }
+    const box=$("matches");
+    box.onclick=null;
+    box.classList.toggle("data-panel",lookupScope==="session");
+    if(lookupScope==="session"){
+      $("batch").parentElement.hidden=true;
+      $("mode").textContent=tape?sessionMode(tape):"";
+      $("caption").textContent=tape?stamp(tape.as_of)+" · "+tape.phase+" · 仅观察，按回车展开首条":"仅查询本机盘中记录";
+      if(!tape){
+        $("lookup-count").textContent=issue;
+        box.replaceChildren();
+        return;
+      }
+      const results=tape.rows.filter(r=>localSearch(r,q));
+      const open=new Set(tape.session_scope===area.dataset.scopeRef?
+        [...box.querySelectorAll("details[open]")].map(d=>d.dataset.entity):[]);
+      area.dataset.scopeRef=tape.session_scope;
+      $("lookup-count").textContent="核对于 "+clock(tape.checked_at)+" · 本批 "+results.length+" 条匹配记录";
+      box.innerHTML=results.length?sessionRows(results.slice(0,lookupLimit),open,daily):
+        '<p class="empty">本次观测中没有匹配证券。</p>';
+      if(results.length>lookupLimit){
+        const more=document.createElement("button");
+        more.className="expand-results";more.textContent="显示更多记录 ↓";
+        more.onclick=()=>{lookupLimit+=60;match();};
+        box.append(more);
+      }
+      wireSessionDaily(box,daily);
+      return;
+    }
+    const lookupArchive=lookupScope==="archive";
     const dates=lookupArchive?runs:[run];
     for(const batch of dates){
       for(const row of batch.rows)if(localSearch(row,q))rows.push({batch,row});
     }
-    for(const b of area.querySelectorAll("[data-scope]"))b.setAttribute("aria-pressed",(b.dataset.scope==="archive")===lookupArchive);
     $("batch").parentElement.hidden=lookupArchive;
     $("mode").textContent=lookupArchive?"逐批回看":mode(run);
     $("caption").textContent=lookupArchive?"按判定时间倒序，每条结果只打开当时的留档。":"仅搜索选中批次，按回车打开首条判定。";
@@ -80,10 +117,35 @@ function renderLookup(area){
       if(el){const {batch,row}=rows[Number(el.dataset.match)];openStock(batch,row,row.status==="blocked"?1:0);}
     };
   }
-  for(const b of area.querySelectorAll("[data-scope]"))b.onclick=()=>{lookupArchive=b.dataset.scope==="archive";lookupLimit=60;match();};
+  async function refreshTape(){
+    const request=new AbortController();
+    workspaceRequest=request;
+    try{
+      const res=await apiFetch("/api/session",{signal:request.signal,cache:"no-store"});
+      if(!res.ok)throw Error();
+      const next=await res.json();
+      if(request.signal.aborted||!field.isConnected)return;
+      tape=next&&!next.unavailable?next:null;
+      issue=next?.unavailable||"尚无盘中留档，无法核对当前报价。";
+      daily=tape?sessionDaily(tape):new Map();
+      match();restoreScroll(saved);saved=null;
+      if(tape?.mode==="intraday")workspaceTimer=setTimeout(refreshTape,conserve()?15000:5000);
+    }catch{
+      if(request.signal.aborted||!field.isConnected)return;
+      tape=null;issue="读取失败，请检查本机服务和留档后刷新。";match();
+    }
+  }
+  for(const b of area.querySelectorAll("[data-scope]"))b.onclick=()=>{
+    if(lookupScope===b.dataset.scope)return;
+    workspaceRequest?.abort();clearTimeout(workspaceTimer);
+    lookupScope=b.dataset.scope;lookupLimit=60;tape=null;saved=null;
+    issue="正在读取本机盘中观测…";match();
+    if(lookupScope==="session")refreshTape();
+  };
   field.oninput=()=>{lookupText=field.value;lookupLimit=60;match();};
-  field.onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing)$("matches").querySelector("[data-match]")?.click();};
+  field.onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing)$("matches").querySelector("[data-match],summary.session-row")?.click();};
   match();
+  if(lookupScope==="session")refreshTape();else restoreScroll(saved);
 }
 function distribution(m,v){
   const [up,flat,down,n]=m?[m.qualified_up,m.qualified_flat,m.qualified_down,m.qualified_observed]:[v.up,v.flat,v.down,v.count];
@@ -100,12 +162,11 @@ async function summarizeSession(batch){
     const data=await res.json();
     if(request.signal.aborted||batch!==run||!node.isConnected)return;
     if(!data||data.unavailable){node.textContent=data?.unavailable||"未导入盘中观测，无法核对异动。";return;}
-    if(batch&&(data.trade_date!==batch.trade_date||data.mode!==(batch.mode==="daily"?"intraday":batch.mode))){
-      node.textContent="最新观测与本批日期或用途不同，分开查阅。";return;
-    }
+    const separate=batch&&!sameSession(batch,data);
     const c=data.coverage;
     const moves=data.rows.filter(r=>r.events.some(e=>e.kind==="move"&&e.active));
-    node.innerHTML=`<p>${esc(stamp(data.as_of))} · ${esc(data.phase)} · 仅观察</p>
+    node.innerHTML=`<p>${sessionMode(data)} · ${esc(stamp(data.as_of))} · ${esc(data.phase)} · 仅观察</p>
+      ${separate?"<p>与所选日线不同批，单独核对。</p>":""}
       <p>可见报价 ${c.available} / ${c.total}　重点 ${c.focus}　${moves.length?"有异动原件 "+moves.length+" 只":"暂无有效异动原件"}</p>
       ${(data.screens||[]).map(s=>`<p>${screenLabel(s)}</p>`).join("")}
       ${moves.slice(0,3).map(r=>`<b>${esc(r.name)} </b>`).join("")}`;
