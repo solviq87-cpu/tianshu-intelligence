@@ -176,7 +176,9 @@ class DailyAcceptanceTests(unittest.TestCase):
 
     def test_documented_cli_exact_decimal_and_duplicate_keys(self):
         spec = (ROOT / "contracts/observation.md").read_text(encoding="utf-8")
-        reference, observations = [part.split("```")[0] for part in spec.split("```json")[1:]]
+        # Other sections document independent packets, not inputs to this CLI.
+        section = spec.split("## 第一阶段日线核对\n", 1)[1].split("\n## ", 1)[0]
+        reference, observations = [part.split("```")[0] for part in section.split("```json")[1:]]
         with TemporaryDirectory() as tmp:
             ref, data = Path(tmp) / "reference.json", Path(tmp) / "observations.json"
             ref.write_text(reference, encoding="utf-8")
