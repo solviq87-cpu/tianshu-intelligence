@@ -1,0 +1,161 @@
+"""Eligibility for one verified daily snapshot. No fetching, signals or dispatch."""
+
+import re
+from dataclasses import dataclass
+from datetime import date
+from decimal import Context, Decimal, localcontext
+from typing import Literal
+
+
+@dataclass(frozen=True)
+class SnapshotKey:
+    entity_id: str
+    trade_date: date
+    batch_id: str
+    snapshot_id: str
+
+
+@dataclass(frozen=True)
+class DailyFacts:
+    key: SnapshotKey
+    quality: str
+    trade_status: str
+    is_st: bool | None
+    tradable: bool | None
+    turnover_pct: Decimal | int | None
+    amount: Decimal | int | None
+    amount_unit: str | None
+    risk_score: Decimal | int | None
+
+
+Risk = Literal["clear", "unknown", "block"]
+
+
+@dataclass(frozen=True)
+class RiskReview:
+    key: SnapshotKey
+    market: Risk
+    sector: Risk
+    announcement: Risk
+
+
+@dataclass(frozen=True)
+class Contribution:
+    name: str
+    hit: bool
+    adjusted: Decimal | int
+
+
+@dataclass(frozen=True)
+class Ensemble:
+    key: SnapshotKey
+    version: str
+    components: tuple[Contribution, ...]
+
+
+@dataclass(frozen=True)
+class Decision:
+    key: SnapshotKey
+    status: Literal["blocked", "observe", "no_match", "eligible"]
+    reasons: tuple[str, ...]
+
+
+# Relative weights of the reviewed five-member ensemble, in twentieths.
+# The denominator includes non-matches. Never renormalize a surviving subset.
+_WEIGHTS = {"trend": 25, "momentum": 22, "breakout": 24, "quality": 18, "reversal": 15}
+
+
+def _valid_key(key: SnapshotKey) -> bool:
+    return (
+        isinstance(key, SnapshotKey)
+        and type(key.trade_date) is date
+        and isinstance(key.entity_id, str)
+        and re.fullmatch(r"(?:SH|SZ|BJ):stock:[0-9]{6}", key.entity_id) is not None
+        and all(isinstance(s, str) and s and s.strip() == s and s.isprintable()
+                for s in (key.batch_id, key.snapshot_id))
+    )
+
+
+def _number(value: object) -> bool:
+    return type(value) is int or (type(value) is Decimal and value.is_finite())
+
+
+def _score(value: object) -> bool:
+    return _number(value) and 0 <= value <= 100
+
+
+def _complete(parts: tuple[Contribution, ...]) -> bool:
+    if not isinstance(parts, tuple) or len(parts) != len(_WEIGHTS):
+        return False
+    if not all(isinstance(p, Contribution) and isinstance(p.name, str)
+               and type(p.hit) is bool and _score(p.adjusted) for p in parts):
+        return False
+    return {p.name for p in parts} == _WEIGHTS.keys()
+
+
+def assess_daily(facts: DailyFacts, review: RiskReview | None,
+                 ensemble: Ensemble | None) -> Decision:
+    """Check a validated quote and same-snapshot evidence before signal creation."""
+    key = facts.key
+    if not _valid_key(key):
+        return Decision(key, "observe", ("证券身份、交易日或快照标识无效",))
+
+    hard, missing = [], []
+    if facts.quality != "available":
+        missing.append("行情不可用或存在冲突")
+    if facts.trade_status == "suspended":
+        hard.append("停牌")
+    elif facts.trade_status != "traded":
+        missing.append("当日成交状态未确认")
+    if facts.is_st is True:
+        hard.append("风险警示证券")
+    elif facts.is_st is not False:
+        missing.append("风险警示状态未知")
+    if facts.tradable is False:
+        hard.append("不可交易")
+    elif facts.tradable is not True:
+        missing.append("交易资格未知")
+
+    if not _number(facts.turnover_pct) or facts.turnover_pct < 0:
+        missing.append("换手率缺失或无效")
+    if facts.amount_unit != "CNY" or not _number(facts.amount) or facts.amount < 0:
+        missing.append("成交额或人民币单位未核实")
+    elif facts.amount < 5_000_000:
+        hard.append("成交额不足500万元")
+    if not _score(facts.risk_score):
+        missing.append("个股风险分缺失或无效")
+    elif facts.risk_score >= 85:
+        hard.append("个股风险分达到85")
+
+    if not isinstance(review, RiskReview) or review.key != key:
+        missing.append("风险证据缺失或快照不符")
+    else:
+        for name, state in (("市场", review.market), ("板块", review.sector),
+                            ("公告", review.announcement)):
+            if state == "block":
+                hard.append(name + "硬风险")
+            elif state != "clear":
+                missing.append(name + "风险证据不足")
+
+    if not isinstance(ensemble, Ensemble) or ensemble.key != key:
+        missing.append("组合证据缺失或快照不符")
+    elif ensemble.version != "1.0.0" or not _complete(ensemble.components):
+        missing.append("组合版本、成员或得分无效")
+
+    if hard:
+        return Decision(key, "blocked", tuple(hard + missing))
+    if missing:
+        return Decision(key, "observe", tuple(missing))
+
+    # Compare before display rounding. No independent single-strategy pass flag
+    # or externally supplied summary score can override the full calculation.
+    parts = ensemble.components
+    if not any(p.hit for p in parts):
+        return Decision(key, "no_match", ("组合内没有策略命中",))
+    # Caller code may have reduced decimal precision for UI formatting.
+    with localcontext(Context(prec=34)):
+        weighted = sum(_WEIGHTS[p.name] * p.adjusted for p in parts)
+        minimum = (45 + Decimal("0.22") * facts.risk_score) * sum(_WEIGHTS.values())
+    if weighted < minimum:
+        return Decision(key, "no_match", ("扣除风险后组合分不足45",))
+    return Decision(key, "eligible", ("完整组合达标且必要风险审核通过",))
