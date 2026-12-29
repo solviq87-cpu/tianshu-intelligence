@@ -12,6 +12,7 @@ from .tracking import save_tracking
 from .session_store import ingest_session
 from .refresh import refresh_local
 from .web import serve
+from .study import save_study
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = Path("private/tianshu.sqlite")
@@ -51,7 +52,10 @@ def main():
     refresh = commands.add_parser("refresh", help="按批准预算接收本机盘中到件，单轮处理")
     refresh.add_argument("policy", type=Path)
     refresh.add_argument("inbox", type=Path)
-    for cmd in (view, process, session, events, track, refresh):
+    study = commands.add_parser("study", help="按原判和获准交易条件冻结后验、模拟和因子评价")
+    study.add_argument("specification", type=Path)
+    study.add_argument("authorization", type=Path)
+    for cmd in (view, process, session, events, track, refresh, study):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
     copy = commands.add_parser("backup", help="备份或恢复到全新路径")
     copy.add_argument("source", type=Path)
@@ -69,6 +73,12 @@ def main():
             ingest(args.db, args.snapshot, args.reference, args.authorization)
         elif args.command == "serve":
             serve(args.db, "127.0.0.1", args.port, demo=False)
+        elif args.command == "study":
+            key, added, counts = save_study(args.db, _load(args.specification), _load(args.authorization),
+                                            datetime.now(timezone.utc))
+            print(("已留存" if added else "复用已有") + f"学习报告 {key}")
+            print(f"后验 {counts['total']} 条，成熟 {counts['mature']}，可模拟 {counts['simulated']}。"
+                  "研究不修改原判、正式权重或通知。")
         elif args.command == "track":
             added = save_tracking(args.db, _load(args.declaration), datetime.now(timezone.utc))
             print("本人申报已留档。" if added else "已有相同记录，未重复变更。")

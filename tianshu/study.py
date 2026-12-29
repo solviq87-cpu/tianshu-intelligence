@@ -1,0 +1,168 @@
+"""Local research over immutable original decisions, never a path to rescore them."""
+from datetime import date, time, timedelta
+from decimal import Decimal
+import json
+
+from contracts.observation import parse_timestamp
+from tools.verify_daily import CHINA, normalized_id
+from .archive import _checked_runs, _transaction, _utc
+from .evaluation import evaluate_factors
+from .events import events_for_connection, check_events
+from .outcomes import evaluate_outcomes
+from .pipeline import _canonical, _check, _fingerprint, _simulated_source
+from . import pool_archive
+
+
+def _authorize(spec, grant, now):
+    _check(isinstance(spec, dict) and spec.keys() == {"mode", "start_date", "end_date", "horizons",
+           "calendar", "conditions", "costs", "evaluation"} and spec["mode"] in ("historical", "daily"),
+           "研究须使用原日线或历史留档，列明日期、窗口、成本、日历和评价依据")
+    local = now.astimezone(CHINA)
+    last_close = local.date() - timedelta(days=local.time() < time(15))
+    first, last = (date.fromisoformat(spec[k]) for k in ("start_date", "end_date"))
+    _check(first <= last <= last_close, "研究原判区间尚未收盘或日期不符")
+    calendar = spec["calendar"]
+    days = calendar["days"]
+    _check(isinstance(days, dict) and days and isinstance(spec["conditions"], list),
+           "缺少研究交易日历或逐日条件")
+    sources = {calendar["source"], *(c["source"] for c in spec["conditions"])}
+    _check(isinstance(grant, dict) and grant.keys() == {"mode", "start_date", "through_date", "sources",
+           "local_analysis_and_archive", "valid_until", "evidence_ref"}
+           and grant["mode"] == spec["mode"] and grant["local_analysis_and_archive"] is True
+           and normalized_id(grant["evidence_ref"]) and parse_timestamp(grant["valid_until"]) > now
+           and isinstance(grant["sources"], list) and sources <= set(grant["sources"])
+           and all(not _simulated_source(s) for s in sources)
+           and date.fromisoformat(grant["start_date"]) <= min(first, date.fromisoformat(min(days)))
+           and date.fromisoformat(grant["through_date"]) >= max(last, date.fromisoformat(max(days))),
+           "研究日历与成交条件需匹配用途、日期、全部来源和有效本地分析留档授权")
+    return min(last_close.isoformat(), max(spec["end_date"], max(days)))
+
+
+def _records(con, mode, start, through, instant):
+    return con.execute("""SELECT id,frozen FROM runs WHERE mode=? AND trade_date BETWEEN ? AND ?
+                       AND as_of<=? ORDER BY trade_date,batch_id""", (mode, start, through, instant))
+
+
+def _samples(con, spec, through, instant):
+    runs, inputs = [], []
+    has_pools = pool_archive._exists(con)
+    check_events(con)
+    interruptions = {}
+    for event in events_for_connection(con, parse_timestamp(instant), False):
+        if event["mode"] == spec["mode"] and event["hold"]:
+            known = _utc(event["known_at"])
+            if event["mode"] == "daily":
+                known = max(known, event["imported_at"])
+            interruptions.setdefault(event["signal_id"], []).append(dict(
+                known_at=known, recorded_at=event["imported_at"], hold=event["hold"],
+                digest=_fingerprint([event[k] for k in ("event_id", "signal_id", "known_at", "hold")])))
+    for key, frozen in _records(con, spec["mode"], spec["start_date"], through, instant):
+        run, = _checked_runs(con, key)
+        if _utc(run.get("verified_at", run["as_of"])) > instant:
+            continue
+        _check(run.get("authorization_ref") and run.get("session_evidence") and run.get("frozen_inputs"),
+               "原日线缺少当时授权、名册、交易日或证据原件，不能作为研究样本")
+        evidence = {k: run[k] for k in ("mode", "trade_date", "batch_id", "as_of", "version")}
+        evidence.update(original=_fingerprint(frozen), pool_version=None, pool_digest=None,
+                        rows=[{k: r[k] for k in ("signal_id", "snapshot_id", "entity_id")} for r in run["rows"]])
+        pool = has_pools and con.execute(
+            "SELECT frozen,digest FROM pool_batches WHERE run_id=?", (key,)).fetchone()
+        if pool:
+            details = pool_archive._read(con, key, run, *pool)
+            _check(details["as_of"] == run["as_of"] and len(details["rows"]) == len(run["rows"]),
+                   "选股依据未关联完整原判批次")
+            for row, detail in zip(run["rows"], details["rows"]):
+                _check(all(row[k] == detail[k] for k in ("signal_id", "snapshot_id")),
+                       "选股分项与原信号不匹配")
+                row["patterns"] = detail["patterns"]
+            evidence.update(pool_version=details["version"], pool_digest=pool[1])
+        for row, identity in zip(run["rows"], evidence["rows"]):
+            if row["signal_id"] in interruptions:
+                identity["interruptions"] = row["interruptions"] = interruptions[row["signal_id"]]
+        inputs.append(evidence)
+        runs.append(run)
+    return runs, inputs
+
+
+def _validate_inputs(con, inputs):
+    for original in inputs:
+        row = con.execute("""SELECT id,frozen FROM runs WHERE mode=? AND trade_date=? AND batch_id=?""",
+                          tuple(original[k] for k in ("mode", "trade_date", "batch_id"))).fetchone()
+        _check(row and _fingerprint(row[1]) == original["original"], "研究引用的日线已缺失或更改")
+        if original["pool_digest"]:
+            pool = con.execute("SELECT digest FROM pool_batches WHERE run_id=?", (row[0],)).fetchone()
+            _check(pool and pool[0] == original["pool_digest"], "研究引用的选股分项已缺失或更改")
+
+
+def save_study(db, spec, grant, now):
+    """Freeze assumptions, input identities and results together. Identical repetitions reuse a report."""
+    try:
+        through = _authorize(spec, grant, now)
+        _check(db.exists(), "研究须先有已核对的收盘留档")
+        with _transaction(db, now) as (con, instant):
+            runs, inputs = _samples(con, spec, through, instant)
+        # Training windows and stress comparisons do not hold the business writer lock.
+        outcomes = evaluate_outcomes(runs, spec, now)
+        _check(outcomes["signal_count"], "该用途和日期区间尚无可用原判信号")
+        evaluation = evaluate_factors(runs, outcomes, spec)
+        report = dict(spec=spec, authorization=grant, inputs=inputs, outcomes=outcomes, evaluation=evaluation)
+        frozen, key = _canonical(report), _fingerprint(report)
+        with _transaction(db, now) as (con, instant):
+            _validate_inputs(con, inputs)
+            con.execute("""CREATE TABLE IF NOT EXISTS study_reports(
+                id TEXT PRIMARY KEY, mode TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                frozen TEXT NOT NULL, digest TEXT NOT NULL)""")
+            existing = con.execute("SELECT mode,recorded_at,frozen,digest FROM study_reports WHERE id=?",
+                                   (key,)).fetchone()
+            if existing:
+                _check(existing[0] == spec["mode"] and existing[1] <= instant and existing[2:] == (frozen, key),
+                       "原报告内容或记录时间冲突，拒绝覆盖")
+            else:
+                con.execute("INSERT INTO study_reports VALUES(?,?,?,?,?)", (key, spec["mode"], instant, frozen, key))
+        return key, not existing, outcomes["counts"]
+    except (KeyError, TypeError, AttributeError, OverflowError, RecursionError, ArithmeticError) as exc:
+        raise ValueError("研究证据、授权、数值或设置不完整") from exc
+
+
+def _exists(con):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='study_reports'").fetchone()
+
+
+def _read(con, row):
+    key, mode, recorded, frozen, digest = row
+    report = json.loads(frozen, parse_float=Decimal)
+    _check(key == digest == _fingerprint(report) and mode == report["spec"]["mode"]
+           and report["inputs"] and not report["evaluation"]["weights_changed"]
+           and not report["evaluation"]["promoted"], "研究报告完整性校验失败")
+    _authorize(report["spec"], report["authorization"], parse_timestamp(recorded))
+    _validate_inputs(con, report["inputs"])
+    return report
+
+
+def check_studies(con):
+    if _exists(con):
+        for row in con.execute("SELECT id,mode,recorded_at,frozen,digest FROM study_reports"):
+            _read(con, row)
+
+
+def public_studies(db, now, demo, report_id=None):
+    """The client receives no permit, file reference, raw calendar, declarations or evidence."""
+    if demo or not db.exists():
+        return [] if report_id is None else None
+    with _transaction(db, now) as (con, instant):
+        if not _exists(con):
+            return [] if report_id is None else None
+        if report_id is None:
+            return [dict(id=key, mode=mode, recorded_at=recorded)
+                    for key, mode, recorded in con.execute("""SELECT id,mode,recorded_at FROM study_reports
+                    WHERE recorded_at<=? ORDER BY recorded_at DESC,rowid DESC""", (instant,))]
+        row = con.execute("""SELECT id,mode,recorded_at,frozen,digest FROM study_reports
+                            WHERE id=? AND recorded_at<=?""", (report_id, instant)).fetchone()
+        if not row:
+            return None
+        report = _read(con, row)
+        spec = report["spec"]
+        return dict(id=row[0], mode=row[1], recorded_at=row[2], start_date=spec["start_date"],
+                    end_date=spec["end_date"], settings=spec["evaluation"],
+                    costs={k: str(v) if v is not None else None for k, v in spec["costs"].items()},
+                    outcomes=report["outcomes"], evaluation=report["evaluation"])
