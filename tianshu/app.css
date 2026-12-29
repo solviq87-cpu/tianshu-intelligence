@@ -86,8 +86,8 @@ footer{padding:20px 0 28px}
 .price{align-items:flex-end;flex-direction:column}
 .price b{font:600 25px/1.2 Arial,sans-serif}
 .price span{font:500 14px/1.6 Arial,sans-serif}
-.numbers{display:grid;grid-template-columns:repeat(3,1fr);margin:17px 0;gap:12px}
-.numbers b{display:block;font-size:15px;font-weight:500;margin-top:2px}
+.numbers{display:grid;grid-template-columns:1fr 1fr 1.5fr;margin:17px 0;gap:12px}
+.numbers b{display:block;font-size:15px;font-weight:500;margin-top:2px;overflow-wrap:anywhere}
 .verdict{background:var(--bg);color:var(--fg);padding:11px 13px;border-radius:8px;font-size:13px;overflow-wrap:anywhere}
 .tabbar{gap:25px;border-bottom:1px solid var(--line);margin:6px 0 4px}
 .tabbar button{position:relative;color:var(--sub);padding:14px 0 11px;font-size:14px}

@@ -157,6 +157,42 @@ class PipelineTests(unittest.TestCase):
             valid_until=(self.now + timedelta(days=2)).isoformat(),
         )
 
+    def test_shared_placeholders_do_not_confirm_identity_or_risk(self):
+        permit = self.permit_fixture("daily")
+        entity = self.data["evidence"][0]["entity_id"]
+        for field, marker in (("name", "未知"), ("sector", "未分类"), ("name", "ＮａＮ"),
+                              ("sector", "暂无"), ("sector", "未提供")):
+            data, grant = deepcopy(self.data), deepcopy(permit)
+            grant["master"]["securities"][entity][field] = data["evidence"][0][field] = marker
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "名称或板块"):
+                analyze(data, self.ref, self.now, grant)
+        for name, marker in (("市场", "未核实"), ("板块", "Ｎ／Ａ"), ("公告", "待确认"),
+                             ("板块", "触发硬风险"), ("公告", "停牌")):
+            data = deepcopy(self.data)
+            ev = data["evidence"][0]
+            if name == "公告":
+                item = dict(entity_id=entity, title=marker, known_at=ev["known_at"],
+                            published_at=self.ref["session_close"], blocked=False)
+                ev["announcements"]["items"] = [item | {"title": "合成普通公告"}, item]
+            else:
+                item = data["market"]["risk"] if name == "市场" else ev["sector_risk"]
+                item["reason"] = marker
+            for hard, expected in ((False, "observe"), (True, "blocked")):
+                item["blocked"] = hard
+                row = analyze(data, self.ref, self.now, permit)["rows"][0]
+                with self.subTest(name=name, hard=hard):
+                    self.assertEqual(row["status"], expected)
+                    risk = next(line for line in row["risk"] if line[0] == name)
+                    self.assertEqual(risk[1], "block" if hard else "unknown")
+                    if not hard:
+                        self.assertNotIn(marker, risk[2])
+                    self.assertNotIn("普通公告", risk[2])
+                    if not hard:
+                        # Unknown text from a previous run is not positive evidence.
+                        item["title" if name == "公告" else "reason"] = risk[2]
+                        again = analyze(data, self.ref, self.now, permit)["rows"][0]
+                        self.assertEqual(again["status"], "observe")
+
     def test_authorization_is_bound_to_batch_sources_use_and_time(self):
         permit = self.permit_fixture("daily")
         run = analyze(self.data, self.ref, self.now, permit)

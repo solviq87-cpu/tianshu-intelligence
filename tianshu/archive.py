@@ -26,6 +26,12 @@ def _label(obj: dict, key: str) -> str:
     return s
 
 
+def daily_deadline(day: str, expires: datetime) -> datetime:
+    """Use the same Beijing boundary for the archive and its read-only view."""
+    midnight = datetime.combine(date.fromisoformat(day) + timedelta(days=1), time.min, CHINA)
+    return min(expires, midnight)
+
+
 @contextmanager
 def _transaction(db: Path, now: datetime):
     try:
@@ -67,8 +73,7 @@ def save(db: Path, run: dict, now: datetime) -> None:
             raise ValueError("留档模式或日期无效")
         as_of, end = _utc(run["as_of"]), _utc(run["expires_at"])
         if mode == "daily":
-            midnight = datetime.combine(date.fromisoformat(day) + timedelta(days=1), time.min, CHINA)
-            end = min(end, _utc(midnight))
+            end = _utc(daily_deadline(day, datetime.fromisoformat(end)))
         if mode == "daily" and as_of > instant:
             raise ValueError("日线判定时刻晚于当前时间")
         if not isinstance(run["rows"], list):
