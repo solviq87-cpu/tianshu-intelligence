@@ -102,6 +102,8 @@ def save(db: Path, run: dict, now: datetime) -> None:
             list(_checked_runs(con, existing[0]))
             from .pool_archive import check_pools
             check_pools(con, existing[0])
+            from .review import check_reviews
+            check_reviews(con, existing[0])
             return
         run_id = con.execute(
             "INSERT INTO runs(mode,trade_date,batch_id,as_of,frozen) VALUES(?,?,?,?,?)",
@@ -119,7 +121,9 @@ def save(db: Path, run: dict, now: datetime) -> None:
         from .session_store import session_for_run
         from .pool_archive import capture_pools
         session = session_for_run(con, run)
-        capture_pools(con, run_id, run, session)
+        scored = capture_pools(con, run_id, run, session)
+        from .review import capture_review
+        capture_review(con, run_id, scored, instant, session)
         from .tracking import record_tracking
         record_tracking(con, run, now)
         from .outbox import capture_reviews
@@ -200,6 +204,8 @@ def backup(db: Path, destination: Path) -> None:
                 check_tracking(dest)
                 from .outbox import check_outbox
                 check_outbox(dest)
+                from .review import check_reviews
+                check_reviews(dest)
             # Publish only the verified snapshot. link fails if the target exists.
             os.link(temp, destination)
     except (sqlite3.Error, OSError) as exc:

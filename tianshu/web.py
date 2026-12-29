@@ -13,6 +13,7 @@ from .archive import daily_deadline, _checked_runs, _transaction
 from .events import apply_events, public_events
 from .tracking import public_tracking
 from .outbox import public_outbox
+from .review import public_reviews
 from .charts import PERIODS, chart_series
 from .market import overview
 from .pipeline import _fingerprint
@@ -23,6 +24,7 @@ STATIC = Path(__file__).parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/market.js": ("market.js", "text/javascript"), "/market.css": ("market.css", "text/css"),
           "/session.js": ("session.js", "text/javascript"), "/pools.js": ("pools.js", "text/javascript"),
+          "/review.js": ("review.js", "text/javascript"),
           "/outbox.js": ("outbox.js", "text/javascript"),
           "/tracking.js": ("tracking.js", "text/javascript"),
           "/events.js": ("events.js", "text/javascript"),
@@ -88,6 +90,7 @@ def public_runs(db, now, demo, *, minutes=False):
     for run in runs:
         run.pop("authorization_ref", None)
         run.pop("session_evidence", None)
+        run.pop("next_session", None)
         end = parse_timestamp(run["expires_at"])
         if run["mode"] == "daily":
             # A restored database or clock rollback must not expose a future
@@ -163,6 +166,8 @@ def handler(db, demo):
                         return self.reply(400, "text/plain", b"Invalid batch")
                     return self.send_json(public_pools(db, datetime.now(timezone.utc), demo,
                                                        fields["signal"][0], fields["snapshot"][0]))
+                if path == "/api/reviews":
+                    return self.send_json(public_reviews(db, datetime.now(timezone.utc), demo))
                 if path == "/api/outbox":
                     return self.send_json(public_outbox(db, datetime.now(timezone.utc), demo))
                 if path == "/api/tracking":
