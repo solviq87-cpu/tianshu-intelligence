@@ -68,7 +68,79 @@ def session_fixture(clock="10:00:00"):
     return snapshot, permit, now
 
 
+def live_batch(key, clock, *ticks):
+    data, permit, now = session_fixture(clock)
+    data["observations"] = list(ticks)
+    data["mode"] = permit["mode"] = "intraday"
+    permit["local_analysis_and_archive"] = True
+    data, permit = json.loads(json.dumps([data, permit]).replace("synthetic-", "unit-").replace(BATCH, key))
+    return data, permit, now
+
+
 class SessionTests(unittest.TestCase):
+    def test_across_batches_newer_source_is_kept_separate_conflicts_isolated_and_replay_cannot_replace_live(self):
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp) / "quotes"
+            first = live_batch("one", "10:00:00", packet(A, "09:59:50", "trade", 109, receipt="09:59:51"))
+            ingest_session(db, *first)
+            late = live_batch("two", "10:00:01", packet(A, "09:59:45", "trade", 97, receipt="10:00:00"),
+                              packet(B, "10:00:00", "trade", 101))
+            ingest_session(db, *late)
+            view = public_session(db, late[2], False)
+            a, b, c = view["rows"]
+            self.assertEqual((a["price"], a["status"], a["fresh"], a["timely"]), (None, "过期", False, False))
+            self.assertEqual(a["previous_quote"], dict(source="unit-quote", price="109", source_time=ts("09:59:50"),
+                                                       received_time=ts("09:59:51")))
+            self.assertEqual((b["price"], c["price"], view["coverage"]["available"]), ("101", None, 1))
+            self.assertNotIn("batch_id", json.dumps(view))
+            same = live_batch("three", "10:00:02", packet(A, "09:59:50", "trade", 105))
+            same[0]["observations"][0]["source_time"] = DAY + "T01:59:50Z"
+            ingest_session(db, *same)
+            for key in ("three", "four"):
+                if key == "four":
+                    ingest_session(db, *live_batch(key, "10:00:02", packet(A, "09:59:50", "trade", 109)))
+                row = public_session(db, same[2], False)["rows"][0]
+                self.assertEqual((row["status"], row["price"], row["relay"]), ("冲突", None, {}))
+            with self.assertRaisesRegex(ValueError, "较早"):
+                data, permit, _ = live_batch("late", "10:00:01", packet(A, "10:00:01", "trade", 102))
+                ingest_session(db, data, permit, same[2])
+            with closing(sqlite3.connect(db)) as con:
+                run = dict(mode="daily", trade_date=DAY, batch_id="one", as_of=first[0]["as_of"])
+                self.assertEqual(session_for_run(con, run)["rows"][0]["price"], "109")
+                run["as_of"] = same[0]["as_of"]
+                self.assertIsNone(session_for_run(con, run)["rows"][0]["price"])
+            valid = live_batch("five", "10:00:03", packet(A, "10:00:03", "trade", 101))
+            ingest_session(db, *valid)
+            replay, permit, now = live_batch("replay", "10:00:04", packet(A, "10:00:04", "trade", 107))
+            replay["mode"] = permit["mode"] = "historical"
+            ingest_session(db, replay, permit, now)
+            view = public_session(db, now, False)
+            self.assertEqual((view["mode"], view["rows"][0]["price"]), ("intraday", "101"))
+
+    def test_different_batch_cannot_extend_quote_or_rights_or_clear_a_halt(self):
+        for issue in ("expired", "permission", "halt", "opening"):
+            with self.subTest(issue=issue), TemporaryDirectory() as tmp:
+                db = Path(tmp) / "quotes"
+                quote = packet(A, "09:59:50", "trade", 109)
+                first = live_batch("first", "10:00:00", quote, packet(A, "09:25:00", "matched", 99))
+                if issue == "expired":
+                    first[0]["observations"][0]["payload"]["valid_until"] = ts("10:00:01")
+                if issue == "permission":
+                    first[1]["valid_until"] = ts("10:00:01")
+                if issue == "halt":
+                    first[1]["master"]["securities"][A]["trade_status"] = "halted"
+                ingest_session(db, *first)
+                if issue == "permission":
+                    quote = packet(A, "09:59:45", "trade", 97)
+                if issue == "opening":
+                    quote = packet(A, "09:25:10", "matched", 101)
+                second = live_batch("second", "10:00:01", quote)
+                ingest_session(db, *second)
+                row = public_session(db, second[2], False)["rows"][0]
+                self.assertIsNone(row["price"])
+                self.assertFalse(row["fresh"] or row["auction"] or "previous_quote" in row)
+                self.assertEqual(row["status"], "冲突" if issue in ("halt", "opening") else "过期")
+
     def test_one_view_and_no_dispatch(self):
         data, permit, now = session_fixture()
         view = analyze_session(data, permit, now)

@@ -8,7 +8,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
-from tests.test_session import A, B, C, BATCH, DAY, packet, session_fixture, ts
+from tests.test_session import A, B, C, BATCH, DAY, live_batch, packet, session_fixture, ts
 from tianshu.refresh import check_refresh, public_refresh, refresh_local
 from tianshu.session_store import ingest_session, public_session
 
@@ -168,6 +168,18 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual([b["entities"] for b in first["batches"]], [[C], [A]])
         self.assertEqual(first["waiting"], [B])
         self.assertEqual(self.process()["batches"][0]["entities"], [B])
+
+    def test_refresh_keeps_other_batch_source_time_and_quarantines_conflicts(self):
+        ingest_session(self.db, *live_batch("prior", "09:59:59", packet(A, "09:59:55", "trade", 102)))
+        ingest_session(self.db, *seed())
+        self.write("in.json", [packet(A, "09:59:52", "trade", 101, receipt="10:00:00"),
+                               packet(A, "09:59:55", "trade", 103, receipt="10:00:01")])
+        report = self.process()
+        self.assertEqual((report["discarded"], report["coverage"]["conflict"]), (1, 1))
+        self.assertEqual(report["batches"][0]["status"], "conflict")
+        view = public_session(self.db, self.clock(), False)
+        self.assertEqual(report["coverage"], view["coverage"])
+        self.assertIsNone(view["rows"][0]["price"])
 
 
 if __name__ == "__main__":
