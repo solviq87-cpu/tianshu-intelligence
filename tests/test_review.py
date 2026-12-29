@@ -93,6 +93,50 @@ class ReviewTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 analyze(data, ref, now, permit)
 
+    def test_plan_uses_unresolved_chains_as_of_decision_not_later_release(self):
+        from tests.test_events import event_fixture, revision
+        from tianshu.events import ingest_events
+
+        data, ref, permit, now = with_next()
+        d, r, p = fixture("daily", day="2026-09-29")
+        previous = datetime.fromisoformat(r["as_of"])
+        prior = analyze(d, r, previous, p)
+        save(self.db, prior, previous)
+        batch, rights = event_fixture(prior)
+        rights["valid_until"] = (now + timedelta(hours=1)).isoformat()
+        ingest_events(self.db, batch, rights, previous + timedelta(minutes=1))
+        later = now + timedelta(seconds=3)
+        release = revision(batch["events"][0], "ok", "resolve", "resolved", "新依据解除")
+        ingest_events(self.db, batch | {"events": [release]}, rights, later)
+        run = analyze(data, ref, now, permit)
+        save(self.db, run, later)
+        review = public_reviews(self.db, later, False)[0]
+        row, = review["rows"]
+        self.assertEqual((row["status"], row["candidate"], review["coverage"]["candidates"]),
+                         ("eligible", False, 0))
+        self.assertIn("关联事件", row["plan"])
+        self.assertNotIn("event_hold", row)
+        self.assertEqual(public_reviews(self.db, now, False)[0]["rows"][0]["event_hold"], "block")
+
+    def test_later_import_cannot_rewrite_the_plan_even_if_published_yesterday(self):
+        from tests.test_events import event_fixture
+        from tianshu.events import ingest_events
+
+        data, ref, permit, now = with_next()
+        d, r, p = fixture("daily", day="2026-09-29")
+        previous = datetime.fromisoformat(r["as_of"])
+        prior = analyze(d, r, previous, p)
+        save(self.db, prior, previous)
+        batch, rights = event_fixture(prior)
+        rights["valid_until"] = (now + timedelta(hours=1)).isoformat()
+        later = now + timedelta(microseconds=1)
+        ingest_events(self.db, batch, rights, later)
+        save(self.db, analyze(data, ref, now, permit), later)
+        review = public_reviews(self.db, later, False)[0]
+        row, = review["rows"]
+        self.assertEqual((row["candidate"], review["coverage"]["candidates"], row["event_hold"]),
+                         (True, 1, "block"))
+
     def test_never_upgrade_hard_risk_or_missing_qualification(self):
         for reason in ("is_st", "tradable", "missing", "blocked"):
             data, ref, permit, now = with_next()
