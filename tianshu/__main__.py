@@ -7,7 +7,7 @@ import os
 
 from tools.verify_daily import _load
 from .archive import backup, save
-from . import maintenance
+from . import maintenance, scheduler
 from .operations import batch_guard, writer
 from .pipeline import analyze
 from .events import ingest_events
@@ -76,9 +76,10 @@ def main():
     from .notice_cli import arguments as notice_arguments
     notice = notice_arguments(commands)
     shadow = shadow_arguments(commands)
-    for cmd in (view, process, session, events, track, refresh, study, train, owner, shadow, notice):
+    schedule = scheduler.arguments(commands)
+    for cmd in (schedule, view, process, session, events, track, refresh, study, train, owner, shadow, notice):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
-    for cmd in (process, session, view):
+    for cmd in (process, session, view, schedule):
         cmd.add_argument("--required-bytes", type=int, help="本机所需最少可用字节数")
     maintenance.arguments(commands, DEFAULT_DB)
     copy = commands.add_parser("backup", help="备份或恢复到全新路径")
@@ -93,6 +94,8 @@ def main():
             examples = ROOT / "examples"
             ingest(db, examples / "synthetic.json", examples / "reference.json", demo=True)
             serve(db, args.host, args.port, demo=True)
+        elif args.command == "schedule":
+            scheduler.execute(args)
         elif args.command == "run":
             ingest(args.db, args.snapshot, args.reference, args.authorization, required_bytes=args.required_bytes)
         elif args.command == "serve":

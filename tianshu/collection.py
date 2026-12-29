@@ -1,0 +1,237 @@
+"""One private, opt-in JSON reader. No discovery, redirects or ambient credentials."""
+from contextlib import suppress
+from datetime import timedelta
+from decimal import Decimal
+from hashlib import sha256
+from http.client import HTTPConnection, HTTPSConnection, HTTPException
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+from tempfile import NamedTemporaryFile
+from threading import Timer
+from time import monotonic
+from urllib.parse import urlsplit, urlencode
+
+from contracts.observation import parse_timestamp
+from tools.verify_daily import CHINA, _reject_constant, _source_id, _unique_object
+from .archive import _utc
+from .pipeline import _canonical, _check, _fingerprint, _simulated_source, _text
+
+
+def decode(raw):
+    return json.loads(raw.decode("utf-8"), parse_float=Decimal, parse_constant=_reject_constant,
+                      object_pairs_hook=_unique_object)
+
+
+def private_read(path):
+    path = Path(path).absolute()
+    info = path.lstat()
+    _check(path == path.resolve() and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+           and info.st_uid == os.geteuid() and not info.st_mode & 0o077
+           and not path.parent.stat().st_mode & 0o022, "采集配置和恢复记录须由本人私有保管")
+    return path.read_bytes()
+
+
+def _replace(path, raw):
+    with NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        try:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(f.name)
+
+
+def _endpoint(route, sources):
+    _check(route.keys() == {"url", "source", "upstream", "daily_limit", "min_interval_ms"}
+           and type(route["daily_limit"]) is int and route["daily_limit"] > 0
+           and type(route["min_interval_ms"]) is int and route["min_interval_ms"] >= 0
+           and {route["source"], route["upstream"]} <= sources, "采集源或请求预算未获核准")
+    url = route["url"]
+    _check(isinstance(url, str) and url.isascii() and url.isprintable()
+           and not any(c in url for c in " ?#@\\%"), "来源地址不得包含凭据或参数")
+    target = urlsplit(url)
+    _check(target.hostname and (target.scheme == "https" or
+           target.scheme == "http" and target.hostname == "127.0.0.1" and target.port)
+           and target.port != 0 and target.path.startswith("/") and not target.path.startswith("//"),
+           "仅允许明确的 HTTPS 来源或指定端口的本机回环服务")
+    return target
+
+
+def validate(plan):
+    flags = {"automated_collection", "local_analysis_and_archive", "no_added_cost"}
+    keys = flags | {"evidence_ref", "batch_id", "valid_from", "valid_until", "sources",
+                    "timeout_ms", "max_bytes", "routes", "daily_at", "retry_seconds"}
+    _check(plan.keys() == keys and all(plan[k] is True for k in flags)
+           and _text(plan["evidence_ref"]) and _text(plan["batch_id"])
+           and all(type(plan[k]) is int and 0 < plan[k] < 2**31
+                   for k in ("timeout_ms", "max_bytes", "retry_seconds"))
+           and parse_timestamp(plan["valid_from"]) < parse_timestamp(plan["valid_until"]),
+           "须核对自动采集、本地分析留档、零费用许可、完整预算和时段")
+    sources = plan["sources"]
+    _check(isinstance(sources, list) and sources and all(_text(s) and not _simulated_source(s)
+           for s in sources) and len(set(sources)) == len(sources), "许可缺少明确的实际来源及上游")
+    routes = plan["routes"]
+    _check(routes.keys() == {"context", "daily", "reference"}, "缺少日历名册、日线或核价来源")
+    budgets = {}
+    for route in routes.values():
+        _endpoint(route, set(sources))
+        upstream = _source_id(route["upstream"])
+        key = (route["daily_limit"], route["min_interval_ms"])
+        _check(budgets.setdefault(upstream, key) == key, "同上游请求额度须统一")
+    _independent(routes["daily"], routes["reference"])
+
+
+def _independent(left, right):
+    def names(route):
+        return {_source_id(route[k]) for k in ("source", "upstream")}
+    _check(not names(left) & names(right) and left["url"] != right["url"],
+           "两路不可共用来源、上游或同一请求入口")
+
+
+def _download(url, query, timeout, limit):
+    start = monotonic()
+    connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
+    client = connection(url.hostname, url.port, timeout=timeout)
+    timer = None
+    try:
+        try:
+            client.connect()
+        except ConnectionRefusedError as exc:
+            raise OSError("无法连接已登记来源") from exc
+        sock = client.sock
+
+        def cancel():
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+        remaining = timeout - (monotonic() - start)
+        if remaining <= 0:
+            raise TimeoutError()
+        # A per-read socket timeout alone would allow a trickle response forever.
+        timer = Timer(remaining, cancel)
+        timer.start()
+        client.request("GET", url.path + "?" + urlencode(query, doseq=True),
+                       headers={"Accept": "application/json", "Cache-Control": "no-cache",
+                                "Connection": "close"})
+        with client.getresponse() as res:
+            if res.status == 429:
+                raise ConnectionRefusedError()
+            _check(res.status == 200 and res.headers.get_content_type() == "application/json"
+                   and not res.getheader("Content-Encoding"), "行情服务未返回可核对的原件")
+            lengths = res.headers.get_all("Content-Length", [])
+            _check((not lengths and res.chunked) or (len(lengths) == 1 and not res.chunked
+                   and lengths[0].isdigit() and 0 < int(lengths[0]) <= limit), "响应大小或封装无效")
+            raw = res.read(limit + 1)
+            _check(0 < len(raw) <= limit and (not lengths or len(raw) == int(lengths[0])),
+                   "采集响应超限或截断")
+            return raw
+    except HTTPException as exc:
+        raise ValueError("采集协议不符") from exc
+    finally:
+        if timer:
+            timer.cancel()
+        client.close()
+        if monotonic() - start >= timeout:
+            raise TimeoutError()
+
+
+class Reader:
+    """One per day and database, under the scheduler lock. Reserve before I/O.
+
+    The private quota and first-receipt journal stays outside business rollbacks.
+    Responses never supply endpoints, permissions, budgets or the decision clock.
+    """
+    def __init__(self, db, plan, clock, current=None):
+        validate(plan)
+        self.clock, self.plan, self.current = clock, plan, current
+        now = clock()
+        self.day = now.astimezone(CHINA).date().isoformat()
+        self._valid(now)
+        folder = db.parent / "runtime"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        _check(folder.absolute() == folder.resolve() and folder.stat().st_uid == os.geteuid()
+               and not folder.stat().st_mode & 0o077, "采集运行目录须仅本人可用")
+        self.path = folder / (db.name + ".collection")
+        self.state = dict(day=self.day, config=_fingerprint(plan), budgets={}, receipts={}, jobs={})
+        if self.path.exists() or self.path.is_symlink():
+            record = decode(private_read(self.path))
+            saved = record["state"]
+            _check(record["digest"] == _fingerprint(saved) and saved["day"] <= self.day
+                   and _utc(now) >= saved["at"], "采集记录损坏或时间回拨")
+            if saved["day"] == self.day:
+                _check(saved["config"] == self.state["config"], "同日配置或许可已变更，暂停自动采集")
+                self.state = saved
+            else:
+                # Preserve the source cutoffs, per-leg first receipt and quota
+                # audit alongside that day's immutable response bodies.
+                archive = self.path.with_name(self.path.name + "." + saved["day"])
+                if archive.exists():
+                    _check(decode(private_read(archive)) == record, "历史采集记录冲突")
+                else:
+                    _replace(archive, _canonical(record).encode())
+
+    def checked_time(self):
+        now = self.clock()
+        self._valid(now)
+        return now
+
+    def _valid(self, now):
+        if self.current:
+            _check(self.current(), "采集配置或许可已变更")
+        _check(now.utcoffset() is not None and now.astimezone(CHINA).date().isoformat() == self.day
+               and parse_timestamp(self.plan["valid_from"]) <= now < parse_timestamp(self.plan["valid_until"]),
+               "不在本次获准采集日期或有效期内")
+
+    def save(self):
+        at = _utc(self.clock())
+        _check(at >= self.state.get("at", at), "本机时钟回拨，暂停采集")
+        self.state["at"] = at
+        _replace(self.path, _canonical(dict(state=self.state, digest=_fingerprint(self.state))).encode())
+
+    def request(self, kind, mode, **filters):
+        plan = self.plan
+        route = plan["routes"][kind]
+        url = _endpoint(route, set(plan["sources"]))
+        now = self.clock()
+        self._valid(now)
+        key = _source_id(route["upstream"])
+        used = self.state["budgets"].setdefault(key, dict(count=0))
+        if (used["count"] >= route["daily_limit"] or "last" in used and
+                now - parse_timestamp(used["last"]) < timedelta(milliseconds=route["min_interval_ms"])):
+            raise ConnectionRefusedError()
+        used.update(count=used["count"] + 1, last=_utc(now))
+        self.save()
+        query = dict(trade_date=self.day, batch_id=plan["batch_id"], mode=mode, **filters)
+        sent = self.clock()
+        self._valid(sent)
+        timeout = min(plan["timeout_ms"]/1000, (parse_timestamp(plan["valid_until"]) - sent).total_seconds())
+        raw = _download(url, query, timeout, plan["max_bytes"])
+        received = self.clock()
+        self._valid(received)
+        _check(received >= sent, "行情回应时本机时间回拨")
+        if (received - sent).total_seconds() >= timeout:
+            raise TimeoutError()
+        return decode(raw), received, raw
+
+    def once(self, kind, verify):
+        """Keep an accepted leg across retries, including the first local receipt."""
+        path = self.path.with_name(self.path.name + "." + self.day + "." + kind)
+        records = self.state["receipts"]
+        if kind in records:
+            raw = private_read(path)
+            _check(sha256(raw).hexdigest() == records[kind]["digest"], "采集原件摘要不符")
+            received = parse_timestamp(records[kind]["at"])
+            self._valid(received)
+            _check(received <= self.clock(), "原件尚未收到")
+            return verify(decode(raw), received)
+        value, received, raw = self.request(kind, "daily")
+        result = verify(value, received)
+        _replace(path, raw)
+        records[kind] = dict(at=_utc(received), digest=sha256(raw).hexdigest())
+        self.save()
+        return result

@@ -16,6 +16,21 @@ python3 -m tianshu demo
 
 在日线判定中点击结果分类或搜索名称、代码、板块。选中证券后展开各策略的实际数值和门槛，切换“风险审核”“行情证据”。例如合成证券 990003 五项均命中但公告风险否决，990004 缺换手率只能观察。切换“收盘留档”可按批次重开原始判定。右上角刷新只重读留档。
 
+## 自动收盘、选股和复盘
+
+使用者先在私有终端新建本人身份，核实每个来源允许自动读取、本地分析及保留证据，确认调用不增加费用。在该目录运行下列命令。采集进程独立于工作台，保持运行后按北京时间跨日处理，无需打开浏览器或每天执行 run。一次核准只适用原配置和有效期。加 `--once` 仅处理当前到期的一轮，Ctrl+C 停止。程序不安装系统服务，不发送通知。
+
+```sh
+python3 -B -m tianshu schedule private/collection.json --db private/tianshu.sqlite
+```
+
+没有内置供应商、密钥或默认授权。配置需放在本人私有目录，普通文件权限 0600。按 [隔离接口用例](tests/test_collection.py) 中的 `inputs` 核对格式，虚构来源及许可不能用于真实业务。
+
+- `automated_collection`、`local_analysis_and_archive`、`no_added_cost` 必须逐项核实为真。填写 `evidence_ref`、含时区的 `valid_from` 与 `valid_until`、`sources` 全部允许的来源与上游、`batch_id` 批次名（与交易日联合定位）、`daily_at` 北京时间收盘后取数时刻、`retry_seconds` 失败退避基数、`timeout_ms` 请求时限、`max_bytes` 每份回复字节上限。
+- `routes` 分别设置 context、daily、reference。每路提供 `url`、`source`、`upstream`、`daily_limit` 日请求上限、`min_interval_ms` 最短请求间隔。同上游共享额度，失败也占用。仅向已核准的 HTTPS 地址或本机 127.0.0.1 明确端口发 GET，附 trade_date、batch_id、mode=daily。不接收重定向、地址凭据、付费连接或由响应指定的下一跳。
+- 来源按应用 JSON 合同返回数据。context 提供原授权格式中的 calendar 和 master，休市仅回 calendar。daily 提供 snapshot 和 quote_origin，支持原有日线快照内沪深收盘原表。独立 reference 提供原核对表的 session_close、as_of、closes、reference_closes、benchmark。各自须有真实原件、上游及接收证据。主源不能决定独立基准价格。远端不能声明本机获准。
+- 本机首次收齐时间用于当日判定。任一路缺证或冲突不出正式结果。通过后原规则、风险、选股、收盘复盘和具备依据的次日计划一同冻结。超时或限流按预算补缺，完整原件冲突暂停本批核实。当日重启沿用同一配置和原库。不要删除、替换或随业务库回滚同目录 runtime 下的私有额度和到件记录。按许可保管及到期处理原件、摘要和时刻。
+
 ## 使用获准的私有快照
 
 在受信任的个人电脑本机操作。先由使用者核实来源允许本次用途、本地计算和保存，参考[来源与字段说明](contracts/daily_eligibility.md)。不得通过复制样例、改换标签或手填不存在的授权来获得真实结果。没有被授权的行情和完整点时证据时，请只运行 demo。

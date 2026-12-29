@@ -1,0 +1,208 @@
+"""Single local coordinator. The workbench and rule modules never fetch a feed."""
+from datetime import datetime, time, timedelta, timezone
+import json
+from pathlib import Path
+from threading import Event
+
+from contracts.observation import parse_timestamp
+from tools.verify_daily import CHINA
+from . import owner_cli
+from .archive import _utc
+from .auto_close import EvidenceConflict, _window, auto_close
+from .collection import Reader, decode, private_read, validate
+from .operations import _exclusive, capacity
+from .pipeline import _check, _scheduled_closure
+
+_INVALID = (KeyError, TypeError, ValueError, AttributeError, OverflowError, ArithmeticError, RecursionError)
+
+
+def _rights(reader, mode):
+    plan = reader.plan
+    return dict(mode=mode, trade_date=reader.day, batch_id=plan["batch_id"], sources=plan["sources"],
+                evidence_ref=plan["evidence_ref"], local_analysis_and_archive=plan["local_analysis_and_archive"],
+                valid_until=plan["valid_until"])
+
+
+def _context(reader, data, received):
+    cal = data["calendar"]
+    route = reader.plan["routes"]["context"]
+    _check(cal["trade_date"] == reader.day and cal["source"] == route["source"]
+           and parse_timestamp(cal["known_at"]) <= received and type(cal["is_open"]) is bool,
+           "交易日历来源或日期不符")
+    if cal["is_open"]:
+        master = data["master"]
+        _check(master["source"] in reader.plan["sources"] and master["trade_date"] == reader.day
+               and parse_timestamp(master["known_at"]) <= received and master["securities"],
+               "当日名册来源、时刻或证券范围不符")
+    return data
+
+
+def collect_close(reader, db, required_bytes):
+    plan = reader.plan
+    routes = plan["routes"]
+
+    def context(data, at):
+        _context(reader, data, at)
+        _check(data.keys() == ({"calendar", "master"} if data["calendar"]["is_open"] else {"calendar"}),
+               "收盘日历或名册字段异常")
+        if data["calendar"]["is_open"]:
+            _window(_rights(reader, "daily") | data, at)
+        return data
+
+    metadata = reader.once("context", context)
+    if not metadata["calendar"]["is_open"]:
+        return dict(state="closed")
+    permit = _rights(reader, "daily") | metadata
+    origin = None
+
+    def quotes(data, at):
+        nonlocal origin
+        snapshot = data["snapshot"]
+        origin = data["quote_origin"]
+        _check(data.keys() == {"snapshot", "quote_origin"}
+               and origin["upstream"] == routes["daily"]["upstream"]
+               and snapshot["mode"] == "daily" and at < parse_timestamp(snapshot["expires_at"])
+               and snapshot["market"]["trade_date"] == reader.day
+               and snapshot["market"]["batch_id"] == plan["batch_id"]
+               and parse_timestamp(snapshot["market"]["known_at"]) <= at
+               and all(parse_timestamp(row["known_at"]) <= at for row in snapshot["evidence"])
+               and len(snapshot["evidence"]) == len(permit["master"]["securities"])
+               and {s["entity_id"] for s in snapshot["evidence"]} == permit["master"]["securities"].keys()
+               and len(snapshot["observations"]) == len(snapshot["evidence"])
+               and all(p["source"] == routes["daily"]["source"]
+                   and parse_timestamp(p["received_time"]) <= at for p in snapshot["observations"]),
+               "日线原件与本次请求不符")
+        return snapshot
+
+    def benchmark(data, at):
+        proof = data["benchmark"]
+        _check(data.keys() == {"benchmark", "closes", "reference_closes", "as_of", "session_close"}
+               and all(proof[k] == routes["reference"][k] for k in ("source", "upstream"))
+               and data["closes"].keys() == data["reference_closes"].keys() == permit["master"]["securities"].keys()
+               and proof["trade_date"] == reader.day and parse_timestamp(data["as_of"]) <= at
+               and parse_timestamp(proof["received_time"]) <= parse_timestamp(data["as_of"])
+               and parse_timestamp(data["session_close"]) == parse_timestamp(permit["calendar"]["session_close"]),
+               "核价来源或日期与本次请求不符")
+        return dict(data, source=routes["daily"]["source"], quote_origin=origin, batch_id=permit["batch_id"])
+
+    def fetch(kind):
+        return reader.once(kind, {"daily": quotes, "reference": benchmark}[kind])
+
+    def received():
+        return max(parse_timestamp(reader.state["receipts"][k]["at"]) for k in ("context", "daily", "reference"))
+
+    return auto_close(db, permit, fetch, clock=reader.checked_time, required_bytes=required_bytes, decision_time=received)
+
+
+def _close_at(plan):
+    at = time.fromisoformat(plan["daily_at"])
+    _check(at.tzinfo is None and at >= time(15), "自动收盘时刻须为北京时间 15 点或以后")
+    return at
+
+
+def _execute(reader, key, action):
+    jobs = reader.state["jobs"]
+    job = jobs.get(key, {})
+    now = reader.clock()
+    if job.get("state") == "conflict":
+        return job
+    if "next" in job and now < parse_timestamp(job["next"]):
+        return job
+    try:
+        result = action()
+    except EvidenceConflict:
+        jobs[key] = dict(state="conflict", at=_utc(reader.clock()))
+        reader.save()
+        return jobs[key]
+    except TimeoutError:
+        reason = "timeout"
+    except ConnectionRefusedError:
+        reason = "rate_limit"
+    except OSError:
+        reason = "unavailable"
+    except _INVALID:
+        reason = "rejected"
+    else:
+        jobs[key] = dict(result, at=_utc(reader.clock()))
+        reader.save()
+        return jobs[key]
+    count = job.get("failures", 0) + 1
+    delay = min(86400, reader.plan["retry_seconds"] * 2**min(count-1, 17))
+    at = reader.clock()
+    jobs[key] = dict(state=reason, at=_utc(at), failures=count, next=_utc(at + timedelta(seconds=delay)))
+    reader.save()
+    return jobs[key]
+
+
+def _cycle(db, plan, clock, required_bytes, current):
+    local = clock().astimezone(CHINA)
+    if _scheduled_closure(local.date()):
+        return {"state": "closed"}
+    if local.time() < _close_at(plan):
+        return {"state": "waiting"}
+    if required_bytes is not None and not capacity(db, required_bytes)["enough"]:
+        return {"state": "capacity"}
+    reader = Reader(db, plan, clock, current)
+    result = _execute(reader, "close", lambda: collect_close(reader, db, required_bytes))
+    return {"close": result}
+
+
+def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, report=None, current=None):
+    """Run in a dedicated process independent of browsers. No OS installation."""
+    clock = clock or (lambda: datetime.now(timezone.utc))
+    stop = stop or Event()
+    db = Path(db)
+    try:
+        validate(plan)
+        _close_at(plan)
+        end = parse_timestamp(plan["valid_until"])
+        start = parse_timestamp(plan["valid_from"])
+        with _exclusive(db, "scheduler", required_bytes):
+            last = previous = None
+            while not stop.is_set():
+                now = clock()
+                _check(start <= now < end and (last is None or last <= now),
+                       "授权未生效、已到期或本机时钟回拨")
+                if current:
+                    _check(current(), "本人配置或许可已变化，自动采集已暂停")
+                result = _cycle(db, plan, clock, required_bytes, current)
+                if report and result != previous:
+                    report(result)
+                previous = result
+                if once or stop.is_set():
+                    return result
+                last = clock()
+                _check(last >= now, "本机时钟回拨")
+                if last >= end:
+                    break
+                today = last.astimezone(CHINA).date()
+                midnight = datetime.combine(today + timedelta(days=1), time(), CHINA)
+                due = datetime.combine(today, _close_at(plan), CHINA)
+                if result.get("state") == "waiting":
+                    wake = due
+                elif result.get("state") == "capacity":
+                    wake = last + timedelta(seconds=plan["retry_seconds"])
+                elif "next" in result.get("close", {}):
+                    wake = parse_timestamp(result["close"]["next"])
+                else:
+                    wake = midnight
+                stop.wait(max(0, (min(wake, midnight, end)-last).total_seconds()))
+    except _INVALID as exc:
+        raise ValueError("自动采集暂停，请核对许可、配置、时钟、单实例锁及恢复记录") from exc
+
+
+def arguments(commands):
+    parser = commands.add_parser("schedule", help="核准后在独立进程定时采集并冻结选股、复盘")
+    parser.add_argument("profile", type=Path)
+    parser.add_argument("--once", action="store_true", help="只处理当前到期的一轮")
+    return parser
+
+
+def execute(args):
+    raw = private_read(args.profile)
+    owner_cli.verify(args.db)
+
+    def emit(summary):
+        print(json.dumps(summary, ensure_ascii=False), flush=True)
+    run(args.db, decode(raw), once=args.once, required_bytes=args.required_bytes,
+        report=emit, current=lambda: private_read(args.profile) == raw)
