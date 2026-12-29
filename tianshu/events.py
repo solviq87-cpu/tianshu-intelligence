@@ -116,6 +116,36 @@ def _decision(event, previous):
     return None
 
 
+def change_reference(target, origin, event):
+    """Keep pre-existing same-signal proofs stable and bind cross-day changes to both records."""
+    return _fingerprint([target, event] if target == origin else [target, origin, event])
+
+
+def _changes(con, signal, event, hold, now, on_change):
+    # The news item stays on its original chain. Only an active, independently
+    # eligible daily review of that same stock may get a linked version.
+    instant = _utc(now)
+    targets = con.execute("""SELECT s.signal_id FROM signals original
+        JOIN signals s ON s.mode=original.mode AND s.entity_id=original.entity_id
+                            AND s.trade_date>=original.trade_date
+        JOIN reviews v ON s.id=v.signal JOIN runs r ON r.id=s.run_id
+        WHERE original.mode='daily' AND original.signal_id=? AND v.expired=0
+        AND r.as_of<=? AND v.expires_at>?""", (signal, instant, instant)).fetchall()
+    holds = event_holds(con, now)
+    for target, in targets:
+        overall = holds.get(target)
+        if overall is None:
+            change = "recovery"
+        elif overall == "review":
+            change = "review"
+        elif hold == "block":
+            change = {"publish": "risk", "correct": "correction", "withdraw": "withdrawal"}[event["action"]]
+        else:
+            # Clearing one chain cannot announce a recovery over another confirmed risk.
+            continue
+        on_change(con, target, change, change_reference(target, signal, event), now.isoformat(), now)
+
+
 def _append(con, data, event, signal, permit, now, on_change):
     mode, key, previous = data["mode"], event["event_id"], event["previous_id"]
     record = _canonical(event)
@@ -147,12 +177,12 @@ def _append(con, data, event, signal, permit, now, on_change):
                                  (mode, signal, root))
         _check(all(normalized_id(event["evidence_ref"]) != normalized_id(json.loads(row)["evidence_ref"])
                    for row, in prior_docs), "更正或解除必须有新的原始证据")
-    else:
-        # A second local identifier cannot turn the same document into new news.
-        duplicate = con.execute("""
-            SELECT 1 FROM news_events WHERE mode=? AND signal_id=? AND document=?""",
-            (mode, signal, document)).fetchone()
-        _check(not duplicate, "原文与发布时间重复，请沿用原事件编号")
+    # Re-attaching the same document to a later day cannot create another alert.
+    duplicate = con.execute("""SELECT 1 FROM news_events e JOIN signals s
+        ON e.mode=s.mode AND e.signal_id=s.signal_id
+        WHERE e.mode=? AND s.entity_id=? AND e.document=? LIMIT 1""",
+        (mode, event["entity_id"], document)).fetchone()
+    _check(not duplicate, "同股原文与发布时间重复，请沿用原事件编号")
     hold = _decision(event, prior)
     con.execute("""INSERT INTO news_events(mode,signal_id,event_id,previous_id,root_id,
                     document,imported_at,hold,record,authorization,digest)
@@ -162,16 +192,7 @@ def _append(con, data, event, signal, permit, now, on_change):
     if mode == "daily" and on_change and (hold or prior):
         # The original first-known time stays on the event. Only the local
         # association with the signal becomes actionable at import time.
-        overall = event_holds(con, now).get(signal)
-        change = None
-        if overall is None:
-            change = "recovery"
-        elif overall == "review":
-            change = "review"
-        elif hold == "block":
-            change = {"publish": "risk", "correct": "correction", "withdraw": "withdrawal"}[event["action"]]
-        if change:
-            on_change(con, signal, change, _fingerprint([signal, event]), now.isoformat(), now)
+        _changes(con, signal, event, hold, now, on_change)
     return 1
 
 

@@ -11,9 +11,11 @@ function renderOutbox(area,view){
   const stages={queued:"原待审入队",approved:"本人批准",reserved:"占用",started:"派发",outcome:"网关结果登记",receipt:"本人实收核对"};
   const timing=values=>Object.entries(stages).filter(([key])=>values?.[key])
     .map(([key,title])=>title+" "+esc(stamp(values[key]))).join(" · ");
+  const links=[];
   const entry=item=>`<div class="check"><b>${esc(item.kind)} · 第 ${item.version} 版</b>
     <span class="badge ${item.state==="已过期"?"no_match":"observe"}">${esc(item.state==="派发中"?"已占用，结果待核":item.state)}</span>
     <p>记录 ${esc(stamp(item.known_at))}　原截止 ${esc(stamp(item.expires_at))}</p>
+    ${item.origin?`<button type="button" class="text-link" data-notice-source="${links.push(item)-1}">查看对应事件与更正 →</button>`:""}
     ${item.timings?.reserved?`<p class="muted">${timing(item.timings)}</p>`:""}
     ${item.last_state&&item.state!==item.last_state?"<small>此前状态 · "+esc(item.last_state)+"</small>":""}</div>`;
   area.innerHTML=`<section class="panel data-panel">
@@ -30,6 +32,12 @@ function renderOutbox(area,view){
     <p class="muted">网关受理只说明请求已接收。实际送达须有匹配该版本的本人实收依据，状态未知时不会盲目重试。</p>
     </section>`;
   area.onclick=e=>{
+    const source=e.target.closest("[data-notice-source]");
+    if(source){
+      const item=links[Number(source.dataset.noticeSource)];
+      showNews({mode:"daily",entity:item.entity_id,origin:item.origin,name:"第 "+item.version+" 版关联"});
+      return;
+    }
     const b=e.target.closest("[data-notice]");
     if(!b)return;
     const item=rows[Number(b.dataset.notice)][0];

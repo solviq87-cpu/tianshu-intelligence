@@ -65,6 +65,7 @@ function renderEvents(area,timeline){
   for(const e of timeline){
     const [batch,row]=locateSignal(e.mode,e.signal_id);
     if(!row||row.entity_id!==e.entity_id||row.sector!==e.sector||batch.trade_date!==e.trade_date)continue;
+    if(filter?.origin&&(filter.origin.signal_id!==e.signal_id||filter.origin.root_id!==e.root_id))continue;
     if(filter&&(filter.mode!==e.mode||filter.entity&&filter.entity!==e.entity_id||
       filter.batch&&(filter.batch!==batch.batch_id||filter.day!==e.trade_date)&&!filter.linked.has(e.signal_id)))continue;
     const key=[e.mode,e.signal_id,e.root_id].join("/");
@@ -86,10 +87,12 @@ function renderEvents(area,timeline){
       if(!active||kind!=="all"&&active.kind!==kind)return "";
       if(![row.name,code(row),row.sector,...versions.map(e=>e.title)].some(t=>t.toLowerCase().includes(text)))return "";
       const older=versions.filter(e=>!e.current);
+      const linked=e=>filter?.origin?.event_id===e.event_id;
+      const card=e=>(linked(e)?"<b>本版通知依据</b>":"")+newsCard(e);
       return `<div class="news-chain"><div class="section-head">
         <button class="text-link" data-news="${i}">${esc(row.name)} · ${esc(row.sector)} →</button>
-        <small>关联 ${esc(batch.trade_date)}　${mode(batch)}</small></div>${newsCard(active)}
-        ${older.length?`<details><summary>前序记录 · ${older.length} 条</summary>${older.map(newsCard).join("")}</details>`:""}
+        <small>关联 ${esc(batch.trade_date)}　${mode(batch)}</small></div>${card(active)}
+        ${older.length?`<details ${older.some(linked)?"open":""}><summary>前序记录 · ${older.length} 条</summary>${older.map(card).join("")}</details>`:""}
         </div>`;
     }).join("")||'<p class="empty">没有匹配的已关联事件。缺少记录不代表没有风险。</p>';
   }

@@ -1,12 +1,13 @@
 """Owner-only local review ledger. This module never contacts a provider."""
 
 from hashlib import sha256
+import json
 import re
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, normalized_id
 from .archive import _checked_runs, _transaction, _utc
-from .events import event_holds
+from .events import change_reference, check_events, event_holds
 from .notice_log import append_step, traces, public_steps
 from .notice_binding import action_id, active_binding, claimed_actions
 
@@ -28,6 +29,21 @@ def _present(con):
 
 def _identity(ref):
     return sha256(ref.encode()).hexdigest()
+
+
+def linked_change(con, signal, digest, known):
+    """Look up the one source bound to this version, including an earlier day's chain."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE name='news_events'").fetchone():
+        return None
+    for origin, root, raw in con.execute("""SELECT e.signal_id,e.root_id,e.record FROM news_events e
+             JOIN signals s ON e.mode=s.mode AND e.signal_id=s.signal_id
+             JOIN signals t ON t.mode=s.mode AND t.entity_id=s.entity_id AND t.trade_date>=s.trade_date
+             WHERE e.mode='daily' AND t.signal_id=? AND e.imported_at=?""", (signal, known)):
+        event = json.loads(raw)
+        if _identity(change_reference(signal, origin, event)) == digest:
+            return dict(signal_id=origin, root_id=root, event_id=event["event_id"],
+                        published_at=_utc(event["published_at"]))
+    return None
 
 
 def _add(con, signal, version, kind, digest, known, queued_at=None):
@@ -201,11 +217,12 @@ def public_outbox(db, now, demo):
             pass
         capture_reviews(con, instant)
         steps = check_outbox(con)
+        check_events(con)
         latest = {}
         holds = event_holds(con, now)
         progress = {event: (state, updated) for event, state, updated in
                     con.execute("SELECT event,state,updated FROM notice_status")}
-        for signal, key, entity, day, start, end, expired, event, version, kind, _, known, _ in _entries(con):
+        for signal, key, entity, day, start, end, expired, event, version, kind, digest, known, _ in _entries(con):
             if start > instant:
                 continue
             if signal in latest:
@@ -225,6 +242,8 @@ def public_outbox(db, now, demo):
                         known_at=known, expires_at=end, kind=_LABELS[kind], state=state,
                         last_state=last if last and updated <= instant else None,
                         timings=public_steps(steps.get(event, {}), instant))
+            if kind != "selection" and (origin := linked_change(con, key, digest, known)):
+                item["origin"] = origin
             latest[signal] = item
             result["items"].append(item)
         result["items"].sort(key=lambda r: (r["known_at"], r["version"]), reverse=True)

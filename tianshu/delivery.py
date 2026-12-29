@@ -1,6 +1,5 @@
 """One confirmed event to one new private recipient. No daemon or retry loop."""
 from datetime import timedelta
-import json
 import re
 import secrets
 
@@ -12,7 +11,7 @@ from .events import check_events, event_holds
 from .evidence import project_evidence
 from .notice_binding import private_policy, protect_claim
 from .notice_log import append_step
-from .outbox import _LABELS, _identity, _transition, capture_reviews, check_outbox
+from .outbox import _LABELS, _transition, capture_reviews, check_outbox, linked_change
 from .pipeline import _check, _fingerprint
 from .review import check_reviews
 
@@ -35,12 +34,9 @@ def _local(stamp):
 
 
 def _change_source(con, signal, digest, known):
-    if con.execute("SELECT 1 FROM sqlite_master WHERE name='news_events'").fetchone():
-        for raw, in con.execute("""SELECT record FROM news_events
-                WHERE mode='daily' AND signal_id=? AND imported_at=?""", (signal, known)):
-            event = json.loads(raw)
-            if _identity(_fingerprint([signal, event])) == digest:
-                return _utc(event["published_at"])
+    origin = linked_change(con, signal, digest, known)
+    if origin:
+        return origin["published_at"]
     raise ValueError("缺少对应事件原件，无法派发变更")
 
 

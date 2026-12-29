@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from tests.test_events import event_fixture
+from tests.test_events import event_fixture, revision
 from tests.test_feishu import APP, SECRET, TOKEN, USER
 from tests.test_workbench import AS_OF, fixture
 from tianshu import delivery, feishu, owner
@@ -150,6 +150,47 @@ class DeliveryTests(TestCase):
             self.dispatch(approval)
         self.auth.assert_not_called()
         self.send.assert_not_called()
+
+    def test_previous_signal_chain_updates_only_the_live_review_once(self):
+        old_time = AS_OF - timedelta(days=2)
+        data, ref, scope = fixture("daily", day=old_time.date().isoformat())
+        old = analyze(data, ref, old_time, scope)
+        save(self.db, old, old_time)
+        batch, rights = event_fixture(old)
+        first, = batch["events"]
+        first.update(impact="catalyst")
+        ingest_events(self.db, batch, rights, old_time + timedelta(seconds=3))
+        self.bind()
+        approved = self.approve()
+        risk = revision(first, "revised", "correct", "risk", "虚构官方更正")
+        risk.update(published_at=AS_OF.isoformat(), received_time=self.now.isoformat(), known_at=self.now.isoformat())
+        update = batch | {"events": [risk]}
+        self.assertEqual(ingest_events(self.db, update, rights, self.clock()), 1)
+        self.assertEqual(ingest_events(self.db, update, rights, self.clock()), 0)
+        with self.assertRaises(ValueError):
+            self.dispatch(approved)
+        self.send.assert_not_called()
+        self.auth.assert_not_called()
+        current, grant = event_fixture(self.run_data)
+        with self.assertRaisesRegex(ValueError, "重复"):
+            ingest_events(self.db, current, grant, self.clock())
+        versions = self.view()["items"]
+        self.assertEqual(versions[0]["origin"]["signal_id"], old["rows"][0]["signal_id"])
+        self.assertEqual(versions[0]["origin"]["event_id"], "revised")
+        self.assertEqual([(v["kind"], v["state"]) for v in versions],
+                         [("关联更正", "待审核"), ("首次入选", "已被更新"), ("首次入选", "已过期")])
+        self.selection = (*self.selection[:2], 2)
+        self.assertEqual(self.dispatch(self.approve()), "网关受理")
+        self.assertIn("关联更正", self.send.call_args.args[2])
+        self.assertNotIn("虚构官方更正", self.send.call_args.args[2])
+        self.now += timedelta(seconds=10)
+        release = revision(risk, "resolved", "resolve", "resolved", "虚构官方解除")
+        ingest_events(self.db, batch | {"events": [release]}, rights, self.now)
+        latest = self.view()["items"][0]
+        self.assertEqual((latest["trade_date"], latest["kind"], latest["version"]),
+                         (self.selection[0], "风险解除", 3))
+        self.send.assert_called_once()
+        backup(self.db, self.db.with_suffix(".copy"))
 
     def test_risk_supersedes_opportunity_between_authentication_and_claim(self):
         self.bind()
