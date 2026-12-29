@@ -131,3 +131,7 @@ nav{min-width:0;overflow-x:auto;scrollbar-width:thin}
 .book-grid b{font-size:12px}
 .price-basis{padding-bottom:6px;border-bottom:1px solid var(--line)}
 @media(max-width:520px){.book-grid,.book-grid b{font-size:11px}}
+
+.holding-summary{margin:0 0 16px}
+.live-values{background:#edf7f4}
+.holding-fields strong{overflow-wrap:anywhere}

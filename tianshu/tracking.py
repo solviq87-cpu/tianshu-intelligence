@@ -338,5 +338,15 @@ def public_tracking(db, now, demo):
                                         position=_declaration(state, "position"), hold=holds.get(key),
                                         market_value=None, pnl=None, pnl_pct=None, weight_pct=None))
         _values(result["items"])
+        if not demo and any(item["mode"] == "daily" and item["position"]
+                            and item["position"]["status"] != "closed" for item in result["items"]):
+            from .holding_session import holding_view
+            from .session_store import session_at
+            session = session_at(con, now, False)
+            view = holding_view(result["items"], session, now)
+            if session and session.get("unavailable"):
+                view["unavailable"] = session["unavailable"]
+            view["live"] = (session or {}).get("mode") == "intraday"
+            result["intraday"] = view
         alerts.sort(key=lambda a: parse_timestamp(a["known_at"]), reverse=True)
         return result

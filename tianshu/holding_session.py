@@ -1,0 +1,136 @@
+"""Read-only intraday valuation of the owner's open declarations.
+
+The caller supplies the tracking and session projections from one database
+snapshot. Neither the original close, a paper position nor a previous session
+is a fallback for a missing current observation.
+"""
+
+from collections import defaultdict
+from decimal import Decimal, InvalidOperation, localcontext
+
+from contracts.observation import parse_timestamp
+from tools.verify_daily import CHINA, _price
+from .pipeline import _simulated_source, _text
+from .session import _ALLOWED, _natural, market_phase
+from .tracking import _values
+
+
+def _day(at):
+    return at.astimezone(CHINA).date().isoformat()
+
+
+def _reading(row, item, session, readings, now):
+    position = item["position"]
+    if position["status"] != "held":
+        return "持仓状态待核"
+    if not _natural(position["quantity"]) or not position["quantity"]:
+        return "申报持仓量待核"
+    if not session or session.get("unavailable") or session.get("mode") != "intraday":
+        return "无可用盘中实收"
+    if session.get("trade_date") != _day(now):
+        return "非当日盘中观测"
+    if not readings:
+        return "缺同股盘中观测"
+    if len(readings) != 1:
+        return "同股盘中观测冲突"
+    quote = readings[0]
+    if quote.get("name") != item["name"]:
+        return "证券名称不一致"
+    status = quote.get("status")
+    if status != "观察":
+        return "盘中" + status if status in ("暂停", "过期", "冲突", "阶段不符", "风险拦截") else "盘中价格缺失"
+    kind = quote.get("kind")
+    if kind not in ("trade", "matched"):
+        return "缺实际成交或撮合价"
+    try:
+        cutoff = parse_timestamp(session["as_of"])
+        checked = parse_timestamp(session["checked_at"])
+        at, received, end = (parse_timestamp(quote[k]) for k in ("source_time", "received_time", "valid_until"))
+        if not (at <= received <= cutoff <= checked <= now and _day(at) == _day(now)):
+            return "盘中时点或实收记录不符"
+        if now >= end:
+            return "盘中报价过期"
+        if not (market_phase(at) == session["phase"] == market_phase(now) in _ALLOWED[kind]):
+            return "非当前交易阶段"
+        effective, known, recorded = (parse_timestamp(position[k]) for k in ("effective_at", "known_at", "recorded_at"))
+        if not effective <= known <= recorded <= at:
+            return "报价与持仓申报时点不符"
+        if not _text(quote["source"]) or _simulated_source(quote["source"]):
+            return "盘中报价来源不符"
+        price = _price(Decimal(quote["price"]) if isinstance(quote["price"], str) else quote["price"])
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        return "盘中价格、申报或时点依据不足"
+
+    proof = (session.get("time_proof") or {}).get("valid") is True
+    timely = proof and quote.get("timely") is True and quote.get("fresh") is True and checked == now
+    row.update(kind=kind, price=str(price), timely=timely, source=quote["source"], source_time=quote["source_time"],
+               received_time=quote["received_time"], valid_until=quote["valid_until"])
+    row["risks"].extend(r for r in quote.get("reasons", ())
+                        if r in ("跌停，成交能力未确认", "涨停触及不代表可成交"))
+    if _day(effective) != _day(now):
+        row["sellable_status"] = "申报已跨日，今日可卖量待核"
+    elif _natural(position["sellable"]) and position["sellable"] <= position["quantity"]:
+        row["sellable"] = position["sellable"]
+        row["sellable_status"] = "本人申报可卖量为零" if not position["sellable"] else "仅本人申报，成交能力未确认"
+    if timely:
+        return "盘中即时"
+    if not proof or quote.get("timely") is None or checked != now:
+        return "基础观察，时效未核"
+    return "基础观察，未达即时要求"
+
+
+def holding_view(items, session, now):
+    """Only a complete set of held quantities and valid prices has weights.
+
+    The session's clock proof distinguishes timeliness from price validity.
+    Sellable quantities refer only to an explicit same-day declaration.
+    """
+    if now.utcoffset() is None:
+        raise ValueError("持仓估值须使用带时区的本机时刻")
+    day = _day(now)
+    quotes = defaultdict(list)
+    for row in (session or {}).get("rows", []):
+        quotes[row["entity_id"]].append(row)
+    rows, inputs, seen = [], [], set()
+    for item in items:
+        position = item.get("position")
+        if item["mode"] != "daily" or not position or position["status"] == "closed":
+            continue
+        key = item["entity_id"]
+        if key in seen:
+            raise ValueError("同股持仓重复，无法核对组合")
+        seen.add(key)
+        risks = []
+        if item.get("status") == "blocked":
+            risks.append("原收盘判定风险拦截")
+        if item.get("expired"):
+            risks.append("原收盘判定已过期")
+        if item.get("hold"):
+            risks.append("关联事件风险拦截" if item["hold"] == "block" else "关联事件待核")
+        row = dict(signal_id=item["signal_id"], entity_id=key, name=item["name"], kind=None, price=None,
+                   source=None, source_time=None, received_time=None, valid_until=None, timely=False, risks=risks,
+                   sellable=None, sellable_status="可卖量待核，不从持仓量推算",
+                   market_value=None, pnl=None, pnl_pct=None, weight_pct=None)
+        row["status"] = _reading(row, item, session, quotes[key], now)
+        rows.append(row)
+        # _values requires a price for any known quantity. Keep unpriced
+        # positions in its denominator check as unresolved, never as zero.
+        inputs.append(dict(mode="intraday", trade_date=day, price=row["price"], market_value=None,
+                           position=position if row["price"] is not None else {"status": "unknown", "quantity": None}))
+    _values(inputs)
+    for row, computed in zip(rows, inputs):
+        for field in ("market_value", "pnl", "pnl_pct", "weight_pct"):
+            row[field] = computed.get(field)
+    valued = sum(r["market_value"] is not None for r in rows)
+    complete = bool(rows) and valued == len(rows)
+
+    def total(field):
+        if complete and all(r[field] is not None for r in rows):
+            with localcontext() as context:
+                context.prec = 1060
+                return str(sum(Decimal(r[field]) for r in rows))
+        return None
+
+    return dict(trade_date=day, checked_at=now.isoformat(), total=len(rows), valued=valued, complete=complete,
+                timely_count=sum(r["timely"] for r in rows), market_value=total("market_value"),
+                pnl=total("pnl"), rows=rows)
