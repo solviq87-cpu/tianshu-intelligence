@@ -63,21 +63,56 @@ function riskEvidence(r,name,reason){
     "<br>"+(reason===event.title?"":esc(event.title)+" · ")+"发布 "+esc(stamp(event.published_at))+
     " · 首次可知 "+esc(stamp(event.known_at))).join("");
 }
-let runs=[], run, selected, filter="all", tab=0, archiving=false, showingMarket=false;
+let runs=[], run, selected, filter="all", tab=0, section="home";
+const pages={
+  home:["日线选股"],market:["市场与板块"],history:["收盘留档"],
+  session:["盘中观察","/api/session",renderSession],
+};
+let workspaceRequest, workspaceTimer;
+function navigate(key){
+  if(Object.hasOwn(pages,key)){section=key;render();}
+}
+async function workspacePage(url,display,refresh=false){
+  const area=$("workspace-view"), request=new AbortController();
+  workspaceRequest?.abort();
+  workspaceRequest=request;
+  clearTimeout(workspaceTimer);
+  if(!refresh){
+    area.replaceChildren();
+    $("caption").textContent="正在读取本机留档…";
+  }
+  try{
+    const res=await fetch(url,{signal:request.signal,cache:"no-store"});
+    if(!res.ok)throw Error();
+    const data=await res.json();
+    if(request.signal.aborted)return;
+    const interval=display(area,data);
+    if(interval>0)workspaceTimer=setTimeout(()=>workspacePage(url,display,true),interval);
+  }catch{
+    if(request.signal.aborted)return;
+    $("mode").textContent="";
+    area.replaceChildren();
+    $("caption").textContent="读取失败，请检查本机服务和留档后重试。";
+  }
+}
 function reset(){
   selected=null; tab=0; filter="all"; $("search").value="";
 }
 function render(){
   clearChart();
+  workspaceRequest?.abort();
+  clearTimeout(workspaceTimer);
+  const [title,url,display]=pages[section];
+  const showingMarket=section==="market", archiving=section==="history";
   $("market-view").hidden=!showingMarket || !run;
-  $("market").classList.toggle("active",showingMarket);
-  $("history").classList.toggle("active",archiving);
-  $("home").classList.toggle("active",!archiving && !showingMarket);
-  $("title").textContent=archiving?"收盘留档":showingMarket?"市场与板块":"日线选股";
-  $("screen").hidden=archiving || showingMarket || !run;
+  for(const key of Object.keys(pages))$(key).classList.toggle("active",section===key);
+  $("title").textContent=title;
+  $("screen").hidden=section!=="home" || !run;
   $("archives").hidden=!archiving || !run;
-  $("batch").parentElement.hidden=archiving || !run;
-  $("mode").textContent=run && !archiving ? mode(run) : "";
+  $("workspace-view").hidden=!url;
+  $("batch").parentElement.hidden=!!url || archiving || !run;
+  $("mode").textContent=run && !archiving && !url ? mode(run) : "";
+  if(url){workspacePage(url,display);return;}
   if(!run){
     $("caption").textContent="暂无留档，请先在本机运行获授权的日线批次。";
     return;
@@ -163,12 +198,10 @@ function renderDetails(){
   }
 }
 function openRun(i){
-  run=runs[i];archiving=false;reset();render();
+  run=runs[i];reset();navigate(section==="history"?"home":section);
 }
 $("batch").onchange=e=>openRun(Number(e.target.value));
-$("history").onclick=()=>{archiving=true;showingMarket=false;render();};
-$("home").onclick=()=>{archiving=showingMarket=false;render();};
-$("market").onclick=()=>{archiving=false;showingMarket=true;render();};
+for(const key of Object.keys(pages))$(key).onclick=()=>navigate(key);
 $("archives").onclick=e=>{const b=e.target.closest("[data-run]");if(b)openRun(Number(b.dataset.run));};
 $("summary").onclick=e=>{
   const b=e.target.closest("[data-filter]");

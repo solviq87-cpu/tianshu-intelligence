@@ -1,0 +1,56 @@
+"use strict";
+function sessionEvidence(row){
+  const auction=row.auction, relay=row.relay;
+  const fields=[];
+  if(row.source)fields.push(["行情证据",esc(row.source)+" · 源 "+esc(clock(row.source_time))+" · 接收 "+esc(clock(row.received_time))]);
+  if(auction.indicative)fields.push(["竞价指示",price(auction.indicative.price)+" 元 · "+esc(clock(auction.indicative.source_time))+" · 仅供观察"]);
+  if(auction.matched)fields.push(["开盘撮合",price(auction.matched.price)+" 元 · 相对前收 "+esc(auction.gap_pct)+"%"]);
+  if(relay.touched){
+    fields.push(["封板",relay.confirmed_close?"已确认收盘封板 · "+relay.streak+" 连板":
+      relay.sealed?"盘中封板，待收盘确认":relay.breaks?"已开板":"仅证实触及涨停"]);
+    if(relay.first_at){
+      fields.push(["时间","首封 "+clock(relay.first_at)+" · 末封 "+clock(relay.last_at)+" · 打开 "+relay.breaks+" 次"],
+        ["盘面",relay.seal_shares+" 股封单 · 成交 "+yuan(relay.amount_cny)+" · 板块最高 "+relay.sector_streak+" 板"]);
+    }
+  }
+  const kinds={move:"异动",focus_in:"加入重点",focus_out:"退出重点"};
+  for(const e of row.events)fields.push([kinds[e.kind],esc(e.reason)+" · "+esc(e.source)+" · "+esc(clock(e.source_time))+(e.active?"":" · 已过期")]);
+  if(row.intervals_ms?.length)fields.push(["重点实收间隔",row.intervals_ms.slice(-5).map(n=>(n/1000)+" 秒").join(" / ")]);
+  if(row.reasons.length)fields.push(["需注意",esc(row.reasons.join(" · "))]);
+  return fields.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
+}
+function renderSession(area,data){
+  if(!data||data.unavailable){
+    $("caption").textContent=data?.unavailable||"尚无盘中留档。导入有效的盘中快照后可查看观测轨迹。";
+    $("mode").textContent="";
+    area.replaceChildren();
+    return;
+  }
+  const c=data.coverage, plan=data.refresh, live=data.mode==="intraday";
+  $("mode").textContent=live?"本机观测":data.mode==="historical"?"历史回放":"合成样例";
+  $("caption").textContent=data.phase+" · 批次 "+stamp(data.as_of)+" · "+(live?"核对于 ":"按原时点核对 ")+clock(data.checked_at)+" · 仅供观察";
+  const lanes={event:"事件优先",focus:"重点轮转",market:"基础覆盖"};
+  const delays=c.delays_ms;
+  const open=new Set([...area.querySelectorAll("details[open]")].map(e=>e.dataset.entity));
+  const ticker=id=>esc(id.replace(":stock:"," "));
+  const statistics=[["本批可见价格",c.available+" / "+c.total],["报价距核对时点 ≤ 15 秒",c.fresh],
+    ["重点证券",c.focus],["最慢接收",delays.length?delays.at(-1)+" 毫秒":"无有效回包"]];
+  const exceptions=[["缺失",c.missing],["过期",c.stale],["阶段不符",c.phase_mismatch],["冲突",c.conflict],
+    ["暂停",c.paused],["无有效载荷的回包",c.failed]].filter(([,n])=>n).map(([k,n])=>k+" "+n);
+  const why={timeout:"超时",rate_limit:"限流",zero_fields:"字段为空",conflict:"冲突"};
+  area.innerHTML=`<div class="panel figures">${statistics.map(([k,v])=>`<div><small>${k}</small><strong>${v}</strong></div>`).join("")}</div>
+    <div class="panel data-panel"><div class="section-head"><h2>竞价、封板与异动</h2>
+    <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>
+    ${data.rows.map(r=>`<details data-entity="${esc(r.entity_id)}" ${open.has(r.entity_id)?"open":""}>
+      <summary class="session-row"><span><b>${esc(r.name)}</b><small>${ticker(r.entity_id)}</small></span>
+      <span>${r.price===null?"—":price(r.price)}<small>前收 ${price(r.prior)}</small></span>
+      <span>${r.focus?"重点 · ":""}${esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
+      ${icon("down")}</summary><dl>${sessionEvidence(r)}</dl></details>`).join("")}</div>
+    <div class="panel data-panel"><div class="section-head"><h2>刷新安排</h2><small>仅按本批预算核算，未发起外部请求</small></div>
+    ${plan.batches.map(s=>`<p class="check">${lanes[s.lane]}　${s.entities.map(ticker).join("、")}</p>`).join("")||'<p class="muted">当前没有可执行的刷新批次</p>'}
+    ${plan.waiting.length?'<p>在途或等待　'+plan.waiting.map(ticker).join("、")+'</p>':""}
+    ${plan.cancelled.length?'<p>已超时　'+plan.cancelled.map(ticker).join("、")+'</p>':""}
+    ${plan.backoff.map(e=>`<p>${ticker(e.entity_id)} · ${why[e.reason]}，暂停重试</p>`).join("")}</div>`;
+  // Refresh only the active local projection. Freshness is computed by the server.
+  if(live)return 5000;
+}

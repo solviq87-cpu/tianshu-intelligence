@@ -51,7 +51,7 @@ function renderMarket(batch){
 }
 function openStock(batch,row,t=0){
   if(!runs.includes(batch)||!batch.rows.includes(row))return;
-  run=batch;reset();selected=row;tab=t;showingMarket=archiving=false;render();
+  run=batch;reset();selected=row;tab=t;navigate("home");
   $("details").scrollIntoView({block:"nearest"});
 }
 const periods={intraday:"分时","5m":"5分","15m":"15分","30m":"30分","60m":"60分",day:"日",week:"周",month:"月",quarter:"季",year:"年"};

@@ -1,0 +1,122 @@
+"""Local intraday snapshots. Only the inspected projection can leave this module."""
+
+from decimal import Decimal
+import json
+
+from contracts.observation import parse_timestamp
+from tools.verify_daily import CHINA
+from .archive import _transaction, _utc
+from .pipeline import _canonical, _check, _fingerprint
+from .session import analyze_session
+
+
+def _exists(con):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='captures'").fetchone()
+
+
+def _decode(record):
+    mode, day, batch, cutoff, digest, frozen = record
+    data, permit = json.loads(frozen, parse_float=Decimal)
+    _check(_fingerprint([data, permit]) == digest and
+           (data["mode"], data["trade_date"], data["batch_id"], _utc(data["as_of"])) ==
+           (mode, day, batch, cutoff), "盘中留档索引或原件摘要不符")
+    return data, permit
+
+
+def check_sessions(con):
+    if _exists(con):
+        for record in con.execute("SELECT * FROM captures"):
+            _decode(record)
+
+
+def ingest_session(db, snapshot, permit, now, *, demo=False):
+    _check(isinstance(snapshot, dict) and (snapshot.get("mode") == "synthetic") == demo,
+           "盘中样例与私有观测必须分开")
+    view = analyze_session(snapshot, permit, now)
+    scope = view["mode"], view["trade_date"], view["batch_id"]
+    cutoff = _utc(view["as_of"])
+    digest = _fingerprint([snapshot, permit])
+    db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _transaction(db, now) as (con, _):
+        con.execute("""CREATE TABLE IF NOT EXISTS captures(
+            mode TEXT, trade_date TEXT, batch_id TEXT, as_of TEXT,
+            digest TEXT NOT NULL, frozen TEXT NOT NULL,
+            PRIMARY KEY(mode,trade_date,batch_id,as_of))""")
+        prev = con.execute("""SELECT * FROM captures WHERE mode=? AND trade_date=? AND batch_id=?
+                              ORDER BY as_of DESC LIMIT 1""", scope).fetchone()
+        if prev:
+            same = con.execute("""SELECT * FROM captures WHERE mode=? AND trade_date=?
+                                  AND batch_id=? AND as_of=?""", (*scope, cutoff)).fetchone()
+            if same:
+                _decode(same)
+                _check(same[4] == digest, "相同盘中批次时刻已有不同原件")
+                return False
+            prior, rights = _decode(prev)
+            _check(cutoff > prev[3], "拒绝用较早盘中批次覆盖新记录")
+            # A new capture is cumulative. A missing response cannot delete a
+            # previous conflict, a halt or the reason for leaving a focus list.
+            _check(set(map(_fingerprint, prior["observations"])) <=
+                   set(map(_fingerprint, snapshot["observations"])), "盘中续批缺少先前回包或事件链")
+            _check(set(prior.get("focus", [])) == set(snapshot.get("focus", [])),
+                   "起始重点名单改变，后续调整须提供带时点的事件")
+            for entity, stock in rights["master"]["securities"].items():
+                new = permit["master"]["securities"].get(entity)
+                _check(new and all(stock[k] == new[k] for k in ("name", "sector", "reference_close_cny")),
+                       "盘中续批证券、板块或前收不一致")
+                if new != stock:
+                    _check(parse_timestamp(permit["master"]["known_at"]) >
+                           parse_timestamp(rights["master"]["known_at"]), "名册更正须有更新的时点")
+        con.execute("INSERT INTO captures VALUES(?,?,?,?,?,?)",
+                    (*scope, cutoff, digest, _canonical([snapshot, permit])))
+    return True
+
+
+def session_for_run(con, run):
+    """The most recent matching decision-time capture, never a later correction."""
+    if not _exists(con):
+        return None
+    mode = "intraday" if run["mode"] == "daily" else run["mode"]
+    cutoff = parse_timestamp(run["as_of"])
+    record = con.execute("""SELECT * FROM captures WHERE mode=? AND trade_date=? AND batch_id=?
+                            AND as_of<=? ORDER BY as_of DESC LIMIT 1""",
+                         (mode, run["trade_date"], run["batch_id"], _utc(cutoff))).fetchone()
+    if not record:
+        return None
+    data, rights = _decode(record)
+    if parse_timestamp(rights["valid_until"]) <= cutoff:
+        return None
+    view = analyze_session(data, rights, cutoff)
+    view["mode"] = run["mode"]
+    return view
+
+
+def public_session(db, now, demo):
+    if not db.exists():
+        return None
+    with _transaction(db, now) as (con, instant):
+        if not _exists(con):
+            return None
+        record = con.execute("""SELECT * FROM captures WHERE (mode='synthetic')=? AND as_of<=?
+                                ORDER BY as_of DESC, mode='intraday' DESC, rowid DESC LIMIT 1""",
+                             (demo, instant)).fetchone()
+        if record is None:
+            return None
+        data, rights = _decode(record)
+        if data["mode"] == "intraday":
+            # Never revive expired live observations after a system clock rollback.
+            con.execute("CREATE TABLE IF NOT EXISTS capture_clock(id INTEGER PRIMARY KEY, seen TEXT)")
+            con.execute("""INSERT INTO capture_clock VALUES(1,?)
+                           ON CONFLICT(id) DO UPDATE SET seen=max(seen,excluded.seen)""", (instant,))
+            if con.execute("SELECT seen FROM capture_clock").fetchone()[0] != instant:
+                return {"unavailable": "本机时间发生回拨，请校准时钟再读取盘中观测。"}
+            if data["trade_date"] != now.astimezone(CHINA).date().isoformat():
+                return {"unavailable": "上一交易日盘中观测已过期，请导入当日原件。"}
+        if now >= parse_timestamp(rights["valid_until"]):
+            return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
+    result = analyze_session(data, rights, now)
+    result["checked_at"] = now.isoformat() if data["mode"] == "intraday" else result["as_of"]
+    result.pop("batch_id")
+    for row in result["rows"]:
+        for detail in (row, *row["events"], row["auction"].get("indicative", {}), row["auction"].get("matched", {})):
+            detail.pop("observation_id", None)
+    return result

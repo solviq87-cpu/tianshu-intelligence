@@ -71,3 +71,9 @@ python3 tools/release_preflight.py
 ```
 
 第一条在临时目录运行合成输入、命令行、本机 HTTP、重启及回退测试。第二条供固定候选完整回归。第三条必须拒绝发布并返回 1。另见[工程架构](docs/architecture.md)和[发布控制](docs/security.md)。
+
+## 盘中观察
+
+在本机用 `python3 -B -m tianshu session 快照.json 使用依据.json --db private/tianshu.sqlite` 载入沪深普通时段股票观测，再用同库的 `serve` 打开「盘中观察」。无需日线先入库。两份文件共同指定用途、交易日、批次。当天观测用 intraday，获准复核原时点用 historical。使用依据需逐项列出合法来源、授权索引、有效期、允许本地分析及留档、带时点的当日名册与交易阶段。请在私下核实原件和使用权，程序无法代办授权。
+
+快照含判定时刻 as_of、冻结的 v0 observations 和可选的起始重点名单 focus、疑似异动 suspected、分组预算 refresh。字段和单位见 [合成结构示例](tests/test_session.py) 中的 session_fixture 和 packet。指示、撮合、成交、收盘、异动和加入退出按原事件时间区分。同批续传须保留此前回包。过期、冲突、阶段不符或停牌不提供现用价格，超过 15 秒不能作及时证据，涨停触及与收盘封板分开。本机页面只重读留档，显示预算、等待和退避，未向供应商发送请求，未启用正式盘中信号。
