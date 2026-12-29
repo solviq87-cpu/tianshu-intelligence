@@ -68,7 +68,7 @@ def validate(plan):
                     "timeout_ms", "max_bytes", "routes", "daily_at", "retry_seconds"}
     if "daily" not in plan["routes"] and "intraday" in plan:
         keys.remove("daily_at")
-    _check(plan.keys() - {"intraday"} == keys and all(plan[k] is True for k in flags)
+    _check(plan.keys() - {"intraday", "study"} == keys and all(plan[k] is True for k in flags)
            and _text(plan["evidence_ref"]) and _text(plan["batch_id"])
            and all(type(plan[k]) is int and 0 < plan[k] < 2**31
                    for k in ("timeout_ms", "max_bytes", "retry_seconds"))
@@ -82,6 +82,9 @@ def validate(plan):
     if "daily_at" in keys:
         required.update({"daily", "reference"})
     optional = set()
+    if "study" in plan:
+        _check("daily" in required, "自动学习日报需要已核准的收盘批次")
+        required.add("study")
     if "intraday" in plan:
         from .auto_session import validate_settings
         required.add("primary")
@@ -223,7 +226,11 @@ class Reader:
         query = dict(trade_date=self.day, batch_id=plan["batch_id"], mode=mode, **filters)
         sent = self.clock()
         self._valid(sent)
-        timeout = min(plan["timeout_ms"]/1000, (parse_timestamp(plan["valid_until"]) - sent).total_seconds())
+        end = parse_timestamp(plan["valid_until"])
+        if kind == "study":
+            end = min(end, parse_timestamp(plan["study"]["grant"]["valid_until"]))
+        _check(sent < end, "取数前授权已到期")
+        timeout = min(plan["timeout_ms"]/1000, (end - sent).total_seconds())
         raw = _download(url, query, timeout, plan["max_bytes"])
         received = self.clock()
         self._valid(received)

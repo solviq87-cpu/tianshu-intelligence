@@ -10,6 +10,7 @@ from . import owner_cli
 from .archive import _utc
 from .auto_close import EvidenceConflict, _window, auto_close
 from .auto_session import collect_session, next_tick
+from .auto_study import collect_study
 from .session import market_phase
 from .collection import Reader, decode, private_read, validate
 from .operations import _exclusive, capacity
@@ -160,7 +161,10 @@ def _cycle(db, plan, clock, required_bytes, current):
                                                             _context, required_bytes))
         return {"session": dict(job, phase=phase)}
     result = _execute(reader, "close", lambda: collect_close(reader, db, required_bytes))
-    return {"close": result}
+    summary = {"close": result}
+    if "study" in plan and result["state"] in ("new", "resume", "complete"):
+        summary["study"] = _execute(reader, "study", lambda: collect_study(reader, db, required_bytes))
+    return summary
 
 
 def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, report=None, current=None):
@@ -200,6 +204,8 @@ def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, rep
                     wake = due
                 elif result.get("state") == "capacity":
                     wake = last + timedelta(seconds=plan["retry_seconds"])
+                elif "next" in result.get("study", {}):
+                    wake = parse_timestamp(result["study"]["next"])
                 elif "next" in result.get("close", {}):
                     wake = parse_timestamp(result["close"]["next"])
                 else:
