@@ -519,7 +519,8 @@ class WorkbenchTests(unittest.TestCase):
                    {"raw_close": raw | {"code": "609998"}},
                    {"raw_close": raw | {"time": 152959}},
                    {"raw_close": raw | {"snap": raw["snap"][:-1]}}]
-        for idx, value in [(3, 0), (5, 1), (10, 10), (12, "T110"), (13, True), (20, 1), (23, "T0")]:
+        for idx, value in [(2, 1), (3, 0), (5, 1), (10, 10), (12, "T110"), (13, True),
+                           (17, 10), (18, 10), (20, 1), (23, "T0")]:
             snap = raw["snap"].copy()
             snap[idx] = value
             changes.append({"raw_close": raw | {"snap": snap}})
@@ -534,9 +535,29 @@ class WorkbenchTests(unittest.TestCase):
         for patch in [{"code": "009998"}, {"marketTime": "2026-07-07"}, {"tradingPhaseCode2": "01"},
                       {"isST": True}, {"tradable": False}, {"isDelisting": True}, {"isCDR": True},
                       {"volume": 1}, {"amountAhT": 11}, {"high": "10.99"}, {"close": "11"},
+                      {"deltaPercent": "-10.00"}, {"deltaPercent": "10.01"},
                       {"picupdata": [["15:00", "9"], ["15:30", "11"]]}]:
             with self.subTest(patch=patch), self.assertRaises(ValueError):
                 verify_daily(ref, [obs | {"raw_close": raw | {"data": raw["data"] | patch}}])
+
+    def test_conflicting_native_prices_and_shared_hosts_never_open_archive(self):
+        data, ref, permit = exchange_fixture("SSE")
+        data["observations"][0]["raw_close"]["snap"][17] = 10
+        self.ingest(data, ref, permit, expected=1)
+
+        data, ref, permit = exchange_fixture("SZSE")
+        data["evidence"][0]["turnover_pct"] = 2
+        q = data["observations"][0]["raw_close"]["data"]
+        q.update(close="10.10", delta="0.90", deltaPercent="-8.91")
+        ref["reference_closes"][data["evidence"][0]["entity_id"]] = 10.1
+        self.ingest(data, ref, permit, expected=1)
+        q["deltaPercent"] = "8.91"
+        backup = "https://www.sse.org.cn/api/market/"
+        permit["sources"].append(backup)
+        self.ingest(data, ref | {"benchmark": ref["benchmark"] | {"upstream": backup}},
+                    permit, expected=1)
+        self.assertFalse(self.db.exists())
+        self.ingest(data, ref, permit)
 
     def test_pending_daily_review_cannot_survive_china_midnight(self):
         data, ref, permit = fixture("daily")
