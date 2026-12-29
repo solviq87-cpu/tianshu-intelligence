@@ -171,7 +171,7 @@ def _run(data, ref, now, permit):
     _check(now.utcoffset() is not None, "当前时刻缺少时区")
     _check(data.keys() <= {"observations", "mode", "decision_at", "expires_at", "calendar_source",
                            "master_source", "evidence", "market"}, "快照含未核验字段")
-    verify_daily(ref, data["observations"], require_independent=data.get("mode") != "synthetic")
+    quotes = verify_daily(ref, data["observations"], require_independent=data.get("mode") != "synthetic")
     verified = parse_timestamp(ref["as_of"])
     _check("decision_at" not in data or data["mode"] == "historical",
            "仅历史回放可另列原判定时刻")
@@ -211,8 +211,9 @@ def _run(data, ref, now, permit):
     data = data | {field: sorted(data[field], key=lambda r: r["entity_id"])
                    for field in ("observations", "evidence")}
     rows = []
-    for obs in data["observations"]:
-        entity = obs["entity_id"]
+    for original in data["observations"]:
+        entity = original["entity_id"]
+        obs, native = quotes[entity]
         ev = by_key[entity]
         _check(ev.keys() <= {"entity_id", "trade_date", "batch_id", "known_at", "source",
                              "name", "sector", "turnover_pct", "turnover_bp", "volume_ratio",
@@ -233,11 +234,12 @@ def _run(data, ref, now, permit):
         pct = (Fraction(price) - Fraction(prior)) * 100 / Fraction(prior)
         factors = ev.get("factors", {})
         _check(isinstance(factors, dict), "因子格式有误")
-        key = SnapshotKey(entity, day, batch, _fingerprint([obs, ev, market]))
-        amount, turnover = daily_measures(ev)
+        key = SnapshotKey(entity, day, batch, _fingerprint([original, ev, market]))
+        amount, turnover = daily_measures(ev, native)
         facts = DailyFacts(key, obs["quality"], quote["trade_status"], ev.get("is_st"),
                            ev.get("tradable"), turnover, amount,
-                           ev.get("amount_unit"), factors.get("riskScore"), name=ev["name"])
+                           "CNY" if native else ev.get("amount_unit"), factors.get("riskScore"),
+                           name=ev["name"])
         sector, sector_reason = _risk(ev.get("sector_risk"))
         announcements, ann_reason = _announcements(ev.get("announcements"), entity, known)
         review = RiskReview(key, market_state, sector, announcements)

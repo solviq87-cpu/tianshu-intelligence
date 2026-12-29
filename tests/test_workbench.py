@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from tianshu.archive import save
 from tianshu.pipeline import analyze
 from tianshu.web import public_runs
+from tools.verify_daily import SSE_COLUMNS, verify_daily
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +65,40 @@ def fixture(mode="historical", *, day="2020-01-02", hour=15):
                   master=dict(scope, securities={entity: security}),
                   local_analysis_and_archive=True,
                   valid_until=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
+    return data, ref, permit
+
+
+def exchange_fixture(source):
+    """Fictitious exchange-shaped close. No vendor data or access rights."""
+    day = "2026-07-07"
+    data, ref, permit = fixture(day=day)
+    stock, = data["evidence"]
+    sh = source == "SSE"
+    code = "609999" if sh else "009999"
+    entity = ("SH" if sh else "SZ") + ":stock:" + code
+    master = permit["master"]["securities"]
+    master[entity] = master.pop(stock["entity_id"])
+    permit["sources"].append(source)
+    del stock["amount"], stock["amount_unit"], stock["turnover_pct"]
+    now = day + "T15:35:00+08:00"
+    stock.update(entity_id=entity, known_at=now)
+    data["market"]["known_at"] = now
+    ref.update(source=source, as_of=now, closes={entity: 11}, reference_closes={entity: 10})
+    ref["quote_origin"]["upstream"] = source
+    record = dict(entity_id=entity, source=source, quality="available", batch_id=ref["batch_id"],
+                  received_time=day + "T15:31:00+08:00")
+    if sh:
+        snap = [stock["name"], 11, 10, 1, 4_998_900, 500_000, 10, 10, [], [], 11, 9,
+                "E110    ", 200, 0, 20, 0, 11, 9, 100, 1100, "", "N", "D0      "]
+        record.update(select=SSE_COLUMNS, raw_close=dict(code=code, date=20260707, time=153000, snap=snap))
+    else:
+        quote = dict(code=code, name=stock["name"], now="11.00", close="10.00", delta="1.00",
+                     open="10.00", high="11", low="9", volume=5000, amount=4_998_900,
+                     marketTime=day + " 15:30:00", volumeAhT=1, amountAhT=1100,
+                     tradingPhaseCode1="00", tradingPhaseCode2="00", isCDR=False,
+                     isDelisting=None, picupdata=[["15:00", "11.00"], ["15:30", "11.00"]])
+        record["raw_close"] = dict(code="0", datetime=day + " 15:30", message="成功", data=quote)
+    data["observations"] = [record]
     return data, ref, permit
 
 
@@ -376,6 +411,95 @@ class WorkbenchTests(unittest.TestCase):
         self.ingest(data, ref, permit)
         row, = public_runs(self.db, AS_OF, False)[0]["rows"]
         self.assertEqual((row["amount"], row["status"]), ("5000000.000", "eligible"))
+
+    def test_native_close_matches_the_same_pipeline_and_archive(self):
+        for source, expected in (("SSE", "eligible"), ("SZSE", "observe")):
+            data, ref, permit = exchange_fixture(source)
+            now = datetime.fromisoformat(ref["as_of"])
+            run = analyze(data, ref, now, permit)
+            self.assertEqual(json.loads(run["frozen_inputs"]), [ref, data])
+            self.db = self.directory / (source + ".sqlite")
+            self.ingest(data, ref, permit)
+            self.ingest(data, ref, permit)
+            with self.serve(self.db) as port:
+                stored, = json.loads(self.request(port))
+            row, = stored["rows"]
+            self.assertNotIn("raw_close", json.dumps(stored))
+            self.assertEqual((row["amount"], row["status"]), ("5000000.000", expected))
+            self.assertEqual((row["pct"], row["notification"]), ("+10.00", "不发送"))
+            self.assertEqual(row["source_time"], "2026-07-07T15:30:00+08:00")
+            self.assertEqual(row["turnover"], "2.00" if source == "SSE" else None)
+            if source == "SZSE":
+                self.assertIn("换手率缺失或无效", row["reasons"])
+                data["evidence"][0]["turnover_pct"] = 2
+                self.assertEqual(analyze(data, ref, now, permit)["rows"][0]["status"], "eligible")
+            raw = data["observations"][0]["raw_close"]
+            if source == "SSE":
+                raw["snap"][4] -= 1
+            else:
+                raw["data"]["amount"] -= 1
+            low, = analyze(data, ref, now, permit)["rows"]
+            self.assertEqual((low["status"], low["amount"]), ("blocked", "4999999.000"))
+            data["evidence"][0]["amount"] = 5_000_001
+            with self.assertRaises(ValueError):
+                analyze(data, ref, now, permit)
+
+    def test_native_close_rejects_false_independence_and_misbound_evidence(self):
+        for source, relay in (("SSE", "yunhq.sse.com.cn:32042"), ("SZSE", "https://www.szse.cn/api/")):
+            data, ref, permit = exchange_fixture(source)
+            now = datetime.fromisoformat(ref["as_of"])
+            obs = data["observations"]
+            for name in (relay, "上海证券交易所" if source == "SSE" else "深交所"):
+                bench = ref["benchmark"] | {"upstream": name}
+                with self.assertRaisesRegex(ValueError, "共用上游"):
+                    verify_daily(ref | {"benchmark": bench}, obs)
+            with self.assertRaises(ValueError):
+                verify_daily(ref | {"quote_origin": ref["quote_origin"] | {"upstream": "other"}}, obs)
+            for patch in ({"quality": "stale"}, {"received_time": ref["session_close"]},
+                          {"source_time": ref["as_of"]}, {"entity_id": "BJ:stock:990099"}):
+                with self.subTest(patch=patch), self.assertRaises(ValueError):
+                    verify_daily(ref, [obs[0] | patch])
+            stock = data["evidence"][0]
+            for patch in ({"amount_unit": "万元"}, {"amount": 4_998_900},
+                          {"amount_parts": dict(auction_cny=5_000_000, after_hours_cny=0, total_wan_cny=500)}):
+                with self.subTest(patch=patch), self.assertRaises(ValueError):
+                    analyze(data | {"evidence": [stock | patch]}, ref, now, permit)
+            if source == "SSE":
+                stock["turnover_pct"] = 200
+                with self.assertRaises(ValueError):
+                    analyze(data, ref, now, permit)
+            else:
+                obs[0]["raw_close"]["data"]["name"] = "合成另一证券"
+                with self.assertRaises(ValueError):
+                    analyze(data, ref, now, permit)
+
+    def test_native_source_clock_column_order_prices_units_and_state(self):
+        data, ref, _ = exchange_fixture("SSE")
+        obs, = data["observations"]
+        raw = obs["raw_close"]
+        changes = [{"select": SSE_COLUMNS.replace("name,last", "last,name")},
+                   {"raw_close": raw | {"date": 2026070, "time": 7153000}},
+                   {"raw_close": raw | {"code": "609998"}},
+                   {"raw_close": raw | {"time": 152959}},
+                   {"raw_close": raw | {"snap": raw["snap"][:-1]}}]
+        for idx, value in [(3, 0), (5, 1), (10, 10), (12, "T110"), (13, True), (20, 1), (23, "T0")]:
+            snap = raw["snap"].copy()
+            snap[idx] = value
+            changes.append({"raw_close": raw | {"snap": snap}})
+        for patch in changes:
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                verify_daily(ref, [obs | patch])
+        data, ref, _ = exchange_fixture("SZSE")
+        obs, = data["observations"]
+        raw = obs["raw_close"]
+        with self.assertRaisesRegex(ValueError, "返回失败"):
+            verify_daily(ref, [obs | {"raw_close": raw | {"message": "失败"}}])
+        for patch in [{"code": "009998"}, {"marketTime": "2026-07-07"}, {"tradingPhaseCode2": "01"},
+                      {"isST": True}, {"tradable": False}, {"isDelisting": True}, {"isCDR": True},
+                      {"volume": 1}, {"amountAhT": 11}, {"high": "10.99"}, {"close": "11"},
+                      {"picupdata": [["15:00", "9"], ["15:30", "11"]]}]:
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                verify_daily(ref, [obs | {"raw_close": raw | {"data": raw["data"] | patch}}])
 
     def test_pending_daily_review_cannot_survive_china_midnight(self):
         data, ref, permit = fixture("daily")

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from contracts.observation import parse_timestamp, validate_observation
 
@@ -20,6 +21,15 @@ QUOTE_FIELDS = {
     "close_cny_unadjusted", "reference_close_cny",
 }
 STOCK = re.compile(r"(?:SH|SZ|BJ):stock:[0-9]{6}")
+SSE_COLUMNS = ("name,last,chg_rate,change,amount,volume,open,prev_close,ask,bid,high,low,"
+               "tradephase,turnover_ratio,totalValue,amp_rate,circulating,up_limit,down_limit,"
+               "fp_volume,fp_amount,cpxxprodusta,cpxxlmttype,fp_phase")
+SZSE_COLUMNS = frozenset((
+    "code name close open now high low volume amount delta deltaPercent lastVolume marketTime "
+    "sellbuy5 sellbuy1 picupdata picdowndata picavgprice groupId volumeAhT amountAhT "
+    "tradingPhaseCode1 tradingPhaseCode2 isCDR isNoProfit isVoteDifferent isVIE isRegistration "
+    "change20PerLimit isDelisting"
+).split())
 
 
 def _unique_object(pairs):
@@ -41,12 +51,18 @@ def _load(path):
                          parse_float=Decimal, parse_constant=_reject_constant)
 
 
-def _price(value):
-    if type(value) not in (int, Decimal) or not Decimal(value).is_finite() or value <= 0:
-        raise ValueError("收盘价与参考前收必须是有限正数")
+def _quote_number(value):
+    if type(value) not in (int, Decimal) or not Decimal(value).is_finite():
+        raise ValueError("报价数值无效")
     number = Decimal(value)
     if abs(number.as_tuple().exponent) > 256 or number.adjusted() > 256:
         raise ValueError("报价超出可精确核对范围")
+    return value
+
+
+def _price(value):
+    if _quote_number(value) <= 0:
+        raise ValueError("收盘价与参考前收必须是有限正数")
     return value
 
 
@@ -64,8 +80,27 @@ def _in_units(value, scale):
     return units.numerator
 
 
-def daily_measures(record):
+def daily_measures(record, native=None):
     """Map supplied close evidence only. Never fetch or infer missing trades."""
+    if native:
+        if record.get("name") != native["name"] or record.get("amount_unit", "CNY") != "CNY":
+            raise ValueError("收盘原表与证券名称或金额单位冲突")
+        if "turnover_bp" in native:
+            if "turnover_bp" in record and (type(record["turnover_bp"]) is bool
+                                            or record["turnover_bp"] != native["turnover_bp"]):
+                raise ValueError("申报基点换手与收盘原表冲突")
+            record = record | {"turnover_bp": native["turnover_bp"]}
+        fields = ("auction_cny", "after_hours_cny")
+        if "amount_parts" in record:
+            parts = record["amount_parts"]
+            if not isinstance(parts, dict) or any(parts.get(k) != native[k] for k in fields):
+                raise ValueError("申报成交额组成与收盘原表冲突")
+        millis = sum(_in_units(native[k], 1000) for k in fields)
+        exact = Decimal(f"{millis}e-3")
+        declared = record.get("amount", exact)
+        if type(declared) not in (int, Decimal) or declared != exact:
+            raise ValueError("申报成交额与收盘原表冲突")
+        record = record | {"amount": exact, "amount_unit": "CNY"}
     turnover = record.get("turnover_pct")
     if "turnover_bp" in record:
         points = record["turnover_bp"]
@@ -113,6 +148,21 @@ def normalized_id(value):
     return key
 
 
+def _source_id(value):
+    key = normalized_id(value)
+    parsed = urlsplit(key if "://" in key or key.startswith("//") else "//" + key)
+    if parsed.username is not None or parsed.query or parsed.fragment:
+        raise ValueError("来源标识不能包含账号、请求参数或链接片段")
+    host = (parsed.hostname or "").rstrip(".")
+    if (key in {"上交所", "上海证券交易所", "shanghaistockexchange", "xshg"}
+            or host == "sse.com.cn" or host.endswith(".sse.com.cn")):
+        return "sse"
+    if (key in {"深交所", "深圳证券交易所", "shenzhenstockexchange", "xshe"}
+            or host == "szse.cn" or host.endswith(".szse.cn")):
+        return "szse"
+    return key
+
+
 def _verify_origins(reference, day, end, cutoff):
     primary, other = reference["quote_origin"], reference["benchmark"]
     common = {"upstream", "evidence_ref"}
@@ -120,8 +170,8 @@ def _verify_origins(reference, day, end, cutoff):
             or not isinstance(other, dict) or other.keys() != common | {
                 "source", "batch_id", "trade_date", "source_time", "received_time", "known_at"}):
         raise ValueError("行情或独立核价来源字段缺失或多余")
-    primary_ids = {normalized_id(reference["source"]), normalized_id(primary["upstream"])}
-    other_ids = {normalized_id(other["source"]), normalized_id(other["upstream"])}
+    primary_ids = {_source_id(reference["source"]), _source_id(primary["upstream"])}
+    other_ids = {_source_id(other["source"]), _source_id(other["upstream"])}
     if primary_ids & other_ids:
         raise ValueError("行情与核价基准为同源或共用上游")
     if (normalized_id(primary["evidence_ref"]) == normalized_id(other["evidence_ref"])
@@ -139,8 +189,104 @@ def _verify_origins(reference, day, end, cutoff):
         raise ValueError("独立核价交易日或时点不符")
 
 
+def _reported_number(value):
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", value):
+        value = Decimal(value)
+    return _quote_number(value)
+
+
+def _local_stamp(value, pattern):
+    try:
+        at = datetime.strptime(value, pattern).replace(tzinfo=CHINA)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("原表缺少完整有效的源端日期和时刻") from exc
+    if value != at.strftime(pattern):
+        raise ValueError("原表源端时间格式不符")
+    return at
+
+
+def _exchange_close(record):
+    """Project only the verified mainland stock close formats into the v0 envelope."""
+    source, raw = record["source"], record["raw_close"]
+    keys = {"entity_id", "source", "batch_id", "quality", "received_time", "raw_close"}
+    if not isinstance(raw, dict) or record["quality"] != "available":
+        raise ValueError("收盘原表缺失或不可用")
+    if source == "SSE":
+        if (record.keys() != keys | {"select"} or record["select"] != SSE_COLUMNS
+                or raw.keys() != {"code", "date", "time", "snap"}
+                or type(raw["date"]) is not int or type(raw["time"]) is not int
+                or not isinstance(raw["snap"], list) or len(raw["snap"]) != 24):
+            raise ValueError("沪市收盘原表列序或结构不符")
+        q = dict(zip(SSE_COLUMNS.split(","), raw["snap"], strict=True))
+        if q["tradephase"].strip() != "E110" or q["fp_phase"].strip() != "D0":
+            raise ValueError("沪市收盘或盘后状态未核实")
+        if len(str(raw["date"])) != 8 or len(str(raw["time"])) != 6:
+            raise ValueError("沪市源端日期或时刻不完整")
+        stamp = f'{raw["date"]}{raw["time"]}'
+        at = _local_stamp(stamp, "%Y%m%d%H%M%S")
+        entity = "SH:stock:" + raw["code"]
+        last, prior, change = q["last"], q["prev_close"], q["change"]
+        post_volume, post_amount = q["fp_volume"], q["fp_amount"]
+        bp = q["turnover_ratio"]
+        measures = {"turnover_bp": None if bp is None else _in_units(bp, 1)}
+    elif source == "SZSE":
+        if (record.keys() != keys or raw.keys() != {"code", "datetime", "data", "message"}
+                or raw["code"] != "0" or raw["message"] != "成功" or not isinstance(raw["data"], dict)):
+            raise ValueError("深市收盘原表缺失或源端返回失败")
+        q = raw["data"]
+        if (q.keys() - SZSE_COLUMNS or q["tradingPhaseCode1"] != "00" or q["tradingPhaseCode2"] != "00"
+                or q["isCDR"] is not False or q["isDelisting"] is not None):
+            raise ValueError("深市交易状态或普通股票类型未核实")
+        at = _local_stamp(q["marketTime"], "%Y-%m-%d %H:%M:%S")
+        if raw["datetime"] != at.strftime("%Y-%m-%d %H:%M"):
+            raise ValueError("深市源端时刻不符")
+        entity = "SZ:stock:" + q["code"]
+        # In this feed 'close' is the applicable previous close.
+        last, prior, change = q["now"], q["close"], q["delta"]
+        post_volume, post_amount = q["volumeAhT"], q["amountAhT"]
+        measures = {}
+    else:
+        raise ValueError("不支持该收盘原表来源")
+    if (at.date().isoformat() < "2026-07-06" or (at.hour, at.minute) < (15, 30)
+            or not re.fullmatch(r"(?:SH:stock:60|SZ:stock:00)[0-9]{4}", entity)):
+        raise ValueError("原表不在已核对的沪深主板盘后时段或证券范围")
+    last, prior, change = map(_reported_number, (last, prior, change))
+    low, opening, high = (_price(_reported_number(q[k])) for k in ("low", "open", "high"))
+    if (not low <= opening <= high or not low <= last <= high
+            or Fraction(last) - Fraction(prior) != Fraction(change)):
+        raise ValueError("收盘原表价格区间或涨跌额冲突")
+    volume = _in_units(q["volume"], 1)
+    amount = Fraction(_in_units(q["amount"], 1000), 1000)
+    if volume <= 0 or amount <= 0:
+        raise ValueError("缺少实际成交量额")
+    # SZSE displays whole lots. Bound the range, never reconstruct an
+    # exact share count or a turnover rate from this display.
+    minimum, maximum = volume, volume
+    if source == "SZSE":
+        minimum, maximum = volume * 100 - 99, volume * 100 + 99
+        if "picupdata" in q:
+            series = q["picupdata"]
+            if not isinstance(series, list) or not all(isinstance(p, list) and len(p) >= 2 for p in series):
+                raise ValueError("深市收市记录格式不符")
+            for clock in ("15:00", "15:30"):
+                if [_reported_number(p[1]) for p in series if p[0] == clock] != [last]:
+                    raise ValueError("深市收市记录与收盘价冲突")
+    if not Fraction(low) * minimum <= amount <= Fraction(high) * maximum:
+        raise ValueError("竞价成交量额与高低价不相容")
+    shares = _in_units(post_volume, 1) * (100 if source == "SZSE" else 1)
+    if Fraction(last) * shares * 1000 != _in_units(post_amount, 1000):
+        raise ValueError("盘后固定价格成交量额不符")
+    normalized_id(q["name"])
+    measures.update(name=q["name"], auction_cny=q["amount"], after_hours_cny=post_amount)
+    row = {k: record[k] for k in ("entity_id", "source", "quality", "received_time")}
+    row.update(schema_version=0, source_time=at.isoformat(), payload=dict(
+        entity_id=entity, batch_id=record["batch_id"], trade_date=at.date().isoformat(),
+        trade_status="traded", close_cny_unadjusted=last, reference_close_cny=prior))
+    return row, measures
+
+
 def verify_daily(reference, observations, *, require_independent=False):
-    """Compare one close batch. Only field checks may omit the two origins."""
+    """Return verified v0 observations and associated native measurements by identity."""
     basic = {"session_close", "as_of", "source", "batch_id", "closes", "reference_closes"}
     origins = {"quote_origin", "benchmark"}
     if not isinstance(reference, dict) or set(reference) not in (basic, basic | origins):
@@ -167,8 +313,17 @@ def verify_daily(reference, observations, *, require_independent=False):
         raise ValueError("基准收盘价和参考前收须覆盖相同的非空证券集合")
     if not isinstance(observations, list):
         raise ValueError("待核对行情必须是数组")
-    seen = set()
-    for row in observations:
+    verified = {}
+    for record in observations:
+        row, measures = record, {}
+        if isinstance(record, dict) and "raw_close" in record:
+            try:
+                row, measures = _exchange_close(record)
+            except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
+                raise ValueError("收盘原表字段缺失或类型不符") from exc
+            if ("quote_origin" in reference and
+                    _source_id(reference["quote_origin"]["upstream"]) != _source_id(row["source"])):
+                raise ValueError("收盘原表上游不符")
         try:
             validate_observation(row)
         except ValueError as exc:
@@ -183,9 +338,8 @@ def verify_daily(reference, observations, *, require_independent=False):
             raise ValueError("行情批次不符或交易状态未确认正常成交")
         if not STOCK.fullmatch(key) or key not in expected or key != quote.get("entity_id"):
             raise ValueError("证券身份不符")
-        if key in seen:
+        if key in verified:
             raise ValueError("同一证券重复返回")
-        seen.add(key)
         source_time = parse_timestamp(row["source_time"])
         if quote["trade_date"] != day or source_time.astimezone(CHINA).date().isoformat() != day:
             raise ValueError("行情交易日不符")
@@ -195,8 +349,10 @@ def verify_daily(reference, observations, *, require_independent=False):
             raise ValueError("当日适用参考前收不符")
         if _price(quote["close_cny_unadjusted"]) != _price(expected[key]):
             raise ValueError("不复权收盘价不符")
-    if seen != expected.keys():
+        verified[key] = row, measures
+    if verified.keys() != expected.keys():
         raise ValueError("缺少应返回的证券")
+    return verified
 
 
 def main():

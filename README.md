@@ -31,7 +31,7 @@ python3 -m tianshu serve --port 3001
 
 当日日线过期或跨日后，不能再按当日用途导入。获准历史回放如有跨日核验，快照须提供交易日当时的 decision_at。它来自原判定记录，须在当日收盘后且早于 expires_at。reference.as_of 是实际核验时刻。保留行情与核价实际接收时刻，包括事后下载时间。所有业务依据须在原判定时已可知，缺少原始时点不得用下载时间、报告日期或固定的收盘钟点替代。历史回放不进入待审队列。
 
-已按人民币元和百分点核准的 amount、turnover_pct 可直接使用。若获准原表分列竞价和盘后金额，或换手率以整数基点披露，参照[原表单位映射](contracts/daily_eligibility.md#原表单位映射)。个股证据中的 volume_ratio 只接受原规则口径的实测量比，缺少时不要填 1。非法量比会导致整批拒绝，即使已提供评分也一样。
+已按人民币元和百分点核准的 amount、turnover_pct 可直接使用。获准的[沪深收盘原表](contracts/observation.md#沪深收盘原表)可经同一入口读取。若原表分列竞价和盘后金额，或换手率以整数基点披露，参照[原表单位映射](contracts/daily_eligibility.md#原表单位映射)。个股证据中的 volume_ratio 只接受原规则口径的实测量比，缺少时不要填 1。非法量比会导致整批拒绝，即使已提供评分也一样。
 
 授权文件还须包含独立于行情导出的当日日历 calendar 和名册 master，不得由待验行情反填。两者都要提供 source、trade_date 和首次可知时刻 known_at。来源分别与快照的 calendar_source 和 master_source 匹配。
 
