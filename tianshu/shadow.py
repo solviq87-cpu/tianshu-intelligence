@@ -300,28 +300,50 @@ def _verify(item, base, report, recorded):
                 stress_gain_pct=factor["stress_gain_pct"])
 
 
+def _reproduce_pair(con, item, report_id, instant):
+    """A stored approval candidate may predate a correction to outcome handling."""
+    base, created = _study(con, item["report"], instant)
+    reproduce_study(con, base, created)
+    report, recorded = _study(con, report_id, instant)
+    reproduce_study(con, report, recorded)
+    return _verify(item, base, report, recorded)
+
+
+def _recheck(con, item, instant):
+    previous = item["verified"]
+    detail = _reproduce_pair(con, item, previous["report"], instant)
+    _check(previous == dict(detail, report=previous["report"]), "复验结论与原登记不符，禁止审批")
+
+
 def verify_shadow(db, candidate_id, report_id, now):
     with _transaction(db, now) as (con, instant):
         items, _, head = _book(con, instant)
         item = items[candidate_id]
         _check(item["state"] == "观察中", "已决定版本不接受替换报告")
-        if report_id == item.get("verified", {}).get("report"):
-            return
-        base, _ = _study(con, item["report"], instant)
-        report, recorded = _study(con, report_id, instant)
-        reproduce_study(con, report, recorded)
-        detail = _verify(item, base, report, recorded)
         old = item.get("verified")
-        _check(not old or detail["days"] >= old["days"] and recorded > old["recorded"],
+        if old and report_id == old["report"]:
+            _recheck(con, item, instant)
+            return
+        detail = _reproduce_pair(con, item, report_id, instant)
+        _check(not old or detail["days"] >= old["days"] and detail["recorded"] > old["recorded"],
                "不得以旧复验覆盖新证据")
         _append(con, head, instant, "verify", candidate_id, detail, study=report_id)
+
+
+def _decision_target(con, item, action, active, head, instant):
+    # Historical decisions replay their original state. Check current reproducibility
+    # only on a new approval, separately at preview and before consuming confirmation.
+    target = _target(item, action, active, head)
+    if action == "shadow_approve":
+        _recheck(con, item, instant)
+    return target
 
 
 def preview_decision(db, candidate_id, action, now):
     with _transaction(db, now) as (con, instant):
         items, active, head = _book(con, instant)
         item = items[candidate_id]
-        return _view(item, active), _target(item, action, active, head)
+        return _view(item, active), _decision_target(con, item, action, active, head, instant)
 
 
 def shadow_target(db, candidate_id, action, now):
@@ -334,7 +356,7 @@ def decide_shadow(db, candidate_id, action, code, now):
 
     with _transaction(db, now) as (con, instant):
         items, active, head = _book(con, instant)
-        target = _target(items[candidate_id], action, active, head)
+        target = _decision_target(con, items[candidate_id], action, active, head, instant)
         owner = consume_confirmation(db, code, action, target, now)
         _check(isinstance(owner, str) and re.fullmatch("[0-9a-f]{32}", owner), "本人确认无效")
         _append(con, head, instant, action, candidate_id, dict(owner=_fingerprint(owner), target=target))
@@ -345,4 +367,14 @@ def public_shadows(db, now, demo):
         return []
     with _transaction(db, now) as (con, instant):
         items, active, _ = _book(con, instant)
-        return [_view(item, active) for item in reversed(items.values())]
+        results = []
+        for item in reversed(items.values()):
+            view = _view(item, active)
+            if view["ready"]:
+                try:
+                    _recheck(con, item, instant)
+                except ValueError:
+                    view.update(ready=False, state="复验待核")
+                    view["failures"].append("原研究或前向复验无法按当时证据复现，暂停审批。请核对两份报告。")
+            results.append(view)
+        return results
