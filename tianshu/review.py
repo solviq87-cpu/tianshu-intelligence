@@ -94,11 +94,13 @@ def _intraday(row, reading, cutoff):
     return facts
 
 
-def _plan(row, facts, future, timely):
+def _plan(row, facts, future, timely, hold):
     if row["status"] != "eligible":
         return False, "原信号未入选"
     if not timely:
         return False, "原判定已失效或缺冻结依据"
+    if hold:
+        return False, "原判时关联事件风险未解除" if hold == "block" else "原判时关联事件仍待核实"
     if facts["session_status"] in ("风险拦截", "暂停", "冲突"):
         return False, "盘中风险或证据冲突，须复核"
     if not future:
@@ -111,7 +113,7 @@ def _plan(row, facts, future, timely):
     return True, "仅列入次日复核，届时须重核交易资格、行情和风险"
 
 
-def _snapshot(run, instant, session):
+def _snapshot(run, instant, session, holds=None):
     from .pipeline import _fingerprint
 
     if not run.get("frozen_inputs"):
@@ -139,7 +141,8 @@ def _snapshot(run, instant, session):
         if _fingerprint([quotes[entity], by_key[entity], market]) != row["snapshot_id"]:
             raise ValueError("复盘与原证券快照不符")
         facts = _intraday(row, readings.get(entity), cutoff)
-        candidate, plan = _plan(row, facts, future, timely)
+        hold = holds.get(row["signal_id"]) if holds else None
+        candidate, plan = _plan(row, facts, future, timely, hold)
         rows.append(dict(entity_id=entity, signal_id=row["signal_id"], name=row["name"], sector=row["sector"],
                          price=row["price"], status=row["status"], reasons=row["reasons"], risk=row["risk"],
                          hits=[rule["name"] for rule in row["rules"] if rule["hit"] is True],
@@ -203,7 +206,11 @@ def capture_review(con, run_id, run, instant, session=None):
         for old_id, original in con.execute("SELECT id,frozen FROM runs WHERE id<>?", (run_id,)):
             con.execute("INSERT INTO close_reviews VALUES(?,NULL,?)", (old_id, _digest(old_id, original, None)))
     original, = con.execute("SELECT frozen FROM runs WHERE id=?", (run_id,)).fetchone()
-    record = _snapshot(run, _utc(instant), session)
+    # The archive may be written later. Do not apply either a new risk or
+    # a new release retroactively to the frozen plan.
+    holds = (event_holds(con, run["as_of"], decision_run_id=run_id)
+             if run["mode"] == "daily" and run.get("next_session") else None)
+    record = _snapshot(run, _utc(instant), session, holds)
     frozen = json.dumps(record, allow_nan=False, ensure_ascii=False, sort_keys=True)
     con.execute("INSERT INTO close_reviews VALUES(?,?,?)", (run_id, frozen, _digest(run_id, original, frozen)))
 

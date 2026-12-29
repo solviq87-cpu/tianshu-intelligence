@@ -83,8 +83,8 @@ def _has_events(con):
     return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='news_events'").fetchone()
 
 
-def event_holds(con, now):
-    """Current daily holds for the review queue, using the caller's transaction."""
+def event_holds(con, now, *, decision_run_id=None):
+    """Daily holds for a live read, or only what was known at a run's decision."""
     if not _has_events(con):
         return {}
     instant = _utc(now)
@@ -94,10 +94,12 @@ def event_holds(con, now):
             JOIN signals original ON original.mode=e.mode AND original.signal_id=e.signal_id
             JOIN signals current ON current.mode=original.mode AND current.entity_id=original.entity_id
                 AND current.trade_date>=original.trade_date
-            WHERE e.mode='daily' AND NOT EXISTS (
+            WHERE e.mode='daily' AND (? IS NULL OR (current.run_id=? AND e.imported_at<=?))
+            AND NOT EXISTS (
               SELECT 1 FROM news_events n WHERE n.mode=e.mode
               AND n.signal_id=e.signal_id AND n.previous_id=e.event_id
-              AND (n.imported_at<=? OR e.imported_at>?))""", (instant, instant)):
+              AND (n.imported_at<=? OR e.imported_at>?))""",
+            (decision_run_id, decision_run_id, instant, instant, instant)):
         # Retain the head visible at this instant as well as a later terminal
         # revision after a clock rollback. A future release can neither reopen
         # the opportunity nor weaken a block still in force at this instant.
