@@ -1,0 +1,26 @@
+# Local secrets and private runtime state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials/
+private/
+runtime/
+data/
+logs/
+*.sqlite
+*.sqlite3
+*.db
+
+# Local caches and generated output
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+dist/
+build/
