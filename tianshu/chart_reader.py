@@ -6,7 +6,7 @@ from .chart_evidence import chart_series
 from .events import apply_events
 from .market import overview
 from .rotation import rotation
-from .web import _project_evidence
+from .evidence import project_evidence
 
 
 def _selected(con, now, demo, signal, snapshot):
@@ -55,7 +55,7 @@ def _stock_history(con, target, entity):
             continue
         # Verify and discard each day's private input before advancing to
         # the next batch. No history-wide array of original receipts.
-        _project_evidence(previous)
+        project_evidence(previous, subset=True)
         _trim(previous)
         previous.pop("rotation_evidence", None)
         yield previous
@@ -100,10 +100,10 @@ def read_chart(db, now, demo, signal, snapshot, *, period="day", basis="unadjust
 
     # Compute the whole same-batch comparison exactly once. No read path
     # returns runs, frozen inputs, source receipts or the underlying indexes.
-    _project_evidence(target)
+    project_evidence(target)
     if sectors:
         for prior in runs[1:]:
-            _project_evidence(prior)
+            project_evidence(prior)
         return rotation(target, runs)
     target["market_view"] = overview(target)
     return chart_series(runs, target, entity, period, basis)

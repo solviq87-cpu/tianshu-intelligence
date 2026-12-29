@@ -184,6 +184,16 @@ def list_runs(db: Path, now: datetime) -> list[dict]:
         return list(_checked_runs(con))
 
 
+def verify_runs(con):
+    """Inspect complete source snapshots, including archives predating close reviews."""
+    from .evidence import project_evidence
+    count = 0
+    for run in _checked_runs(con):
+        project_evidence(run)
+        count += 1
+    return count
+
+
 def check_domains(con):
     from .session_store import check_sessions
     check_sessions(con)
@@ -232,8 +242,7 @@ def backup(db: Path, destination: Path) -> None:
                 if dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise ValueError("备份校验失败")
                 # Validate the copy itself before making it visible at destination.
-                for _ in _checked_runs(dest):
-                    pass
+                verify_runs(dest)
                 check_domains(dest)
             # Publish only the verified snapshot. link fails if the target exists.
             os.link(temp, destination)

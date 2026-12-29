@@ -217,8 +217,8 @@ def verify_archive(db, *, checks=()):
     with _read(db) as con:
         if con.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("恢复副本结构校验失败")
-        runs = sum(1 for _ in _checked_runs(con))
-        from .archive import check_domains
+        from .archive import check_domains, verify_runs
+        runs = verify_runs(con)
         check_domains(con)
         for check in checks:
             check(con)

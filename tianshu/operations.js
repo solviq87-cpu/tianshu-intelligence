@@ -3,6 +3,18 @@
 const viewSamples={read:[],render:[],first_paint:[],home_ready:[]};
 let operationRequest;
 
+// The browser can deliver the first paint entry after the first render callback.
+if(typeof PerformanceObserver!=="undefined"&&PerformanceObserver.supportedEntryTypes?.includes("paint")){
+  const paintObserver=new PerformanceObserver(entries=>{
+    const first=entries.getEntriesByName("first-contentful-paint","paint")[0];
+    if(first){
+      if(!viewSamples.first_paint.length)viewSamples.first_paint.push(first.startTime);
+      paintObserver.disconnect();
+    }
+  });
+  paintObserver.observe({type:"paint",buffered:true});
+}
+
 function noteReading(start,received,request,showingHome){
   if(document.hidden||request.signal.aborted)return;
   const add=(stage,value)=>{

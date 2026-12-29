@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from tianshu import chart_reader
-from tianshu.archive import save
+from tianshu.archive import backup, save
+from tianshu.operations import verify_archive
 from tianshu.chart_evidence import chart_series
 from tianshu.events import ingest_events
 from tianshu.pipeline import analyze
@@ -125,6 +126,23 @@ class ChartReaderTests(unittest.TestCase):
         row = target["rows"][0]
         with self.assertRaises(ValueError):
             chart_reader.read_chart(self.db, self.now, False, row["signal_id"], row["snapshot_id"])
+
+    def test_legacy_price_corruption_is_rejected_before_restore_or_display(self):
+        run = _batch("2020-01-02", None)
+        save(self.db, run, self.now)
+        row = run["rows"][0]
+        row["price"] = "1001"
+        with sqlite3.connect(self.db) as con:
+            con.execute("DROP TABLE close_reviews")  # earlier archive without the review digest
+            con.execute("UPDATE runs SET frozen=?", (json.dumps(run),))
+        destination = self.db.with_suffix(".backup")
+        for check in (lambda: verify_archive(self.db), lambda: backup(self.db, destination),
+                      lambda: public_runs(self.db, self.now, False, focus="latest"),
+                      lambda: chart_reader.read_chart(self.db, self.now, False,
+                                                      row["signal_id"], row["snapshot_id"])):
+            with self.assertRaisesRegex(ValueError, "参考前收"):
+                check()
+        self.assertFalse(destination.exists())
 
     def test_changed_prior_evidence_cannot_be_used_by_either_view(self):
         first = _batch("2020-01-02", None)
