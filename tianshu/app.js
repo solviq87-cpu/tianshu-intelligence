@@ -199,6 +199,8 @@ function renderDetails(){
       ...(run.benchmark_received?{"核价接收":stamp(run.benchmark_received),"核价可知":stamp(run.benchmark_known)}:{}),
       ...(run.verified_at?{"核验时间":stamp(run.verified_at)}:{}),
       "价格口径":"人民币元 · 不复权","原规则版本":run.version,"通知状态":r.notification};
+    for(const [field,label] of [["total_cap_cny","总市值"],["float_cap_cny","流通市值"]])
+      values[label]=moneyShort(r.bar?.[field]);
     for(const [field,label,unit] of [["turnover_pct","换手率","%"],["volume_ratio","量比"," 倍"]]){
       const m=r.measurements?.[field];
       if(!m)continue;

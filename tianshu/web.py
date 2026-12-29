@@ -14,7 +14,9 @@ from .events import apply_events, public_events
 from .tracking import public_tracking
 from .outbox import public_outbox
 from .review import public_reviews
-from .charts import PERIODS, chart_series
+from .charts import PERIODS
+from .chart_evidence import BASES, chart_series
+from .rotation import rotation
 from .market import overview
 from .pipeline import _fingerprint
 from .session_store import public_session
@@ -22,6 +24,7 @@ from .pool_archive import public_pools
 
 STATIC = Path(__file__).parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
+          "/rotation.js": ("rotation.js", "text/javascript"),
           "/market.js": ("market.js", "text/javascript"), "/market.css": ("market.css", "text/css"),
           "/session.js": ("session.js", "text/javascript"), "/pools.js": ("pools.js", "text/javascript"),
           "/review.js": ("review.js", "text/javascript"),
@@ -80,7 +83,7 @@ def _project_evidence(run):
         row["announcement_evidence"] = {"source": _source(notices.get("source")), "events": events}
 
 
-def public_runs(db, now, demo, *, minutes=False):
+def public_runs(db, now, demo, *, minutes=False, sector_history=False):
     public = []
     if not db.exists():
         return public
@@ -106,6 +109,10 @@ def public_runs(db, now, demo, *, minutes=False):
         if not minutes:
             for row in run["rows"]:
                 row.pop("minutes", None)
+                row.pop("book", None)
+                row.pop("adjustment", None)
+        if not sector_history:
+            run.pop("rotation_evidence", None)
         run["market_view"] = overview(run)
         public.append(run)
     return public
@@ -133,18 +140,25 @@ def handler(db, demo):
         def send_json(self, data):
             self.reply(200, "application/json", json.dumps(data, ensure_ascii=False, allow_nan=False).encode())
 
-        def chart(self, query):
+        def chart(self, query, sectors=False):
             fields = parse_qs(query, keep_blank_values=True)
-            if fields.keys() != {"signal", "snapshot", "period"} or any(len(v) != 1 for v in fields.values()):
+            expected = {"signal", "snapshot"} if sectors else {"signal", "snapshot", "period"}
+            if not sectors and "basis" in fields:
+                expected.add("basis")
+            if fields.keys() != expected or any(len(v) != 1 for v in fields.values()):
                 return self.reply(400, "text/plain", b"Invalid chart request")
-            period = fields["period"][0]
-            if period not in PERIODS:
+            period = fields.get("period", ["day"])[0]
+            basis = fields.get("basis", ["unadjusted"])[0]
+            if period not in PERIODS or basis not in BASES:
                 return self.reply(400, "text/plain", b"Unknown period")
-            runs = public_runs(db, datetime.now(timezone.utc), demo, minutes=True)
+            runs = public_runs(db, datetime.now(timezone.utc), demo, minutes=not sectors,
+                               sector_history=sectors)
             for run in runs:
                 for row in run["rows"]:
                     if (row["signal_id"], row["snapshot_id"]) == (fields["signal"][0], fields["snapshot"][0]):
-                        return self.send_json(chart_series(runs, run, row["entity_id"], period))
+                        if sectors:
+                            return self.send_json(rotation(run, runs))
+                        return self.send_json(chart_series(runs, run, row["entity_id"], period, basis))
             self.reply(404, "text/plain", b"Snapshot not found")
 
         def do_GET(self):
@@ -176,6 +190,8 @@ def handler(db, demo):
                     return self.send_json(public_events(db, datetime.now(timezone.utc), demo))
                 if path == "/api/session":
                     return self.send_json(public_session(db, datetime.now(timezone.utc), demo))
+                if path == "/api/rotation":
+                    return self.chart(urlsplit(self.path).query, sectors=True)
                 if path == "/api/chart":
                     return self.chart(urlsplit(self.path).query)
                 return self.reply(404, "text/plain", b"Not found")
