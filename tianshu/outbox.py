@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+from math import ceil
 import re
 
 from contracts.observation import parse_timestamp
@@ -47,7 +48,7 @@ def linked_change(con, signal, digest, known):
     return None
 
 
-def expire_changes(con, instant):
+def expire_changes(con, instant, deadlines=None):
     """Only expire an unclaimed version, never the daily review or later revisions."""
     query = """SELECT e.id,s.signal_id,e.digest,e.known_at FROM notice_events e
         JOIN reviews v ON v.signal=e.signal JOIN signals s ON s.id=v.signal
@@ -61,6 +62,10 @@ def expire_changes(con, instant):
         origin = linked_change(con, key, digest, known)
         if origin and origin["valid_until"] <= instant:
             append_step(con, event, "expired", instant, {"expires_at": origin["valid_until"]})
+        elif origin and deadlines is not None:
+            # Reuse the verified link. This deadline concerns the notification,
+            # never the eligibility of the underlying daily decision.
+            deadlines[key] = parse_timestamp(origin["valid_until"])
 
 
 def _add(con, signal, version, kind, digest, known, queued_at=None):
@@ -293,6 +298,14 @@ def public_outbox(db, now, demo):
             result["items"].append(item)
         result["items"].extend(notice_topics.public_items(con, instant, binding, holds, claims, steps, legacy))
         result["items"].sort(key=lambda r: (r["known_at"], r["version"]), reverse=True)
+        # Daily signals and their revisions already refresh with the stock view.
+        # Only this page needs the local binding and optional subscription cutoffs.
+        due = [r["expires_at"] for r in result["items"] if "topic_id" in r
+               and r["state"] in ("待审核", "已入队") and r["expires_at"] > instant]
+        if binding:
+            due.append(binding["valid_until"])
+        if due:
+            result["refresh_after_ms"] = ceil((parse_timestamp(min(due)) - now).total_seconds() * 1000)
     return result
 
 

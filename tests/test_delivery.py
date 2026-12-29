@@ -224,6 +224,11 @@ class DeliveryTests(TestCase):
         until = self.now + timedelta(milliseconds=200)
         permit["valid_until"] = until.astimezone(timezone.utc).isoformat()
         ingest_events(self.db, batch, permit, self.now)
+        for focus in ("latest", None):
+            view = public_runs(self.db, self.now, False, focus=focus)[0]
+            self.assertEqual(view["refresh_after_ms"], 200)
+            self.assertEqual(view["expires_at"], self.run_data["expires_at"])
+            self.assertFalse(view["expired"])
         self.selection = (*self.selection[:2], 2)
         notice = delivery.preview(self.db, self.selection, APP, USER, self.now)
         self.assertEqual(datetime.fromisoformat(notice["end"]), until)
@@ -242,6 +247,7 @@ class DeliveryTests(TestCase):
         self.assertEqual(public_outbox(copy, self.now, False)["items"][0]["state"], "已过期")
         frozen = public_runs(copy, self.now, False)[0]
         self.assertFalse(frozen["expired"])
+        self.assertGreater(frozen["refresh_after_ms"], 200)
         self.assertEqual(frozen["rows"][0]["event_hold"], "block")
         self.assertNotIn("已入队", frozen["rows"][0]["notification"])
         # A new official release with its own authority has a different version.
@@ -252,6 +258,7 @@ class DeliveryTests(TestCase):
         self.selection = (*self.selection[:2], 3)
         new = delivery.preview(self.db, self.selection, APP, USER, self.now)
         self.assertEqual(datetime.fromisoformat(new["end"]), datetime.fromisoformat(permit["valid_until"]))
+        self.assertEqual(public_runs(self.db, self.now, False)[0]["refresh_after_ms"], 5000)
         self.send.assert_not_called()
 
     def test_crash_or_timeout_leaves_no_second_dispatch_or_assumed_delivery(self):

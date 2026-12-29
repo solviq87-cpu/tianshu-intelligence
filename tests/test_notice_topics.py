@@ -167,9 +167,11 @@ class PreferenceTests(TestCase):
         c.bind(topics=["official"])
         batch, permit = event_fixture(c.run_data)
         original, = batch["events"]
+        permit["valid_until"] = (c.now + timedelta(seconds=12)).isoformat()
         original["impact"] = "catalyst"
         ingest_events(c.db, batch, permit, c.now)
         first = select(c, "official")
+        self.assertEqual(c.view()["refresh_after_ms"], 12000)
         text = preview(c)
         self.assertIn("官方原文发布", text)
         self.assertNotIn(original["title"], text)
@@ -187,6 +189,7 @@ class PreferenceTests(TestCase):
         replace_binding(c.db, None, None, None, c.confirm("unbind", revision_id), c.clock())
         c.bind(topics=["official"])
         self.assertEqual(select(c, "official")["state"], "订阅失效")
+        self.assertEqual(c.view()["refresh_after_ms"], 3600000)
         with self.assertRaises(ValueError):
             c.approve()
         c.send.assert_not_called()
