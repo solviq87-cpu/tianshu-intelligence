@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from contracts.observation import validate_observation
-from tools.verify_daily import verify_daily
+from tools.verify_daily import daily_measures, verify_daily
 
 ROOT = Path(__file__).resolve().parents[1]
 SH = "SH:stock:000000"
@@ -79,6 +79,25 @@ class DailyAcceptanceTests(unittest.TestCase):
         verify_daily(one, [self.sh])
         with self.assertRaises(ValueError):
             verify_daily(self.ref | {"closes": {}, "reference_closes": {}}, [])
+
+    def test_measured_yuan_and_basis_points_do_not_round_to_summary_values(self):
+        parts = dict(auction_cny=4_999_000, after_hours_cny=Decimal("999.999"), total_wan_cny=500)
+        stock = dict(amount_parts=parts, amount_unit="CNY", turnover_bp=199)
+        self.assertEqual(daily_measures(stock), (Decimal("4999999.999"), Decimal("1.99")))
+        self.assertEqual(daily_measures(stock | {"turnover_bp": 0})[1], 0)
+        self.assertEqual(daily_measures(stock | {"turnover_bp": None})[1], None)
+        for missing in parts:
+            incomplete = {k: v for k, v in parts.items() if k != missing}
+            self.assertIsNone(daily_measures(stock | {"amount_parts": incomplete})[0])
+        for patch in ({"amount": 5_000_000}, {"amount_unit": "万元"}, {"turnover_pct": 199},
+                      {"turnover_bp": True}, {"turnover_bp": Decimal("1.99")},
+                      {"amount_parts": parts | {"after_hours_cny": -1}},
+                      {"amount_parts": {"auction_cny": -1}},
+                      {"amount_parts": parts | {"auction_cny": Decimal("4.0009")}},
+                      {"amount_parts": parts | {"total_wan_cny": 499}},
+                      {"amount_parts": parts | {"other": 0}}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                daily_measures(stock | patch)
 
     def test_same_close_is_insufficient(self):
         for patch in [

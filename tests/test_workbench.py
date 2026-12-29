@@ -337,6 +337,39 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual((row["status"], row["notification"]), ("no_match", "不发送"))
         self.assertTrue(row["rules"] and all(not rule["hit"] for rule in row["rules"]))
 
+    def test_raw_amount_gate_and_factor_proof_survive_the_real_entry(self):
+        data, ref, permit = fixture()
+        ev, = data["evidence"]
+        del ev["amount"], ev["turnover_pct"]
+        ev.update(turnover_bp=200, volume_ratio=1.5,
+                  amount_parts=dict(auction_cny=4_999_000, after_hours_cny=999.999,
+                                    total_wan_cny=500))
+        for field in ("breakoutScore", "volumeScore", "liquidityScore"):
+            del ev["factors"][field]
+        self.ingest(data, ref, permit)
+        with self.serve(self.db) as port:
+            run, = json.loads(self.request(port))
+        row, = run["rows"]
+        self.assertEqual((row["amount"], row["turnover"]), ("4999999.999", "2.00"))
+        self.assertEqual((row["status"], row["notification"]), ("blocked", "不发送"))
+        self.assertIn("成交额不足500万元", row["reasons"])
+        self.assertIn("量比 1.5", row["rules"][2]["reasons"][1])
+        self.assertIn("流动性 30 分", row["rules"][3]["reasons"][1])
+        self.db = self.directory / "unconfirmed.sqlite"
+        ev["amount_parts"]["after_hours_cny"] = 1000
+        ev["turnover_bp"] = None
+        self.ingest(data, ref, permit)
+        row, = public_runs(self.db, AS_OF, False)[0]["rows"]
+        self.assertEqual((row["status"], row["turnover"]), ("observe", None))
+        self.db = self.directory / "conflict.sqlite"
+        ev.update(turnover_bp=200, amount=5_001_000)
+        self.ingest(data, ref, permit, expected=1)
+        self.assertFalse(self.db.exists())
+        del ev["amount"]
+        self.ingest(data, ref, permit)
+        row, = public_runs(self.db, AS_OF, False)[0]["rows"]
+        self.assertEqual((row["amount"], row["status"]), ("5000000.000", "eligible"))
+
     def test_pending_daily_review_cannot_survive_china_midnight(self):
         data, ref, permit = fixture("daily")
         data["expires_at"] = "2020-01-03T16:00:00+08:00"
