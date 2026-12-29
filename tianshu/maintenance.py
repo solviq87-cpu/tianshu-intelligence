@@ -24,6 +24,7 @@ def status(db, now, demo, required_bytes=None):
     if demo:
         report.pop("capacity")
     report["mode"] = (session or {}).get("mode")
+    report["clock_state"] = (session or {}).get("time_proof", {}).get("state")
     report["unavailable"] = (session or {}).get("unavailable")
     return report
 

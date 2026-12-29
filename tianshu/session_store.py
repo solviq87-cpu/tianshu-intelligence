@@ -50,6 +50,8 @@ def _persist(db, snapshot, permit, view, now, on_commit):
             mode TEXT, trade_date TEXT, batch_id TEXT, as_of TEXT,
             digest TEXT NOT NULL, frozen TEXT NOT NULL,
             PRIMARY KEY(mode,trade_date,batch_id,as_of))""")
+        if view["mode"] == "intraday":
+            _check(_clock_progress(con, _utc(now)), "本机时间发生回拨，暂不接收盘中续批")
         prev = con.execute("""SELECT * FROM captures WHERE mode=? AND trade_date=? AND batch_id=?
                               ORDER BY as_of DESC LIMIT 1""", scope).fetchone()
         if prev:
@@ -67,6 +69,15 @@ def _persist(db, snapshot, permit, view, now, on_commit):
                    set(map(_fingerprint, snapshot["observations"])), "盘中续批缺少先前回包或事件链")
             _check(set(prior.get("focus", [])) == set(snapshot.get("focus", [])),
                    "起始重点名单改变，后续调整须提供带时点的事件")
+            prior_times = prior.get("clock_samples", [])
+            _check(snapshot.get("clock_samples", [])[:len(prior_times)] == prior_times
+                   and ("clock_policy" not in rights or rights["clock_policy"] == permit.get("clock_policy")),
+                   "同批不能删除或改写校时记录和已确认的容差")
+            if "market_roster" in rights and permit.get("market_roster") != rights["market_roster"]:
+                revised = permit.get("market_roster")
+                _check(revised and revised["scope"] == rights["market_roster"]["scope"]
+                       and parse_timestamp(revised["known_at"]) > parse_timestamp(rights["market_roster"]["known_at"]),
+                       "独立名册修订须保留范围并有更新依据")
             for entity, stock in rights["master"]["securities"].items():
                 new = permit["master"]["securities"].get(entity)
                 _check(new and all(stock[k] == new[k] for k in ("name", "sector", "reference_close_cny")),
@@ -100,31 +111,41 @@ def session_for_run(con, run):
     return view
 
 
+def _clock_progress(con, instant):
+    # Ingestion and display share a high-water mark, even before the first read.
+    con.execute("CREATE TABLE IF NOT EXISTS capture_clock(id INTEGER PRIMARY KEY, seen TEXT)")
+    con.execute("""INSERT INTO capture_clock VALUES(1,?)
+                   ON CONFLICT(id) DO UPDATE SET seen=max(seen,excluded.seen)""", (instant,))
+    return con.execute("SELECT seen FROM capture_clock").fetchone()[0] == instant
+
+
 def public_session(db, now, demo):
     if not db.exists():
         return None
-    with _transaction(db, now) as (con, instant):
-        if not _exists(con):
-            return None
-        record = con.execute("""SELECT * FROM captures WHERE (mode='synthetic')=? AND as_of<=?
-                                ORDER BY as_of DESC, mode='intraday' DESC, rowid DESC LIMIT 1""",
-                             (demo, instant)).fetchone()
-        if record is None:
-            return None
-        data, rights = _decode(record)
-        if data["mode"] == "intraday":
-            # Never revive expired live observations after a system clock rollback.
-            con.execute("CREATE TABLE IF NOT EXISTS capture_clock(id INTEGER PRIMARY KEY, seen TEXT)")
-            con.execute("""INSERT INTO capture_clock VALUES(1,?)
-                           ON CONFLICT(id) DO UPDATE SET seen=max(seen,excluded.seen)""", (instant,))
-            if con.execute("SELECT seen FROM capture_clock").fetchone()[0] != instant:
-                return {"unavailable": "本机时间发生回拨，请校准时钟再读取盘中观测。"}
-            if data["trade_date"] != now.astimezone(CHINA).date().isoformat():
-                return {"unavailable": "上一交易日盘中观测已过期，请导入当日原件。"}
-        from .refresh import last_refresh
-        last = last_refresh(con, record, rights, now)
-        if now >= parse_timestamp(rights["valid_until"]):
-            return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
+    with _transaction(db, now) as (con, _):
+        return session_at(con, now, demo)
+
+
+def session_at(con, now, demo):
+    """Use the caller's transaction for a consistent current projection."""
+    instant = _utc(now)
+    if not _exists(con):
+        return None
+    record = con.execute("""SELECT * FROM captures WHERE (mode='synthetic')=? AND as_of<=?
+                            ORDER BY as_of DESC, mode='intraday' DESC, rowid DESC LIMIT 1""",
+                         (demo, instant)).fetchone()
+    if record is None:
+        return None
+    data, rights = _decode(record)
+    if data["mode"] == "intraday":
+        if not _clock_progress(con, instant):
+            return {"unavailable": "本机时间发生回拨，请校准时钟再读取盘中观测。"}
+        if data["trade_date"] != now.astimezone(CHINA).date().isoformat():
+            return {"unavailable": "上一交易日盘中观测已过期，请导入当日原件。"}
+    from .refresh import last_refresh
+    last = last_refresh(con, record, rights, now)
+    if now >= parse_timestamp(rights["valid_until"]):
+        return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
     result = analyze_session(data, rights, now)
     result["checked_at"] = now.isoformat() if data["mode"] == "intraday" else result["as_of"]
     result["last_refresh"] = last
