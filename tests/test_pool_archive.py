@@ -11,7 +11,7 @@ import unittest
 
 from tianshu.archive import backup, list_runs, save
 from tianshu.pipeline import analyze
-from tianshu.pool_archive import public_pools
+from tianshu.pool_archive import prior_bars, public_pools
 from tianshu.session_store import ingest_session
 from tests.test_market import market_fixture
 from tests.test_session import A, DAY, BATCH, packet, session_fixture, ts
@@ -118,3 +118,27 @@ class FrozenPools(unittest.TestCase):
             r = run["rows"][0]
             found = public_pools(self.db, self.now, False, r["signal_id"], r["snapshot_id"])
             self.assertEqual(found["rows"][0]["history_count"], expected)
+
+    def test_same_code_and_price_do_not_join_windows_across_a_name_change(self):
+        from tests.test_pool_input import record
+
+        days = ["2026-07-01", "2026-07-02", "2026-07-03", "2026-07-06", "2026-07-07"]
+        for day, name, count in zip(days, ("合成甲", "合成乙", "合成乙", "合成甲", "合成甲"), (1, 1, 2, 1, 2)):
+            data, ref, grant = record(day)
+            stock, = data["evidence"]
+            stock["name"] = grant["master"]["securities"][stock["entity_id"]]["name"] = name
+            run = analyze(data, ref, self.now, grant)
+            save(self.db, run, self.now)
+            row, = run["rows"]
+            frozen = public_pools(self.db, self.now, False, row["signal_id"], row["snapshot_id"])
+            self.assertEqual(frozen["rows"][0]["history_count"], count)
+        restored = self.db.with_suffix(".copy")
+        backup(self.db, restored)
+        with closing(sqlite3.connect(restored)) as con:
+            # Old archives have only the snapshot key on the bar. Resolve
+            # each name from the original frozen decision, without backfill.
+            self.assertTrue(all("name" not in json.loads(raw) for raw, in con.execute("SELECT bar FROM pool_bars")))
+            previous = prior_bars(con, run, row)
+            self.assertEqual([b["trade_date"] for b in previous], [days[-2]])
+        save(restored, run, self.now)
+        self.assertEqual(public_pools(restored, self.now, False, row["signal_id"], row["snapshot_id"]), frozen)

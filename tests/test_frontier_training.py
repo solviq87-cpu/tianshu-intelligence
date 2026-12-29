@@ -85,6 +85,13 @@ class TrainingTests(TestCase):
         with self.assertRaises(ValueError):
             train_frontier(runs, targets=(SCAN,), **TRAINING)
 
+    def test_name_change_cannot_bridge_training_features_and_next_day_labels(self):
+        runs = history()
+        runs[-2]["rows"][0]["name"] = "同码另一名称"
+        for target in (SCAN, SHAPE):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "身份延续待核"):
+                train_frontier(runs, targets=(target,), **TRAINING)
+
     def test_reject_gap_late_label_or_receipt_mixed_or_incomplete_universe(self):
         runs = history()
         for variant in (runs[:-4]+runs[-3:], runs+[runs[-1]], [runs[0] | {"mode": "historical"}, *runs[1:]],
