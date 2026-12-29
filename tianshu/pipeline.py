@@ -5,6 +5,8 @@ from decimal import Context, Decimal, localcontext
 from fractions import Fraction
 from hashlib import sha256
 import json
+import re
+import unicodedata
 
 from contracts.daily_eligibility import RISK_REASONS, DailyFacts, RiskReview, SnapshotKey, assess_daily
 from contracts.observation import parse_timestamp, validate_observation
@@ -141,6 +143,19 @@ def _check_session(data, ref, permit, day, cutoff):
                        for k in ("tradable", "is_st")), "证券身份、板块或交易状态与独立名册不符")
 
 
+def _simulated_source(name):
+    """Reject explicit data labels. A product name alone cannot establish provenance."""
+    key = normalized_id(name)
+    if "synthetic" in key or "合成" in key:
+        return True
+    if re.search(r"(模拟|仿真|演示|示例|测试)(数据|行情|报价|日线|样本|来源|市场|快照|名册|公告|因子|基准|源)", key):
+        return True
+    label = unicodedata.normalize("NFKC", name).casefold()
+    marker = r"(?<![a-z0-9])(?:simulated|simulation|mock|demo|fixture|test)(?:quotes?|feed|data|market)?(?![a-z0-9])"
+    return bool(re.search(marker, label) or re.search(marker, key)
+                or re.search(r"(?<!\w)(?:模拟|仿真|演示|示例|测试)(?!\w)", label))
+
+
 def _authorize(data, reference, permit, day, now, cutoff):
     mode = data["mode"]
     _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
@@ -167,8 +182,7 @@ def _authorize(data, reference, permit, day, now, cutoff):
         return
     sources.update((reference["quote_origin"]["upstream"], reference["benchmark"]["source"],
                     reference["benchmark"]["upstream"]))
-    _check(not any("synthetic" in key or "合成" in key for key in map(normalized_id, sources)),
-           "禁止将合成输入改标为真实或历史数据")
+    _check(not any(map(_simulated_source, sources)), "禁止将合成或模拟输入改标为真实或历史数据")
     # The operator must verify the underlying agreement outside the program.
     _check(isinstance(permit, dict) and normalized_id(permit.get("evidence_ref"))
            and permit.get("mode") == mode and permit.get("trade_date") == day

@@ -30,14 +30,14 @@ def fixture(mode="historical", *, day="2020-01-02", hour=15):
     close = datetime.fromisoformat(f"{day}T{hour:02d}:00:00+08:00")
     as_of = (close + timedelta(minutes=8)).isoformat()
     batch = "test-only"
-    source = "fixture-local"
+    source = "unit-local"
     common = dict(trade_date=day, batch_id=batch)
     proof = dict(common, source=source, known_at=as_of)
     clear = dict(covered=True, blocked=False, reason="合成风险条件未触发")
     ref = dict(session_close=close.isoformat(), as_of=as_of,
                source=source, batch_id=batch, closes={entity: 102}, reference_closes={entity: 100})
-    ref["quote_origin"] = dict(upstream="fixture-primary", evidence_ref="private-test-quote")
-    ref["benchmark"] = dict(source="fixture-price", upstream="fixture-secondary",
+    ref["quote_origin"] = dict(upstream="unit-primary", evidence_ref="private-test-quote")
+    ref["benchmark"] = dict(source="unit-price", upstream="unit-secondary",
                             evidence_ref="private-test-price-reference", batch_id="test-reference",
                             trade_date=day, source_time=close.isoformat(),
                             received_time=as_of, known_at=as_of)
@@ -60,7 +60,7 @@ def fixture(mode="historical", *, day="2020-01-02", hour=15):
     security = dict(name=stock["name"], sector=stock["sector"], is_st=False,
                     tradable=True, trade_status="traded")
     permit = dict(common, mode=mode, evidence_ref="private-test-marker",
-                  sources=[source, "fixture-primary", "fixture-price", "fixture-secondary"],
+                  sources=[source, "unit-primary", "unit-price", "unit-secondary"],
                   calendar=dict(scope, is_open=True, session_close=ref["session_close"]),
                   master=dict(scope, securities={entity: security}),
                   local_analysis_and_archive=True,
@@ -108,7 +108,7 @@ def measured_fixture(source="SZSE"):
     del stock["factors"]["volumeScore"], stock["factors"]["breakoutScore"]
     stock["measurements"] = {}
     for field, value in (("turnover_pct", 2), ("volume_ratio", 2)):
-        provider, upstream = "test-" + field, "origin-" + field
+        provider, upstream = "unit-" + field, "origin-" + field
         permit["sources"].extend([provider, upstream])
         stock["measurements"][field] = dict(
             schema_version=0, entity_id=stock["entity_id"], source=provider, quality="available",
@@ -238,12 +238,12 @@ class WorkbenchTests(unittest.TestCase):
     def test_workbench_links_only_the_frozen_risk_evidence(self):
         data, ref, permit = fixture()
         stock, = data["evidence"]
-        data["market"]["source"] = "fixture-market"
-        stock["source"] = "https://example.invalid/private-test-stock"
-        permit["sources"].extend(["fixture-market", stock["source"], "fixture-notices"])
+        data["market"]["source"] = "unit-market"
+        stock["source"] = "https://example.invalid/private-source"
+        permit["sources"].extend(["unit-market", stock["source"], "unit-notices"])
         trigger = dict(title="测试风险公告", published_at="2020-01-02T06:00:00.123456Z",
                        known_at="2020-01-02T14:07:00+08:00")
-        stock["announcements"].update(source="fixture-notices", items=[
+        stock["announcements"].update(source="unit-notices", items=[
             dict(trigger, entity_id=stock["entity_id"], blocked=True),
             dict(trigger, entity_id=stock["entity_id"], blocked=False, title="private-test-unrelated"),
         ])
@@ -251,12 +251,13 @@ class WorkbenchTests(unittest.TestCase):
         with self.serve(self.db) as port:
             body = self.request(port)
         self.assertNotIn("private-test-", body)
+        self.assertNotIn("private-source", body)
         run, = json.loads(body)
         row, = run["rows"]
         self.assertEqual(row["status"], "blocked")
-        self.assertEqual(run["market_evidence"], dict(source="fixture-market", known_at=ref["as_of"]))
+        self.assertEqual(run["market_evidence"], dict(source="unit-market", known_at=ref["as_of"]))
         self.assertEqual(row["stock_evidence"], dict(source="来源详见本机留档", known_at=stock["known_at"]))
-        self.assertEqual(row["announcement_evidence"], dict(source="fixture-notices", events=[trigger]))
+        self.assertEqual(row["announcement_evidence"], dict(source="unit-notices", events=[trigger]))
 
     def test_historical_download_keeps_original_cutoff_and_later_receipt(self):
         data, ref, permit = fixture()
@@ -300,6 +301,22 @@ class WorkbenchTests(unittest.TestCase):
         data, ref, permit = fixture("daily")
         with self.assertRaises(ValueError):
             analyze(data | {"decision_at": ref["as_of"]}, ref, AS_OF, permit)
+
+    def test_simulated_providers_are_rejected_even_if_listed_in_scope(self):
+        for part, name in (("market", "模 拟 行 情"), ("stock", "ＤＥＭＯ-market"),
+                           ("notice", "演示数据"), ("benchmark", "fixture-price"),
+                           ("secondary", "simulated feed"), ("measure", "ＭＯＣＫ"),
+                           ("origin", "test-turnover")):
+            data, ref, permit = measured_fixture()
+            stock, = data["evidence"]
+            reading = stock["measurements"]["turnover_pct"]
+            record = {"market": data["market"], "stock": stock, "notice": stock["announcements"],
+                      "benchmark": ref["benchmark"], "secondary": ref["benchmark"],
+                      "measure": reading, "origin": reading["payload"]}[part]
+            record["upstream" if part in ("secondary", "origin") else "source"] = name
+            permit["sources"].append(name)
+            with self.subTest(part=part), self.assertRaisesRegex(ValueError, "合成或模拟"):
+                analyze(data, ref, datetime.now(timezone.utc), permit)
 
     def test_missing_or_unapproved_sources_do_not_enter_archive(self):
         data, ref, permit = fixture()
