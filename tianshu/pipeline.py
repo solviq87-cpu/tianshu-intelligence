@@ -146,13 +146,15 @@ def _check_session(data, ref, permit, day, cutoff):
 def _simulated_source(name):
     """Reject explicit data labels. A product name alone cannot establish provenance."""
     key = normalized_id(name)
-    if "synthetic" in key or "合成" in key:
+    # Exported column labels often join words with underscores or spaces.
+    compact = re.sub(r"[\W_]+", "", key)
+    if "synthetic" in compact or "合成" in compact:
         return True
-    if re.search(r"(模拟|仿真|演示|示例|测试)(数据|行情|报价|日线|样本|来源|市场|快照|名册|公告|因子|基准|源)", key):
+    if re.search(r"(模拟|仿真|演示|示例|测试)(数据|行情|报价|日线|样本|来源|市场|快照|名册|公告|因子|基准|源)", compact):
         return True
-    label = unicodedata.normalize("NFKC", name).casefold()
+    label = unicodedata.normalize("NFKC", name).casefold().replace("_", " ")
     marker = r"(?<![a-z0-9])(?:simulated|simulation|mock|demo|fixture|test)(?:quotes?|feed|data|market)?(?![a-z0-9])"
-    return bool(re.search(marker, label) or re.search(marker, key)
+    return bool(re.search(marker, label) or re.search(marker, key) or re.fullmatch(marker, compact)
                 or re.search(r"(?<!\w)(?:模拟|仿真|演示|示例|测试)(?!\w)", label))
 
 

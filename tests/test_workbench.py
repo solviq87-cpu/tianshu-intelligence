@@ -303,7 +303,8 @@ class WorkbenchTests(unittest.TestCase):
             analyze(data | {"decision_at": ref["as_of"]}, ref, AS_OF, permit)
 
     def test_simulated_providers_are_rejected_even_if_listed_in_scope(self):
-        for part, name in (("market", "模 拟 行 情"), ("stock", "ＤＥＭＯ-market"),
+        for part, name in (("market", "模 拟 行 情"), ("market", "模拟_行情"), ("market", "测试_数据"),
+                           ("stock", "ＤＥＭＯ-market"),
                            ("notice", "演示数据"), ("benchmark", "fixture-price"),
                            ("secondary", "simulated feed"), ("measure", "ＭＯＣＫ"),
                            ("origin", "test-turnover")):
