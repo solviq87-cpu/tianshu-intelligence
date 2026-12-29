@@ -96,8 +96,11 @@ def event_holds(con, now):
                 AND current.trade_date>=original.trade_date
             WHERE e.mode='daily' AND NOT EXISTS (
               SELECT 1 FROM news_events n WHERE n.mode=e.mode
-              AND n.signal_id=e.signal_id AND n.previous_id=e.event_id)"""):
-        # A clock rollback cannot revive an opportunity after an update.
+              AND n.signal_id=e.signal_id AND n.previous_id=e.event_id
+              AND (n.imported_at<=? OR e.imported_at>?))""", (instant, instant)):
+        # Retain the head visible at this instant as well as a later terminal
+        # revision after a clock rollback. A future release can neither reopen
+        # the opportunity nor weaken a block still in force at this instant.
         if imported > instant and hold != "block":
             hold = "review"
         if hold and result.get(signal) != "block":

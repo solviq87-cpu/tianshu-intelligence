@@ -330,16 +330,15 @@ def public_tracking(db, now, demo):
         if not demo:
             from .watch import intraday_alerts
             alerts.extend(a for a in intraday_alerts(con, history, quotes) if a["known_at"] <= instant)
-        holds = {}
+        holds, daily = {}, {}
         if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='news_events'").fetchone():
             from .events import event_holds, events_for_connection
             daily = event_holds(con, now)
             for event in events_for_connection(con, now, demo):
                 key = event["mode"], event["entity_id"]
                 signal = event["signal_id"]
-                hold = daily.get(signal) if event["mode"] == "daily" else event["hold"]
-                if event["current"] and hold and holds.get(key) != "block":
-                    holds[key] = hold
+                if event["mode"] != "daily" and event["current"] and event["hold"] and holds.get(key) != "block":
+                    holds[key] = event["hold"]
                 at = _utc(event["imported_at"])
                 if _active(_state(history.get(key, []), at)):
                     row = quotes[event["mode"], signal][1]
@@ -374,7 +373,8 @@ def public_tracking(db, now, demo):
                                         signal_id=signal, trade_date=run["trade_date"], status=row["status"],
                                         source_time=row["source_time"], price=row["price"], expired=expired,
                                         watch=watch if watch and watch["active"] else None,
-                                        position=_declaration(state, "position", row["name"]), hold=holds.get(key),
+                                        position=_declaration(state, "position", row["name"]),
+                                        hold=daily.get(signal) if mode == "daily" else holds.get(key),
                                         market_value=None, pnl=None, pnl_pct=None, weight_pct=None))
         _values(result["items"])
         if not demo and any(item["mode"] == "daily" and item["position"]
