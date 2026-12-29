@@ -11,6 +11,9 @@ from .archive import _utc
 from .pipeline import _canonical, _check, _fingerprint, _text
 
 
+TOPICS = {"official": "官方重要公告", "closing": "收盘复盘", "plan": "次日观察", "learning": "学习日报"}
+
+
 def channel_id(app, recipient):
     from .feishu import validate_destination
     validate_destination(app, recipient)
@@ -19,17 +22,20 @@ def channel_id(app, recipient):
 
 def binding_terms(policy, app, recipient, now):
     flags = {"no_added_cost", "private_delivery_allowed", "new_owner_only_app"}
-    _check(isinstance(policy, dict) and set(policy) == flags | {
+    _check(isinstance(policy, dict) and set(policy) - {"topics"} == flags | {
            "valid_until", "daily_limit", "quiet_hours", "evidence_ref"}
            and all(policy[k] is True for k in flags) and _text(policy["evidence_ref"])
            and type(policy["daily_limit"]) is int and 0 < policy["daily_limit"] < 2**53
            and parse_timestamp(policy["valid_until"]) > now,
            "须核实零新增费用、本人新通道、私密转发许可、有效期和额度")
+    topics = policy.get("topics", [])
+    _check(isinstance(topics, list) and all(isinstance(k, str) and k in TOPICS for k in topics)
+           and len(set(topics)) == len(topics), "请核对可选通知范围，未订阅时使用空数组")
     quiet = policy["quiet_hours"]
     _check(isinstance(quiet, list) and all(isinstance(pair, list) and len(pair) == 2
            and all(isinstance(x, str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", x) for x in pair)
            and pair[0] != pair[1] for pair in quiet), "请明确北京时间静默区间，未设置时使用空数组")
-    return dict(channel=channel_id(app, recipient), daily_limit=policy["daily_limit"],
+    return dict(channel=channel_id(app, recipient), daily_limit=policy["daily_limit"], topics=sorted(topics),
                 valid_until=_utc(policy["valid_until"]), quiet_hours=quiet, approval=_fingerprint(policy))
 
 
@@ -121,4 +127,5 @@ def private_policy(db, signal_id, version, app, recipient, now):
         quiet = start <= minute < end if start < end else minute >= start or minute < end
         _check(not quiet, "本人已设置此时段静默")
     return dict(new_private_binding=True, owner_approved=True, signal_id=signal_id, version=version, quiet=False,
+                topics=terms.get("topics", []),
                 **{k: terms[k] for k in ("revision", "channel", "valid_until", "daily_limit", "owner_ref")})

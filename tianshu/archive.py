@@ -81,6 +81,8 @@ def _transaction(db: Path, now: datetime):
             # Persist expiry even on read, so a clock rollback cannot revive it.
             con.execute("UPDATE reviews SET expired=1 WHERE expired=0 AND expires_at<=?",
                         (instant,))
+            if con.execute("SELECT 1 FROM sqlite_master WHERE name='notice_topics'").fetchone():
+                con.execute("UPDATE notice_topics SET expired=1 WHERE expired=0 AND expires_at<=?", (instant,))
             yield con, instant
     except sqlite3.IntegrityError as exc:
         raise ValueError("信号重复或与同日已冻结证券冲突，整批未写入") from exc
@@ -134,6 +136,9 @@ def save(db: Path, run: dict, now: datetime) -> None:
         record_tracking(con, run, now)
         from .outbox import capture_reviews
         capture_reviews(con, instant, run_id)
+        if mode == "daily":
+            from .notice_topics import capture_close
+            capture_close(con, db, run_id, now)
 
 
 def _checked_runs(con, only_run_id=None):

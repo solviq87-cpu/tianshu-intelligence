@@ -5,7 +5,8 @@ from pathlib import Path
 from tools.verify_daily import STOCK, _load
 from . import owner
 from .delivery import confirm_receipt, dispatch, preview, receipt_target
-from .notice_binding import active_binding, binding_terms, replace_binding
+from .notice_binding import TOPICS, active_binding, binding_terms, replace_binding
+from .notice_topics import TOPIC_ID
 from .owner_cli import _terminal, now, read_secret, verify
 from .pipeline import _check, _fingerprint
 
@@ -18,7 +19,7 @@ def arguments(commands):
     for verb, help_text in (("send", "核对并授权单条发送"), ("receipt", "凭对应消息内的核对码确认本人实收")):
         entry = verbs.add_parser(verb, help=help_text)
         entry.add_argument("trade_date")
-        entry.add_argument("entity_id")
+        entry.add_argument("entity_id", help="证券身份或本人通知页的可选摘要编号")
         entry.add_argument("version", type=int)
     return command
 
@@ -44,6 +45,7 @@ def execute(args):
         terms = binding_terms(policy, app, recipient, now())
         print("仅限本人新私聊，收件人尾号", recipient[-6:], "每日上限", terms["daily_limit"],
               "静默时段（北京时间）", terms["quiet_hours"], "到期（UTC）", terms["valid_until"])
+        print("可选通知", "、".join(TOPICS[key] for key in terms["topics"]) or "未订阅")
         print("须已确认真实数据允许经该平台私密转发且零新增费用。此操作不会发送消息。")
         code = _consent(db, "notice_bind", _fingerprint(terms), "仅绑定本人新私聊")
         replace_binding(db, policy, app, recipient, code, now())
@@ -58,7 +60,8 @@ def execute(args):
         return
     selection = args.trade_date, args.entity_id, args.version
     if op == "receipt":
-        _check(STOCK.fullmatch(args.entity_id) and date.fromisoformat(args.trade_date).isoformat() == args.trade_date
+        _check((STOCK.fullmatch(args.entity_id) or TOPIC_ID.fullmatch(args.entity_id))
+               and date.fromisoformat(args.trade_date).isoformat() == args.trade_date
                and args.version > 0, "请核对交易日、证券和版本")
         print("仅确认本人确已收到的消息", *selection)
         witness = read_secret("请输入本人私聊中该条消息的实收核对码　")
