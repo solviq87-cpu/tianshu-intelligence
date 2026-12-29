@@ -9,7 +9,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close
-from .archive import daily_deadline, list_runs
+from .archive import daily_deadline, _checked_runs, _transaction
+from .events import apply_events, public_events
 from .charts import PERIODS, chart_series
 from .market import overview
 from .pipeline import _fingerprint
@@ -20,6 +21,7 @@ STATIC = Path(__file__).parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/market.js": ("market.js", "text/javascript"), "/market.css": ("market.css", "text/css"),
           "/session.js": ("session.js", "text/javascript"), "/pools.js": ("pools.js", "text/javascript"),
+          "/events.js": ("events.js", "text/javascript"),
           "/app.js": ("app.js", "text/javascript")}
 
 
@@ -74,9 +76,12 @@ def _project_evidence(run):
 
 def public_runs(db, now, demo, *, minutes=False):
     public = []
-    for run in list_runs(db, now):
-        if (run["mode"] == "synthetic") != demo:
-            continue
+    if not db.exists():
+        return public
+    with _transaction(db, now) as (con, _):
+        runs = [r for r in _checked_runs(con) if (r["mode"] == "synthetic") == demo]
+        apply_events(con, runs, now, demo)
+    for run in runs:
         run.pop("authorization_ref", None)
         run.pop("session_evidence", None)
         end = parse_timestamp(run["expires_at"])
@@ -154,6 +159,8 @@ def handler(db, demo):
                         return self.reply(400, "text/plain", b"Invalid batch")
                     return self.send_json(public_pools(db, datetime.now(timezone.utc), demo,
                                                        fields["signal"][0], fields["snapshot"][0]))
+                if path == "/api/events":
+                    return self.send_json(public_events(db, datetime.now(timezone.utc), demo))
                 if path == "/api/session":
                     return self.send_json(public_session(db, datetime.now(timezone.utc), demo))
                 if path == "/api/chart":

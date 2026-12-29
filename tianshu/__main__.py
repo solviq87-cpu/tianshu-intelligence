@@ -7,6 +7,7 @@ import os
 from tools.verify_daily import _load
 from .archive import backup, save
 from .pipeline import analyze
+from .events import ingest_events
 from .session_store import ingest_session
 from .web import serve
 
@@ -40,7 +41,10 @@ def main():
     session = commands.add_parser("session", help="核对并留存授权盘中快照，不连接行情源")
     session.add_argument("snapshot", type=Path)
     session.add_argument("authorization", type=Path)
-    for cmd in (view, process, session):
+    events = commands.add_parser("events", help="追加当时可知的获准事件及相关更正")
+    events.add_argument("snapshot", type=Path)
+    events.add_argument("authorization", type=Path)
+    for cmd in (view, process, session, events):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
     copy = commands.add_parser("backup", help="备份或恢复到全新路径")
     copy.add_argument("source", type=Path)
@@ -58,6 +62,12 @@ def main():
             ingest(args.db, args.snapshot, args.reference, args.authorization)
         elif args.command == "serve":
             serve(args.db, "127.0.0.1", args.port, demo=False)
+        elif args.command == "events":
+            data = _load(args.snapshot)
+            if not isinstance(data, dict) or data.get("mode") == "synthetic":
+                raise ValueError("样例事件不可写入私有留档")
+            count = ingest_events(args.db, data, _load(args.authorization), datetime.now(timezone.utc))
+            print(f"新增 {count} 条关联事件。原判定保留，未发送通知。")
         elif args.command == "session":
             added = ingest_session(args.db, _load(args.snapshot), _load(args.authorization),
                                    datetime.now(timezone.utc))
