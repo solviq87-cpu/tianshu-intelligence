@@ -150,8 +150,13 @@ def handler(db, demo, required_bytes=None):
             self.send_header("Content-Security-Policy",
                              "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
                              "object-src 'none'; form-action 'none'")
-            self.end_headers()
-            self.wfile.write(content)
+            try:
+                self.end_headers()
+                self.wfile.write(content)
+            except (ConnectionError, TimeoutError):
+                # A navigation or tab close can cancel the response mid-write.
+                # Never attempt a second HTTP response on that connection.
+                self.close_connection = True
 
         def send_json(self, data):
             self.reply(200, "application/json", json.dumps(data, ensure_ascii=False, allow_nan=False).encode())

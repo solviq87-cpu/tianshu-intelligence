@@ -194,6 +194,33 @@ class WorkbenchTests(unittest.TestCase):
             self.assertNotIn("private-test-marker", body)
             return body
 
+    def test_cancelled_header_or_body_does_not_trigger_a_second_response(self):
+        from unittest.mock import Mock, patch
+        from tianshu.web import handler
+
+        request = handler(self.db, True)
+        for writes in ([BrokenPipeError()], [None, ConnectionResetError()], [None, TimeoutError()]):
+            with self.subTest(writes=writes):
+                obj = request.__new__(request)
+                obj.path, obj.command, obj.request_version = "/api/access", "GET", "HTTP/1.1"
+                obj.requestline = "GET /api/access HTTP/1.1"
+                obj.close_connection = False
+                obj.wfile = Mock()
+                obj.wfile.write.side_effect = writes
+                obj.do_GET()
+                self.assertTrue(obj.close_connection)
+                self.assertEqual(obj.wfile.write.call_count, len(writes))
+        # A failure to read the archive still returns an error on a live socket.
+        obj = request.__new__(request)
+        obj.path, obj.command, obj.request_version = "/api/runs", "GET", "HTTP/1.1"
+        obj.requestline, obj.wfile = "GET /api/runs HTTP/1.1", Mock()
+        with patch("tianshu.web.public_runs", side_effect=OSError("private-detail")):
+            obj.do_GET()
+        header, body = [call.args[0] for call in obj.wfile.write.call_args_list]
+        self.assertIn(b"500", header)
+        self.assertIn("读取失败", body.decode())
+        self.assertNotIn(b"private-detail", body)
+
     def test_cli_http_restart_conflict_and_restore(self):
         data, ref, permit = fixture()
         self.ingest(data, ref, permit)
