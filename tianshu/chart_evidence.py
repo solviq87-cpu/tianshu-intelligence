@@ -5,7 +5,7 @@ from fractions import Fraction
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _source_id
-from .charts import MINUTE_PERIODS, _source, chart_series as _series
+from .charts import MINUTE_PERIODS, _history, _series, _source
 from .market import _positive
 
 BASES = ("unadjusted", "forward", "backward")
@@ -86,19 +86,6 @@ def validate_chart_evidence(ev, close, verified, known, replay, *, prior, bar=No
     return result
 
 
-def _history(runs, target, entity):
-    cutoff = parse_timestamp(target["as_of"])
-    history = [(run, row) for run in runs if run["mode"] == target["mode"]
-               and run["trade_date"] <= target["trade_date"] and parse_timestamp(run["as_of"]) <= cutoff
-               for row in run["rows"] if row["entity_id"] == entity]
-    history.sort(key=lambda x: x[0]["trade_date"])
-    _check(history and history[-1][0]["trade_date"] == target["trade_date"]
-           and len({r["trade_date"] for r, _ in history}) == len(history), "图表历史缺失或同日重复")
-    selected, = [row for row in target["rows"] if row["entity_id"] == entity]
-    _check(selected == history[-1][1], "图表与所选判定不一致")
-    return history
-
-
 def _visible(run, packet):
     source = parse_timestamp(packet["source_time"])
     known = parse_timestamp(packet["known_at"])
@@ -151,7 +138,7 @@ def _adjusted(history, basis, minute):
             if minute and row is history[-1][1] and row.get("minutes"):
                 packet = row["minutes"]
                 changed["minutes"] = packet | {"bars": [transform(b) for b in packet["bars"]]}
-            copies.append(run | {"rows": [changed]})
+            copies.append((run, changed))
     return copies
 
 
@@ -201,8 +188,8 @@ def _averages(points):
 def chart_series(runs, target_run, entity_id, period, basis="unadjusted"):
     """Reuse the same chart grouping after transforming the individual daily prices."""
     _check(basis in BASES, "不支持该价格口径")
-    history = _history(runs, target_run, entity_id)
-    original = _series(runs, target_run, entity_id, period)
+    history, truncated = _history(runs, target_run, entity_id)
+    original = _series(history, period, truncated)
     raw = original["points"]
     minute = period in MINUTE_PERIODS
     selected = history[-1][1]
@@ -213,7 +200,7 @@ def chart_series(runs, target_run, entity_id, period, basis="unadjusted"):
             result = original | {"points": [], "notes": [reason]}
         else:
             copies = _adjusted(history, basis, minute)
-            result = _series(copies, copies[-1], entity_id, period)
+            result = _series(copies, period, truncated)
             result["notes"].append("以所选判定日为前复权基准，后复权以留档首日为基准。成交股数与金额保持原值。")
     if result["points"]:
         for point, actual in zip(result["points"], raw, strict=True):

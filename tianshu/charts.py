@@ -173,37 +173,51 @@ def _minutes(run, row, size, notes):
     return points
 
 
-def _days(runs, target, entity, period, notes):
+def _history(runs, target, entity):
+    """Use one consecutive identity for prices, adjustment factors and markers."""
+    matches = [r for r in target["rows"] if r["entity_id"] == entity]
+    if len(matches) != 1:
+        raise ValueError("所选证券未唯一对应当前批次")
+    selected, = matches
     cutoff = parse_timestamp(target["as_of"])
+    history = [(run, row) for run in runs if run["mode"] == target["mode"]
+               and run["trade_date"] <= target["trade_date"] and parse_timestamp(run["as_of"]) <= cutoff
+               for row in run["rows"] if row["entity_id"] == entity]
+    history.sort(key=lambda x: x[0]["trade_date"])
+    if (not history or history[-1][0]["trade_date"] != target["trade_date"]
+            or len({r["trade_date"] for r, _ in history}) != len(history)):
+        raise ValueError("图表历史缺失或同日重复")
+    if selected != history[-1][1]:
+        raise ValueError("图表与所选判定不一致")
+    # A return to the original name does not prove continuity through a rename.
+    for index in range(len(history) - 2, -1, -1):
+        if history[index][1].get("name") != selected.get("name"):
+            return history[index + 1:], True
+    return history, False
+
+
+def _days(observations, period, notes):
     history = {}
-    for run in runs:
-        if (run["mode"] != target["mode"] or run["trade_date"] > target["trade_date"]
-                or parse_timestamp(run["as_of"]) > cutoff):
-            continue
-        for stock in run["rows"]:
-            if stock["entity_id"] != entity:
-                continue
-            day = date.fromisoformat(run["trade_date"])
-            stamp = parse_timestamp(stock["source_time"])
-            if stamp.astimezone(CHINA).date() != day or stamp > parse_timestamp(run["as_of"]):
-                raise ValueError("收盘行情不属于所选交易日或判定时点")
-            if day in history:
-                raise ValueError("留档包含重复的同股同日行情")
-            bar = stock.get("bar") or {}
-            close = stock["price"]
-            if bar.get("close") is not None and Decimal(bar["close"]) != Decimal(close):
-                raise ValueError("图表与核准收盘价冲突")
-            source_time = bar.get("source_time") or stock["source_time"]
-            bar_time = parse_timestamp(source_time)
-            if bar_time.astimezone(CHINA).date() != day or bar_time > parse_timestamp(run["as_of"]):
-                raise ValueError("日线量价不属于所选交易日或判定时点")
-            history[day] = {**{k: bar.get(k) for k in ("open", "high", "low", "volume")},
-                            "close": close, "amount": stock.get("amount"),
-                            "time": stock["source_time"], "close_source": _source(run["source"]),
-                            "close_received_time": stock["received_time"],
-                            "source": _source(bar.get("source") or run["source"]),
-                            "source_time": source_time,
-                            "received_time": bar.get("received_time") or stock["received_time"]}
+    for run, stock in observations:
+        day = date.fromisoformat(run["trade_date"])
+        stamp = parse_timestamp(stock["source_time"])
+        if stamp.astimezone(CHINA).date() != day or stamp > parse_timestamp(run["as_of"]):
+            raise ValueError("收盘行情不属于所选交易日或判定时点")
+        bar = stock.get("bar") or {}
+        close = stock["price"]
+        if bar.get("close") is not None and Decimal(bar["close"]) != Decimal(close):
+            raise ValueError("图表与核准收盘价冲突")
+        source_time = bar.get("source_time") or stock["source_time"]
+        bar_time = parse_timestamp(source_time)
+        if bar_time.astimezone(CHINA).date() != day or bar_time > parse_timestamp(run["as_of"]):
+            raise ValueError("日线量价不属于所选交易日或判定时点")
+        history[day] = {**{k: bar.get(k) for k in ("open", "high", "low", "volume")},
+                        "close": close, "amount": stock.get("amount"),
+                        "time": stock["source_time"], "close_source": _source(run["source"]),
+                        "close_received_time": stock["received_time"],
+                        "source": _source(bar.get("source") or run["source"]),
+                        "source_time": source_time,
+                        "received_time": bar.get("received_time") or stock["received_time"]}
     points, previous = [], None
     for (start, end), days in groupby(sorted(history), key=lambda d: _window(d, period)):
         days = tuple(days)
@@ -223,18 +237,21 @@ def _days(runs, target, entity, period, notes):
 
 def chart_series(runs, target_run, entity_id, period):
     """Project one chart from the public view. No data acquisition or backfill."""
+    history, truncated = _history(runs, target_run, entity_id)
+    return _series(history, period, truncated)
+
+
+def _series(history, period, truncated):
     if period not in PERIODS:
         raise ValueError("图表周期无效")
-    matches = [r for r in target_run["rows"] if r["entity_id"] == entity_id]
-    if len(matches) != 1:
-        raise ValueError("所选证券未唯一对应当前批次")
-    notes = []
+    target_run, selected = history[-1]
+    notes = ["同一代码的证券名称有变，身份延续待核，仅展示最近连续同名的记录。"] if truncated else []
     with localcontext() as context:
         context.prec = 530
         if period in MINUTE_PERIODS:
-            points = _minutes(target_run, matches[0], MINUTE_PERIODS[period], notes)
+            points = _minutes(target_run, selected, MINUTE_PERIODS[period], notes)
         else:
-            points = _days(runs, target_run, entity_id, period, notes)
+            points = _days(history, period, notes)
         closes = []
         for point in points:
             if point["break_before"] or not point["complete"]:
@@ -243,5 +260,5 @@ def chart_series(runs, target_run, entity_id, period):
                 closes.append(Decimal(point["close"]))
             for size in (5, 10, 20):
                 point[f"ma{size}"] = (str(sum(closes[-size:]) / size) if len(closes) >= size else None)
-    return {"entity_id": entity_id, "period": period, "points": points, "notes": notes,
+    return {"entity_id": selected["entity_id"], "period": period, "points": points, "notes": notes,
             "mode": target_run["mode"], "trade_date": target_run["trade_date"], "as_of": target_run["as_of"]}
