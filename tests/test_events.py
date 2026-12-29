@@ -108,6 +108,29 @@ class EventTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ingest(resolved | {"event_id": "fork"})
 
+    def test_rollback_does_not_downgrade_the_visible_official_block(self):
+        from tests.test_tracking import tracking_fixture
+        from tianshu.review import public_reviews
+        from tianshu.tracking import public_tracking, save_tracking
+
+        before = self.now - timedelta(seconds=1)
+        save_tracking(self.db, tracking_fixture(self.run), before)
+        ingest_events(self.db, self.batch, self.permit, self.now)
+        later = self.now + timedelta(minutes=1)
+        release = revision(self.first, "clear", "resolve", "resolved", "尚不可见的正式解除")
+        ingest_events(self.db, self.batch | {"events": [release]}, self.permit, later)
+        self.assertNotIn("event_hold", public_runs(self.db, later, False)[0]["rows"][0])
+        original, = public_events(self.db, self.now, False)
+        row = public_runs(self.db, self.now, False)[0]["rows"][0]
+        self.assertEqual((original["hold"], row["status"], row["event_hold"]), ("block", "blocked", "block"))
+        self.assertEqual(public_tracking(self.db, self.now, False)["items"][0]["hold"], "block")
+        self.assertEqual(public_reviews(self.db, self.now, False)[0]["rows"][0]["event_hold"], "block")
+        self.assertNotIn(release["title"], json.dumps(row, ensure_ascii=False))
+        # A rollback before the first import must not reopen the selection either.
+        self.assertEqual(public_events(self.db, before, False), [])
+        self.assertEqual(public_runs(self.db, before, False)[0]["rows"][0]["event_hold"], "review")
+        self.assertEqual(public_tracking(self.db, before, False)["items"][0]["hold"], "review")
+
     def test_integrity_permissions_and_atomicity(self):
         for patch in ({"source": "unlisted"}, {"source": "unit-press"}, {"url": "javascript:alert(1)"},
                       {"url": "https://issuer.example.invalid/1?secret=x"}, {"sector": "其他板块"},
