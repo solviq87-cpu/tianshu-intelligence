@@ -153,17 +153,26 @@ def _source_id(value):
     parsed = urlsplit(key if "://" in key or key.startswith("//") else "//" + key)
     if parsed.username is not None or parsed.query or parsed.fragment:
         raise ValueError("来源标识不能包含账号、请求参数或链接片段")
-    host = (parsed.hostname or "").rstrip(".")
-    if (key in {"上交所", "上海证券交易所", "shanghaistockexchange", "xshg"}
+    # The DNS spelling, not a scheme, report path or port, identifies a
+    # provider host. Do not interpret ambiguous escapes as another source.
+    if not parsed.hostname or "%" in parsed.netloc or "\\" in parsed.netloc:
+        raise ValueError("来源主机缺失或含不明确的转义字符")
+    host = normalized_id(parsed.hostname.replace("。", ".").removesuffix("."))
+    if "." in host:
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise ValueError("来源域名格式不符") from exc
+        if host.endswith("."):
+            raise ValueError("来源域名格式不符")
+    if (host in {"上交所", "上海证券交易所", "shanghaistockexchange", "xshg"}
             or host == "sse.com.cn" or host.endswith(".sse.com.cn")):
         return "sse"
     # SZSE lists sse.org.cn as its backup domain in szsePath.js.
-    if (key in {"深交所", "深圳证券交易所", "shenzhenstockexchange", "xshe"}
+    if (host in {"深交所", "深圳证券交易所", "shenzhenstockexchange", "xshe"}
             or host in {"szse.cn", "sse.org.cn"} or host.endswith((".szse.cn", ".sse.org.cn"))):
         return "szse"
-    # A different protocol, port or report path on the same provider host
-    # does not establish an independent price source.
-    return host if "." in host else key
+    return host
 
 
 def _verify_origins(reference, day, end, cutoff):
