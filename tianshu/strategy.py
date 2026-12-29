@@ -56,6 +56,21 @@ def _display(value):
     return str(value)
 
 
+def observed_breadth(*, universe_size, qualified_observed, qualified_up, qualified_down, qualified_flat):
+    """Use only the qualified daily partition, never the screened securities."""
+    counts = universe_size, qualified_observed, qualified_up, qualified_down, qualified_flat
+    if (not all(type(n) is int and 0 <= n < 2**53 for n in counts)
+            or universe_size == 0 or qualified_observed > universe_size
+            or qualified_up + qualified_down + qualified_flat != qualified_observed):
+        raise ValueError("全市场分母、合格覆盖与涨跌平家数不符")
+    if 5 * qualified_observed < 4 * universe_size:
+        return None
+    # This one source rule publishes the binary64 ratio with JS toFixed(2).
+    # Coverage is tested on counts before rounding. Downstream math stays exact.
+    ratio = float(100 * qualified_up) / qualified_observed
+    return Decimal.from_float(ratio).quantize(Decimal("0.01"), context=Context(prec=34, rounding=ROUND_HALF_UP))
+
+
 def _multipliers(market):
     """Return percentages by family. Omitted families keep their full contribution."""
     if not isinstance(market, dict):

@@ -119,6 +119,20 @@ def measured_fixture(source="SZSE"):
     return data, ref, permit
 
 
+def breadth_fixture(mode="historical"):
+    data, ref, permit = fixture(mode)
+    market = data["market"]
+    del market["scores"]["breadthScore"]
+    permit["sources"].extend(["unit-breadth", "unit-partition"])
+    market["breadth"] = dict(
+        schema_version=0, entity_id="CN:market:A", source="unit-breadth", quality="available",
+        source_time=ref["session_close"], received_time=ref["as_of"],
+        payload=dict(entity_id="CN:market:A", trade_date=market["trade_date"], batch_id=ref["batch_id"],
+                     known_at=market["known_at"], upstream="unit-partition", evidence_ref="private-test-members",
+                     universe_size=5, qualified_observed=4, qualified_up=2, qualified_down=1, qualified_flat=1))
+    return data, ref, permit
+
+
 class WorkbenchTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -568,6 +582,51 @@ class WorkbenchTests(unittest.TestCase):
                 obs[0]["raw_close"]["data"]["name"] = "合成另一证券"
                 with self.assertRaises(ValueError):
                     analyze(data, ref, now, permit)
+
+    def test_qualified_breadth_is_distinct_from_screened_subset_and_direct_scores(self):
+        data, ref, permit = breadth_fixture()
+        market = data["market"]
+        counts = market["breadth"]["payload"]
+        self.ingest(data, ref, permit)
+        with self.serve(self.db) as port:
+            body = self.request(port)
+        self.assertNotIn("unit-partition", body)
+        self.assertNotIn("private-test-", body)
+        run, = json.loads(body)
+        self.assertEqual((run["breadth"]["score"], run["rows"][0]["status"]), ("50.00", "eligible"))
+        self.assertEqual(run["breadth"]["qualified_observed"], 4)
+        counts.update(qualified_up=0, qualified_down=3)
+        self.assertEqual(analyze(data, ref, AS_OF, permit)["breadth"]["score"], "0.00")
+        counts.update(universe_size=4000, qualified_observed=4000, qualified_up=3, qualified_down=3996)
+        self.assertEqual(analyze(data, ref, AS_OF, permit)["breadth"]["score"], "0.07")
+        counts.update(universe_size=100001, qualified_observed=80000, qualified_up=40000, qualified_down=39999)
+        market["scores"]["breadthScore"] = 50
+        for blocked in (False, True):
+            market["risk"]["blocked"] = blocked
+            run = analyze(data, ref, AS_OF, permit)
+            self.assertIsNone(run["breadth"]["score"])
+            row, = run["rows"]
+            self.assertEqual(row["status"], "blocked" if blocked else "observe")
+            self.assertEqual(row["risk"][0][1], "block" if blocked else "unknown")
+            self.assertEqual(sum(s["hit"] for s in row["rules"]), 5)
+
+    def test_market_coverage_conflict_or_bad_provenance_cannot_be_ignored(self):
+        data, ref, permit = breadth_fixture()
+        market = data["market"]
+        packet = market["breadth"]
+        counts = packet["payload"]
+        for patch in ({"qualified_up": True}, {"qualified_down": 0}, {"universe_size": 3},
+                      {"universe_size": 4, "qualified_up": 0, "qualified_down": 3},
+                      {"entity_id": "SH:stock:600001"}, {"trade_date": "2020-01-01"},
+                      {"batch_id": "other"}, {"known_at": "2020-01-02T15:09:00+08:00"},
+                      {"upstream": "unlisted"}, {"evidence_ref": "未知"}):
+            packet["payload"] = counts | patch
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                analyze(data, ref, AS_OF, permit)
+        packet["payload"] = counts
+        market["scores"]["breadthScore"] = 49
+        self.ingest(data, ref, permit, expected=1)
+        self.assertFalse(self.db.exists())
 
     def test_separate_measurements_bind_to_the_same_close(self):
         data, ref, permit = measured_fixture()

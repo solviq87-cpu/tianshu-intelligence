@@ -48,7 +48,15 @@ const origin = r => r.mode==="synthetic"?"合成数据":r.source;
 const tabNames = ["策略依据", "风险审核", "行情证据"];
 const attribution = proof => proof ? esc(proof.source)+(proof.known_at?" · 可知于 "+esc(stamp(proof.known_at)):"") : "原留档未记录来源";
 function riskEvidence(r,name,reason){
-  if(name==="市场")return attribution(run.market_evidence);
+  if(name==="市场"){
+    const m=run.breadth, risk=attribution(run.market_evidence);
+    if(!m)return risk;
+    const coverage="全市场合格覆盖 "+m.qualified_observed+" / "+m.universe_size+
+      " 家，涨 "+m.qualified_up+"、跌 "+m.qualified_down+"、平 "+m.qualified_flat+" 家";
+    return risk+"<br>"+esc(coverage)+"<br>市场宽度 "+
+      (m.score===null?"覆盖不足，未计分":esc(m.score)+" 分")+" · "+attribution(m)+
+      "<br>源时间 "+esc(stamp(m.source_time))+" · 接收 "+esc(stamp(m.received_time));
+  }
   if(name==="板块")return "个股证据 · "+attribution(r.stock_evidence);
   const proof=r.announcement_evidence;
   return attribution(proof)+(proof?.events||[]).map(event=>
