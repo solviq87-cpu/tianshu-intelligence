@@ -95,6 +95,33 @@ class ChartTests(unittest.TestCase):
             self.assertTrue(result["notes"])
             self.assertFalse(any(p["complete"] for p in result["points"]))
 
+    def test_published_closures_join_real_observations_but_never_fill_a_missing_session(self):
+        from tianshu.chart_evidence import chart_series as projected
+
+        def bar(month, day, price):
+            offset = (DAY.replace(month=month, day=day) - DAY).days
+            run = run_for(offset, price)
+            run["rows"][0].update(status="eligible", pct="0", sector="合成板块")
+            return run
+
+        runs = [bar(9, 28, 10), bar(9, 29, 11), bar(9, 30, 12), bar(10, 8, 13), bar(10, 9, 14)]
+        daily = projected(runs, runs[-1], ENTITY, "day")["points"]
+        self.assertEqual(len(daily), 5)
+        self.assertFalse(any(p["break_before"] for p in daily))
+        self.assertEqual((daily[-1]["ma5"], daily[-1]["volume_ma5"], daily[-1]["amount_ma5"]),
+                         ("12", "1000", "10000.012"))
+        weeks = projected(runs, runs[-1], ENTITY, "week")["points"]
+        self.assertEqual([(p["count"], p["complete"], p["volume"]) for p in weeks],
+                         [(3, True, "3000"), (2, True, "2000")])
+        self.assertFalse(projected(runs, runs[-2], ENTITY, "week")["points"][-1]["complete"])
+        # October 8 is missing. An equal count on the wrong dates is insufficient.
+        runs[-2] = bar(10, 7, 13)
+        self.assertFalse(projected(runs, runs[-1], ENTITY, "week")["points"][-1]["complete"])
+        del runs[-2]
+        last = projected(runs, runs[-1], ENTITY, "day")["points"][-1]
+        self.assertTrue(last["break_before"])
+        self.assertIsNone(last["ma5"])
+
     def test_minute_buckets_do_not_bridge_lunch_or_missing_trades(self):
         run, packet = run_for(), minutes()
         bind(run, packet)

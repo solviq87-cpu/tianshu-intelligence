@@ -118,10 +118,14 @@ def _window(day, period):
     return day.replace(month=first, day=1), day.replace(month=last, day=monthrange(day.year, last)[1])
 
 
-def _weekdays(start, end):
-    """An upper bound, never evidence that a particular weekday was open."""
-    weeks, tail = divmod((end - start).days + 1, 7)
-    return weeks * 5 + sum((start.weekday() + i) % 7 < 5 for i in range(tail))
+def _possible_sessions(start, end):
+    """Exclude only weekends and published closures already checked at intake."""
+    from .pipeline import _scheduled_closure
+
+    for ordinal in range(start.toordinal(), end.toordinal() + 1):
+        day = date.fromordinal(ordinal)
+        if not _scheduled_closure(day):
+            yield day
 
 
 def _point(records, *, complete, gap):
@@ -202,10 +206,12 @@ def _days(runs, target, entity, period, notes):
                             "received_time": bar.get("received_time") or stock["received_time"]}
     points, previous = [], None
     for (start, end), days in groupby(sorted(history), key=lambda d: _window(d, period)):
+        days = tuple(days)
         records = [history[d] for d in days]
-        # No holiday or suspension may be assumed for an unobserved weekday.
-        complete = len(records) == _weekdays(start, end)
-        gap = previous is not None and _weekdays(previous + timedelta(days=1), start - timedelta(days=1)) > 0
+        # A stray observation on a closed date cannot replace a missing date.
+        complete = days == tuple(_possible_sessions(start, end))
+        gap = previous is not None and any(_possible_sessions(previous + timedelta(days=1),
+                                                             start - timedelta(days=1)))
         points.append(_point(records, complete=complete, gap=gap))
         previous = end
     if any(not p["complete"] or p["break_before"] for p in points):
