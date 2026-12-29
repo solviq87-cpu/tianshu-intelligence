@@ -1,5 +1,6 @@
 """Minimum observation envelope validation; not a market data provider."""
 
+import re
 from datetime import datetime
 from typing import Any
 
@@ -8,9 +9,15 @@ FIELDS = frozenset({
     "received_time", "quality", "payload",
 })
 
+# Reject offsets that fromisoformat normalizes and precision it would truncate.
+_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 
-def _timestamp(value: Any) -> datetime:
-    if not isinstance(value, str) or "T" not in value:
+
+def parse_timestamp(value: Any) -> datetime:
+    if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
         raise ValueError("expected an ISO 8601 timestamp")
     try:
         result = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -28,11 +35,13 @@ def validate_observation(value: dict[str, Any]) -> None:
     if type(value["schema_version"]) is not int or value["schema_version"] != 0:
         raise ValueError("unsupported schema")
     for field in ("entity_id", "source"):
-        if not isinstance(value[field], str) or not value[field].strip():
-            raise ValueError(f"missing {field}")
-    received = _timestamp(value["received_time"])
+        label = value[field]
+        if (not isinstance(label, str) or not label or label != label.strip()
+                or not label.isprintable()):
+            raise ValueError(f"invalid {field}")
+    received = parse_timestamp(value["received_time"])
     raw_source = value["source_time"]
-    source = _timestamp(raw_source) if raw_source is not None else None
+    source = parse_timestamp(raw_source) if raw_source is not None else None
     if source is not None and source > received:
         raise ValueError("source time is after receipt")
     quality = value["quality"]

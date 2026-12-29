@@ -1,26 +1,26 @@
 # 天枢智策 · TIANSHU INTELLIGENCE
 
-新一代智能策略决策系统的独立工程。当前阶段：**基础准备，正式架构待审定**。
+当前推进**第一阶段日线闭环**。本仓库已有基础数据契约和离线核对工具，尚无可用的选股工作台或真实提醒。
 
 本仓库从空白建立，不包含其他项目的代码、历史数据、账户配置或部署凭据。所有通用基础设施均可在架构定版时调整；不预设策略、行情源、存储、前端或生产运行方式。
 
 ## 当前范围
 
-- [模块边界与审核流程](docs/architecture.md)
-- [通用数据接口规范](contracts/observation.md)
+- [唯一版本计划与模块边界](docs/architecture.md)
+- [数据契约与日线核对样例](contracts/observation.md)
 - [权限隔离与发布控制](docs/security.md)
-- [基础合同检查示例](contracts/observation.py) 与 [本地测试](tests/test_foundation.py)
+- [基础契约检查示例](contracts/observation.py) 与 [本地测试](tests/test_foundation.py)
 
-## 本地基础验证
+## 交付前本地完整回归
 
-暂用 Python 3.11+ 标准库编写可执行合同示例和测试，不代表最终技术栈，无额外依赖、无网络请求。
+暂用 Python 3.11+ 标准库编写可执行契约示例和测试，不代表最终技术栈，无额外依赖、无网络请求。
 
 ```sh
 python3 -m unittest discover -s tests -v
 python3 tools/release_preflight.py
 ```
 
-第二条命令必须拒绝发布并返回非零退出码：正式发布路径尚未启用。不存在自动部署、自动发布或真实交易路径。
+第一条命令使用合成样例，不证明真实行情可用。第二条命令必须拒绝发布并返回非零退出码：正式发布路径尚未启用。不存在自动部署、自动发布或真实交易路径。
 
 ## 工程约束
 
