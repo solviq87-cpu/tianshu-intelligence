@@ -105,6 +105,10 @@ python3 tools/release_preflight.py
 - 个股证据可增加逐股 v0 的 pattern_inputs（同一 sector 与 values）、research 分项数组及 relay_review 原始归档，均须同股同日同批、来源及上游获准、当时可知。参见 [分项与接力示例](tests/test_pool_archive.py)、[单位及有效期](tianshu/research_rules.py)。竞价使用实际撮合价，股票金额为人民币元，涨幅与换手为百分点，成交量为股数。资金和排名不从价格推测。
 - 如有授权的盘中原件，先以同批号完成 `session` 留档。只关联不晚于原判的记录。首板、接力归档还需同批收盘封板和梯队交叉印证。二进三复用二板接力记录。缺原判据、名单或模型的池暂停，部分和完整结果分开；完整仅表示已核本批。
 
+选股按原规则独立复核。获准的 `market.frontier` 用同批、同序完整名册和此前已完成的模型统计重算全市场扫描与形态前沿。统计须与单维及交叉分档、训练时点、标签时点相符。扫描使用盘中触及阈值的次日结果，形态校准使用次日收盘结果。两者不混用。`market.system_picks` 只核原终选阶段、原分及原风险准入。`shortline` 还要核对上一交易日、短线原发布顺序与梯队。`preseal` 复核封板前事件先后。`catchup` 用同股同板块的封板、成分、资金、流通市值原件。均为 v0，缺完整范围不得排全榜。见[合成输入](tests/test_pool_input.py)与[模型计数结构](tests/test_frontier.py)。
+
+如另获模型训练许可，可在本地运行 `python3 -B -m tianshu train private/训练许可.json private/训练结果.json --db private/tianshu.sqlite`。训练许可须列 mode（historical 或 daily）、start_date 和 end_date（首尾交易日）、targets（全市场扫描或形态前沿的数组）、authorization_refs（所涉各日授权索引）、training_ref、evidence_ref、valid_until，并明确 training_permitted 和 local_analysis_and_archive。先核对实际协议和证据，再填字段。仅处理连续且完整的同用途原件。结果只写入新文件，包含许可、批次摘要和 models。在取得使用许可且时序符合时，后续批次可将 models 放入 frontier 的 payload。不会倒填历史，不会自动启用模型。许可、统计和样本均留在本人私有目录。
+
 ## 新闻、公告与后续风险
 
 在日线入库后用 `python3 -B -m tianshu events 事件批次.json 事件许可.json --db private/tianshu.sqlite`。参见 [独立事件及更正结构](tests/test_events.py) 的 event_fixture 和 revision。批次关联原用途、交易日、批号、证券与板块。事件逐条列明来源、可公开原文链接、原件索引、发布、接收、首次可知、关联依据、重要性和影响。使用依据中分开列获准来源和官方来源。禁止放入凭据、带参数的请求地址和无权留档的原文。事件只能在本人打开原文链接时离开工作台，程序不会抓取或转发原文。

@@ -1,0 +1,119 @@
+"""Rank a verified original candidate publication, never regenerate its scores.
+
+V6_BO @ 9afcee50a5de318aa48b6bfa10e152120ec534f1
+public/nova/market.js 870–881, 998–1059 and system-picks.mjs 3–6, 25–67
+src/core/dashboard-view.js 407–426, server.js 5553–5607, 5852–5908
+src/core/candidate-scan-coverage.js 220–302.
+"""
+
+import re
+
+from contracts.observation import parse_timestamp
+from tools.verify_daily import CHINA
+from .daily_patterns import _fmt, _number, _positive
+from .pipeline import _check, _text
+from .pool_receipt import identities, market_receipt, missing, projection, sequence
+from .shortline import SHORTLINE_FIELDS
+
+
+SYSTEM_PICKS_FIELDS = ("stages", "candidates")
+_NAME = "系统精选"
+_FLAGS = ("can_open", "risk_blocked", "source_confirmed", "tradable", "evidence_complete")
+_CANDIDATE = {"entity_id", "name", "trade_date", "quote_at", "price_cny", "known_at",
+              "score", "paths", "evidence_ref", *_FLAGS}
+_PATHS = {"温和连阳", "高换手", "涨停基因", "碎阳向上", "低位启动", "MACD水上金叉", "周线金叉",
+          "横盘放量", "筹码峰<11%", "主力吸筹", "大单流入"}
+
+
+def _published(stages, rows):
+    # 'excluded' needs a verified first-fail reason or ranking cut. An absent
+    # quote, skipped score or unknown exclusion instead belongs to 'missing'.
+    _check(all(isinstance(s, dict) and s.keys() == {"entity_id", "stage", "evidence_ref"}
+               and s["stage"] in ("excluded", "scored", "published", "missing") for s in stages),
+           "原扫描阶段不符")
+    covered = identities([s["entity_id"] for s in stages])
+    _check(covered <= rows.keys(), "扫描证券不在本批行情")
+    if covered != rows.keys() or any(s["stage"] == "missing" or not _text(s["evidence_ref"]) for s in stages):
+        return None
+    return {s["entity_id"]: s["evidence_ref"] for s in stages if s["stage"] == "published"}
+
+
+def _check_order(run, shortline, order, sealed):
+    if shortline is None:
+        return True
+    receipt = market_receipt(run, shortline, SHORTLINE_FIELDS)
+    if receipt is None or (items := sequence(receipt[0]["candidates"])) is None:
+        return False
+    _check(receipt[2] == sealed, "短线信号与系统精选的涨停池不同")
+    _check(all(isinstance(item, dict) and item.keys() == {"entity_id", "streak"} for item in items)
+           and [item["entity_id"] for item in items] == order, "短线信号与系统精选的终选证券或发布顺序不同")
+    return True
+
+
+def _original(entry, row, day, source, ref):
+    _check(entry["name"] == row["name"] and entry["trade_date"] == day
+           and entry["evidence_ref"] == ref, "原候选证券、交易日或发布凭据冲突")
+    close = parse_timestamp(day + "T15:00:00+08:00")
+    stamp = parse_timestamp(entry["quote_at"])
+    known = parse_timestamp(entry["known_at"])
+    _check(stamp == parse_timestamp(row["source_time"]) and close <= stamp <= known <= source
+           and known.astimezone(CHINA).date().isoformat() == day
+           and _positive(entry["price_cny"]) == _positive(row["price"]), "原终选价格、报价或获知时间冲突")
+    score, paths = _number(entry["score"]), entry["paths"]
+    _check(score is None or 0 <= score <= 100 and (score * 10).denominator == 1, "原候选分值不符")
+    _check(paths is None or isinstance(paths, list) and all(isinstance(p, str) and p in _PATHS for p in paths)
+           and len(paths) == len(set(paths)), "非原候选路径或重复命中")
+    _check(all(entry[k] is None or type(entry[k]) is bool for k in _FLAGS), "风险或可开资格须为明确判定")
+    if score is None or paths is None or any(entry[k] is None for k in _FLAGS):
+        return None
+    # A present, empty list is affirmative evidence of no recorded path.
+    if (not paths or entry["risk_blocked"] or not entry["can_open"] or not entry["source_confirmed"]
+            or not entry["tradable"] or not entry["evidence_complete"]
+            or re.search(r"^(?:S\*?ST|\*+\s*ST|ST)|退市", row["name"].strip(), re.I)):
+        return False, score
+    return True, score
+
+
+def system_picks_projection(run, packet, *, member, shortline=None):
+    """Use only licensed and independently audited, per-security source evidence.
+
+    Each published reference binds the original score, paths and consolidated
+    vetoes. Never accept a daily ensemble score, a preselection or close-watch
+    fallback. Existing local risk status remains separate from source vetoes.
+    """
+    if packet is None:
+        return {}, {}
+    receipt = market_receipt(run, packet, SYSTEM_PICKS_FIELDS)
+    if receipt is None:
+        return missing(_NAME, run, "缺当日全体名册与同批原件")
+    p, rows, sealed = receipt
+    stages, candidates = sequence(p["stages"]), sequence(p["candidates"])
+    if stages is None or candidates is None:
+        return missing(_NAME, run, "缺完整扫描阶段或原终选发布名单")
+    published = _published(stages, rows)
+    if published is None:
+        return missing(_NAME, run, "未取得所有证券的原筛选、排除或评分证据")
+    _check(len(candidates) <= 50 and all(isinstance(c, dict) and c.keys() == _CANDIDATE for c in candidates),
+           "原候选字段不完整或超过终选上限")
+    order = [c["entity_id"] for c in candidates]
+    _check(identities(order) == published.keys() and len({k[-6:] for k in order}) == len(order),
+           "原终选发布名单与逐股阶段不符或有同码歧义")
+    if not _check_order(run, shortline, order, sealed):
+        return missing(_NAME, run, "同批短线终选发布顺序缺证")
+    source = parse_timestamp(packet["source_time"])
+    qualified = []
+    for entry in candidates:
+        key = entry["entity_id"]
+        row = rows[key]
+        result = _original(entry, row, run["trade_date"], source, published[key])
+        if result is None:
+            return missing(_NAME, run, "原分、命中路径、来源、风险或可开资格缺证")
+        allowed, score = result
+        if allowed:
+            qualified.append((-score, key[-6:], row, [f"原终选综合分 {_fmt(score)}", *entry["paths"][:3]]))
+    breadth = run.get("breadth") or {}
+    if breadth.get("qualified_observed") != len(rows) or breadth.get("universe_size") != len(rows):
+        return missing(_NAME, run, "缺同批完整市场覆盖对账")
+    qualified.sort(key=lambda item: item[:2])
+    return projection(_NAME, [(row, why) for _, _, row, why in qualified[:3]], member,
+                      "原候选通过同日风险与可开核验后按原综合分取前三，同分按代码升序。仅供研究")
