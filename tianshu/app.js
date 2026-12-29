@@ -202,7 +202,7 @@ function renderDetails(){
     ${ongoingRisk(r)}<div class="verdict ${r.original_status||r.status}">${r.original_status?"原判 · "+labels[r.original_status]+"　":""}${esc(r.reasons.join("；"))}</div>
     <div class="tabbar">${tabNames.map((name,i)=>`<button class="${tab===i?"active":""}" data-tab="${i}" aria-pressed="${tab===i}">${name}</button>`).join("")}</div>
     <div id="evidence"></div>
-    <div class="tail"><span>行情时点 ${clock(r.source_time)}</span><span>私密通知 · ${esc(r.notification)}</span></div>
+    <div class="tail"><span>行情时点 ${clock(r.source_time)}</span><span>私密通知 · ${esc(r.notification)}${r.delivery_state?" · 此前"+esc(r.delivery_state):""}</span></div>
     <button class="back" id="back">↑ 返回证券清单</button></div>`;
   $("back").onclick=()=>$("stocks").scrollIntoView();
   if(tab===0){

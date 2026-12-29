@@ -1,4 +1,4 @@
-"""Local daily workstation. No feed, deployment or outbound messaging client."""
+"""Local workstation. Private delivery requires a separate interactive owner command."""
 import argparse
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,8 +73,10 @@ def main():
     train.add_argument("destination", type=Path)
     owner = commands.add_parser("owner", help="在本人交互终端管理身份、配对设备、撤权与恢复")
     owner.add_argument("operation", choices=("init", "pair", "devices", "revoke", "recover", "audit"))
+    from .notice_cli import arguments as notice_arguments
+    notice = notice_arguments(commands)
     shadow = shadow_arguments(commands)
-    for cmd in (view, process, session, events, track, refresh, study, train, owner, shadow):
+    for cmd in (view, process, session, events, track, refresh, study, train, owner, shadow, notice):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
     for cmd in (process, session, view):
         cmd.add_argument("--required-bytes", type=int, help="本机所需最少可用字节数")
@@ -107,6 +109,9 @@ def main():
                   "研究不修改原判、正式权重或通知。")
         elif args.command == "shadow":
             shadow_command(args)
+        elif args.command == "notice":
+            from .notice_cli import execute as notice_command
+            notice_command(args)
         elif args.command == "owner":
             owner_command(args.db, args.operation)
         elif args.command == "track":

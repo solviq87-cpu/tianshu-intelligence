@@ -1,6 +1,6 @@
 "use strict";
 function renderOutbox(area,view){
-  $("mode").textContent="仅本机";
+  $("mode").textContent=view.enabled?"本人单次授权":"未启用";
   $("caption").textContent=view.reason+" · 待审核记录不会自动发送，过期不补发";
   const groups=new Map();
   for(const item of view.items){
@@ -8,9 +8,13 @@ function renderOutbox(area,view){
     groups.get(item.signal_id).push(item);
   }
   const rows=[...groups.values()];
-  const entry=item=>`<div class="check"><b>${esc(item.kind)}</b>
-    <span class="badge ${item.state==="已过期"?"no_match":"observe"}">${esc(item.state)}</span>
+  const stages={queued:"原待审入队",approved:"本人批准",reserved:"占用",started:"派发",outcome:"网关结果登记",receipt:"本人实收核对"};
+  const timing=values=>Object.entries(stages).filter(([key])=>values?.[key])
+    .map(([key,title])=>title+" "+esc(stamp(values[key]))).join(" · ");
+  const entry=item=>`<div class="check"><b>${esc(item.kind)} · 第 ${item.version} 版</b>
+    <span class="badge ${item.state==="已过期"?"no_match":"observe"}">${esc(item.state==="派发中"?"已占用，结果待核":item.state)}</span>
     <p>记录 ${esc(stamp(item.known_at))}　原截止 ${esc(stamp(item.expires_at))}</p>
+    ${item.timings?.reserved?`<p class="muted">${timing(item.timings)}</p>`:""}
     ${item.last_state&&item.state!==item.last_state?"<small>此前状态 · "+esc(item.last_state)+"</small>":""}</div>`;
   area.innerHTML=`<section class="panel data-panel">
     <div class="section-head"><h2>通知记录</h2><small>按同一证券、交易日和原有效窗口归并</small></div>

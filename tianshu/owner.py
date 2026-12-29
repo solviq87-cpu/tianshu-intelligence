@@ -12,7 +12,8 @@ import stat
 
 from .archive import _utc
 
-_ACTIONS = {"shadow_approve", "shadow_reject", "shadow_rollback", "tracking"}
+_ACTIONS = {"shadow_approve", "shadow_reject", "shadow_rollback", "tracking",
+            "notice_bind", "notice_unbind", "notice_send", "notice_receipt"}
 _UNAVAILABLE = "本人身份配置缺失、损坏或与本机库不匹配，请检查私有目录"
 _REJECTED = "本人验证未通过，凭据可能无效、已到期或已撤销"
 
@@ -267,6 +268,8 @@ def recover(db, recovery, new_password, now):
         con.execute("UPDATE identity SET salt=?,password=?,recovery=?",
                     (salt, _derive(new_password, salt), _digest(replacement)))
         con.execute("UPDATE tokens SET used=? WHERE used IS NULL", (_utc(now),))
+        if con.execute("SELECT 1 FROM sqlite_master WHERE name='notice_binding'").fetchone():
+            con.execute("DELETE FROM notice_binding")
         return replacement
 
 
@@ -282,13 +285,20 @@ def challenge(db, password, action, target, now):
         return _issue(con, "confirmation", now, timedelta(minutes=5), context)
 
 
-def consume_confirmation(db, code, action, target, now):
-    """Consume in the separate identity store, even if a business update later fails."""
+@contextmanager
+def _confirmed(db, code, action, target, now):
+    """Keep a vault-only change and its confirmation under the same lock."""
     with _access(db, now, "consume_confirmation") as (con, owner, context):
         _scope(action, target, context)
         _, _, expected, bound = _token(con, "confirmation", code, now, context)
         _require(expected == action and secrets.compare_digest(bound, target))
-        return owner[0]
+        yield con, owner[0]
+
+
+def consume_confirmation(db, code, action, target, now):
+    """Consume in the separate identity store, even if a business update later fails."""
+    with _confirmed(db, code, action, target, now) as (_, identity):
+        return identity
 
 
 def audit(db, password, now):

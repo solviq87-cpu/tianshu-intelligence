@@ -1,0 +1,124 @@
+"""One new, revocable recipient in the private owner vault. No credentials."""
+from datetime import time, timedelta
+import json
+import re
+import secrets
+
+from contracts.observation import parse_timestamp
+from tools.verify_daily import CHINA
+from . import owner
+from .archive import _utc
+from .pipeline import _canonical, _check, _fingerprint, _text
+
+
+def channel_id(app, recipient):
+    from .feishu import validate_destination
+    validate_destination(app, recipient)
+    return "owner:" + _fingerprint(["feishu", app, recipient])
+
+
+def binding_terms(policy, app, recipient, now):
+    flags = {"no_added_cost", "private_delivery_allowed", "new_owner_only_app"}
+    _check(isinstance(policy, dict) and set(policy) == flags | {
+           "valid_until", "daily_limit", "quiet_hours", "evidence_ref"}
+           and all(policy[k] is True for k in flags) and _text(policy["evidence_ref"])
+           and type(policy["daily_limit"]) is int and 0 < policy["daily_limit"] < 2**53
+           and parse_timestamp(policy["valid_until"]) > now,
+           "须核实零新增费用、本人新通道、私密转发许可、有效期和额度")
+    quiet = policy["quiet_hours"]
+    _check(isinstance(quiet, list) and all(isinstance(pair, list) and len(pair) == 2
+           and all(isinstance(x, str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", x) for x in pair)
+           and pair[0] != pair[1] for pair in quiet), "请明确北京时间静默区间，未设置时使用空数组")
+    return dict(channel=channel_id(app, recipient), daily_limit=policy["daily_limit"],
+                valid_until=_utc(policy["valid_until"]), quiet_hours=quiet, approval=_fingerprint(policy))
+
+
+def _binding(con, ident, now):
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE name='notice_binding'").fetchone():
+        return None
+    row = con.execute("SELECT created,terms,digest FROM notice_binding WHERE slot=1").fetchone()
+    if not row:
+        return None
+    created, raw, digest = row
+    _check(_fingerprint([ident, created, raw]) == digest, "私密通道记录损坏")
+    terms = json.loads(raw)
+    if _utc(now) < created or _utc(now) >= terms["valid_until"]:
+        con.execute("DELETE FROM notice_binding")
+        return None
+    return terms | dict(revision=digest, owner_ref=_fingerprint(ident))
+
+
+def active_binding(db, now):
+    if not owner.configured(db):
+        return None
+    with owner._access(db, now, "authenticate") as (con, identity, _):
+        return _binding(con, identity[0], now)
+
+
+def replace_binding(db, policy, app, recipient, code, now):
+    """A revoke and a new grant require different single-use owner actions."""
+    if policy is None:
+        current = active_binding(db, now)
+        _check(current, "尚无有效私密通道")
+        target, action = current["revision"], "notice_unbind"
+    else:
+        terms = binding_terms(policy, app, recipient, now)
+        target, action = _fingerprint(terms), "notice_bind"
+    with owner._confirmed(db, code, action, target, now) as (con, ident):
+        existing = _binding(con, ident, now)
+        if policy is None:
+            _check(existing and existing["revision"] == target, "通道已变更")
+            con.execute("DELETE FROM notice_binding")
+            return
+        _check(not existing, "已有有效绑定，请先核对并撤销旧绑定")
+        con.execute("""CREATE TABLE IF NOT EXISTS notice_binding(
+            slot INTEGER PRIMARY KEY CHECK(slot=1), created TEXT NOT NULL, terms TEXT NOT NULL, digest TEXT NOT NULL)""")
+        created = _utc(now)
+        raw = _canonical(terms | dict(nonce=secrets.token_hex(16)))
+        con.execute("INSERT INTO notice_binding VALUES(1,?,?,?)", (created, raw, _fingerprint([ident, created, raw])))
+
+
+def action_id(signal, version):
+    return _fingerprint(["notice_claim", signal, version])
+
+
+def claimed_actions(db, now):
+    if not owner.configured(db):
+        return set()
+    with owner._access(db, now, "authenticate") as (con, _, _):
+        return {row[0] for row in con.execute("SELECT target FROM audit WHERE operation='notice_claim' AND success=1")}
+
+
+def protect_claim(db, policy, now, *, reserve=False):
+    """An old business snapshot cannot spend the same owner's authorization twice.
+
+    The vault retains only the opaque action fingerprint, never an outbox,
+    portfolio, address or message. A failed business commit may consume the
+    action, which is safer than replaying an uncertain external operation.
+    """
+    target = action_id(policy["signal_id"], policy["version"])
+    midnight = now.astimezone(CHINA).replace(hour=0, minute=0, second=0, microsecond=0)
+    with owner._access(db, now, "notice_claim" if reserve else "authenticate") as (con, identity, context):
+        terms = _binding(con, identity[0], now)
+        _check(terms and terms["revision"] == policy["revision"], "通道授权已撤销或改变")
+        _check(not con.execute("""SELECT 1 FROM audit WHERE operation='notice_claim' AND success=1
+                              AND (target=? OR at>?) LIMIT 1""", (target, _utc(now))).fetchone(),
+               "本人已占用此通知或本机发生回拨，禁止重复派发")
+        count, = con.execute("""SELECT COUNT(*) FROM audit WHERE operation='notice_claim'
+                              AND success=1 AND at>=? AND at<?""",
+                             (_utc(midnight), _utc(midnight + timedelta(days=1)))).fetchone()
+        _check(count < terms["daily_limit"], "当日本人核准额度已用完")
+        if reserve:
+            context.update(action="notice_send", target=target)
+
+
+def private_policy(db, signal_id, version, app, recipient, now):
+    terms = active_binding(db, now)
+    _check(terms and terms["channel"] == channel_id(app, recipient), "目的地与本人私密通道不符或授权已到期")
+    minute = now.astimezone(CHINA).time().replace(second=0, microsecond=0)
+    for start, end in terms["quiet_hours"]:
+        start, end = time.fromisoformat(start), time.fromisoformat(end)
+        quiet = start <= minute < end if start < end else minute >= start or minute < end
+        _check(not quiet, "本人已设置此时段静默")
+    return dict(new_private_binding=True, owner_approved=True, signal_id=signal_id, version=version, quiet=False,
+                **{k: terms[k] for k in ("revision", "channel", "valid_until", "daily_limit", "owner_ref")})

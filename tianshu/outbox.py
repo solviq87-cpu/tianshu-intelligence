@@ -1,4 +1,4 @@
-"""Owner-only local review ledger. No transport, account, or live dispatch path."""
+"""Owner-only local review ledger. This module never contacts a provider."""
 
 from hashlib import sha256
 import re
@@ -7,6 +7,8 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, normalized_id
 from .archive import _checked_runs, _transaction, _utc
 from .events import event_holds
+from .notice_log import append_step, traces, public_steps
+from .notice_binding import action_id, active_binding, claimed_actions
 
 _LABELS = {"selection": "首次入选", "risk": "风险变化", "review": "风险待核实",
            "correction": "关联更正", "withdrawal": "关联撤回", "recovery": "风险解除"}
@@ -28,18 +30,21 @@ def _identity(ref):
     return sha256(ref.encode()).hexdigest()
 
 
-def _add(con, signal, version, kind, digest, known):
+def _add(con, signal, version, kind, digest, known, queued_at=None):
     event = con.execute(
         "INSERT INTO notice_events(signal,version,kind,digest,known_at) VALUES(?,?,?,?,?)",
         (signal, version, kind, digest, known)).lastrowid
     # Logical owner only. No provider, address or assumed permission.
     con.execute("INSERT INTO notice_jobs(event,target) VALUES(?, 'owner')", (event,))
+    if queued_at is not None:
+        append_step(con, event, "queued", queued_at, {})
 
 
 def capture_reviews(con, instant, run_id=None):
     """Call after inserting this run's review rows, before committing archive.save."""
     if not con.in_transaction:
         raise ValueError("待审入队须与信号留档使用同一事务")
+    inserted = run_id
     if not _present(con):
         # A pre-extension database already has durable reviews. Import their
         # original decision times without changing any persisted expiry state.
@@ -57,17 +62,17 @@ def capture_reviews(con, instant, run_id=None):
         run_id = None
     elif run_id is None:
         return
-    query = """SELECT s.id,s.signal_id,r.as_of FROM signals s
+    query = """SELECT s.id,s.signal_id,r.as_of,s.run_id FROM signals s
         JOIN reviews v ON v.signal=s.id JOIN runs r ON r.id=s.run_id
         WHERE s.mode='daily' AND r.mode='daily'"""
     params = ()
     if run_id is not None:
         query += " AND r.id=?"
         params = (run_id,)
-    for signal, key, at in con.execute(query, params):
+    for signal, key, at, original in con.execute(query, params):
         if at > _utc(instant) and run_id is not None:
             raise ValueError("不能提前创建待审通知")
-        _add(con, signal, 1, "selection", _identity(key), at)
+        _add(con, signal, 1, "selection", _identity(key), at, instant if inserted == original else None)
 
 
 def record_change(con, signal_id, kind, event_ref, known_at, now):
@@ -102,7 +107,7 @@ def record_change(con, signal_id, kind, event_ref, known_at, now):
     if not last or not start <= last[1] <= known <= instant:
         raise ValueError("通知变更早于上一状态或晚于当前时刻")
     version = last[0] + 1
-    _add(con, signal, version, kind, digest, known)
+    _add(con, signal, version, kind, digest, known, instant)
     return version
 
 
@@ -143,6 +148,44 @@ def check_outbox(con):
                 or (proof is not None) != (state == "实收证据已核")
                 or proof is not None and not re.fullmatch("[a-f0-9]{64}", proof)):
             raise ValueError("通知占用、回执或设备关联有误")
+    return traces(con)
+
+
+def apply_delivery(con, runs, now, db):
+    """Overlay the current version only. An expired review can never be revived."""
+    if not _present(con) or not any(run["mode"] == "daily" for run in runs):
+        return
+    claims = claimed_actions(db, now)
+    if not claims and not con.execute("SELECT 1 FROM notice_status LIMIT 1").fetchone():
+        return
+    check_outbox(con)
+    latest = {signal: (kind, state, updated, version) for signal, kind, state, updated, version in con.execute("""
+        SELECT s.signal_id,e.kind,d.state,d.updated,e.version FROM notice_events e
+        LEFT JOIN notice_status d ON e.id=d.event JOIN signals s ON s.id=e.signal
+        WHERE NOT EXISTS(SELECT 1 FROM notice_events newer WHERE newer.signal=e.signal
+                           AND newer.version>e.version)""")}
+    instant = _utc(now)
+    for run in runs:
+        if run["mode"] != "daily":
+            continue
+        for row in run["rows"]:
+            item = latest.get(row["signal_id"])
+            if not item:
+                continue
+            kind, state, updated, version = item
+            if state in (None, "已入队") and action_id(row["signal_id"], version) in claims:
+                state, updated = "已占用，结果待核", instant
+            if state is None:
+                continue
+            if updated > instant:
+                state = "暂停待核"
+            if row["notification"] == "已过期":
+                if state != "已入队":
+                    row["delivery_state"] = state
+                continue
+            if kind == "selection" and row.get("event_hold"):
+                continue
+            row["notification"] = state if kind == "selection" else _LABELS[kind] + " · " + state
 
 
 def public_outbox(db, now, demo):
@@ -150,11 +193,14 @@ def public_outbox(db, now, demo):
     result = {"enabled": False, "reason": "本人私密通道未启用", "items": []}
     if demo or not db.exists():
         return result
+    claims = claimed_actions(db, now)
+    if active_binding(db, now):
+        result.update(enabled=True, reason="已绑定本人私聊，仍需终端逐条确认")
     with _transaction(db, now) as (con, instant):
         for _ in _checked_runs(con):
             pass
         capture_reviews(con, instant)
-        check_outbox(con)
+        steps = check_outbox(con)
         latest = {}
         holds = event_holds(con, now)
         progress = {event: (state, updated) for event, state, updated in
@@ -171,11 +217,14 @@ def public_outbox(db, now, demo):
             if kind == "selection" and key in holds and not expired:
                 state = "风险拦截" if holds[key] == "block" else "暂停待核"
             last, updated = progress.get(event, (None, None))
-            if last and (not expired or last != "已入队"):
+            if last in (None, "已入队") and action_id(key, version) in claims:
+                state = "已占用，结果待核"
+            elif last and (not expired or last != "已入队"):
                 state = last if updated <= instant else "暂停待核"
             item = dict(signal_id=key, entity_id=entity, trade_date=day, version=version,
                         known_at=known, expires_at=end, kind=_LABELS[kind], state=state,
-                        last_state=last if last and updated <= instant else None)
+                        last_state=last if last and updated <= instant else None,
+                        timings=public_steps(steps.get(event, {}), instant))
             latest[signal] = item
             result["items"].append(item)
         result["items"].sort(key=lambda r: (r["known_at"], r["version"]), reverse=True)
@@ -185,8 +234,8 @@ def public_outbox(db, now, demo):
 def _transition(con, signal_id, version, operation, now, policy=None, *, proof=None):
     """Apply an independently verified owner/gateway event in one transaction.
 
-    This internal transition has no provider, credential or send primitive.
-    The local CLI and HTTP handler cannot submit policies or acknowledgements.
+    Only the owner-controlled application constructs the policy or acknowledgment.
+    The browser has no access to these operations.
     """
     if not con.in_transaction:
         raise ValueError("通知状态变化须在单写事务中完成")
