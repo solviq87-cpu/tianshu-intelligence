@@ -72,7 +72,7 @@ def owner_command(db, operation):
     password = read_secret("请输入本人口令　")
     if operation == "pair":
         code = owner.pairing_code(db, password, input("设备备注　"), now())
-        print("本机配对码，5 分钟内仅可使用一次。仅在本人本机页面输入。")
+        print("配对码 5 分钟内仅可使用一次。仅在本人电脑本机页面或已核对证书和地址的本人手机工作台输入。")
         print(code)
     elif operation in ("devices", "revoke"):
         devices = owner.devices(db, password, now())

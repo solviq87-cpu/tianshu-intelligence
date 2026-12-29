@@ -23,11 +23,11 @@
   <script defer src="/app.js"></script>
 </head>
 <body>
-<section id="private-gate" class="panel" hidden aria-label="本机浏览器配对">
+<section id="private-gate" class="panel" hidden aria-label="本人设备配对">
   <svg class="gate-symbol" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2 27 6v10q0 8-11 14Q5 24 5 16V6Z M11 15l4 4 7-8"/></svg>
   <small>天枢智策 · 私有工作台</small>
-  <h1>配对本机浏览器</h1>
-  <p>在本机终端为此资料库生成配对码。配对码 5 分钟内有效，使用一次即失效。</p>
+  <h1>配对此浏览器</h1>
+  <p>先在本人电脑终端为此资料库生成配对码。手机请核对电脑显示的 HTTPS 地址，证书出现警告请停止。配对码 5 分钟内有效，使用一次即失效。</p>
   <form id="pair-form" autocomplete="off">
     <label>一次性配对码<input required type="password" id="pair-code" minlength="43" maxlength="43" autocomplete="off" spellcheck="false"></label>
     <button id="pair-submit" class="access-action" type="submit">配对并进入</button>

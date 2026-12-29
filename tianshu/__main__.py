@@ -75,9 +75,11 @@ def main():
     owner.add_argument("operation", choices=("init", "pair", "devices", "revoke", "recover", "audit"))
     from .notice_cli import arguments as notice_arguments
     notice = notice_arguments(commands)
+    from . import mobile
+    phone = mobile.arguments(commands)
     shadow = shadow_arguments(commands)
     schedule = scheduler.arguments(commands)
-    for cmd in (schedule, view, process, session, events, track, refresh, study, train, owner, shadow, notice):
+    for cmd in (schedule, view, process, session, events, track, refresh, study, train, owner, shadow, notice, phone):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
     for cmd in (process, session, view, schedule):
         cmd.add_argument("--required-bytes", type=int, help="本机所需最少可用字节数")
@@ -100,6 +102,8 @@ def main():
             ingest(args.db, args.snapshot, args.reference, args.authorization, required_bytes=args.required_bytes)
         elif args.command == "serve":
             serve(args.db, "127.0.0.1", args.port, demo=False, required_bytes=args.required_bytes)
+        elif args.command == "mobile":
+            mobile.execute(args)
         elif args.command == "train":
             from .frontier_cli import write_models
             days, models = write_models(args.db, _load(args.authorization), args.destination)

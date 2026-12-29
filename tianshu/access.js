@@ -37,7 +37,7 @@ async function checkDevice(){
     $("app-window").hidden=true;
     $("private-gate").hidden=false;
     $("pair-form").hidden=true;
-    $("pair-message").textContent="暂时无法核对设备，请检查本机服务并刷新。";
+    $("pair-message").textContent="暂时无法核对设备，请检查电脑上的工作台服务并刷新。";
     return;
   }
   accessTimer=setTimeout(checkDevice,30000);
@@ -56,7 +56,7 @@ async function startAccess(){
     if(!paired&&accessState.state!=="demo")throw Error();
     $("app-window").hidden=false;
     $("sign-out").hidden=!paired;
-    $("device-details").innerHTML=paired?`<p><b>${esc(accessState.device)}</b> · 本机已配对</p>
+    $("device-details").innerHTML=paired?`<p><b>${esc(accessState.device)}</b> · 此设备已配对</p>
       <p class="muted">有效至 ${esc(stamp(accessState.expires_at))}（北京）</p>
       <p>在本人终端管理其他设备、撤权或恢复。配对不授予批准策略、发送、交易或发布权限。</p>`:
       "<p>独立合成样例，未连接私有资料库。</p>";
@@ -66,7 +66,7 @@ async function startAccess(){
     $("app-window").hidden=true;
     $("private-gate").hidden=false;
     $("pair-form").hidden=true;
-    $("pair-message").textContent="暂时无法核对本机服务，请检查后刷新。";
+    $("pair-message").textContent="暂时无法核对电脑上的工作台服务，请检查后刷新。";
   }
 }
 document.addEventListener("DOMContentLoaded",()=>{
@@ -83,12 +83,12 @@ document.addEventListener("DOMContentLoaded",()=>{
       if(!res.ok)throw Error();
       const check=await fetch("/api/access",{cache:"no-store",credentials:"same-origin",redirect:"error"});
       if(!check.ok||(await check.json()).state!=="paired"){
-        $("pair-message").textContent="浏览器未保留本机会话，请核对本地安全 Cookie 支持后重新配对。";
+        $("pair-message").textContent="浏览器未保留设备会话，请核对安全 Cookie 支持后重新配对。";
         return;
       }
       location.replace("/");
     }catch{
-      $("pair-message").textContent="配对没有生效，请检查本机服务或生成新的配对码。";
+      $("pair-message").textContent="配对没有生效，请检查电脑上的工作台服务或生成新的配对码。";
     }finally{$("pair-submit").disabled=false;}
   };
   $("sign-out").onclick=async()=>{
@@ -98,7 +98,7 @@ document.addEventListener("DOMContentLoaded",()=>{
       if(!res.ok&&res.status!==401)throw Error();
       leaveWorkspace();
     }catch{
-      $("access-message").textContent="退出未获确认，请检查本机服务或从终端撤销此设备。";
+      $("access-message").textContent="退出未获确认，请检查电脑上的工作台服务或从终端撤销此设备。";
       $("sign-out").disabled=false;
     }
   };

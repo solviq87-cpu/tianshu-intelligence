@@ -1,4 +1,4 @@
-"""Loopback-only pairing and session checks. Secrets never travel in URLs or logs."""
+"""Local and owner-approved HTTPS pairing and session checks. Secrets never travel in URLs or logs."""
 from datetime import datetime, timezone
 import json
 import re
@@ -11,18 +11,28 @@ def cookie_name(port):
 
 
 class Access:
+    def _cookie_name(self):
+        if getattr(self.server, "phone_authority", None):
+            return f"__Secure-tianshu_mobile_{self.server.server_port}"
+        return cookie_name(self.server.server_port)
+
+    def _origin(self):
+        phone = getattr(self.server, "phone_authority", None)
+        return "https://" + phone if phone else "http://" + self.headers["Host"]
+
     def acceptable_host(self):
         host = self.headers.get_all("Host", [])
-        allowed = {f"{h}:{self.server.server_port}" for h in ("localhost", "127.0.0.1")}
+        phone = getattr(self.server, "phone_authority", None)
+        allowed = {phone} if phone else {f"{h}:{self.server.server_port}" for h in ("localhost", "127.0.0.1")}
         return (len(host) == 1 and host[0] in allowed
                 and self.headers.get_all("Sec-Fetch-Site", ["none"]) in (["same-origin"], ["none"])
-                and self.headers.get_all("Origin", []) in ([], ["http://" + host[0]]))
+                and self.headers.get_all("Origin", []) in ([], [self._origin()]))
 
     def current_session(self):
         headers = self.headers.get_all("Cookie", [])
         if len(headers) != 1:
             return None
-        name = cookie_name(self.server.server_port)
+        name = self._cookie_name()
         values = [item.strip().partition("=")[2] for item in headers[0].split(";")
                   if item.strip().partition("=")[0] == name]
         if len(values) == 1 and re.fullmatch("[A-Za-z0-9_-]{43}", values[0]):
@@ -53,7 +63,7 @@ class Access:
 
     def do_POST(self):
         if (self.demo or not self.acceptable_host()
-                or self.headers.get_all("Origin") != ["http://" + self.headers["Host"]]
+                or self.headers.get_all("Origin") != [self._origin()]
                 or self.headers.get_all("Content-Type") != ["application/json"]
                 or self.headers.get_all("X-Tianshu-Local") != ["1"]
                 or "Transfer-Encoding" in self.headers):
@@ -81,7 +91,7 @@ class Access:
                     raise ValueError()
                 owner.logout(self.business_db, self.current_session(), now)
                 session, lifetime = "", 0
-            self.cookie = (f"{cookie_name(self.server.server_port)}={session}; Path=/api/; "
+            self.cookie = (f"{self._cookie_name()}={session}; Path=/api/; "
                            f"HttpOnly; Secure; SameSite=Strict; Max-Age={lifetime}")
             self.send_json({"ok": True})
         except (ValueError, OSError, RecursionError):
