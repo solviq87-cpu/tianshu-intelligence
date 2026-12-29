@@ -67,6 +67,17 @@ class ArchiveTests(unittest.TestCase):
         save(self.db, self.run_data | {"batch_id": "new", "rows": [first]}, self.now)
         self.assertEqual(len(list_runs(self.db, self.now)), 2)
 
+    def test_rejected_batch_does_not_roll_back_a_preexisting_expiry(self):
+        save(self.db, self.run_data, self.now)
+        first = {"entity_id": "SH:stock:000000", "signal_id": "new", "status": "eligible"}
+        other = first | {"entity_id": "SZ:stock:000001", "signal_id": "test-0"}
+        with self.assertRaisesRegex(ValueError, "整批未写入"):
+            save(self.db, self.run_data | {"batch_id": "failed", "rows": [first, other]}, self.end)
+        original, = list_runs(self.db, self.now)
+        self.assertEqual((original["batch_id"], original["rows"][0]["notification"]), ("sample", "已过期"))
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertIsNone(con.execute("SELECT 1 FROM signals WHERE signal_id='new'").fetchone())
+
     def test_late_arrival_never_replaces_current(self):
         save(self.db, self.run_data, self.now)
         old = self.run_data | {"batch_id": "late", "as_of": "2020-01-02T16:00:00+09:00",

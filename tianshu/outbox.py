@@ -8,7 +8,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, normalized_id
 from .archive import _checked_runs, _transaction, _utc
 from .events import change_reference, check_events, event_holds
-from .notice_log import append_step, traces, public_steps
+from .notice_log import _exists as has_steps, append_step, traces, public_steps
 from .notice_binding import TOPICS, action_id, active_binding, claimed_actions
 from . import notice_topics
 
@@ -36,15 +36,31 @@ def linked_change(con, signal, digest, known):
     """Look up the one source bound to this version, including an earlier day's chain."""
     if not con.execute("SELECT 1 FROM sqlite_master WHERE name='news_events'").fetchone():
         return None
-    for origin, root, raw in con.execute("""SELECT e.signal_id,e.root_id,e.record FROM news_events e
+    for origin, root, raw, grant in con.execute("""SELECT e.signal_id,e.root_id,e.record,e.authorization FROM news_events e
              JOIN signals s ON e.mode=s.mode AND e.signal_id=s.signal_id
              JOIN signals t ON t.mode=s.mode AND t.entity_id=s.entity_id AND t.trade_date>=s.trade_date
              WHERE e.mode='daily' AND t.signal_id=? AND e.imported_at=?""", (signal, known)):
         event = json.loads(raw)
         if _identity(change_reference(signal, origin, event)) == digest:
             return dict(signal_id=origin, root_id=root, event_id=event["event_id"],
-                        published_at=_utc(event["published_at"]))
+                        published_at=_utc(event["published_at"]), valid_until=_utc(json.loads(grant)["valid_until"]))
     return None
+
+
+def expire_changes(con, instant):
+    """Only expire an unclaimed version, never the daily review or later revisions."""
+    query = """SELECT e.id,s.signal_id,e.digest,e.known_at FROM notice_events e
+        JOIN reviews v ON v.signal=e.signal JOIN signals s ON s.id=v.signal
+        LEFT JOIN notice_status d ON d.event=e.id
+        WHERE e.version>1 AND v.expired=0 AND e.known_at<=?
+        AND (d.state IS NULL OR d.state='已入队')
+        AND NOT EXISTS (SELECT 1 FROM notice_events n WHERE n.signal=e.signal AND n.version>e.version)"""
+    if has_steps(con):
+        query += " AND NOT EXISTS (SELECT 1 FROM notice_steps t WHERE t.event=e.id AND t.stage='expired')"
+    for event, key, digest, known in con.execute(query, (instant,)).fetchall():
+        origin = linked_change(con, key, digest, known)
+        if origin and origin["valid_until"] <= instant:
+            append_step(con, event, "expired", instant, {"expires_at": origin["valid_until"]})
 
 
 def _add(con, signal, version, kind, digest, known, queued_at=None):
@@ -183,11 +199,12 @@ def apply_delivery(con, runs, now, db):
     if not _present(con) or not any(run["mode"] == "daily" for run in runs):
         return
     claims = claimed_actions(db, now)
-    if not claims and not con.execute("SELECT 1 FROM notice_status LIMIT 1").fetchone():
+    if (not claims and not con.execute("SELECT 1 FROM notice_status LIMIT 1").fetchone()
+            and not (has_steps(con) and con.execute("SELECT 1 FROM notice_steps WHERE stage='expired' LIMIT 1").fetchone())):
         return
-    check_outbox(con)
-    latest = {signal: (kind, state, updated, version) for signal, kind, state, updated, version in con.execute("""
-        SELECT s.signal_id,e.kind,d.state,d.updated,e.version FROM notice_events e
+    steps = check_outbox(con)
+    latest = {signal: values for signal, *values in con.execute("""
+        SELECT s.signal_id,e.kind,d.state,d.updated,e.version,e.id,e.known_at FROM notice_events e
         LEFT JOIN notice_status d ON e.id=d.event JOIN signals s ON s.id=e.signal
         WHERE NOT EXISTS(SELECT 1 FROM notice_events newer WHERE newer.signal=e.signal
                            AND newer.version>e.version)""")}
@@ -199,9 +216,15 @@ def apply_delivery(con, runs, now, db):
             item = latest.get(row["signal_id"])
             if not item:
                 continue
-            kind, state, updated, version = item
+            kind, state, updated, version, event, known = item
+            if known > instant:
+                if row["notification"] == "待审核":
+                    row["notification"] = "暂停待核"
+                continue
             if state in (None, "已入队") and action_id(row["signal_id"], version) in claims:
                 state, updated = "已占用，结果待核", instant
+            elif "expired" in steps.get(event, {}):
+                state, updated = "已过期", instant
             if state is None:
                 continue
             if updated > instant:
@@ -246,6 +269,10 @@ def public_outbox(db, now, demo):
             # A clock rollback must never revive an earlier opportunity.
             if known > instant:
                 continue
+            origin = linked_change(con, key, digest, known) if kind != "selection" else None
+            if origin:
+                end = min(end, origin.pop("valid_until"))
+                expired = expired or instant >= end or "expired" in steps.get(event, {})
             state = "已过期" if expired else "暂停待核" if kind == "review" else "待审核"
             if kind == "selection" and key in holds and not expired:
                 state = "风险拦截" if holds[key] == "block" else "暂停待核"
@@ -260,7 +287,7 @@ def public_outbox(db, now, demo):
                         known_at=known, expires_at=end, kind=_LABELS[kind], state=state,
                         last_state=last if last and updated <= instant else None,
                         timings=public_steps(steps.get(event, {}), instant))
-            if kind != "selection" and (origin := linked_change(con, key, digest, known)):
+            if origin:
                 item["origin"] = origin
             latest[signal] = item
             result["items"].append(item)
@@ -279,8 +306,10 @@ def _transition(con, signal_id, version, operation, now, policy=None, *, proof=N
         raise ValueError("通知状态变化须在单写事务中完成")
     for _ in _checked_runs(con):
         pass
-    check_outbox(con)
     instant = _utc(now)
+    if operation in ("approve", "claim") and _present(con):
+        expire_changes(con, instant)
+    steps = check_outbox(con)
     day = now.astimezone(CHINA).date().isoformat()
     topic = notice_topics.TOPIC_ID.fullmatch(signal_id) if isinstance(signal_id, str) else None
     row = notice_topics.transition_row(con, signal_id, version) if topic else con.execute("""SELECT e.id,e.kind,e.known_at,v.expires_at,v.expired,
@@ -296,6 +325,8 @@ def _transition(con, signal_id, version, operation, now, policy=None, *, proof=N
     if instant < updated:
         raise ValueError("不能回拨通知状态")
     if operation in ("approve", "claim"):
+        if "expired" in steps.get(event, {}):
+            return "已过期"
         if expired or instant >= end or day != trade_day:
             if topic:
                 con.execute("UPDATE notice_topics SET expired=1 WHERE event=?", (event,))

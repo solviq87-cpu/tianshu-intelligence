@@ -38,21 +38,20 @@ def _local(stamp):
     return parse_timestamp(stamp).astimezone(CHINA).strftime("%H:%M:%S")
 
 
-def _change_source(con, signal, digest, known):
-    origin = linked_change(con, signal, digest, known)
-    if origin:
-        return origin["published_at"]
-    raise ValueError("缺少对应事件原件，无法派发变更")
-
-
 def _review(con, selection, app, recipient, db, now, *, claimed=False):
     """Bind the visible text, frozen evidence, owner, channel and validity window."""
     day, entity, version = selection
     instant = _utc(now)
     capture_reviews(con, instant)
-    check_outbox(con)
+    steps = check_outbox(con)
     check_events(con)
     run_id, signal, event, kind, digest, known, end, expired, last, state, channel = _event(con, selection)
+    origin = None
+    if kind != "selection" and kind not in TOPICS:
+        origin = linked_change(con, signal, digest, known)
+        _check(origin, "缺少对应事件原件，无法派发变更")
+        end = min(end, origin["valid_until"])
+        expired = expired or "expired" in steps.get(event, {})
     _check(not expired and known <= instant < end and day == now.astimezone(CHINA).date().isoformat(),
            "仅允许当日有效窗口内的原记录，过期不补发")
     allowed = ("派发中",) if claimed else (None, "已入队")
@@ -101,7 +100,7 @@ def _review(con, selection, app, recipient, db, now, *, claimed=False):
             "详情以本机原记录及最新风险为准。仅供研究。")
     target = _fingerprint([event, signal, version, digest, row["snapshot_id"], text, end, policy])
     return dict(target=target, text=text, policy=policy, event=event, end=end, known=known,
-                source=_utc(row["source_time"]) if kind == "selection" else _change_source(con, signal, digest, known))
+                source=origin["published_at"] if origin else _utc(row["source_time"]))
 
 
 def preview(db, selection, app, recipient, now):

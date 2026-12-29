@@ -70,7 +70,7 @@ class PreferenceTests(TestCase):
             c.dispatch(approval)
         c.auth.assert_not_called()
         c.send.assert_not_called()
-        for at in (until, until - timedelta(microseconds=1)):
+        for at in (until - timedelta(microseconds=1), until):
             c.now = at
             jobs = [r for r in c.view()["items"] if r["trade_date"] == run["trade_date"]]
             self.assertEqual(len(jobs), 3)
