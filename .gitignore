@@ -15,6 +15,12 @@ logs/
 *.sqlite
 *.sqlite3
 *.db
+*.tsb
+*.writer.lock
+*.service.lock
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
 
 # Local caches and generated output
 __pycache__/

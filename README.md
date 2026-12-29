@@ -75,6 +75,20 @@ python3 -m tianshu serve --db private/restored.sqlite --port 3002
 
 以上分别备份和恢复到新路径，拒绝覆盖。恢复后在本机 3002 端口核对批次、价格、原因、风险和通知状态。确认后给 run 和 serve 同时传 `--db private/restored.sqlite`。代码回退使用原固定提交和对应备份副本，保留现用库。
 
+**本机升级与压缩恢复**　先用旧提交执行 backup，保留该提交、旧库和只读备份。在新提交目录用 verify 核验旧副本，另用 backup 生成工作副本。首次打开工作副本时，在同一个 SQLite 事务里把已识别的业务库从版本 0 升到 1。新增批次尝试、耗时和信号查询索引，保留原判。未知版本、陌生表和身份库会拒绝处理。回退时使用旧提交另开升级前的副本。不要将新版本库改写成旧版本号。
+
+```sh
+python3 -B -m tianshu verify --db private/before.sqlite
+python3 -B -m tianshu pack private/before.sqlite private/before.tsb
+python3 -B -m tianshu unpack private/before.tsb private/working.sqlite --max-bytes "$MAX_BYTES"
+python3 -B -m tianshu verify --db private/working.sqlite
+python3 -B -m tianshu status --db private/working.sqlite
+```
+
+先将 MAX_BYTES 设为能容纳 pack 回报的 database_bytes 且不超过本机预算的整数。压缩包未经加密，摘要仅检查损坏，私有文件须保留在本人可控的可信位置。解压不接受越界、截断、追加内容、冲突路径或附带旧身份绑定的目标。对 working.sqlite 按上文新建本人身份和一次性配对，核验后再切换。两种备份均不迁移本人身份、设备、恢复码或外部凭据。
+
+**运行维护**　同一库只启动一个工作台。日线和盘中导入在校验原件后登记尝试，完成以业务原子留档为准。中断后用原批号、原时刻、有效许可和对应文件重新运行原命令。重试不重放过期信号，重复同一已完成批次不重复入库。可给 run、session、serve 或 status 加 `--required-bytes` 指定可用空间下限。导入前不足会中止，工作台通过「设置与维护 → 批次与本机性能」查看容量、未完成时点和实测分布，pack 与 unpack 另支持 `--reserve-bytes` 预留空间。测量缺失时显示待测。页面绘制与读取仅在本标签页内计算，不外传。近十分钟可见量只代表已核名册，不能证明持续的市场覆盖和实收频率。
+
 ## 核验入口
 
 ```sh

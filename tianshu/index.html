@@ -18,6 +18,7 @@
   <script defer src="/pools.js"></script>
   <link rel="stylesheet" href="/workspace.css">
   <script defer src="/workspace.js"></script>
+  <script defer src="/operations.js"></script>
   <script defer src="/access.js"></script>
   <script defer src="/app.js"></script>
 </head>
@@ -98,6 +99,11 @@
 <dialog id="device-dialog" aria-labelledby="settings-title">
   <div class="section-head"><h2 id="settings-title">设置与维护</h2><button class="text-link" id="close-settings">关闭</button></div>
   <div id="device-details"></div>
+  <details id="maintenance">
+    <summary>批次与本机性能</summary>
+    <div id="operation-report" role="status"></div>
+    <button id="refresh-report" type="button" class="text-link">重新核对</button>
+  </details>
   <button id="sign-out" class="access-action" hidden>退出此设备</button>
   <p class="muted" id="access-message" role="status"></p>
 </dialog>

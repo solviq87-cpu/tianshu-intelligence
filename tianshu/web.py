@@ -1,5 +1,5 @@
 """Same-origin local archive viewer. Only owner pairing and logout accept a POST."""
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -11,7 +11,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close
 from .access import Access
 from .owner import configured
-from .archive import daily_deadline, _checked_runs, _transaction
+from .archive import daily_deadline, _checked_runs, _transaction, _utc
 from .events import apply_events, public_events
 from .tracking import public_tracking
 from .outbox import public_outbox
@@ -19,12 +19,13 @@ from .review import public_reviews
 from .study import public_studies
 from .shadow import public_shadows
 from .charts import PERIODS
-from .chart_evidence import BASES, chart_series
-from .rotation import rotation
+from .chart_evidence import BASES
 from .market import overview
-from .pipeline import _fingerprint
+from .pipeline import _fingerprint, snapshotter
 from .session_store import public_session
 from .pool_archive import public_pools
+from .maintenance import status
+from .operations import service, capacity
 
 STATIC = Path(__file__).parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
@@ -40,6 +41,7 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/workspace.js": ("workspace.js", "text/javascript"),
           "/workspace.css": ("workspace.css", "text/css"),
           "/access.js": ("access.js", "text/javascript"),
+          "/operations.js": ("operations.js", "text/javascript"),
           "/app.js": ("app.js", "text/javascript")}
 
 
@@ -59,6 +61,7 @@ def _project_evidence(run):
         return
     ref, data = json.loads(frozen, parse_float=Decimal)
     market = data["market"]
+    snapshot = snapshotter(market)
     stocks = {s["entity_id"]: s for s in data["evidence"]}
     quotes = {q["entity_id"]: q for q in data["observations"]}
     if (market["trade_date"], market["batch_id"]) != (run["trade_date"], run["batch_id"]):
@@ -73,7 +76,7 @@ def _project_evidence(run):
     for row in run["rows"]:
         entity = row["entity_id"]
         stock = stocks[entity]
-        if _fingerprint([quotes[entity], stock, market]) != row["snapshot_id"]:
+        if snapshot(quotes[entity], stock) != row["snapshot_id"]:
             raise ValueError("证券证据与冻结快照不符")
         if "bar" not in row and "raw_close" in quotes[entity]:
             row["bar"] = _exchange_close(quotes[entity])[1]["bar"]
@@ -92,12 +95,41 @@ def _project_evidence(run):
         row["announcement_evidence"] = {"source": _source(notices.get("source")), "events": events}
 
 
-def public_runs(db, now, demo, *, minutes=False, sector_history=False):
+def _catalogue(con, demo, now, focus):
+    """Unopened dates are navigation choices only, never a status or a count."""
+    index = []
+    active = None
+    if con.execute("PRAGMA foreign_key_check").fetchone():
+        raise ValueError("留档存在未关联的信号或待审记录")
+    for key, mode, day, batch, stamp in con.execute(
+            """SELECT id,mode,trade_date,batch_id,as_of FROM runs
+               WHERE (mode='synthetic')=? ORDER BY as_of DESC, id DESC""", (demo,)):
+        if (mode not in {"synthetic", "daily", "historical"} or _utc(parse_timestamp(stamp)) != stamp
+                or date.fromisoformat(day).isoformat() != day):
+            raise ValueError("批次日期索引不符")
+        if mode == "daily" and parse_timestamp(stamp) > now:
+            continue
+        ticket = _fingerprint([mode, day, batch, stamp])
+        if focus == ticket or not index and focus == "latest":
+            active = key, len(index)
+        index.append(dict(mode=mode, trade_date=day, as_of=stamp, batch_ref=ticket, catalog_only=True))
+    if not active and (index or focus != "latest"):
+        raise ValueError("选中的留档不存在，请刷新批次清单")
+    return index, active
+
+
+def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=None):
     public = []
     if not db.exists():
         return public
     with _transaction(db, now) as (con, _):
-        runs = [r for r in _checked_runs(con) if (r["mode"] == "synthetic") == demo]
+        if focus is not None:
+            index, active = _catalogue(con, demo, now, focus)
+            if active is None:
+                return []
+            runs = list(_checked_runs(con, active[0]))
+        else:
+            runs = [r for r in _checked_runs(con) if (r["mode"] == "synthetic") == demo]
         apply_events(con, runs, now, demo)
     for run in runs:
         run.pop("authorization_ref", None)
@@ -124,10 +156,15 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False):
             run.pop("rotation_evidence", None)
         run["market_view"] = overview(run)
         public.append(run)
+    if focus is not None:
+        selected, = public
+        entry = index[active[1]]
+        index[active[1]] = selected | {"batch_ref": entry["batch_ref"]}
+        return index
     return public
 
 
-def handler(db, demo):
+def handler(db, demo, required_bytes=None):
     demonstration = demo
 
     class Workbench(Access, BaseHTTPRequestHandler):
@@ -169,15 +206,12 @@ def handler(db, demo):
             basis = fields.get("basis", ["unadjusted"])[0]
             if period not in PERIODS or basis not in BASES:
                 return self.reply(400, "text/plain", b"Unknown period")
-            runs = public_runs(db, datetime.now(timezone.utc), demo, minutes=not sectors,
-                               sector_history=sectors)
-            for run in runs:
-                for row in run["rows"]:
-                    if (row["signal_id"], row["snapshot_id"]) == (fields["signal"][0], fields["snapshot"][0]):
-                        if sectors:
-                            return self.send_json(rotation(run, runs))
-                        return self.send_json(chart_series(runs, run, row["entity_id"], period, basis))
-            self.reply(404, "text/plain", b"Snapshot not found")
+            from .chart_reader import read_chart
+            result = read_chart(db, datetime.now(timezone.utc), demo, fields["signal"][0], fields["snapshot"][0],
+                                period=period, basis=basis, sectors=sectors)
+            if result is None:
+                return self.reply(404, "text/plain", b"Snapshot not found")
+            self.send_json(result)
 
         def do_GET(self):
             try:
@@ -189,8 +223,17 @@ def handler(db, demo):
                     return self.reply(200, mime, (STATIC / name).read_bytes())
                 if path.startswith("/api/") and not self.access(path):
                     return
+                if path == "/api/operations":
+                    return self.send_json(status(db, datetime.now(timezone.utc), demo, required_bytes))
                 if path == "/api/runs":
-                    return self.send_json(public_runs(db, datetime.now(timezone.utc), demo))
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if query and (query.keys() != {"focus"} or len(query["focus"]) != 1):
+                        return self.reply(400, "text/plain", b"Invalid date selection")
+                    focus = query.get("focus", [None])[0]
+                    if focus not in (None, "latest") and (len(focus) != 64 or
+                            any(c not in "0123456789abcdef" for c in focus)):
+                        return self.reply(400, "text/plain", b"Invalid date selection")
+                    return self.send_json(public_runs(db, datetime.now(timezone.utc), demo, focus=focus))
                 if path == "/api/pools":
                     fields = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     if fields.keys() != {"signal", "snapshot"} or any(len(v) != 1 for v in fields.values()):
@@ -226,11 +269,13 @@ def handler(db, demo):
     return Workbench
 
 
-def serve(db, host, port, *, demo):
+def serve(db, host, port, *, demo, required_bytes=None):
     if not demo and host != "127.0.0.1":
         raise ValueError("私有工作台只允许本机访问")
     if not demo and not configured(db):
         raise ValueError("请先在本机终端为此私有库执行 owner init，新建本人身份")
-    with ThreadingHTTPServer((host, port), handler(db, demo)) as server:
+    if required_bytes is not None:
+        capacity(db, required_bytes)
+    with service(db), ThreadingHTTPServer((host, port), handler(db, demo, required_bytes)) as server:
         print(f"日线工作台 http://{host}:{server.server_port}/", flush=True)
         server.serve_forever()

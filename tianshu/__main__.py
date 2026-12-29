@@ -2,10 +2,13 @@
 import argparse
 from datetime import datetime, timezone
 from pathlib import Path
+from time import perf_counter_ns
 import os
 
 from tools.verify_daily import _load
 from .archive import backup, save
+from . import maintenance
+from .operations import batch_guard, writer
 from .pipeline import analyze
 from .events import ingest_events
 from .tracking import save_tracking
@@ -20,15 +23,23 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = Path("private/tianshu.sqlite")
 
 
-def ingest(db, snapshot, reference, authorization=None, *, demo=False):
+def ingest(db, snapshot, reference, authorization=None, *, demo=False, required_bytes=None):
+    start = perf_counter_ns()
     data = _load(snapshot)
     if not isinstance(data, dict) or (data.get("mode") == "synthetic") != demo:
         raise ValueError("样例和私有行情必须使用各自入口")
+    ref, permit = _load(reference), _load(authorization) if authorization else None
+    loaded = perf_counter_ns()
     now = datetime.now(timezone.utc)
-    run = analyze(data, _load(reference), now, _load(authorization) if authorization else None)
-    db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    save(db, run, now)
-    print(f"{run['trade_date']} 已核对并留档 {len(run['rows'])} 只证券。未发送通知。", flush=True)
+    run = analyze(data, ref, now, permit)
+    analyzed = perf_counter_ns()
+    with batch_guard(db, "run", run, now, required_bytes=required_bytes) as state:
+        save(db, run, now)
+    finished = perf_counter_ns()
+    maintenance.timings(db, {"load": [(loaded-start)/1e6], "analyze": [(analyzed-loaded)/1e6],
+                             "archive": [(finished-analyzed)/1e6]}, demo=demo)
+    result = {"complete": "复核既有留档", "resume": "续批完成", "new": "已核对并留档"}[state]
+    print(f"{run['trade_date']} {result} {len(run['rows'])} 只证券。未发送通知。", flush=True)
 
 
 def main():
@@ -65,6 +76,9 @@ def main():
     shadow = shadow_arguments(commands)
     for cmd in (view, process, session, events, track, refresh, study, train, owner, shadow):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
+    for cmd in (process, session, view):
+        cmd.add_argument("--required-bytes", type=int, help="本机所需最少可用字节数")
+    maintenance.arguments(commands, DEFAULT_DB)
     copy = commands.add_parser("backup", help="备份或恢复到全新路径")
     copy.add_argument("source", type=Path)
     copy.add_argument("destination", type=Path)
@@ -78,9 +92,9 @@ def main():
             ingest(db, examples / "synthetic.json", examples / "reference.json", demo=True)
             serve(db, args.host, args.port, demo=True)
         elif args.command == "run":
-            ingest(args.db, args.snapshot, args.reference, args.authorization)
+            ingest(args.db, args.snapshot, args.reference, args.authorization, required_bytes=args.required_bytes)
         elif args.command == "serve":
-            serve(args.db, "127.0.0.1", args.port, demo=False)
+            serve(args.db, "127.0.0.1", args.port, demo=False, required_bytes=args.required_bytes)
         elif args.command == "train":
             from .frontier_cli import write_models
             days, models = write_models(args.db, _load(args.authorization), args.destination)
@@ -98,26 +112,34 @@ def main():
         elif args.command == "track":
             change = _load(args.declaration)
             confirm_tracking(args.db, change)
-            added = save_tracking(args.db, change, datetime.now(timezone.utc))
+            with writer(args.db):
+                added = save_tracking(args.db, change, datetime.now(timezone.utc))
             print("本人申报已留档。" if added else "已有相同记录，未重复变更。")
         elif args.command == "events":
             data = _load(args.snapshot)
             if not isinstance(data, dict) or data.get("mode") == "synthetic":
                 raise ValueError("样例事件不可写入私有留档")
-            count = ingest_events(args.db, data, _load(args.authorization), datetime.now(timezone.utc))
+            with writer(args.db):
+                count = ingest_events(args.db, data, _load(args.authorization), datetime.now(timezone.utc))
             print(f"新增 {count} 条关联事件。原判定保留，未发送通知。")
         elif args.command == "refresh":
-            stats = refresh_local(args.db, _load(args.policy), args.inbox)
+            with writer(args.db):
+                stats = refresh_local(args.db, _load(args.policy), args.inbox)
             print(f"本机已留存 {stats['accepted']} 条观测，拒收 {stats['rejected']}，"
                   f"忽略 {stats['discarded']}，超时取消 {stats['cancelled']}。未发送外部请求。")
         elif args.command == "session":
-            added = ingest_session(args.db, _load(args.snapshot), _load(args.authorization),
-                                   datetime.now(timezone.utc))
+            payload, rights = _load(args.snapshot), _load(args.authorization)
+            started = perf_counter_ns()
+            added = ingest_session(args.db, payload, rights, datetime.now(timezone.utc),
+                                   guarded=True, required_bytes=args.required_bytes)
+            maintenance.timings(args.db, {"session": [(perf_counter_ns()-started)/1e6]})
             print(("盘中观测已留档" if added else "既有盘中观测未重复写入") + "，仅供观察。")
-        else:
+        elif args.command == "backup":
             args.destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             backup(args.source, args.destination)
             print("留档副本已校验。原库保持不变。")
+        else:
+            maintenance.execute(args)
     except ValueError as exc:
         parser.exit(1, (str(exc) if not str(exc).isascii() else "格式或时间校验失败") + "\n")
     except (OSError, ArithmeticError, RecursionError):

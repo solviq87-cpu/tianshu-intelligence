@@ -29,10 +29,18 @@ def check_sessions(con):
             _decode(record)
 
 
-def ingest_session(db, snapshot, permit, now, *, demo=False, on_commit=None):
+def ingest_session(db, snapshot, permit, now, *, demo=False, on_commit=None, guarded=False, required_bytes=None):
     _check(isinstance(snapshot, dict) and (snapshot.get("mode") == "synthetic") == demo,
            "盘中样例与私有观测必须分开")
     view = analyze_session(snapshot, permit, now)
+    if guarded:
+        from .operations import batch_guard
+        with batch_guard(db, "session", snapshot, now, permit=permit, required_bytes=required_bytes):
+            return _persist(db, snapshot, permit, view, now, on_commit)
+    return _persist(db, snapshot, permit, view, now, on_commit)
+
+
+def _persist(db, snapshot, permit, view, now, on_commit):
     scope = view["mode"], view["trade_date"], view["batch_id"]
     cutoff = _utc(view["as_of"])
     digest = _fingerprint([snapshot, permit])

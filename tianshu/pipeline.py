@@ -313,6 +313,18 @@ def _fingerprint(obj):
     return sha256(_canonical(obj).encode()).hexdigest()
 
 
+def snapshotter(market):
+    """Retain the canonical bytes of [observation, evidence, market] in every reader."""
+    market_suffix = ("," + _canonical(market) + "]").encode()
+
+    def snapshot(original, evidence):
+        digest = sha256(("[" + _canonical(original) + "," + _canonical(evidence)).encode())
+        digest.update(market_suffix)
+        return digest.hexdigest()
+
+    return snapshot
+
+
 def _run(data, ref, now, permit):
     _check(now.utcoffset() is not None, "当前时刻缺少时区")
     _check(data.keys() <= {"observations", "mode", "decision_at", "expires_at", "calendar_source",
@@ -381,9 +393,7 @@ def _run(data, ref, now, permit):
     data = data | {field: sorted(data[field], key=lambda r: r["entity_id"])
                    for field in ("observations", "evidence")}
     rows = []
-    # Retain the exact canonical bytes of [observation, evidence, market].
-    # Model tables can be large, so serialize the shared suffix only once.
-    market_suffix = ("," + _canonical(market) + "]").encode()
+    snapshot = snapshotter(market)
     for original in data["observations"]:
         entity = original["entity_id"]
         obs, native = quotes[entity]
@@ -408,9 +418,7 @@ def _run(data, ref, now, permit):
         pct = (Fraction(price) - Fraction(prior)) * 100 / Fraction(prior)
         factors = ev.get("factors", {})
         _check(isinstance(factors, dict), "因子格式有误")
-        digest = sha256(("[" + _canonical(original) + "," + _canonical(ev)).encode())
-        digest.update(market_suffix)
-        key = SnapshotKey(entity, day, batch, digest.hexdigest())
+        key = SnapshotKey(entity, day, batch, snapshot(original, ev))
         amount, turnover = daily_measures(ev, native)
         turnover, ratio, measurements = _measurements(
             ev, turnover, close_time, verified, known, "decision_at" in data)

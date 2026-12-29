@@ -9,6 +9,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 
 from tools.verify_daily import CHINA
+from .storage import layout, migrate
 
 
 def _utc(value: datetime | str) -> str:
@@ -59,8 +60,10 @@ def _transaction(db: Path, now: datetime):
         with suppress(FileExistsError):
             db.touch(mode=0o600, exist_ok=False)
         with closing(sqlite3.connect(db)) as con, con:
+            con.execute("PRAGMA trusted_schema=OFF")
             con.execute("PRAGMA foreign_keys = ON")
             con.execute("BEGIN IMMEDIATE")
+            version, _ = layout(con, empty=True)
             con.execute("""CREATE TABLE IF NOT EXISTS runs(
                 id INTEGER PRIMARY KEY, mode TEXT, trade_date TEXT, batch_id TEXT,
                 as_of TEXT NOT NULL, frozen TEXT NOT NULL,
@@ -74,6 +77,7 @@ def _transaction(db: Path, now: datetime):
             con.execute("""CREATE TABLE IF NOT EXISTS reviews(
                 signal INTEGER PRIMARY KEY REFERENCES signals(id),
                 expires_at TEXT NOT NULL, expired INTEGER NOT NULL)""")
+            migrate(con, version)
             # Persist expiry even on read, so a clock rollback cannot revive it.
             con.execute("UPDATE reviews SET expired=1 WHERE expired=0 AND expires_at<=?",
                         (instant,))
@@ -180,40 +184,57 @@ def list_runs(db: Path, now: datetime) -> list[dict]:
         return list(_checked_runs(con))
 
 
+def check_domains(con):
+    from .session_store import check_sessions
+    check_sessions(con)
+    from .refresh import check_refresh
+    check_refresh(con)
+    from .pool_archive import check_pools
+    check_pools(con)
+    from .events import check_events
+    check_events(con)
+    from .tracking import check_tracking
+    check_tracking(con)
+    from .outbox import check_outbox
+    check_outbox(con)
+    from .review import check_reviews
+    check_reviews(con)
+    from .study import check_studies
+    check_studies(con)
+    from .shadow import check_shadows
+    check_shadows(con)
+    from .operations import check_operations
+    check_operations(con)
+
+
 def backup(db: Path, destination: Path) -> None:
     """Copy a consistent snapshot without replacement. Restore to a new file
     with backup(snapshot, new_db), verify with list_runs, then switch paths.
     """
     try:
+        if (db.is_symlink() or destination.resolve() != Path(os.path.abspath(destination))
+                or "credentials" in destination.parts or destination.name.endswith((".owner.sqlite", ".owner-bound"))):
+            raise ValueError("只允许备份业务库到独立本机路径")
+        siblings = [destination.with_name(destination.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+        siblings += [destination.parent / folder / (destination.name + suffix)
+                     for folder, suffix in (("credentials", ".owner.sqlite"), ("runtime", ".owner-bound"))]
+        if any(os.path.lexists(p) for p in siblings):
+            raise ValueError("目标路径已有本机身份或数据库附属文件")
         with TemporaryDirectory(dir=destination.parent) as folder:
             temp = Path(folder) / "archive.sqlite"
             temp.touch(mode=0o600, exist_ok=False)
             with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as src, \
                     closing(sqlite3.connect(temp)) as dest:
+                src.execute("PRAGMA trusted_schema=OFF")
+                dest.execute("PRAGMA trusted_schema=OFF")
                 src.backup(dest)
+                layout(dest)
                 if dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise ValueError("备份校验失败")
                 # Validate the copy itself before making it visible at destination.
                 for _ in _checked_runs(dest):
                     pass
-                from .session_store import check_sessions
-                check_sessions(dest)
-                from .refresh import check_refresh
-                check_refresh(dest)
-                from .pool_archive import check_pools
-                check_pools(dest)
-                from .events import check_events
-                check_events(dest)
-                from .tracking import check_tracking
-                check_tracking(dest)
-                from .outbox import check_outbox
-                check_outbox(dest)
-                from .review import check_reviews
-                check_reviews(dest)
-                from .study import check_studies
-                check_studies(dest)
-                from .shadow import check_shadows
-                check_shadows(dest)
+                check_domains(dest)
             # Publish only the verified snapshot. link fails if the target exists.
             os.link(temp, destination)
     except (sqlite3.Error, OSError) as exc:
