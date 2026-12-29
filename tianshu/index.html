@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>天枢智策 · 日线工作台</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+<header><div class="shell top">
+  <div class="brand">
+    <svg viewBox="0 0 40 40" width="40" height="40" aria-hidden="true">
+      <path fill="#71ede0" d="M20 0 24 15 40 20 24 24 20 40 16 24 0 20 16 15Z"/>
+      <path fill="#3894ba" d="M5 5 20 13 35 5 27 20 35 35 20 27 5 35 13 20Z"/>
+      <path fill="white" d="m20 10 3 7 7 3-7 3-3 7-3-7-7-3 7-3Z"/>
+    </svg>
+    <div>天枢智策<small>TIANSHU INTELLIGENCE</small></div>
+  </div>
+  <nav><button id="home" class="active">日线选股</button><button id="history">收盘留档</button></nav>
+  <span class="lock"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg>私密通知未启用</span>
+</div></header>
+<main class="shell">
+  <section class="heading">
+    <div><div class="title"><h1 id="title">日线选股</h1><span id="mode"></span></div>
+      <p id="caption" role="status">正在读取收盘记录…</p>
+    </div>
+    <div class="controls">
+      <label class="calendar">
+        <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4m8-4v4"/></svg>
+        <select aria-label="选择收盘批次" id="batch"></select>
+      </label>
+      <button class="reload" id="reload" title="重新读取留档" aria-label="重新读取留档"><svg viewBox="0 0 24 24"><path d="M20 5v5h-5M4 19v-5h5M20 10a8 8 0 0 0-15-2m-1 6a8 8 0 0 0 15 2"/></svg></button>
+    </div>
+  </section>
+  <section id="archives" class="panel" hidden></section>
+  <div id="screen" hidden>
+    <section id="summary" aria-label="按结果筛选" class="panel"></section>
+    <div class="workspace">
+      <section id="stocks" class="panel">
+        <div class="toolbar"><h2>证券清单</h2>
+          <label class="search"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><input type="search" id="search" placeholder="搜索名称、代码或板块" aria-label="搜索名称、代码或板块"></label>
+        </div>
+        <div id="list"></div>
+        <div class="foot" id="foot"></div>
+      </section>
+      <section class="panel" id="details" aria-label="判定详情" tabindex="-1"></section>
+    </div>
+  </div>
+  <footer>日线 · 不复权 · 人民币元 <span>仅供研究，不执行交易</span></footer>
+</main>
+</body>
+</html>

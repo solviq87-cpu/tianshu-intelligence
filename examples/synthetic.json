@@ -1,0 +1,178 @@
+{
+  "mode": "synthetic",
+  "expires_at": "2020-01-02T23:59:59+08:00",
+  "calendar_source": "合成日历",
+  "master_source": "合成名册",
+  "observations": [
+    {
+      "schema_version": 0, "entity_id": "SH:stock:990001", "source": "synthetic",
+      "source_time": "2020-01-02T15:00:00+08:00", "received_time": "2020-01-02T15:01:14+08:00",
+      "quality": "available",
+      "payload": {
+        "entity_id": "SH:stock:990001", "trade_date": "2020-01-02",
+        "batch_id": "sample-A", "trade_status": "traded",
+        "reference_close_cny": 28.60, "close_cny_unadjusted": 29.60
+      }
+    },
+    {
+      "schema_version": 0, "entity_id": "SH:stock:990002", "source": "synthetic",
+      "source_time": "2020-01-02T15:00:00+08:00", "received_time": "2020-01-02T15:01:17+08:00",
+      "quality": "available",
+      "payload": {
+        "entity_id": "SH:stock:990002", "trade_date": "2020-01-02",
+        "batch_id": "sample-A", "trade_status": "traded",
+        "reference_close_cny": 16.80, "close_cny_unadjusted": 17.02
+      }
+    },
+    {
+      "schema_version": 0, "entity_id": "SH:stock:990003", "source": "synthetic",
+      "source_time": "2020-01-02T15:00:00+08:00", "received_time": "2020-01-02T15:01:21+08:00",
+      "quality": "available",
+      "payload": {
+        "entity_id": "SH:stock:990003", "trade_date": "2020-01-02",
+        "batch_id": "sample-A", "trade_status": "traded",
+        "reference_close_cny": 37.50, "close_cny_unadjusted": 39.12
+      }
+    },
+    {
+      "schema_version": 0, "entity_id": "SZ:stock:990004", "source": "synthetic",
+      "source_time": "2020-01-02T15:00:00+08:00", "received_time": "2020-01-02T15:01:23+08:00",
+      "quality": "available",
+      "payload": {
+        "entity_id": "SZ:stock:990004", "trade_date": "2020-01-02",
+        "batch_id": "sample-A", "trade_status": "traded",
+        "reference_close_cny": 22.10, "close_cny_unadjusted": 22.74
+      }
+    },
+    {
+      "schema_version": 0, "entity_id": "SZ:stock:990005", "source": "synthetic",
+      "source_time": "2020-01-02T15:00:00+08:00", "received_time": "2020-01-02T15:01:27+08:00",
+      "quality": "available",
+      "payload": {
+        "entity_id": "SZ:stock:990005", "trade_date": "2020-01-02",
+        "batch_id": "sample-A", "trade_status": "traded",
+        "reference_close_cny": 12.50, "close_cny_unadjusted": 12.75
+      }
+    },
+    {
+      "schema_version": 0, "entity_id": "SZ:stock:990006", "source": "synthetic",
+      "source_time": "2020-01-02T15:00:00+08:00", "received_time": "2020-01-02T15:01:29+08:00",
+      "quality": "available",
+      "payload": {
+        "entity_id": "SZ:stock:990006", "trade_date": "2020-01-02",
+        "batch_id": "sample-A", "trade_status": "traded",
+        "reference_close_cny": 19.36, "close_cny_unadjusted": 18.95
+      }
+    }
+  ],
+  "market": {
+    "trade_date": "2020-01-02", "batch_id": "sample-A",
+    "source": "合成市场", "known_at": "2020-01-02T15:03:30+08:00",
+    "scores": {
+      "breadthScore": 50, "indexTrendScore": 50, "marketVolumeScore": 50,
+      "riskScore": 50, "volatilityScore": 50, "sentimentScore": 50
+    },
+    "risk": {"covered": true, "blocked": false, "reason": "合成市场未触发整体风险限制"}
+  },
+  "evidence": [
+    {
+      "entity_id": "SH:stock:990001", "trade_date": "2020-01-02", "batch_id": "sample-A",
+      "known_at": "2020-01-02T15:05:12+08:00", "source": "合成因子",
+      "name": "星瀚智造", "sector": "自动化设备",
+      "turnover_pct": 6.42, "amount": 186432000, "amount_unit": "CNY",
+      "is_st": false, "tradable": true,
+      "factors": {
+        "trendScore": 82, "relativeStrengthScore": 76, "maAlignmentScore": 80,
+        "breakoutScore": 78, "volumeScore": 70, "positionScore": 64,
+        "fundFlowScore": 68, "liquidityScore": 82, "riskScore": 24,
+        "oversoldScore": 29, "reversalScore": 42
+      },
+      "sector_risk": {"covered": true, "blocked": false, "reason": "自动化设备板块未触发风险限制"},
+      "announcements": {"covered": true, "source": "合成公告", "items": []}
+    },
+    {
+      "entity_id": "SH:stock:990002", "trade_date": "2020-01-02", "batch_id": "sample-A",
+      "known_at": "2020-01-02T15:05:19+08:00", "source": "合成因子",
+      "name": "岚浦医研", "sector": "医疗器械",
+      "turnover_pct": 3.16, "amount": 86522000, "amount_unit": "CNY",
+      "is_st": false, "tradable": true,
+      "factors": {
+        "trendScore": 59, "relativeStrengthScore": 67, "maAlignmentScore": 58,
+        "breakoutScore": 61, "volumeScore": 64, "positionScore": 71,
+        "fundFlowScore": 65, "liquidityScore": 70, "riskScore": 32,
+        "oversoldScore": 77, "reversalScore": 69
+      },
+      "sector_risk": {"covered": true, "blocked": false, "reason": "医疗器械板块未触发风险限制"},
+      "announcements": {"covered": true, "source": "合成公告", "items": []}
+    },
+    {
+      "entity_id": "SH:stock:990003", "trade_date": "2020-01-02", "batch_id": "sample-A",
+      "known_at": "2020-01-02T15:05:26+08:00", "source": "合成因子",
+      "name": "霁川微电", "sector": "半导体",
+      "turnover_pct": 8.51, "amount": 315604000, "amount_unit": "CNY",
+      "is_st": false, "tradable": true,
+      "factors": {
+        "trendScore": 74, "relativeStrengthScore": 83, "maAlignmentScore": 72,
+        "breakoutScore": 88, "volumeScore": 78, "positionScore": 58,
+        "fundFlowScore": 72, "liquidityScore": 89, "riskScore": 29,
+        "oversoldScore": 62, "reversalScore": 65
+      },
+      "sector_risk": {"covered": true, "blocked": false, "reason": "半导体板块未触发风险限制"},
+      "announcements": {
+        "covered": true, "source": "合成公告",
+        "items": [
+          {
+            "entity_id": "SH:stock:990003", "title": "合成公告：公司收到立案告知书",
+            "published_at": "2020-01-02T15:02:10+08:00",
+            "known_at": "2020-01-02T15:03:04+08:00", "blocked": true
+          }
+        ]
+      }
+    },
+    {
+      "entity_id": "SZ:stock:990004", "trade_date": "2020-01-02", "batch_id": "sample-A",
+      "known_at": "2020-01-02T15:05:38+08:00", "source": "合成因子",
+      "name": "澄岳新材", "sector": "新型材料",
+      "turnover_pct": null, "amount": 117502000, "amount_unit": "CNY",
+      "is_st": false, "tradable": true,
+      "factors": {
+        "trendScore": 78, "relativeStrengthScore": 71, "maAlignmentScore": 64,
+        "breakoutScore": 69, "volumeScore": 68, "positionScore": 57,
+        "fundFlowScore": 63, "liquidityScore": 77, "riskScore": 36,
+        "oversoldScore": 24, "reversalScore": 39
+      },
+      "sector_risk": {"covered": true, "blocked": false, "reason": "新型材料板块未触发风险限制"},
+      "announcements": {"covered": true, "source": "合成公告", "items": []}
+    },
+    {
+      "entity_id": "SZ:stock:990005", "trade_date": "2020-01-02", "batch_id": "sample-A",
+      "known_at": "2020-01-02T15:05:46+08:00", "source": "合成因子",
+      "name": "棠野轻工", "sector": "家居用品",
+      "turnover_pct": 3.00, "amount": 9230000, "amount_unit": "CNY",
+      "is_st": false, "tradable": true,
+      "factors": {
+        "trendScore": 42, "relativeStrengthScore": 49, "maAlignmentScore": 44,
+        "breakoutScore": 47, "volumeScore": 51, "positionScore": 50,
+        "fundFlowScore": 39, "liquidityScore": 30, "riskScore": 20,
+        "oversoldScore": 46, "reversalScore": 40
+      },
+      "sector_risk": {"covered": true, "blocked": false, "reason": "家居用品板块未触发风险限制"},
+      "announcements": {"covered": true, "source": "合成公告", "items": []}
+    },
+    {
+      "entity_id": "SZ:stock:990006", "trade_date": "2020-01-02", "batch_id": "sample-A",
+      "known_at": "2020-01-02T15:05:57+08:00", "source": "合成因子",
+      "name": "云岬航运", "sector": "港口航运",
+      "turnover_pct": 1.36, "amount": 26418000, "amount_unit": "CNY",
+      "is_st": false, "tradable": true,
+      "factors": {
+        "trendScore": 34, "relativeStrengthScore": 40, "maAlignmentScore": 32,
+        "breakoutScore": 35, "volumeScore": 42, "positionScore": 37,
+        "fundFlowScore": 39, "liquidityScore": 46, "riskScore": 59,
+        "oversoldScore": 51, "reversalScore": 25
+      },
+      "sector_risk": {"covered": true, "blocked": false, "reason": "港口航运板块未触发风险限制"},
+      "announcements": {"covered": true, "source": "合成公告", "items": []}
+    }
+  ]
+}

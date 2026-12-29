@@ -155,7 +155,11 @@ def assess_daily(facts: DailyFacts, review: RiskReview | None,
     # Caller code may have reduced decimal precision for UI formatting.
     with localcontext(Context(prec=34)):
         weighted = sum(_WEIGHTS[p.name] * p.adjusted for p in parts)
-        minimum = (45 + Decimal("0.22") * facts.risk_score) * sum(_WEIGHTS.values())
+        penalty = Decimal("0.22") * facts.risk_score
+        minimum = (45 + penalty) * sum(_WEIGHTS.values())
+        net = max(0, Decimal(weighted) / sum(_WEIGHTS.values()) - penalty)
+        display = f"{net:.2f}"
     if weighted < minimum:
-        return Decision(key, "no_match", ("扣除风险后组合分不足45",))
-    return Decision(key, "eligible", ("完整组合达标且必要风险审核通过",))
+        score = "未舍入组合分" if display == "45.00" else f"组合分 {display}"
+        return Decision(key, "no_match", (f"扣除风险后{score}，低于 45 分门槛",))
+    return Decision(key, "eligible", (f"扣除风险后组合分 {display}，达到 45 分门槛，风险审核通过",))

@@ -1,0 +1,116 @@
+"""Daily rule evidence and individual contributions for the 1.0.0 ensemble."""
+
+from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
+
+from contracts.daily_eligibility import Contribution, Ensemble, SnapshotKey
+
+
+# Raw points for a satisfied condition. Only the individual risk limit is a maximum.
+_RULES = {
+    "trend": ("趋势", 55, (
+        ("trendScore", "短中期趋势", 60, 25),
+        ("relativeStrengthScore", "相对强度", 60, 25),
+        ("maAlignmentScore", "均线结构", 55, 20),
+    )),
+    "momentum": ("动量", 50, (
+        ("momentumScore", "动量强度", 60, 30),
+        ("closeStrengthScore", "收盘强度", 55, 20),
+        ("turnoverQualityScore", "换手质量", 50, 15),
+    )),
+    "breakout": ("突破", 55, (
+        ("breakoutScore", "有效突破", 65, 30),
+        ("volumeScore", "量能确认", 55, 20),
+        ("positionScore", "位置安全", 50, 15),
+    )),
+    "quality": ("质量", 50, (
+        ("fundFlowScore", "资金强度", 55, 25),
+        ("liquidityScore", "流动性", 50, 15),
+        ("riskScore", "个股风险", 45, 20),
+    )),
+    "reversal": ("反转", 45, (
+        ("oversoldScore", "超跌修复", 60, 25),
+        ("reversalScore", "反转确认", 55, 25),
+    )),
+}
+_MARKET_FIELDS = ("breadthScore", "indexTrendScore", "marketVolumeScore",
+                  "riskScore", "volatilityScore", "sentimentScore")
+
+
+def _finite(value):
+    return type(value) is int or (type(value) is Decimal and value.is_finite())
+
+
+def _valid_score(value):
+    return _finite(value) and 0 <= value <= 100
+
+
+def _multipliers(market):
+    """Return percentages by family. Omitted families keep their full contribution."""
+    if not isinstance(market, dict):
+        return None
+    values = [market.get(field) for field in _MARKET_FIELDS]
+    if not all(map(_valid_score, values)):
+        return None
+    breadth, trend, volume, risk, volatility, sentiment = values
+    attack = 28 * (breadth + trend) + 16 * (volume + sentiment) - 12 * risk
+    defense = 45 * risk + 30 * volatility + 25 * (100 - breadth)
+    if attack >= 6600 and defense < 4800:
+        return {"trend": 120, "momentum": 120, "breakout": 130, "quality": 90}
+    if defense >= 6000:
+        return {"trend": 65, "momentum": 55, "breakout": 45, "quality": 115}
+    if trend >= 60 and breadth >= 52:
+        return {"quality": 115, "reversal": 75}
+    if volatility >= 65 and trend < 50:
+        return {"quality": 115, "reversal": 130}
+    return {"quality": 115}
+
+
+def _derive_momentum(values, pct, turnover):
+    origins = {}
+    if _finite(pct):
+        for field, slope in (("momentumScore", 6), ("closeStrengthScore", 5)):
+            if field not in values:
+                values[field] = min(100, max(0, 50 + slope * pct))
+                origins[field] = f"（涨跌幅 {pct}% 折算）"
+    if "turnoverQualityScore" not in values and _finite(turnover) and turnover >= 0:
+        values["turnoverQualityScore"] = 70 if 2 <= turnover <= 20 else 45
+        origins["turnoverQualityScore"] = f"（换手率 {turnover}% 折算）"
+    return origins
+
+
+def evaluate(key: SnapshotKey, pct: Decimal, turnover: Decimal | None,
+             factors: dict, market: dict) -> tuple[Ensemble | None, list[dict]]:
+    """Inputs use percentage points. Keep complete rule evidence on partial days."""
+    values = factors.copy() if isinstance(factors, dict) else {}
+    if values.keys() - {name for _, _, rules in _RULES.values() for name, *_ in rules}:
+        raise ValueError("因子中存在未知或重复口径的字段")
+    if isinstance(market, dict) and market.keys() - set(_MARKET_FIELDS):
+        raise ValueError("市场分项中存在未知或重复口径的字段")
+    evidence = []
+    contributions = []
+    with localcontext(Context(prec=34, rounding=ROUND_HALF_UP)):
+        origins = _derive_momentum(values, pct, turnover)
+        multipliers = _multipliers(market)
+        for family, (name, threshold, rules) in _RULES.items():
+            if not all(_valid_score(values.get(field)) for field, *_ in rules):
+                continue
+            score = 0
+            reasons = []
+            for field, label, limit, points in rules:
+                value = values[field]
+                maximum = field == "riskScore"
+                if (value <= limit if maximum else value >= limit):
+                    score += points
+                op = "≤" if maximum else "≥"
+                reasons.append(f"{label} {value} 分{origins.get(field, '')}，要求 {op} {limit} 分")
+            hit = score >= threshold
+            evidence.append(dict(name=name, hit=hit, score=score, threshold=threshold, reasons=reasons))
+            if multipliers is not None:
+                # Cap before the market adjustment, round only after applying it.
+                scaled = Decimal(min(score, threshold)) * multipliers.get(family, 100) / threshold
+                adjusted = min(Decimal(100), scaled).quantize(Decimal("0.01"))
+                contributions.append(Contribution(family, hit, adjusted))
+    if (len(contributions) != len(_RULES) or not _finite(pct)
+            or not _finite(turnover) or turnover < 0):
+        return None, evidence
+    return Ensemble(key, "1.0.0", tuple(contributions)), evidence

@@ -1,0 +1,205 @@
+"""One daily run, from a frozen data export to auditable decisions."""
+
+from datetime import datetime
+from decimal import Context, Decimal, localcontext
+from hashlib import sha256
+import json
+
+from contracts.daily_eligibility import DailyFacts, RiskReview, SnapshotKey, assess_daily
+from contracts.observation import parse_timestamp
+from tools.verify_daily import CHINA, verify_daily
+from .strategy import evaluate
+
+VERSION = "1.0.0"
+
+
+def _check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _text(value):
+    return isinstance(value, str) and value.isprintable() and value.strip() == value and bool(value)
+
+
+def _proof(data, day, batch, cutoff):
+    _check(isinstance(data, dict) and data.get("trade_date") == day
+           and data.get("batch_id") == batch, "证据日期或批次与日线不一致")
+    _check(_text(data.get("source")), "缺少证据来源")
+    known = parse_timestamp(data.get("known_at"))
+    _check(known <= cutoff and known.astimezone(CHINA).date().isoformat() == day,
+           "证据时间不在当日可知范围内")
+    return known
+
+
+def _risk(record):
+    if not isinstance(record, dict):
+        return "unknown", "缺少风险依据"
+    _check(record.keys() <= {"covered", "blocked", "reason"}, "风险证据含未核验字段")
+    reason = record.get("reason")
+    if record.get("blocked") is True:
+        return "block", reason if _text(reason) else "触发硬风险"
+    if record.get("covered") is True and record.get("blocked") is False and _text(reason):
+        return "clear", reason
+    return "unknown", "覆盖或审核依据不足"
+
+
+def _announcements(record, entity, cutoff):
+    if not isinstance(record, dict) or not isinstance(record.get("items"), list):
+        return "unknown", "公告覆盖未知"
+    _check(record.keys() <= {"covered", "source", "items"}, "公告汇总含未核验字段")
+    complete = record.get("covered") is True and _text(record.get("source"))
+    titles, blocked = [], False
+    for item in record["items"]:
+        _check(isinstance(item, dict) and item.get("entity_id") == entity,
+               "公告与证券身份不符")
+        _check(item.keys() <= {"entity_id", "title", "published_at", "known_at", "blocked"},
+               "公告记录含未核验字段")
+        published = parse_timestamp(item.get("published_at"))
+        known = parse_timestamp(item.get("known_at"))
+        _check(published <= known <= cutoff, "公告发布时间或首次获知时间不符")
+        blocked |= item.get("blocked") is True
+        complete &= _text(item.get("title")) and type(item.get("blocked")) is bool
+        if _text(item.get("title")):
+            titles.append(item["title"])
+    summary = "；".join(titles)
+    if blocked:
+        return "block", summary or "存在已确认的公告风险"
+    if not complete:
+        return "unknown", "公告覆盖或研判不完整"
+    return "clear", summary or "已核对覆盖范围，无相关公告"
+
+
+def _authorize(data, reference, permit, day, now):
+    mode = data["mode"]
+    _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
+    sources = {data["calendar_source"], data["master_source"], reference["source"]}
+    for record in [data["market"], *data["evidence"]]:
+        sources.add(record.get("source"))
+        announcements = record.get("announcements")
+        if isinstance(announcements, dict) and announcements.get("source"):
+            sources.add(announcements["source"])
+    _check(all(map(_text, sources)), "缺少数据、日历或证券名册来源")
+    if mode == "synthetic":
+        _check(reference["source"] == "synthetic", "合成输入须使用合成来源")
+        return
+    _check(not any("synthetic" in s.lower() or "合成" in s for s in sources),
+           "禁止将合成输入改标为真实或历史数据")
+    # The operator must verify the underlying agreement outside the program.
+    _check(isinstance(permit, dict) and _text(permit.get("evidence_ref"))
+           and permit.get("mode") == mode and permit.get("trade_date") == day
+           and permit.get("batch_id") == reference["batch_id"]
+           and isinstance(permit.get("sources"), list) and sources <= set(permit["sources"])
+           and permit.get("local_analysis_and_archive") is True
+           and parse_timestamp(permit.get("valid_until")) > now,
+           "未提供匹配本批次、用途和全部来源的有效本地分析与留档授权记录")
+
+
+def _canonical(value):
+    """Deterministic JSON retaining decimal numbers as numbers, not strings."""
+    if isinstance(value, Decimal):
+        _check(value.is_finite(), "数值必须有限")
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ",".join(map(_canonical, value)) + "]"
+    if isinstance(value, dict):
+        return "{" + ",".join(_canonical(k) + ":" + _canonical(value[k])
+                              for k in sorted(value)) + "}"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _fingerprint(obj):
+    return sha256(_canonical(obj).encode()).hexdigest()
+
+
+def _run(data, ref, now, permit):
+    _check(now.utcoffset() is not None, "当前时刻缺少时区")
+    _check(data.keys() <= {"observations", "mode", "expires_at", "calendar_source",
+                           "master_source", "evidence", "market"}, "快照含未核验字段")
+    verify_daily(ref, data["observations"])
+    cutoff = parse_timestamp(ref["as_of"])
+    close_time = parse_timestamp(ref["session_close"])
+    expires = parse_timestamp(data["expires_at"])
+    day = close_time.astimezone(CHINA).date()
+    batch = ref["batch_id"]
+    _check(cutoff <= now and cutoff < expires, "判定时间越界或有效窗口无效")
+    if data["mode"] == "daily":
+        _check(day == now.astimezone(CHINA).date() and now < expires,
+               "非当日日线或已过期，请按获准历史用途复核")
+    records = data["evidence"]
+    _check(isinstance(records, list) and all(isinstance(e, dict) for e in records)
+           and isinstance(data["market"], dict), "缺少证券或市场证据")
+    by_key = {e["entity_id"]: e for e in records}
+    _check(len(records) == len(by_key) and by_key.keys() == ref["closes"].keys(),
+           "证券证据重复、缺失或超出核对范围")
+    _authorize(data, ref, permit, day.isoformat(), now)
+    market = data["market"]
+    _check(market.keys() <= {"trade_date", "batch_id", "known_at", "source", "scores", "risk"},
+           "市场证据含未核验字段")
+    market_time = _proof(market, day.isoformat(), batch, cutoff)
+    _check(market_time >= close_time, "未收盘的市场统计不能用于收盘判定")
+    market_state, market_reason = _risk(market.get("risk"))
+    market_scores = market.get("scores", {})
+    _check(isinstance(market_scores, dict), "市场分项格式有误")
+    # Delivery order is not part of the identity of a batch.
+    data = data | {field: sorted(data[field], key=lambda r: r["entity_id"])
+                   for field in ("observations", "evidence")}
+    rows = []
+    for obs in data["observations"]:
+        entity = obs["entity_id"]
+        ev = by_key[entity]
+        _check(ev.keys() <= {"entity_id", "trade_date", "batch_id", "known_at", "source",
+                             "name", "sector", "turnover_pct", "amount", "amount_unit",
+                             "is_st", "tradable", "factors", "sector_risk", "announcements"},
+               "个股证据含未核验字段")
+        known = _proof(ev, day.isoformat(), batch, cutoff)
+        _check(known >= parse_timestamp(obs["received_time"]), "当日因子早于本次行情接收")
+        _check(_text(ev.get("name")) and _text(ev.get("sector")), "缺少证券名称或板块")
+        quote = obs["payload"]
+        price, prior = quote["close_cny_unadjusted"], quote["reference_close_cny"]
+        pct = (Decimal(price) - prior) * 100 / prior
+        factors = ev.get("factors", {})
+        _check(isinstance(factors, dict), "因子格式有误")
+        key = SnapshotKey(entity, day, batch, _fingerprint([obs, ev, market]))
+        turnover = ev.get("turnover_pct")
+        facts = DailyFacts(key, obs["quality"], quote["trade_status"], ev.get("is_st"),
+                           ev.get("tradable"), turnover, ev.get("amount"),
+                           ev.get("amount_unit"), factors.get("riskScore"))
+        sector, sector_reason = _risk(ev.get("sector_risk"))
+        announcements, ann_reason = _announcements(ev.get("announcements"), entity, known)
+        review = RiskReview(key, market_state, sector, announcements)
+        ensemble, rules = evaluate(key, pct, turnover, factors, market_scores)
+        result = assess_daily(facts, review, ensemble)
+        reasons = list(result.reasons)
+        if ensemble is None:
+            reasons = [r for r in reasons if r != "组合证据缺失或快照不符"]
+            reasons.append("必要因子、换手率或市场分项不完整，无法判定组合")
+        rows.append({
+            "entity_id": entity, "name": ev["name"], "sector": ev["sector"],
+            "signal_id": _fingerprint([data["mode"], entity, day.isoformat(), "close"]),
+            "snapshot_id": key.snapshot_id, "source_time": obs["source_time"],
+            "received_time": obs["received_time"], "status": result.status,
+            "reasons": reasons, "rules": rules, "price": str(price), "prior": str(prior),
+            "pct": f"{pct:+.2f}", "amount": str(facts.amount) if facts.amount_unit == "CNY"
+            and type(facts.amount) in (int, Decimal) and facts.amount >= 0 else None,
+            "turnover": str(turnover) if type(turnover) in (int, Decimal) and turnover >= 0 else None,
+            "risk": [["市场", market_state, market_reason], ["板块", sector, sector_reason],
+                     ["公告", announcements, ann_reason]],
+        })
+    return {
+        "trade_date": day.isoformat(), "batch_id": batch, "source": ref["source"],
+        "mode": data["mode"], "as_of": ref["as_of"], "expires_at": data["expires_at"],
+        "version": VERSION, "rows": rows,
+        # Retain the actual point-in-time evidence locally, never return it over HTTP.
+        "frozen_inputs": _canonical([ref, data]),
+        "authorization_ref": permit["evidence_ref"] if data["mode"] != "synthetic" else None,
+    }
+
+
+def analyze(data: dict, reference: dict, now: datetime, permit=None) -> dict:
+    """Reject an invalid batch before opening the archive transaction."""
+    try:
+        with localcontext(Context(prec=34)):
+            return _run(data, reference, now, permit)
+    except (KeyError, TypeError, ArithmeticError, AttributeError, RecursionError) as exc:
+        raise ValueError("输入字段、单位或数值格式不正确，整批未写入") from exc
