@@ -157,10 +157,13 @@ def _source_id(value):
     if (key in {"上交所", "上海证券交易所", "shanghaistockexchange", "xshg"}
             or host == "sse.com.cn" or host.endswith(".sse.com.cn")):
         return "sse"
+    # SZSE lists sse.org.cn as its backup domain in szsePath.js.
     if (key in {"深交所", "深圳证券交易所", "shenzhenstockexchange", "xshe"}
-            or host == "szse.cn" or host.endswith(".szse.cn")):
+            or host in {"szse.cn", "sse.org.cn"} or host.endswith((".szse.cn", ".sse.org.cn"))):
         return "szse"
-    return key
+    # A different protocol, port or report path on the same provider host
+    # does not establish an independent price source.
+    return host if "." in host else key
 
 
 def _verify_origins(reference, day, end, cutoff):
@@ -251,10 +254,25 @@ def _exchange_close(record):
             or not re.fullmatch(r"(?:SH:stock:60|SZ:stock:00)[0-9]{4}", entity)):
         raise ValueError("原表不在已核对的沪深主板盘后时段或证券范围")
     last, prior, change = map(_reported_number, (last, prior, change))
+    _price(prior)
     low, opening, high = (_price(_reported_number(q[k])) for k in ("low", "open", "high"))
     if (not low <= opening <= high or not low <= last <= high
             or Fraction(last) - Fraction(prior) != Fraction(change)):
         raise ValueError("收盘原表价格区间或涨跌额冲突")
+    if source == "SSE":
+        upper = _reported_number(q["up_limit"]) if q["up_limit"] is not None else None
+        lower = _reported_number(q["down_limit"]) if q["down_limit"] is not None else None
+        if (upper and upper < high) or (lower and not 0 < lower <= low):
+            raise ValueError("沪市成交价格超出原表涨跌停范围")
+    rate = q.get("chg_rate" if source == "SSE" else "deltaPercent")
+    if rate is not None:
+        # The displayed rate is in percentage points, to two decimal places.
+        # Allow either rounding at an exact tie. Never score from this field.
+        reported = Fraction(_reported_number(rate))
+        exact = Fraction(change) * 100 / Fraction(prior)
+        if (reported * exact < 0 or (reported * 100).denominator != 1
+                or abs(reported - exact) > Fraction(1, 200)):
+            raise ValueError("收盘原表涨跌幅与涨跌额、适用前收冲突")
     volume = _in_units(q["volume"], 1)
     amount = Fraction(_in_units(q["amount"], 1000), 1000)
     if volume <= 0 or amount <= 0:

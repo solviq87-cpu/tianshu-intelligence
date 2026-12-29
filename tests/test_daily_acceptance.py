@@ -62,6 +62,12 @@ class DailyAcceptanceTests(unittest.TestCase):
                      known_at=self.ref["as_of"])
         ref = self.ref | {"quote_origin": origin, "benchmark": bench}
         verify_daily(ref, rows, require_independent=True)
+        shared = ref | {
+            "quote_origin": origin | {"upstream": "https://quotes.example/close"},
+            "benchmark": bench | {"upstream": "quotes.example:443/history"},
+        }
+        with self.assertRaisesRegex(ValueError, "共用上游"):
+            verify_daily(shared, rows, require_independent=True)
         for patch in [
             {"source": "SYNTHETIC"}, {"source": "test-original"},
             {"upstream": "synthetic"}, {"upstream": "ＴＥＳＴ-original"},
