@@ -13,10 +13,26 @@ from .strategy import evaluate
 
 VERSION = "1.0.0"
 
+# Published mainland A-share closures (month, first day, last day), inclusive.
+# These can disprove an opening claim, never establish one. See README for notices.
+_CLOSURES = {
+    2026: ((1, 1, 3), (2, 15, 23), (4, 4, 6), (5, 1, 5),
+           (6, 19, 21), (9, 25, 27), (10, 1, 7)),
+    2027: ((1, 1, 3), (2, 5, 13), (4, 3, 5), (5, 1, 5),
+           (6, 9, 9), (9, 15, 15), (10, 1, 7)),
+}
+
 
 def _check(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def _scheduled_closure(day):
+    return day.weekday() >= 5 or any(
+        m == day.month and first <= day.day <= last
+        for m, first, last in _CLOSURES.get(day.year, ())
+    )
 
 
 def _text(value, *, allow_risk_marker=False):
@@ -181,10 +197,8 @@ def _run(data, ref, now, permit):
     expires = parse_timestamp(data["expires_at"])
     session = close_time.astimezone(CHINA)
     day = session.date()
-    # This first adapter only covers ordinary mainland A-share closing sessions.
-    # A weekday and a plausible time alone do not establish that an exchange opened.
-    _check(day.weekday() < 5 and session.time() == time(15),
-           "仅支持沪深北普通交易日北京时间15点收盘的股票日线")
+    _check(not _scheduled_closure(day), "周末或公告休市日，请核对交易日历")
+    _check(session.time() == time(15), "仅支持沪深北普通交易日北京时间15点收盘的股票日线")
     batch = ref["batch_id"]
     _check(close_time <= cutoff <= verified <= now and cutoff < expires
            and cutoff.astimezone(CHINA).date() == day,

@@ -1,7 +1,7 @@
 """Synthetic, isolated contract runs. The test permit grants no real data rights."""
 
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPConnection
 import json
 import os
@@ -14,7 +14,7 @@ import unittest
 from urllib.parse import urlsplit
 
 from tianshu.archive import save
-from tianshu.pipeline import analyze
+from tianshu.pipeline import _scheduled_closure, analyze
 from tianshu.web import public_runs
 from tools.verify_daily import SSE_COLUMNS, verify_daily
 
@@ -328,6 +328,37 @@ class WorkbenchTests(unittest.TestCase):
                 self.db = self.directory / f"{day}-{hour}.sqlite"
                 self.ingest(*fixture(day=day, hour=hour), expected=1)
                 self.assertFalse(self.db.exists())
+
+    def test_annual_closure_vetoes_an_incorrect_open_calendar(self):
+        for day in ("2026-01-02", "2026-02-17", "2026-10-01", "2026-10-07"):
+            with self.subTest(day=day):
+                data, ref, permit = fixture(day=day)
+                self.assertIs(permit["calendar"]["is_open"], True)
+                with self.assertRaisesRegex(ValueError, "休市"):
+                    analyze(data, ref, datetime.fromisoformat(ref["as_of"]), permit)
+                self.ingest(data, ref, permit, expected=1)
+                self.assertFalse(self.db.exists())
+        data, ref, permit = fixture(day="2026-10-08")
+        at = datetime.fromisoformat(ref["as_of"])
+        self.assertEqual(analyze(data, ref, at, permit)["rows"][0]["status"], "eligible")
+        permit["calendar"]["is_open"] = False
+        with self.assertRaisesRegex(ValueError, "独立日历"):
+            analyze(data, ref, at, permit)
+
+    def test_announced_holidays_and_reopening_boundaries(self):
+        # Weekday exclusions checked separately against the published calendars.
+        for year, holidays in (
+            (2026, "01-01 01-02 02-16 02-17 02-18 02-19 02-20 02-23 04-06 "
+                   "05-01 05-04 05-05 06-19 09-25 10-01 10-02 10-05 10-06 10-07"),
+            (2027, "01-01 02-05 02-08 02-09 02-10 02-11 02-12 04-05 05-03 "
+                   "05-04 05-05 06-09 09-15 10-01 10-04 10-05 10-06 10-07"),
+        ):
+            closed = {date.fromisoformat(f"{year}-{day}") for day in holidays.split()}
+            day = date(year, 1, 1)
+            while day.year == year:
+                expected = day.isoweekday() > 5 or day in closed
+                self.assertEqual(_scheduled_closure(day), expected, day)
+                day += timedelta(days=1)
 
     def test_daily_eligibility_review_and_expiry_on_injected_clock(self):
         data, ref, permit = fixture("daily")

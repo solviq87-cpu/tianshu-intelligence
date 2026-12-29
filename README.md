@@ -35,7 +35,7 @@ python3 -m tianshu serve --port 3001
 
 授权文件还须包含独立于行情导出的当日日历 calendar 和名册 master，不得由待验行情反填。两者都要提供 source、trade_date 和首次可知时刻 known_at。来源分别与快照的 calendar_source 和 master_source 匹配。
 
-- calendar 另含 is_open 和 session_close。入口仅处理已确认开市、周一至周五且北京时间 15:00 正常收盘的沪深北股票日线。特殊时段拒绝。周一至周五也可能休市，仍须从合法日历核对。
+- calendar 另含 is_open 和 session_close。入口仅处理已确认开市、周一至周五且北京时间 15:00 正常收盘的沪深北股票日线。特殊时段拒绝。2026 和 2027 年按沪深北年度安排拦截已知休市日，其他年份不外推。依据为上证公告〔2025〕45号、深证会〔2025〕481号、上证函〔2026〕4229号、深证会〔2026〕492号，北交所安排核自《中国证券报》2025 年 12 月 23 日及 2026 年 12 月 24 日 A02 版。每个交易日仍须独立核实实际开市和临时调整。
 - master 另含 securities，以带市场与品种的完整证券标识为键，逐只提供当日生效的 name、sector、is_st、tradable、trade_status。须与本批范围、行情和个股证据一致。结构示例见 [隔离测试的 fixture](tests/test_workbench.py)，其中的测试许可无实际效力。
 
 ## 留档与回退
