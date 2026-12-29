@@ -87,6 +87,9 @@ def _persist(db, snapshot, permit, view, now, on_commit):
                            parse_timestamp(rights["master"]["known_at"]), "名册更正须有更新的时点")
         con.execute("INSERT INTO captures VALUES(?,?,?,?,?,?)",
                     (*scope, cutoff, digest, _canonical([snapshot, permit])))
+        if view["mode"] == "intraday":
+            from .watch import capture_watch
+            capture_watch(con, view, now, digest)
         if on_commit is not None:
             on_commit(con)
     return True
