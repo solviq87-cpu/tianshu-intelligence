@@ -176,9 +176,12 @@ def _authorize(data, reference, permit, day, now, cutoff):
         if field in data["market"]:
             sources.update(_packet_sources(data["market"][field]))
     for stock in data["evidence"]:
-        for field in ("bar", "minutes"):
+        for field in ("bar", "minutes", "pattern_inputs", "relay_review"):
             if field in stock:
                 sources.update(_packet_sources(stock[field]))
+        _check(isinstance(stock.get("research", []), list), "研究证据必须按分项提供")
+        for packet in stock.get("research", []):
+            sources.update(_packet_sources(packet))
         extra = stock.get("measurements", {})
         _check(isinstance(extra, dict) and extra.keys() <= {"turnover_pct", "volume_ratio"},
                "补充行情仅接受换手率和量比")
@@ -371,7 +374,8 @@ def _run(data, ref, now, permit):
         _check(ev.keys() <= {"entity_id", "trade_date", "batch_id", "known_at", "source",
                              "name", "sector", "turnover_pct", "turnover_bp", "volume_ratio",
                              "amount", "amount_unit", "amount_parts", "measurements", "bar", "minutes",
-                             "is_st", "tradable", "factors", "sector_risk", "announcements"},
+                             "is_st", "tradable", "factors", "sector_risk", "announcements",
+                             "pattern_inputs", "research", "relay_review"},
                "个股证据含未核验字段")
         known = _proof(ev, day.isoformat(), batch, cutoff)
         received = parse_timestamp(obs["received_time"])
@@ -401,6 +405,9 @@ def _run(data, ref, now, permit):
         if "bar" in ev:
             bar = _bar(ev, price, valid_amount, bar, close_time, verified, known, "decision_at" in data)
             chart["bar"] = bar
+        if "pattern_inputs" in ev or "research" in ev or "relay_review" in ev:
+            from .pool_archive import validate_inputs
+            validate_inputs(ev, close_time, verified, known, "decision_at" in data)
         if "minutes" in ev:
             chart["minutes"] = validate_minutes(ev["minutes"], ev, verified, known, "decision_at" in data,
                                                 price=price, amount=valid_amount, bar=bar or None)

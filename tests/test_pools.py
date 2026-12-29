@@ -1,0 +1,208 @@
+"""Synthetic logical checks. No external data, accounts, signals or transmissions."""
+
+from copy import deepcopy
+from datetime import date, timedelta
+from decimal import Decimal as D
+import json
+from unittest import TestCase
+
+from tianshu.pools import analyze_patterns, project_pools
+
+DAY = "2026-12-29"
+CUT = DAY + "T16:00:00+08:00"
+SOURCE = DAY + "T15:30:00+08:00"
+ENTITY = "SH:stock:990111"
+
+
+def candles(n=90):
+    days = []
+    d = date.fromisoformat(DAY)
+    while len(days) < n:
+        if d.weekday() < 5:
+            days.append(d.isoformat())
+        d -= timedelta(days=1)
+    return [dict(trade_date=day, open="10", high="10.1", low="9.9", close="10", volume=10000,
+                 turnover="4", prior="10", limit_pct="10", amount="100000")
+            for day in reversed(days)]
+
+
+def analyzed(bars, features=None, status="eligible"):
+    last = bars[-1] if bars else candles(1)[0]
+    row = dict(entity_id=ENTITY, signal_id="signal-A", source_time=SOURCE, status=status,
+               price=last["close"], prior=last["prior"], amount=last["amount"], turnover=last["turnover"],
+               reasons=["公告硬风险"] if status == "blocked" else [], sector="测试板块", name="合成样例")
+    row["patterns"] = analyze_patterns(row, bars, features or {}, as_of=CUT, trade_date=DAY)
+    return row
+
+
+def get(row, group, name):
+    return next(p for p in row["patterns"] if (p["group"], p["name"]) == (group, name))["hit"]
+
+
+def batch(row):
+    return dict(mode="synthetic", trade_date=DAY, batch_id="A", as_of=CUT, rows=[row])
+
+
+def views(run, session=None):
+    return {p["name"]: p for p in project_pools(run, session=session)}
+
+
+def packet(field, value, unit, observed=SOURCE):
+    return dict(schema_version=0, entity_id=ENTITY, source="synthetic-feed",
+                quality="available", source_time=SOURCE, received_time=SOURCE,
+                payload=dict(entity_id=ENTITY, trade_date=DAY, batch_id="A", field=field,
+                             unit=unit, value=value, observed_at=observed, known_at=SOURCE,
+                             recorded_at=SOURCE, upstream="synthetic-input", evidence_ref="sample"))
+
+
+class DailyPools(TestCase):
+    def test_single_daily_projection_reports_eligibility_separately(self):
+        bars = candles()
+        bars[0]["turnover"] = None  # No complete window for modeled inventory.
+        bars[-1].update(high="10.5", close="10.4", turnover="6", volume=20000)
+        row = analyzed(bars, {"float_cap_cny": 5_000_000_000}, status="blocked")
+        run = batch(row)
+        before = deepcopy(run)
+        pools = views(run)
+        self.assertEqual(run, before)
+        self.assertEqual(len(pools), 22)
+        self.assertEqual(pools["系统精选"]["state"], "not_run")
+        combined = pools["全部命中"]
+        self.assertEqual(combined["state"], "partial")
+        self.assertEqual(len(combined["members"]), 1)
+        self.assertEqual(combined["members"], pools["量化发现"]["members"])
+        member = combined["members"][0]
+        self.assertEqual(member["signal_id"], row["signal_id"])
+        self.assertEqual(member["status"], "blocked")
+        self.assertIn("公告硬风险", member["reasons"])
+        self.assertTrue(get(row, "量化", "换手加速"))
+        self.assertTrue(get(row, "量化", "放量突破二十日高"))
+        self.assertIsNone(get(row, "量化", "三连阳换手前百"))
+        self.assertTrue(get(row, "形态", "倍量过左峰"))
+        self.assertTrue(get(row, "形态", "均线粘合突破"))
+        self.assertTrue(get(row, "形态", "箱体收盘突破"))
+        self.assertFalse(get(row, "形态", "强势趋势形态"))
+        self.assertEqual(len(row["patterns"]), 65)
+        json.dumps(pools, allow_nan=False)
+        json.dumps(run, allow_nan=False)
+
+    def test_modeled_inventory_is_not_a_turnover_rank(self):
+        # Uniform days: 7.25 of 15.5 triangular weight below the middle cent.
+        model = next(p for p in analyzed(candles())["patterns"] if p["name"] == "筹码密集突破")
+        self.assertIn("46.7741935%", model["reasons"][0])
+        bars = candles(91)
+        for b in bars:
+            b.update(open="10", high="10", low="10", close="10", turnover=100)
+        bars[0]["turnover"] = None
+        bars[-1].update(open="11", high="11", low="11", close="11", turnover=20)
+        self.assertTrue(get(analyzed(bars), "十四条件", "筹码密集突破"))
+        bars[-1]["turnover"] = 19
+        row = analyzed(bars, {"float_cap_cny": 5_000_000_000})
+        chip = next(p for p in row["patterns"] if p["name"] == "筹码密集突破")
+        self.assertFalse(chip["hit"])
+        self.assertIn("模型估计获利盘 81%", chip["reasons"][0])
+        self.assertFalse(get(row, "量化", "三连阳换手前百"))
+        for i, price in ((-10, "11"), (-8, "11"), (-3, "10.1"), (-2, "10.2"), (-1, "10.4")):
+            bars[i].update(open=price, high=price, low=price, close=price)
+        row = analyzed(bars, {"float_cap_cny": 5_000_000_000})
+        self.assertIsNone(get(row, "量化", "三连阳换手前百"))
+        bars[1]["turnover"] = None
+        chip = next(p for p in analyzed(bars)["patterns"] if p["name"] == "筹码密集突破")
+        self.assertIn("缺获利盘", chip["reasons"][0])
+
+    def test_absent_risk_inputs_and_exclusion_have_distinct_outcomes(self):
+        bars = candles(61)
+        bars[-1].update(close="10.5", high="10.5", volume="18000")
+        f = dict(float_cap_cny=5_000_000_000, sector_limit_count=2, auction_price="10.4",
+                 auction_amount_cny=50_000_000, whale=True, whale_net_cny=99)
+        missing = views(batch(analyzed(bars, f)))["十四条件"]
+        self.assertEqual(missing["state"], "missing")
+        success = views(batch(analyzed(bars, f | {"streak": 0})))["十四条件"]
+        self.assertEqual(len(success["members"]), 1)
+        veto = views(batch(analyzed(bars, f | {"streak": 4})))["十四条件"]
+        self.assertEqual(veto["state"], "ready")
+        self.assertEqual(veto["members"], [])
+        self.assertTrue(get(analyzed(bars), "形态", "倍量过左峰"))
+        bars[-1]["volume"] = "17999"
+        self.assertFalse(get(analyzed(bars), "形态", "倍量过左峰"))
+        self.assertIsNone(get(analyzed(bars[1:]), "形态", "倍量过左峰"))
+
+    def test_quant_negative_is_not_missing_only_when_all_known(self):
+        f = {"float_cap_cny": 3_999_999_999}
+        empty = views(batch(analyzed([], f)))["量化发现"]
+        self.assertEqual((empty["state"], empty["members"]), ("ready", []))
+        unknown = views(batch(analyzed([])))["量化发现"]
+        self.assertEqual((unknown["state"], unknown["members"]), ("missing", []))
+        self.assertIsNone(get(analyzed([], {"total_cap_cny": 6_000_000_000}), "十四条件", "流通市值"))
+
+    def test_n_shape_and_auction_without_volume_imputation(self):
+        bars = candles(7)
+        for b, close in zip(bars, ["10", "10.3", "10.6", "10.4", "10.3", "10.4", "10.8"]):
+            b.update(open=close, high=close, low=close, close=close)
+        bars[-1].update(open="10.5", low="10.5", volume=12000)
+        ticks = [dict(time="09:21", price=10, volume=100), dict(time="09:23", price="10.03", volume=60),
+                 dict(time="09:24", price="10.03", volume=60)]
+        row = analyzed(bars, dict(auction_minutes=ticks))
+        self.assertTrue(get(row, "形态", "N字反转"))
+        self.assertTrue(get(row, "十四条件", "竞价红绿柱"))
+        self.assertTrue(get(row, "十四条件", "竞价尾段抢筹"))
+        ticks[-1].pop("volume")
+        row = analyzed(bars, dict(auction_minutes=ticks))
+        self.assertIsNone(get(row, "十四条件", "竞价尾段抢筹"))
+        self.assertTrue(get(row, "十四条件", "竞价红绿柱"))
+        with self.assertRaises(ValueError):
+            analyzed(bars, dict(auction_minutes=ticks[::-1]))
+
+    def test_trend_controls_and_real_streak_are_separate(self):
+        bars = candles(61)
+        for i, b in enumerate(bars[-8:]):
+            close = D(10) + D(".1") * (i+1)
+            b.update(open=str(close), high=str(close), low=str(close), close=str(close), prior=str(close-D(".1")))
+        f = dict(float_cap_cny=5_000_000_000, main_inflow_cny=1)
+        row = analyzed(bars, f)
+        for name in ("稳态上行", "小阳线", "趋势轨道"):
+            self.assertTrue(get(row, "趋势", name))
+        self.assertIsNone(get(row, "十四条件", "排除四连板及以上"))
+        self.assertFalse(get(analyzed(bars, f | {"main_inflow_3d_cny": -1}), "趋势", "趋势轨道"))
+        bars[-25]["limit_pct"] = None
+        self.assertIsNone(get(analyzed(bars, f), "形态", "强势趋势形态"))
+        self.assertTrue(get(analyzed(bars, f), "趋势", "稳态上行"))
+
+    def test_research_age_is_per_rule_and_not_a_signal(self):
+        r = [packet("leader_rank", 1, "rank"),
+             packet("daily_return_pct", D(2), "percent"), packet("volume_ratio", D("1.5"), "ratio"),
+             packet("close_location", 1, "ratio"), packet("minutes_to_close", 8, "minutes")]
+        row = analyzed([], {"research": r})
+        self.assertTrue(get(row, "研究", "量价齐升"))
+        self.assertIsNone(get(row, "研究", "尾盘确认"))
+        self.assertEqual(views(batch(row))["全部命中"]["members"], [])
+        for change in ({"field": "not_a_field"}, {"unit": "CNY"}, {"value": True},
+                       {"value": 0}, {"entity_id": "SH:stock:990222"},
+                       {"recorded_at": DAY + "T16:01:00+08:00"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                analyzed([], dict(research=[r[0] | {"payload": r[0]["payload"] | change}]))
+        with self.assertRaises(ValueError):
+            analyzed([], dict(research=r + [r[0]]))
+        with self.assertRaises(ValueError):
+            analyzed(candles(27), dict(research=r))
+
+    def test_future_mixed_duplicate_window_rejected_and_session_linked(self):
+        bars = candles(7)
+        with self.assertRaises(ValueError):
+            analyzed(bars[::-1])
+        with self.assertRaises(ValueError):
+            analyzed(bars + [bars[-1]])
+        with self.assertRaises(ValueError):
+            analyzed(bars + [bars[-1] | dict(trade_date="2026-12-30")])
+        with self.assertRaises(ValueError):
+            analyzed(bars[:-1] + [bars[-1] | dict(entity_id="SZ:stock:999999")])
+        row = analyzed(bars)
+        event = dict(source_time=SOURCE, kind="move", active=False, reason="历史异动")
+        obs = dict(entity_id=ENTITY, events=[event], focus=False, name=row["name"], sector=row["sector"],
+                   prior=row["prior"], price=row["price"], kind="close", relay={"touched": True})
+        session = batch(obs)
+        v = views(batch(row), session)
+        self.assertEqual(v["涨停图谱"]["state"], "missing")
+        self.assertIn("已失效", v["异动轨迹"]["members"][0]["reasons"][0])
+        with self.assertRaises(ValueError):
+            views(batch(row), session | dict(batch_id="other"))

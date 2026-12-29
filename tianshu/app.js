@@ -67,6 +67,7 @@ let runs=[], run, selected, filter="all", tab=0, section="home";
 const pages={
   home:["日线选股"],market:["市场与板块"],history:["收盘留档"],
   session:["盘中观察","/api/session",renderSession],
+  pools:["选股池",poolQuery,renderPools],
 };
 let workspaceRequest, workspaceTimer;
 function navigate(key){
@@ -79,6 +80,7 @@ async function workspacePage(url,display,refresh=false){
   clearTimeout(workspaceTimer);
   if(!refresh){
     area.replaceChildren();
+    area.onclick=null;
     $("caption").textContent="正在读取本机留档…";
   }
   try{
@@ -110,9 +112,11 @@ function render(){
   $("screen").hidden=section!=="home" || !run;
   $("archives").hidden=!archiving || !run;
   $("workspace-view").hidden=!url;
-  $("batch").parentElement.hidden=!!url || archiving || !run;
-  $("mode").textContent=run && !archiving && !url ? mode(run) : "";
-  if(url){workspacePage(url,display);return;}
+  const bound=typeof url==="function";
+  $("batch").parentElement.hidden=(!bound && !!url) || archiving || !run;
+  $("mode").textContent=run && !archiving && (!url || bound) ? mode(run) : "";
+  if(url && !bound){workspacePage(url,display);return;}
+  if(bound)$("workspace-view").replaceChildren();
   if(!run){
     $("caption").textContent="暂无留档，请先在本机运行获授权的日线批次。";
     return;
@@ -130,6 +134,7 @@ function render(){
   $("caption").textContent="判定于 "+clock(run.as_of)+"（北京） · "+(run.mode==="synthetic"?
     "虚构证券与行情，非实时":origin(run)+" · 仅显示本批次覆盖范围")+(result.note?" · "+result.note:"");
   $("batch").value=String(runs.indexOf(run));
+  if(bound){workspacePage(url(run),display);return;}
   if(showingMarket){renderMarket(run);return;}
   $("summary").innerHTML=Object.entries(labels).map(([key,label])=>
     `<button class="metric ${key} ${filter===key?'active':''}" aria-pressed="${filter===key}" data-filter="${key}">

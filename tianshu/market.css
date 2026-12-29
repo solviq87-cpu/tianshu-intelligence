@@ -55,3 +55,28 @@ nav{min-width:0;overflow-x:auto;scrollbar-width:thin}
   .session-row{font-size:13px}
   .session-row small{font-size:11px}
 }
+.pool-layout{display:grid;grid-template-columns:minmax(240px,29%) 1fr;gap:18px;align-items:start}
+.pool-layout .data-panel{margin:0 0 16px}
+.pool-main{min-width:0}
+.pool-options{display:grid;gap:3px;margin:6px 0 16px}
+.pool-options button,.pool-item{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:5px;padding:8px 10px;border-radius:7px;text-align:left}
+.pool-options button[aria-pressed=true]{background:var(--pale);color:var(--teal);font-weight:600}
+.pool-item:hover,.pool-options button:hover,.proof-group summary:hover{background:#f0f7f9}
+.pool-item{width:100%;padding:14px 0;border-top:1px solid var(--line)}
+.pool-item>small{flex-basis:100%}
+.pool-item small{display:block}
+.proof-group{margin-top:8px;border-top:1px solid var(--line)}
+.proof-group summary{padding:10px 0}
+.proof-group svg{vertical-align:middle}
+.text-link{color:var(--teal);font-weight:600}
+.data-panel .calendar,.data-panel .search{max-width:100%}
+#pool-status{margin:6px 0 12px}
+@media(max-width:850px){
+  .pool-layout{display:block}
+  .pool-layout aside{display:flex;gap:18px;overflow-x:auto;scroll-snap-type:x proximity}
+  .pool-layout aside section{min-width:92%;scroll-snap-align:start}
+  .pool-options{grid-template-columns:repeat(3,1fr);margin:6px 0 0}
+  .pool-options button{display:block;text-align:center;font-size:13px;padding:7px 2px;background:#f6f9fb}
+  .pool-options small{display:block}
+  .pool-item{font-size:13px}
+}
