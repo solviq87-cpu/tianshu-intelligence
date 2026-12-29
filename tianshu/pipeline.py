@@ -15,6 +15,8 @@ from tools.verify_daily import CHINA, daily_measures, normalized_id, verify_dail
 from .strategy import evaluate, observed_breadth
 from .market import context_evidence, daily_bar
 from .charts import validate_minutes
+from .chart_evidence import validate_chart_evidence
+from .rotation import ROTATION_FIELDS, rotation_evidence
 
 VERSION = "1.0.0"
 _LOW_COVERAGE = "全市场合格覆盖不足 80%，无法核实市场宽度"
@@ -172,11 +174,11 @@ def _authorize(data, reference, permit, day, now, cutoff):
     mode = data["mode"]
     _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
     sources = {data["calendar_source"], data["master_source"], reference["source"]}
-    for field in ("breadth", "context", "next_session"):
+    for field in ("breadth", "context", "next_session", "rotation"):
         if field in data["market"]:
             sources.update(_packet_sources(data["market"][field]))
     for stock in data["evidence"]:
-        for field in ("bar", "minutes", "pattern_inputs", "relay_review"):
+        for field in ("bar", "minutes", "pattern_inputs", "relay_review", "book", "adjustment"):
             if field in stock:
                 sources.update(_packet_sources(stock[field]))
         _check(isinstance(stock.get("research", []), list), "研究证据必须按分项提供")
@@ -341,7 +343,7 @@ def _run(data, ref, now, permit):
     _authorize(data, ref, permit, day.isoformat(), now, cutoff)
     market = data["market"]
     _check(market.keys() <= {"trade_date", "batch_id", "known_at", "source", "scores", "risk",
-                             "breadth", "context", "next_session"},
+                             "breadth", "context", "next_session", "rotation"},
            "市场证据含未核验字段")
     market_time = _proof(market, day.isoformat(), batch, cutoff)
     _check(market_time >= close_time, "未收盘的市场统计不能用于收盘判定")
@@ -382,7 +384,7 @@ def _run(data, ref, now, permit):
                              "name", "sector", "turnover_pct", "turnover_bp", "volume_ratio",
                              "amount", "amount_unit", "amount_parts", "measurements", "bar", "minutes",
                              "is_st", "tradable", "factors", "sector_risk", "announcements",
-                             "pattern_inputs", "research", "relay_review"},
+                             "pattern_inputs", "research", "relay_review", "book", "adjustment"},
                "个股证据含未核验字段")
         known = _proof(ev, day.isoformat(), batch, cutoff)
         received = parse_timestamp(obs["received_time"])
@@ -412,6 +414,8 @@ def _run(data, ref, now, permit):
         if "bar" in ev:
             bar = _bar(ev, price, valid_amount, bar, close_time, verified, known, "decision_at" in data)
             chart["bar"] = bar
+        chart.update(validate_chart_evidence(ev, close_time, verified, known, "decision_at" in data,
+                                             prior=prior, bar=bar))
         if "pattern_inputs" in ev or "research" in ev or "relay_review" in ev:
             from .pool_archive import validate_inputs
             validate_inputs(ev, close_time, verified, known, "decision_at" in data)
@@ -446,7 +450,7 @@ def _run(data, ref, now, permit):
             "risk": [["市场", market_state, market_reason], ["板块", sector, sector_reason],
                      ["公告", announcements, ann_reason]],
         })
-    return {
+    run = {
         "trade_date": day.isoformat(), "batch_id": batch, "source": ref["source"],
         "mode": data["mode"], "as_of": decision_at, "expires_at": data["expires_at"],
         **({"breadth": breadth} if breadth else {}),
@@ -462,6 +466,13 @@ def _run(data, ref, now, permit):
         "session_evidence": _canonical([permit["calendar"], permit["master"]])
         if data["mode"] != "synthetic" else None,
     }
+    if "rotation" in market:
+        packet = market["rotation"]
+        payload = _bound_payload(packet, market, "CN:market:A", ROTATION_FIELDS, close_time,
+                                 verified, market_time, "decision_at" in data)
+        run["rotation_evidence"] = rotation_evidence(payload, run) | {
+            k: packet[k] for k in ("source", "source_time", "received_time")}
+    return run
 
 
 def analyze(data: dict, reference: dict, now: datetime, permit=None) -> dict:

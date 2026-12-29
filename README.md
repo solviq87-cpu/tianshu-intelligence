@@ -42,13 +42,16 @@ python3 -m tianshu serve --port 3001
 
 ## 市场、板块和图表
 
-「市场板块」只对当前冻结范围统计方向、等权涨跌、涨跌停、触板未封、成交额和风险。没有全市场分母就只显示样本。展开板块可直接打开个股图表。点击图表或使用左右键查看相应时点，价格不复权，未确认完整的区间标注缺口。分时和分钟不补缺，不从展示手数倒算股数。
+「市场板块」只对当前冻结范围统计方向、等权涨跌、涨跌停、触板未封、成交额和风险。没有全市场分母就只显示样本。展开板块可直接打开个股图表。点击图表或使用左右键查看相应时点，默认显示不复权价格，未确认完整的区间标注缺口。分时和分钟不补缺，不从展示手数倒算股数。
 
 以下可选输入均沿用[观测包 v0](contracts/observation.md)，须按同批来源、上游许可及可知时点核验。payload 均含 entity_id、trade_date、batch_id、upstream、evidence_ref、known_at。字段见[隔离样例](tests/test_market.py)。
 
 - 个股 evidence.bar 为日线，按不复权人民币元提供 open、high、low、close、按股提供 volume，price_basis 为 unadjusted、currency 为 CNY、volume_unit 为 share。可另附当日 upper_limit、lower_limit、适用规则 limit_pct（百分点）、total_cap_cny、float_cap_cny。沪深原表直接取已核字段，无需二次输入。不得用当前限幅倒推历史。
 - 个股 evidence.minutes 同单位，trade_status 为 traded。bars 按时间升序给出当日实际成交的分钟 end、open、high、low、close、volume、amount。end 是带时区的结束时刻。收市价、量额和交易时段不符会拒绝。
 - market.context 的实体为 CN:market:A。membership_at 为点时成分生效时刻，sector_sizes 按本批板块名提供当时分母。indexes 是同日核实过的指数列表，逐项提供 name、close、prior、amount_cny，成交额未知填 null。空列表或空映射表示相应对照缺失。
+
+- 个股 evidence.book 为连续竞价时已知的五档委托，买卖盘均按原价与股数逐档核验。evidence.adjustment 提供逐日累计因子、权益类型、基准及适用参考前收。前复权以所选判定日为基准，后复权以留档首日为基准。先调整单日价格再聚合，保留原始量额、原价和原判。因子链缺失或不一致时暂停该口径。见[五档和权益示例](tests/test_chart_evidence.py)。
+- market.rotation 绑定 CN:market:A，记录已核前一交易日、指数角色、板块成分、连板、角色依据、资金净流和 ETF 量额。市场和板块独立核分母，角色冲突或并列时不推定。仅在跨期可比时计算量额变化与晋级率。成交额不作为净流，估计值标注口径。见[联合输入示例](tests/test_rotation.py)。
 
 ## 留档与回退
 

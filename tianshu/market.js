@@ -42,6 +42,7 @@ function renderMarket(batch){
         batch.rows.filter(r=>g.members.includes(r.entity_id)).map(r=>'<button data-sector-stock="'+batch.rows.indexOf(r)+'">'+
           esc(r.name)+' · '+esc(r.pct)+'% '+badge(r.status)+'</button>').join("")+'</div>'+sectorNews(batch,g.members)+'</details>';
     }).join("")+'</section>';
+  loadRotation(batch,view);
   view.onclick=e=>{
     const news=e.target.closest("[data-news-stock]");
     if(news&&batch===run){openStock(batch,batch.rows[Number(news.dataset.newsStock)],4);return;}
@@ -57,38 +58,45 @@ function openStock(batch,row,t=0){
   $("details").scrollIntoView({block:"nearest"});
 }
 const periods={intraday:"分时","5m":"5分","15m":"15分","30m":"30分","60m":"60分",day:"日",week:"周",month:"月",quarter:"季",year:"年"};
+let chartBasis="unadjusted";
+const basisNames={unadjusted:"不复权",forward:"前复权",backward:"后复权"};
 function renderChart(batch,row){
   clearChart();
-  const requested=period, holder=$("evidence"), request=new AbortController();
+  const requested=period, basis=chartBasis, holder=$("evidence"), request=new AbortController();
   chartRequest=request;
-  holder.innerHTML='<div class="periods">'+Object.entries(periods).map(([key,name])=>
+  holder.innerHTML='<div class="periods price-basis">'+Object.entries(basisNames).map(([key,name])=>
+    '<button data-basis="'+key+'" aria-pressed="'+(key===basis)+'">'+name+'</button>').join("")+
+    '</div><div class="periods timeframes">'+Object.entries(periods).map(([key,name])=>
     '<button data-period="'+key+'" aria-pressed="'+(key===requested)+'">'+name+'</button>').join("")+'</div><div id="plot" aria-live="polite"><p class="muted">读取同一证券的留档…</p></div>';
   const output=$("plot");
-  holder.querySelector(".periods").onclick=e=>{
+  holder.querySelector(".price-basis").onclick=e=>{
+    if(e.target.dataset.basis){chartBasis=e.target.dataset.basis;renderChart(batch,row);}
+  };
+  holder.querySelector(".timeframes").onclick=e=>{
     if(e.target.dataset.period){period=e.target.dataset.period;renderChart(batch,row);}
   };
-  const query=new URLSearchParams({signal:row.signal_id,snapshot:row.snapshot_id,period:requested});
+  const query=new URLSearchParams({signal:row.signal_id,snapshot:row.snapshot_id,period:requested,basis});
   fetch("/api/chart?"+query,{cache:"no-store",signal:request.signal}).then(response=>{
     if(!response.ok)throw Error();
     return response.json();
   }).then(series=>{
     if(chartRequest!==request||!holder.isConnected)return;
-    if(series.entity_id!==row.entity_id||series.period!==requested||series.trade_date!==batch.trade_date||
+    if(series.entity_id!==row.entity_id||series.basis!==basis||series.period!==requested||series.trade_date!==batch.trade_date||
         series.as_of!==batch.as_of||series.mode!==batch.mode)throw Error();
     drawSeries(series,output,batch,row);
   }).catch(()=>{if(chartRequest===request)output.textContent="本批图表读取失败，请重新读取留档。";});
 }
 function drawSeries(series,output,batch,row){
   const notes=series.notes.map(t=>'<p class="muted">'+esc(t)+'</p>').join("");
-  if(!series.points.length){output.innerHTML=notes||'<p class="empty">暂无可用记录</p>';return;}
+  if(!series.points.length){output.innerHTML=(notes||'<p class="empty">暂无可用记录</p>')+chartSupplement(series);return;}
   const minute=series.period==="intraday"||series.period.endsWith("m");
   const all=series.points, n=all.length;
   let offset=Math.max(0,n-(minute?240:90));
   const sector=batch.market_view.sectors.find(g=>g.name===row.sector);
   const comparison=(batch.context?.indexes||[]).map(i=>esc(i.name)+" "+esc(i.pct)+"%").join(" · ");
   output.innerHTML='<p class="muted">当日收盘对照 · 本股 '+esc(row.pct)+'% · 板块样本 '+esc(sector.mean_pct)+'%'+
-    (comparison?' · '+comparison:'')+'</p><div class="chart-head"><small>不复权 · 元</small><span><button id="earlier">更早</button> <button id="later">更近</button></span></div>'+
-    '<div id="chart-svg"></div><div id="chart-values"></div>'+notes;
+    (comparison?' · '+comparison:'')+'</p><div class="chart-head"><small>'+basisNames[series.basis]+' · 元</small><span><button id="earlier">更早</button> <button id="later">更近</button></span></div>'+
+    '<div id="chart-svg"></div><div id="chart-values"></div>'+notes+chartSupplement(series);
   function paint(){
     const data=all.slice(offset,offset+(minute?240:90)), size=data.length;
     $("earlier").disabled=offset===0;$("later").disabled=offset+size>=n;
@@ -121,6 +129,13 @@ function drawSeries(series,output,batch,row){
       }else{
         html+='<path stroke="'+color+'" d="M'+x(i)+' '+y(p.high)+'V'+y(p.low)+'"/><rect x="'+(x(i)-w/2)+'" width="'+w+'" y="'+Math.min(y(p.open),y(p.close))+'" height="'+Math.max(1,Math.abs(y(p.open)-y(p.close)))+'" fill="'+color+'"/>';
       }
+      if(!minute&&series.period==="day"){
+        const markers=series.markers.filter(m=>m.trade_date===label(p.time));
+        if(markers.some(m=>m.kind==="announcement"))
+          html+='<circle cx="'+x(i)+'" cy="176" r="3.5" fill="#ae641a"><title>当日公告</title></circle>';
+        if(markers.some(m=>m.title==="原判入选"))
+          html+='<path fill="#007e75" d="M'+x(i)+' 167 l-4 6 h8 z"><title>原判入选</title></path>';
+      }
       if(p.volume!==null)html+='<rect fill="'+color+'" opacity=".52" x="'+(x(i)-w/2)+'" width="'+w+'" y="'+(221-38*p.volume/peak)+'" height="'+(38*p.volume/peak)+'"/>';
     }
     html+=line("close","#167489",true)+line("ma5","#ca8621")+line("ma10","#496aec")+line("ma20","#9858b2")+
@@ -136,6 +151,8 @@ function drawSeries(series,output,batch,row){
       $("chart-values").innerHTML='<b>'+esc(stamp(p.time))+(p.complete?"":" · 区间不完整")+'</b><p>开 '+f(p.open)+' · 高 '+f(p.high)+' · 低 '+f(p.low)+' · 收 '+f(p.close)+'</p>'+
         '<p>量 '+(p.volume==null?"缺失":esc(p.volume)+" 股")+' · 额 '+esc(moneyShort(p.amount))+'</p>'+
         '<p class="averages"><span>MA5 '+f(p.ma5)+'</span><span>MA10 '+f(p.ma10)+'</span><span>MA20 '+f(p.ma20)+'</span></p>'+
+        (series.basis!=="unadjusted"?'<p>同期原收盘 '+f(p.raw_close)+' 元</p>':'')+
+        (p.volume_ma5||p.amount_ma5?'<p>五期均量 '+f(p.volume_ma5)+' 股 · 均额 '+esc(moneyShort(p.amount_ma5))+'</p>':'')+
         '<small>来源 '+esc(p.source)+' · '+esc(stamp(p.source_time))+'<br>接收 '+esc(stamp(p.received_time))+
         (p.close_source&&p.close_source!==p.source?'<br>核准收盘 '+esc(p.close_source)+' · '+esc(stamp(p.close_source_time)):'')+'</small>';
     }
