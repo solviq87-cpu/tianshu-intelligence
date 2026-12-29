@@ -122,6 +122,8 @@ def save(db: Path, run: dict, now: datetime) -> None:
         capture_pools(con, run_id, run, session)
         from .tracking import record_tracking
         record_tracking(con, run, now)
+        from .outbox import capture_reviews
+        capture_reviews(con, instant, run_id)
 
 
 def _checked_runs(con, only_run_id=None):
@@ -196,6 +198,8 @@ def backup(db: Path, destination: Path) -> None:
                 check_events(dest)
                 from .tracking import check_tracking
                 check_tracking(dest)
+                from .outbox import check_outbox
+                check_outbox(dest)
             # Publish only the verified snapshot. link fails if the target exists.
             os.link(temp, destination)
     except (sqlite3.Error, OSError) as exc:

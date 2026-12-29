@@ -178,6 +178,9 @@ def _append(con, data, event, signal, permit, now, on_change):
 def ingest_events(db, data, permit, now, *, on_change=None):
     """Append an authorized batch atomically, without rewriting any original verdict."""
     _scope(data, permit, now)
+    if on_change is None:
+        from .outbox import record_change
+        on_change = record_change
     for event in data["events"]:
         _validate(event, permit, now)
     _check(db.exists(), "缺少原始判定留档")
