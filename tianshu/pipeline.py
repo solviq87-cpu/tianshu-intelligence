@@ -127,7 +127,7 @@ def _authorize(data, reference, permit, day, now, cutoff):
     _check(not any("synthetic" in key or "合成" in key for key in map(normalized_id, sources)),
            "禁止将合成输入改标为真实或历史数据")
     # The operator must verify the underlying agreement outside the program.
-    _check(isinstance(permit, dict) and _text(permit.get("evidence_ref"))
+    _check(isinstance(permit, dict) and normalized_id(permit.get("evidence_ref"))
            and permit.get("mode") == mode and permit.get("trade_date") == day
            and permit.get("batch_id") == reference["batch_id"]
            and isinstance(permit.get("sources"), list) and sources <= set(permit["sources"])
@@ -226,7 +226,7 @@ def _run(data, ref, now, permit):
         turnover = ev.get("turnover_pct")
         facts = DailyFacts(key, obs["quality"], quote["trade_status"], ev.get("is_st"),
                            ev.get("tradable"), turnover, ev.get("amount"),
-                           ev.get("amount_unit"), factors.get("riskScore"))
+                           ev.get("amount_unit"), factors.get("riskScore"), name=ev["name"])
         sector, sector_reason = _risk(ev.get("sector_risk"))
         announcements, ann_reason = _announcements(ev.get("announcements"), entity, known)
         review = RiskReview(key, market_state, sector, announcements)

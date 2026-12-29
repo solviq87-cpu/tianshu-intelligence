@@ -226,6 +226,9 @@ class WorkbenchTests(unittest.TestCase):
 
     def test_missing_or_unapproved_sources_do_not_enter_archive(self):
         data, ref, permit = fixture()
+        for invalid in ("未知", "未核实", "Ｎ／Ａ", "unknown", "?", "-"):
+            with self.subTest(invalid=invalid):
+                self.ingest(data, ref, permit | {"evidence_ref": invalid}, expected=1)
         for missing in ("benchmark", "quote_origin"):
             self.ingest(data, ref={k: v for k, v in ref.items() if k != missing},
                         permit=permit, expected=1)
@@ -251,6 +254,20 @@ class WorkbenchTests(unittest.TestCase):
             ev["announcements"] = malformed
             self.ingest(data, ref, permit, expected=1)
         self.assertFalse(self.db.exists())
+
+    def test_warning_name_overrides_false_flag_and_high_scores(self):
+        for name in ("ST测试", "*ST合成", "Ｓ＊ＳＴ测试", "测试退市"):
+            with self.subTest(name=name):
+                data, ref, permit = fixture("daily")
+                ev, = data["evidence"]
+                ev["name"] = permit["master"]["securities"][ev["entity_id"]]["name"] = name
+                row, = analyze(data, ref, AS_OF, permit)["rows"]
+                self.assertTrue(all(rule["hit"] for rule in row["rules"]))
+                self.assertEqual(row["status"], "blocked")
+                self.assertIn("简称", row["reasons"][0])
+        data, ref, permit = fixture("daily")
+        with self.assertRaises(ValueError):
+            analyze(data, ref, AS_OF, permit | {"evidence_ref": "未知"})
 
     def test_delayed_download_never_rewrites_the_information_set(self):
         data, ref, permit = fixture()

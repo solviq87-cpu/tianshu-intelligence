@@ -1,6 +1,7 @@
 """Eligibility for one verified daily snapshot. No fetching, signals or dispatch."""
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date
 from decimal import Context, Decimal, localcontext
@@ -27,6 +28,7 @@ class DailyFacts:
     amount: Decimal | int | None
     amount_unit: str | None
     risk_score: Decimal | int | None
+    name: str | None = None
 
 
 Risk = Literal["clear", "unknown", "block"]
@@ -110,7 +112,11 @@ def assess_daily(facts: DailyFacts, review: RiskReview | None,
         hard.append("停牌")
     elif facts.trade_status != "traded":
         missing.append("当日成交状态未确认")
-    if facts.is_st is True:
+    # A stale negative flag must not erase an explicit warning in the dated name.
+    name = unicodedata.normalize("NFKC", facts.name).strip() if isinstance(facts.name, str) else ""
+    if re.search(r"^(?:S\*?ST|\*+\s*ST|ST)|退市", name, re.IGNORECASE):
+        hard.append("证券简称含风险警示或退市标记")
+    elif facts.is_st is True:
         hard.append("风险警示证券")
     elif facts.is_st is not False:
         missing.append("风险警示状态未知")

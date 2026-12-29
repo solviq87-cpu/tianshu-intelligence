@@ -51,10 +51,11 @@ def _price(value):
 
 def normalized_id(value):
     if not isinstance(value, str) or not value or not value.isprintable() or value != value.strip():
-        raise ValueError("核价来源、上游、批次或原始依据缺失")
+        raise ValueError("来源、上游、批次或证据索引缺失")
     key = "".join(unicodedata.normalize("NFKC", value).casefold().split())
-    if key in {"", "-", "--", "?", "n/a", "null", "unknown", "未知", "不明", "缺失", "待核实"}:
-        raise ValueError("核价来源、上游、批次或原始依据不明")
+    if key in {"", "-", "--", "?", "n/a", "none", "null", "unknown", "unverified",
+               "未知", "不明", "缺失", "未核实", "未授权", "待核实", "无"}:
+        raise ValueError("来源、上游、批次或证据索引不明")
     return key
 
 
