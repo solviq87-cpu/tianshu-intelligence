@@ -1,6 +1,6 @@
 """Disposable owner, synthetic daily fixtures, and an in-memory gateway only."""
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import secrets
@@ -206,6 +206,53 @@ class DeliveryTests(TestCase):
         self.assertEqual(self.dispatch(self.approve()), "网关受理")
         self.assertIn("风险变化", self.send.call_args.args[2])
         self.assertNotIn("合成公告", self.send.call_args.args[2])
+
+    def test_expired_preview_alone_closes_an_opportunity_across_clock_rollback(self):
+        self.bind()
+        end = datetime.fromisoformat(self.run_data["expires_at"])
+        with self.assertRaisesRegex(ValueError, "过期"):
+            delivery.preview(self.db, self.selection, APP, USER, end)
+        with self.assertRaisesRegex(ValueError, "过期"):
+            self.approve()
+        self.assertEqual(self.view()["items"][0]["state"], "已过期")
+        self.auth.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_earlier_event_rights_expire_only_the_linked_version_during_authentication(self):
+        self.bind()
+        batch, permit = event_fixture(self.run_data)
+        until = self.now + timedelta(milliseconds=200)
+        permit["valid_until"] = until.astimezone(timezone.utc).isoformat()
+        ingest_events(self.db, batch, permit, self.now)
+        self.selection = (*self.selection[:2], 2)
+        notice = delivery.preview(self.db, self.selection, APP, USER, self.now)
+        self.assertEqual(datetime.fromisoformat(notice["end"]), until)
+        with self.assertRaisesRegex(ValueError, "失效"):
+            self.dispatch(self.approve())
+        self.auth.assert_called_once()
+        self.send.assert_not_called()
+        self.now = until - timedelta(microseconds=1)
+        with self.assertRaisesRegex(ValueError, "过期"):
+            self.approve()
+        current = self.view()["items"][0]
+        self.assertEqual((current["state"], datetime.fromisoformat(current["expires_at"])), ("已过期", until))
+        self.assertNotIn("valid_until", current["origin"])
+        copy = self.db.with_suffix(".copy")
+        backup(self.db, copy)
+        self.assertEqual(public_outbox(copy, self.now, False)["items"][0]["state"], "已过期")
+        frozen = public_runs(copy, self.now, False)[0]
+        self.assertFalse(frozen["expired"])
+        self.assertEqual(frozen["rows"][0]["event_hold"], "block")
+        self.assertNotIn("已入队", frozen["rows"][0]["notification"])
+        # A new official release with its own authority has a different version.
+        self.now += timedelta(seconds=10)
+        release = revision(batch["events"][0], "ok", "resolve", "resolved", "后续解除")
+        permit["valid_until"] = (self.now + timedelta(seconds=5)).isoformat()
+        ingest_events(self.db, batch | {"events": [release]}, permit, self.now)
+        self.selection = (*self.selection[:2], 3)
+        new = delivery.preview(self.db, self.selection, APP, USER, self.now)
+        self.assertEqual(datetime.fromisoformat(new["end"]), datetime.fromisoformat(permit["valid_until"]))
+        self.send.assert_not_called()
 
     def test_crash_or_timeout_leaves_no_second_dispatch_or_assumed_delivery(self):
         self.bind()

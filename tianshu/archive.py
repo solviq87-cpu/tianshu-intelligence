@@ -65,7 +65,7 @@ def _transaction(db: Path, now: datetime):
             con.execute("PRAGMA trusted_schema=OFF")
             con.execute("PRAGMA foreign_keys = ON")
             con.execute("BEGIN IMMEDIATE")
-            version, _ = layout(con, empty=True)
+            version, schema = layout(con, empty=True)
             con.execute("""CREATE TABLE IF NOT EXISTS runs(
                 id INTEGER PRIMARY KEY, mode TEXT, trade_date TEXT, batch_id TEXT,
                 as_of TEXT NOT NULL, frozen TEXT NOT NULL,
@@ -81,11 +81,27 @@ def _transaction(db: Path, now: datetime):
                 expires_at TEXT NOT NULL, expired INTEGER NOT NULL)""")
             migrate(con, version)
             # Persist expiry even on read, so a clock rollback cannot revive it.
+            before = con.total_changes
             con.execute("UPDATE reviews SET expired=1 WHERE expired=0 AND expires_at<=?",
                         (instant,))
-            if con.execute("SELECT 1 FROM sqlite_master WHERE name='notice_topics'").fetchone():
+            tables = {name for kind, name, _ in schema if kind == "table"}
+            if "notice_topics" in tables:
                 con.execute("UPDATE notice_topics SET expired=1 WHERE expired=0 AND expires_at<=?", (instant,))
-            yield con, instant
+            if {"news_events", "notice_events"} <= tables:
+                from .outbox import expire_changes
+                expire_changes(con, instant)
+            # A rejected preview or dispatch must not undo an observed expiry.
+            # Keep the writer lock, rolling back all work by the caller on error.
+            expired = con.total_changes != before
+            if expired:
+                con.execute("SAVEPOINT after_expiry")
+            try:
+                yield con, instant
+            except Exception:
+                if expired and con.in_transaction:
+                    con.execute("ROLLBACK TO after_expiry")
+                    con.commit()
+                raise
     except sqlite3.IntegrityError as exc:
         raise ValueError("信号重复或与同日已冻结证券冲突，整批未写入") from exc
     except (sqlite3.Error, OSError, KeyError, TypeError, OverflowError) as exc:

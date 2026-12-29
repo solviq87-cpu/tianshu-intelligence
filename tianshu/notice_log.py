@@ -6,7 +6,8 @@ from contracts.observation import parse_timestamp
 from .archive import _utc
 from .pipeline import _check, _canonical, _fingerprint
 
-_NEXT = {None: {"queued", "reserved"}, "queued": {"reserved"}, "reserved": {"outcome", "receipt"},
+_NEXT = {None: {"queued", "reserved", "expired"}, "queued": {"reserved", "expired"}, "expired": set(),
+         "reserved": {"outcome", "receipt"},
          "outcome": {"receipt"}, "receipt": set()}
 _STATES = {"accepted": "网关受理", "failed": "失败", "unknown": "状态未知"}
 
@@ -49,7 +50,10 @@ def traces(con):
                "通知时序或关联原件已改变")
         data = json.loads(raw)
         _check(isinstance(data, dict), "通知证据缺失")
-        if stage == "reserved":
+        if stage == "expired":
+            _check(state in (None, "已入队") and data.keys() == {"expires_at"}
+                   and known < _utc(data["expires_at"]) <= stamp, "通知过期证据与时序或占用状态不符")
+        elif stage == "reserved":
             _check(data["channel"] == channel and known <= data["approved_at"] <= stamp,
                    "通知授权、对象或时点不符")
             states[event] = "派发中"
