@@ -72,7 +72,8 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
     public = []
     if not db.exists():
         return public
-    with _transaction(db, now) as (con, _):
+    notice_deadlines = {}
+    with _transaction(db, now, notice_deadlines=notice_deadlines) as (con, _):
         if focus is not None:
             index, active = _catalogue(con, demo, now, focus)
             if active is None:
@@ -106,7 +107,11 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
         run["expired"] = (end <= now or now.astimezone(CHINA).date().isoformat() != run["trade_date"]
                           or any(row["notification"] == "已过期" for row in run["rows"]))
         if run["mode"] == "daily" and not run["expired"]:
-            run["refresh_after_ms"] = ceil((end - now).total_seconds() * 1000)
+            refresh = end
+            if notice_deadlines:
+                for row in run["rows"]:
+                    refresh = min(refresh, notice_deadlines.get(row["signal_id"], end))
+            run["refresh_after_ms"] = ceil((refresh - now).total_seconds() * 1000)
         project_evidence(run)
         if not minutes:
             for row in run["rows"]:

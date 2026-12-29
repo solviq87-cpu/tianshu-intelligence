@@ -109,6 +109,7 @@ async function workspacePage(url,display,refresh=false,saved=null){
     $("caption").textContent="正在读取本机留档…";
   }
   try{
+    const started=Date.now();
     const res=await apiFetch(url,{signal:request.signal,cache:"no-store"});
     if(!res.ok)throw Error();
     const data=await res.json();
@@ -116,7 +117,13 @@ async function workspacePage(url,display,refresh=false,saved=null){
     const interval=await display(area,data);
     if(request.signal.aborted)return;
     restoreScroll(saved);
-    if(interval>0)workspaceTimer=setTimeout(()=>workspacePage(url,display,true),conserve()?interval*3:interval);
+    // Do not stretch a server deadline in data saver mode. The daily timer
+    // already reloads this view if it is due first.
+    const due=started+data?.refresh_after_ms;
+    if(url==="/api/outbox" && Number.isFinite(due) && due<nextRead){
+      const delay=Math.min(2147483647,Math.max(1,due-Date.now()));
+      workspaceTimer=setTimeout(()=>workspacePage(url,display,true),delay);
+    }else if(interval>0)workspaceTimer=setTimeout(()=>workspacePage(url,display,true),conserve()?interval*3:interval);
   }catch{
     if(request.signal.aborted)return;
     $("mode").textContent="";

@@ -56,7 +56,7 @@ def _signal(row, mode, end):
 
 
 @contextmanager
-def _transaction(db: Path, now: datetime):
+def _transaction(db: Path, now: datetime, *, notice_deadlines=None):
     try:
         instant = _utc(now)
         with suppress(FileExistsError):
@@ -89,7 +89,7 @@ def _transaction(db: Path, now: datetime):
                 con.execute("UPDATE notice_topics SET expired=1 WHERE expired=0 AND expires_at<=?", (instant,))
             if {"news_events", "notice_events"} <= tables:
                 from .outbox import expire_changes
-                expire_changes(con, instant)
+                expire_changes(con, instant, notice_deadlines)
             # A rejected preview or dispatch must not undo an observed expiry.
             # Keep the writer lock, rolling back all work by the caller on error.
             expired = con.total_changes != before
