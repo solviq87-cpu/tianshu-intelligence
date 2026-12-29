@@ -101,6 +101,32 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(list_runs(restored, self.end)[0]["rows"][0]["notification"], "已过期")
         self.assertEqual(len(list_runs(self.db, self.end)), 2)
 
+    def test_sqlite_integrity_alone_cannot_certify_a_recoverable_archive(self):
+        for index, statement in enumerate((
+            "DELETE FROM reviews",
+            "UPDATE reviews SET expires_at='2030-01-02T12:05:00.000000+00:00'",
+            "UPDATE reviews SET signal=(SELECT id FROM signals WHERE signal_id='test-1')",
+            "UPDATE signals SET entity_id='SH:stock:990000' WHERE signal_id='test-2'",
+            "DELETE FROM signals WHERE signal_id='test-3'",
+            "UPDATE runs SET frozen='{broken'",
+            "UPDATE runs SET batch_id='different'",
+        )):
+            with self.subTest(statement=statement):
+                db = self.db.with_name(f"damaged-{index}.sqlite")
+                copy = self.db.with_name(f"copy-{index}.sqlite")
+                save(db, self.run_data, self.now)
+                with closing(sqlite3.connect(db)) as con, con:
+                    con.execute(statement)
+                    self.assertEqual(con.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                    self.assertIsNone(con.execute("PRAGMA foreign_key_check").fetchone())
+                with self.assertRaises(ValueError):
+                    backup(db, copy)
+                self.assertFalse(copy.exists())
+                with self.assertRaises(ValueError):
+                    list_runs(db, self.end)
+                with self.assertRaises(ValueError):
+                    save(db, self.run_data, self.now)
+
 
 if __name__ == "__main__":
     unittest.main()
