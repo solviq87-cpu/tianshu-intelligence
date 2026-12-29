@@ -98,6 +98,19 @@ class TrackingTests(unittest.TestCase):
         self.update(position=dict(status="closed", quantity=0, sellable=0, cost=None))
         self.assertEqual([i["mode"] for i in self.view()["items"]], ["historical"])
 
+    def test_cancelled_watch_not_restored_by_original_joint_holding(self):
+        save_tracking(self.db, self.change, self.now)
+        self.update(watch=dict(active=False, above=None, below=None))
+        later = sample(1, 12)
+        self.now = datetime.fromisoformat(later["as_of"])
+        save(self.db, later, self.now)
+        with _transaction(self.db, self.now) as (con, stamp):
+            self.assertFalse(con.execute("SELECT 1 FROM tracking_alerts WHERE kind='above'").fetchone())
+            con.execute("INSERT INTO tracking_alerts VALUES(?,?,?,?,?,?)", (
+                "daily", later["rows"][0]["signal_id"], self.change["signal_id"], "above", "manual-1", stamp))
+        self.assertFalse(any(a["kind"] == "above" for a in self.view()["alerts"]))
+        self.assertEqual(self.view()["items"][0]["market_value"], "1200")
+
     def test_only_complete_same_day_values_have_a_weight(self):
         save_tracking(self.db, self.change, self.now)
         other = sample(code="990002", price="30.00")
@@ -149,6 +162,44 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(len(after["alerts"]), 2)
         self.assertEqual(after["items"][0]["price"], run["rows"][0]["price"])
         self.assertEqual(after["items"][0]["pnl"], "9400")
+
+    def test_name_conflict_preserves_declarations_but_not_valuation_or_stale_alerts(self):
+        save_tracking(self.db, self.change, self.now)
+        renamed, other = sample(1, 12), sample(1, 15, code="990002")
+        renamed["rows"][0]["name"] = "合成新名"
+        self.now = datetime.fromisoformat(renamed["as_of"])
+        save(self.db, renamed, self.now)
+        save(self.db, other, self.now)
+        save_tracking(self.db, tracking_fixture(other) | {"change_id": "other"}, self.now)
+        row = renamed["rows"][0]
+        items = {r["entity_id"]: r for r in self.view()["items"]}
+        item = items[row["entity_id"]]
+        self.assertEqual((item["name"], item["price"]), ("合成新名", "12"))
+        self.assertEqual(item["watch"]["unmatched_name"], self.change["name"])
+        self.assertEqual(item["position"]["unmatched_name"], self.change["name"])
+        self.assertIsNone(item["market_value"])
+        self.assertIsNone(item["pnl"])
+        self.assertTrue(all(r["weight_pct"] is None for r in items.values()))
+        with _transaction(self.db, self.now) as (con, now):
+            self.assertFalse(con.execute("SELECT 1 FROM tracking_alerts").fetchone())
+            # A pre-fix archive may contain a structurally valid crossing for
+            # the other name. It must remain verifiable without being shown.
+            con.execute("INSERT INTO tracking_alerts VALUES(?,?,?,?,?,?)",
+                        ("daily", row["signal_id"], self.change["signal_id"], "above", "manual-1", now))
+        copy = self.db.with_name("before.sqlite")
+        backup(self.db, copy)
+        self.assertFalse(any(a["kind"] == "above" for a in public_tracking(copy, self.now, False)["alerts"]))
+        renewed = tracking_fixture(renamed) | {"change_id": "new-position"}
+        del renewed["watch"]
+        save_tracking(self.db, renewed, self.now)
+        item = next(r for r in self.view()["items"] if r["entity_id"] == row["entity_id"])
+        self.assertEqual(item["watch"]["unmatched_name"], self.change["name"])
+        self.assertEqual((item["market_value"], item["weight_pct"]), ("1200", "44.44"))
+        later = sample(2, 8)
+        later["rows"][0]["name"] = row["name"]
+        self.now = datetime.fromisoformat(later["as_of"])
+        save(self.db, later, self.now)
+        self.assertFalse(any(a["kind"] in ("above", "below") for a in self.view()["alerts"]))
 
     def test_unauthorized_conflicting_and_future_declarations_fail(self):
         future = (self.now + timedelta(seconds=1)).isoformat()

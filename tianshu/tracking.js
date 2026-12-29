@@ -44,7 +44,9 @@ function renderTracking(area,data){
     const pnl=tone(entry.pnl);
     return `<article class="position">
       <div class="section-head"><button class="text-link" data-held="${index}">${esc(entry.name)} · ${esc(code(entry))} →</button>
-      <span>${watch?"已关注　":""}${pos?positions[pos.status]:""}</span></div>
+      <span>${watch?(watch.unmatched_name?"关注待核　":"已关注　"):""}${pos?(pos.unmatched_name?"持仓待核":positions[pos.status]):""}</span></div>
+      ${watch?.unmatched_name?`<p>原关注名称为「${esc(watch.unmatched_name)}」，暂停价格提醒。核实后请重新申报关注。</p>`:""}
+      ${pos?.unmatched_name?`<p>原持仓名称为「${esc(pos.unmatched_name)}」，暂停估值。核实后请重新申报持仓。</p>`:""}
       ${current(entry)}
       <p>${esc(entry.trade_date)} · ${mode(batch)}　收盘 ${cash(entry.price)}</p>
       <p>原判 ${badge(entry.status)} ${entry.expired?" · 已过期":""}</p>

@@ -111,13 +111,17 @@ def _changes(con, quotes):
     return history
 
 
-def _state(changes, at):
+def _state(changes, at, name=None):
     """Independent revisions allow unwatching without discarding a holding."""
     state = {}
     for data in changes:
         if data["recorded_at"] <= at:
             for part in _PARTS.intersection(data):
                 state[part] = data
+    # Select the latest revision of each part before checking the name.
+    # Filtering the history first could revive an old price alert after removal.
+    if name is not None:
+        return {part: data for part, data in state.items() if data["name"] == name}
     return state
 
 
@@ -176,7 +180,7 @@ def _triggers(state, old, row):
         return
     if old["status"] != row["status"]:
         yield "status", active["change_id"], f"原判定由{_STATUS[old['status']]}变为{_STATUS[row['status']]}"
-    watch = active.get("watch")
+    watch = state.get("watch", {}).get("watch")
     if not watch or not watch["active"]:
         return
     for kind, reason in crossings(watch, old, row):
@@ -212,8 +216,10 @@ def record_tracking(con, run, now):
         if len(latest) < 2 or latest[0]["signal_id"] != row["signal_id"]:
             continue
         old = latest[1]
-        current = set(_triggers(_state(changes, _utc(now)), old, row))
-        for kind, change, title in _triggers(_state(changes, at), old, row):
+        if old["name"] != row["name"]:
+            continue
+        current = set(_triggers(_state(changes, _utc(now), row["name"]), old, row))
+        for kind, change, title in _triggers(_state(changes, at, row["name"]), old, row):
             if (kind, change, title) not in current:
                 continue
             con.execute("""INSERT INTO tracking_alerts VALUES (?,?,?,?,?,?)
@@ -234,10 +240,22 @@ def _alerts(con, quotes, history):
                and _utc(old_run["as_of"]) < _utc(run["as_of"]) <= _utc(at),
                "跟踪提醒与前后两次判定不符")
         # A later edit, even at the same clock tick, cannot change this alert.
-        revision = [x for x in history[mode, row["entity_id"]] if x["change_id"] == change]
+        changes = history[mode, row["entity_id"]]
+        revision = [x for x in changes if x["change_id"] == change]
         state = _state(revision, _utc(run["as_of"]))
         matches = [title for code, key, title in _triggers(state, old, row) if (code, key) == (kind, change)]
         _check(len(matches) == 1, "提醒与当时的关注或持仓不符")
+        # Preserve and verify legacy records, but never present a crossing
+        # or status change attributed to a different declared security.
+        if old["name"] != row["name"] or row["name"] != revision[0]["name"]:
+            continue
+        if kind in ("above", "below") and any(
+                "watch" in other and other["recorded_at"] < _utc(at)
+                and parse_timestamp(other["known_at"]) > parse_timestamp(revision[0]["known_at"])
+                for other in changes):
+            # Older versions could use the watch bundled with an active
+            # position even after the watch itself had been cancelled.
+            continue
         yield _alert(mode, row, kind, matches[0], at)
 
 
@@ -250,17 +268,21 @@ def check_tracking(con):
         history = _changes(con, quotes)
         list(_alerts(con, quotes, history))
         from .watch import intraday_alerts
-        list(intraday_alerts(con, history))
+        list(intraday_alerts(con, history, quotes))
     except (KeyError, TypeError, OverflowError, RecursionError) as exc:
         raise ValueError("跟踪档案损坏或缺少关联信号") from exc
 
 
-def _declaration(state, part):
+def _declaration(state, part, name):
     change = state.get(part)
     if not change:
         return None
     value = {k: str(v) if k in ("above", "below", "cost") and v is not None else v
              for k, v in change[part].items()}
+    if change["name"] != name:
+        if value.get("status") == "closed":
+            return None
+        value["unmatched_name"] = change["name"]
     return value | {k: change[k] for k in ("effective_at", "known_at", "recorded_at")}
 
 
@@ -276,7 +298,7 @@ def _values(items):
                     and r["position"]["status"] != "closed"]
             for item in held:
                 pos = item["position"]
-                if pos["quantity"] is None or pos["status"] != "held":
+                if pos["quantity"] is None or pos["status"] != "held" or pos.get("unmatched_name"):
                     continue
                 price = Decimal(item["price"])
                 item["market_value"] = str(price * pos["quantity"])
@@ -307,7 +329,7 @@ def public_tracking(db, now, demo):
                       if (a["mode"] == "synthetic") == demo and a["known_at"] <= instant)
         if not demo:
             from .watch import intraday_alerts
-            alerts.extend(a for a in intraday_alerts(con, history) if a["known_at"] <= instant)
+            alerts.extend(a for a in intraday_alerts(con, history, quotes) if a["known_at"] <= instant)
         holds = {}
         if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='news_events'").fetchone():
             from .events import event_holds, events_for_connection
@@ -337,7 +359,7 @@ def public_tracking(db, now, demo):
                 deadline = daily_deadline(run["trade_date"], deadline)
             expired = deadline <= now or row["notification"] == "已过期"
             if (mode == "daily" and row["status"] == "eligible" and deadline <= now
-                    and _active(_state(changes, _utc(deadline)))):
+                    and _active(_state(changes, _utc(deadline), row["name"]))):
                 alerts.append(_alert(mode, row, "expired", "原入选已过有效期", deadline.isoformat()))
             if key in seen:
                 continue
@@ -345,14 +367,14 @@ def public_tracking(db, now, demo):
             state = _state(changes, instant)
             if not _active(state):
                 continue
-            watch = _declaration(state, "watch")
+            watch = _declaration(state, "watch", row["name"])
             # A daily price is always tied to its own source timestamp.
             # No replacement of a previously declared sellable amount by quantity.
             result["items"].append(dict(mode=mode, entity_id=row["entity_id"], name=row["name"],
                                         signal_id=signal, trade_date=run["trade_date"], status=row["status"],
                                         source_time=row["source_time"], price=row["price"], expired=expired,
                                         watch=watch if watch and watch["active"] else None,
-                                        position=_declaration(state, "position"), hold=holds.get(key),
+                                        position=_declaration(state, "position", row["name"]), hold=holds.get(key),
                                         market_value=None, pnl=None, pnl_pct=None, weight_pct=None))
         _values(result["items"])
         if not demo and any(item["mode"] == "daily" and item["position"]
