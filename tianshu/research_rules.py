@@ -1,0 +1,273 @@
+"""Research hypotheses. No influence on the daily score or signal authority.
+
+Predicates audited against V6_BO at 9afcee50a5de318aa48b6bfa10e152120ec534f1:
+strategies/research36.json, src/strategy/{research36,historical-indicators}.js.
+"""
+
+from datetime import timedelta
+from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
+from fractions import Fraction
+from math import isfinite
+
+from contracts.observation import parse_timestamp, validate_observation
+
+
+# A condition is a bound, a closed interval, or a boolean observation. No totals,
+# synthetic defaults, or parameter overrides are accepted from callers.
+_RULES = (
+    ("均线多头", "ma5_over_10 > 1", "ma10_over_20 > 1", "close_over_20 >= 1"),
+    ("平台突破", "close_over_prior_20_high > 1", "volume_ratio >= 1.5"),
+    ("趋势回踩", "ma5_over_10 > 1", "ma10_over_20 > 1", "close_over_10 1 1.03", "volume_ratio <= 1"),
+    ("阶段新高", "close_over_prior_60_high > 1", "volume_ratio >= 1.2"),
+    ("MACD转强", "macd_hist > 0", "prior_macd_hist <= 0", "close_over_20 >= 1"),
+    ("布林带突破", "close_over_upper_band > 1", "band_width_ratio >= 1.1"),
+    ("二次启动", "prior_breakout_retest_held is true", "close_over_prior_5_high > 1", "volume_ratio >= 1.2"),
+    ("量价齐升", "daily_return_pct > 0", "volume_ratio >= 1.5"),
+    ("板块共振", "relative_return_20_pct > 0", "sector_relative_return_20_pct > 0", "sector_breadth_pct >= 60"),
+    ("相对强弱RS", "relative_return_20_pct > 5", "relative_return_60_pct > 0"),
+    ("换手承接", "turnover_pct 3 15", "close_location >= 0.7", "daily_return_pct > 0"),
+    ("资金持续性", "positive_flow_days >= 3", "flow_coverage_days >= 5", "net_flow_5 > 0"),
+    ("筹码突破", "chip_resistance_broken is true", "volume_ratio >= 1.5"),
+    ("首板", "limit_streak = 1", "sealed_at_close is true", "seal_turnover_ratio >= 0.05"),
+    ("首板回踩", "days_since_first_board 1 3", "first_board_low_held is true", "volume_ratio <= 1"),
+    ("一进二", "prior_limit_streak = 1", "auction_return_pct 1 6", "auction_turnover_ratio >= 0.05"),
+    ("弱转强", "prior_weak_close is true", "auction_return_pct 1 6", "open_support_confirmed is true"),
+    ("反包", "prior_daily_return_pct < 0", "close_over_prior_high > 1", "volume_ratio >= 1.2"),
+    ("龙头分歧承接", "leader_rank = 1", "sector_relative_return_20_pct > 0", "divergence_support_held is true"),
+    ("竞价确认", "auction_return_pct 1 5", "auction_turnover_ratio >= 0.05", "auction_final is true"),
+    ("尾盘确认", "minutes_to_close 1 15", "close_location >= 0.8", "daily_return_pct > 0"),
+    ("ROE质量", "roe_pct >= 12", "roe_prior_year_pct >= 10", "debt_assets_pct <= 60"),
+    ("现金流质量", "operating_cash_to_profit >= 1", "free_cashflow > 0"),
+    ("估值成长", "earnings_growth_pct >= 15", "pe 0.01 40", "peg 0.01 1.5"),
+    ("红利低波", "dividend_yield_pct >= 3", "volatility_percentile <= 30", "payout_pct 0 80"),
+    ("盈利加速", "earnings_growth_pct >= 15", "earnings_growth_acceleration_pct > 0", "revenue_growth_pct > 0"),
+    ("景气龙头", "industry_growth_pct > 0", "industry_revenue_rank 1 3", "roe_pct >= 10"),
+    ("业绩公告", "earnings_surprise_pct > 0", "earnings_growth_pct > 0", "announcement_verified is true"),
+    ("回购进展", "repurchase_executed_pct > 0", "repurchase_plan_active is true"),
+    ("新闻事件", "news_polarity > 0", "news_original_verified is true", "news_retracted is false"),
+    ("龙虎榜观察", "lhb_net_buy > 0", "lhb_institution_net_buy > 0"),
+    ("行业轮动", "sector_relative_return_20_pct > 0", "sector_strength_change > 0", "sector_breadth_pct >= 60"),
+    ("ETF联动", "etf_flow_5 > 0", "etf_relative_return_20_pct > 0", "membership_verified is true"),
+    ("超跌修复", "drawdown_20_pct <= -15", "rsi14 20 40", "daily_return_pct > 0"),
+    ("多因子共振", "quality_percentile >= 70", "momentum_percentile >= 70", "valuation_percentile >= 50"),
+    ("环境自适应", "regime_agreement is true", "regime_evidence_complete is true", "ensemble_score >= 70"),
+)
+
+_UNITS = {
+    "CNY": "macd_hist prior_macd_hist net_flow_5 free_cashflow lhb_net_buy lhb_institution_net_buy etf_flow_5",
+    "score": "sector_strength_change rsi14 ensemble_score",
+    "polarity": "news_polarity",
+    "rank": "leader_rank industry_revenue_rank",
+    "trading-days": "positive_flow_days flow_coverage_days limit_streak prior_limit_streak days_since_first_board",
+    "minutes": "minutes_to_close",
+}
+RESEARCH_FIELDS = {field: unit for unit, keys in _UNITS.items() for field in keys.split()}
+for _, *conditions in _RULES:
+    for condition in conditions:
+        field, op, bound = condition.split()
+        RESEARCH_FIELDS.setdefault(field, "boolean" if op == "is" else "percent" if field.endswith("_pct")
+                                    else "percentile" if field.endswith("_percentile") else "ratio")
+
+
+_LABELS = {
+    "ma5_over_10": "五日均线/十日均线", "ma10_over_20": "十日均线/二十日均线",
+    "close_over_20": "收盘/二十日均线", "close_over_10": "收盘/十日均线",
+    "close_over_prior_20_high": "收盘/前二十日最高", "close_over_prior_60_high": "收盘/前六十日最高",
+    "close_over_prior_5_high": "收盘/前五日最高", "close_over_prior_high": "收盘/昨日最高",
+    "volume_ratio": "成交量/前五日均量", "macd_hist": "MACD柱", "prior_macd_hist": "前日MACD柱",
+    "close_over_upper_band": "收盘/布林上轨", "band_width_ratio": "带宽比", "daily_return_pct": "收涨幅度",
+    "prior_breakout_retest_held": "突破后回踩有效", "relative_return_20_pct": "二十日相对涨幅",
+    "relative_return_60_pct": "六十日相对涨幅", "sector_relative_return_20_pct": "板块二十日相对涨幅",
+    "sector_breadth_pct": "板块宽度", "turnover_pct": "换手率", "close_location": "收盘区间位置",
+    "positive_flow_days": "净流入日数", "flow_coverage_days": "资金覆盖日数", "net_flow_5": "五日净流入",
+    "chip_resistance_broken": "突破筹码压力", "limit_streak": "连板数", "sealed_at_close": "收盘封板",
+    "seal_turnover_ratio": "封成比", "days_since_first_board": "距首板交易日", "first_board_low_held": "守首板低点",
+    "prior_limit_streak": "前日连板数", "auction_return_pct": "竞价涨幅", "auction_turnover_ratio": "竞价成交比",
+    "prior_weak_close": "前日弱收", "open_support_confirmed": "开盘承接确认", "prior_daily_return_pct": "前日涨幅",
+    "leader_rank": "龙头排名", "divergence_support_held": "分歧承接有效", "auction_final": "竞价完成",
+    "minutes_to_close": "距收盘分钟数", "roe_pct": "净资产收益率", "roe_prior_year_pct": "上年净资产收益率",
+    "debt_assets_pct": "资产负债率", "operating_cash_to_profit": "经营现金流/利润", "free_cashflow": "自由现金流",
+    "earnings_growth_pct": "盈利增速", "pe": "市盈率", "peg": "市盈率增长比", "dividend_yield_pct": "股息率",
+    "volatility_percentile": "波动率百分位", "payout_pct": "派息率", "earnings_growth_acceleration_pct": "盈利增速变化",
+    "revenue_growth_pct": "营收增速", "industry_growth_pct": "行业增速", "industry_revenue_rank": "行业营收排名",
+    "earnings_surprise_pct": "业绩超预期幅度", "announcement_verified": "公告已核实",
+    "repurchase_executed_pct": "回购执行比例", "repurchase_plan_active": "回购计划有效",
+    "news_polarity": "新闻情感方向", "news_original_verified": "新闻原文已核实", "news_retracted": "新闻已撤回",
+    "lhb_net_buy": "龙虎榜净买额", "lhb_institution_net_buy": "龙虎榜机构净买额",
+    "sector_strength_change": "板块强度变化", "etf_flow_5": "ETF五日净流入", "etf_relative_return_20_pct": "ETF二十日相对涨幅",
+    "membership_verified": "成分股身份已核实", "drawdown_20_pct": "距二十日最高收盘涨跌", "rsi14": "十四日RSI",
+    "quality_percentile": "质量百分位", "momentum_percentile": "动量百分位", "valuation_percentile": "估值百分位",
+    "regime_agreement": "环境判断一致", "regime_evidence_complete": "环境证据完整", "ensemble_score": "组合分",
+}
+
+
+def _explain(rule):
+    field, op, bound = rule.split()
+    label = _LABELS[field]
+    if op == "is":
+        return label + ("须为是" if bound == "true" else "须为否")
+    unit = {"percent": "%", "CNY": "元"}.get(RESEARCH_FIELDS[field], "")
+    if op in (">", ">=", "<", "<=", "="):
+        return f"{label} {op} {bound}{unit}"
+    return f"{label}在 {op}–{bound}{unit} 之间（含边界）"
+
+
+def _maximum_age(name, field):
+    if name in ("一进二", "弱转强", "竞价确认", "尾盘确认"):
+        return timedelta(seconds=15)
+    if name in ("ROE质量", "现金流质量", "估值成长", "红利低波", "盈利加速", "景气龙头", "业绩公告", "回购进展"):
+        return timedelta(days=550 if field == "roe_prior_year_pct" else 120)
+    return timedelta(days=3)
+
+
+def _valid(value, field):
+    unit = RESEARCH_FIELDS[field]
+    if unit == "boolean":
+        return type(value) is bool
+    if type(value) not in (Decimal, int):
+        return False
+    number = Decimal(value)
+    if not number.is_finite() or abs(number.as_tuple().exponent) > 256 or number.adjusted() > 256:
+        return False
+    if unit in ("rank", "trading-days"):
+        return value == int(value) and int(unit == "rank") <= value < 2**53
+    if unit == "percentile" or field in ("sector_breadth_pct", "rsi14", "ensemble_score"):
+        return 0 <= value <= 100
+    if field == "sector_strength_change":
+        return -100 <= value <= 100
+    if field == "close_location":
+        return 0 <= value <= 1
+    if unit == "polarity":
+        return -1 <= value <= 1
+    if unit == "minutes" or field in ("turnover_pct", "volume_ratio", "seal_turnover_ratio", "auction_turnover_ratio"):
+        return value >= 0
+    return True
+
+
+def research_evidence(packets, entity_id, trade_date, as_of):
+    """Supplement the pipeline's same-batch and permission checks for bound packets."""
+    if not isinstance(packets, list) or len(packets) > len(RESEARCH_FIELDS):
+        raise ValueError("研究分项证据须为按字段去重的数组")
+    evidence = {}
+    for packet in packets:
+        validate_observation(packet)
+        p = packet["payload"]
+        if (packet["quality"] != "available" or packet["entity_id"] != entity_id
+                or set(p) != {"entity_id", "trade_date", "batch_id", "known_at", "upstream",
+                              "evidence_ref", "field", "unit", "value", "observed_at", "recorded_at"}
+                or p["entity_id"] != entity_id or p["trade_date"] != trade_date):
+            raise ValueError("研究分项未绑定当日同股证据")
+        field = p["field"]
+        if (not isinstance(field, str) or field not in RESEARCH_FIELDS or field in evidence
+                or p["unit"] != RESEARCH_FIELDS[field] or not _valid(p["value"], field)):
+            raise ValueError("研究分项字段、单位、范围或唯一性不符")
+        if not all(isinstance(p[k], str) and p[k].strip() and p[k].isprintable()
+                   for k in ("batch_id", "upstream", "evidence_ref")):
+            raise ValueError("研究分项缺少批次、上游或凭据")
+        observed = parse_timestamp(p["observed_at"])
+        if not (observed <= parse_timestamp(packet["source_time"]) <= parse_timestamp(p["known_at"])
+                <= parse_timestamp(p["recorded_at"]) <= as_of):
+            raise ValueError("研究原始、来源、可知、记录或判定时点冲突")
+        evidence[field] = (p["value"], observed)
+    return evidence
+
+
+def _indicator(x):
+    # Published technical features have four decimals. Match binary64 toFixed.
+    if not isfinite(x):
+        raise ValueError("研究指标超出范围")
+    return Decimal.from_float(x).quantize(Decimal(".0001"), context=Context(prec=300, rounding=ROUND_HALF_UP))
+
+
+def _technical(bars):
+    if len(bars) < 27 or len(bars) > 5000 or not all(b["volume"] is not None for b in bars):
+        return {}
+    data = [float(b["close"]) for b in bars]
+    volumes = [float(b["volume"]) for b in bars]
+    now, before = bars[-1], bars[-2]
+    price = now["close"]
+    ma = {n: _indicator(sum(data[-n:]) / n) for n in (5, 10, 20)}
+    if min(ma.values()) <= 0:
+        return {}
+    fast = slow = data[0]
+    signal = hist = 0
+    for value in data:
+        fast = 2 * value / 13 + (1 - 2 / 13) * fast
+        slow = 2 * value / 27 + (1 - 2 / 27) * slow
+        diff = fast - slow
+        signal = 2 * diff / 10 + (1 - 2 / 10) * signal
+        previous, hist = hist, 2 * (diff - signal)
+    moves = [b - a for a, b in zip(data[-15:-1], data[-14:])]
+    up, down = sum(max(m, 0.0) for m in moves), sum(max(-m, 0.0) for m in moves)
+    rsi = 100 - 100 / (1 + up / down) if down else (100.0 if up else 50.0)
+    m = sum(data[-20:]) / 20
+    band = m + 2 * (sum((v - m)**2 for v in data[-20:]) / 20)**0.5
+    result = {
+        "ma5_over_10": Fraction(ma[5]) / Fraction(ma[10]),
+        "ma10_over_20": Fraction(ma[10]) / Fraction(ma[20]),
+        "close_over_20": price / Fraction(ma[20]), "close_over_10": price / Fraction(ma[10]),
+        "close_over_prior_high": price / before["high"],
+        "macd_hist": _indicator(hist), "prior_macd_hist": _indicator(previous),
+        "close_over_upper_band": price / Fraction(band),
+        "rsi14": _indicator(rsi),
+        "drawdown_20_pct": 100 * (price / max(b["close"] for b in bars[-20:]) - 1),
+        "daily_return_pct": 100 * (price / before["close"] - 1),
+        "prior_daily_return_pct": 100 * (before["close"] / bars[-3]["close"] - 1),
+    }
+    if sum(volumes[-6:-1]) > 0:
+        result["volume_ratio"] = _indicator(volumes[-1] / (sum(volumes[-6:-1]) / 5))
+    if now["high"] > now["low"]:
+        result["close_location"] = (price - now["low"]) / (now["high"] - now["low"])
+    for n in (5, 20, 60):
+        if len(bars) > n:
+            result[f"close_over_prior_{n}_high"] = price / max(b["high"] for b in bars[-n-1:-1])
+    return result
+
+
+def _check(rule, value):
+    _, op, bound = rule.split()
+    if op == "is":
+        return value is (bound == "true")
+    n = Decimal(bound)
+    if op in (">", ">=", "<", "<=", "="):
+        return {">": value > n, ">=": value >= n, "<": value < n, "<=": value <= n, "=": value == n}[op]
+    return Decimal(op) <= value <= n
+
+
+def research(row, bars, proofs, day, cutoff):
+    """Return experimental checks only. Missing evidence supersedes a partial score."""
+    data = research_evidence(proofs, row["entity_id"], day, cutoff)
+    observed = parse_timestamp(row["source_time"])
+    if observed > cutoff:
+        raise ValueError("日线时刻晚于研究判定")
+    if ("limit_streak" in data and "sealed_at_close" in data
+            and (data["limit_streak"][0] > 0) != data["sealed_at_close"][0]):
+        raise ValueError("研究连板与封板证据冲突")
+    computed = _technical(bars)
+    if row.get("turnover") is not None:
+        computed["turnover_pct"] = Decimal(row["turnover"])
+    for field, value in computed.items():
+        if field in data and value != data[field][0]:
+            raise ValueError("研究分项与冻结行情计算值冲突")
+        data[field] = (value, observed)
+    results = []
+    for name, *rules in _RULES:
+        reasons, outcomes = [], []
+        for rule in rules:
+            field = rule.split()[0]
+            if field not in data:
+                passed, detail = None, "缺少证据"
+            elif cutoff - data[field][1] > _maximum_age(name, field):
+                passed, detail = None, "证据已过期"
+            else:
+                value = data[field][0]
+                passed = _check(rule, value)
+                with localcontext(Context(prec=9)):
+                    shown = Decimal(value.numerator) / value.denominator if isinstance(value, Fraction) else value
+                    detail = ("是" if value else "否") if type(value) is bool else str(shown)
+                detail += "，" + ("满足" if passed else "未满足")
+            outcomes.append(passed)
+            reasons.append(f"{_explain(rule)}（{detail}）")
+        results.append(dict(group="研究", name=name, hit=None if None in outcomes else all(outcomes),
+                            reasons=reasons))
+    return results

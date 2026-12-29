@@ -375,7 +375,7 @@ def _refresh(rows, policy, current):
     return plan
 
 
-def analyze_session(snapshot, permit, now):
+def analyze_session(snapshot, permit, now, *, decision_time=None):
     """Evaluate one complete, immutable local capture at its stated decision time.
 
     The caller supplies the authenticated clock, permission file and snapshot.
@@ -387,6 +387,10 @@ def analyze_session(snapshot, permit, now):
                                  "focus", "suspected", "refresh"}, "盘中批次含未核验字段")
         mode, day, batch, cutoff, sources, stocks = _scope(snapshot, permit, now)
         current = now if mode == "intraday" else cutoff
+        if decision_time is not None:
+            _check(cutoff <= decision_time <= now and decision_time.astimezone(CHINA).date().isoformat() == day,
+                   "联动决策须在本交易日、原观测时点之后")
+            current = decision_time
         focus, suspected = (snapshot.get(k, []) for k in ("focus", "suspected"))
         _check(isinstance(focus, list) and isinstance(suspected, list)
                and (set(focus) | set(suspected)) <= stocks.keys(), "重点或疑似异动证券不在当日名册")

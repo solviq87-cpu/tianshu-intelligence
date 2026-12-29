@@ -85,7 +85,7 @@ def session_for_run(con, run):
     data, rights = _decode(record)
     if parse_timestamp(rights["valid_until"]) <= cutoff:
         return None
-    view = analyze_session(data, rights, cutoff)
+    view = analyze_session(data, rights, cutoff, decision_time=cutoff)
     view["mode"] = run["mode"]
     return view
 

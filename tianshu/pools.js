@@ -1,0 +1,94 @@
+"use strict";
+function poolQuery(batch){
+  const r=batch.rows[0];
+  return "/api/pools?"+new URLSearchParams({signal:r.signal_id,snapshot:r.snapshot_id});
+}
+const poolGroups=[["精选与扫描",0,5],["盘中与短线",5,11],["趋势与形态",11,17],["连板接力",17,22]];
+const poolStates={ready:"本批已判",partial:"部分可判",missing:"待补证据",not_run:"未运行"};
+let poolChoice=1, poolSearch="",poolRow;
+function renderPools(area,data){
+  const batch=run;
+  if(!data){
+    $("caption").textContent="此批留档没有当时的选股池结果，保留原日线判定。";
+    area.replaceChildren();
+    return;
+  }
+  const records=new Map(batch.rows.map(r=>[r.signal_id,r]));
+  if(data.rows.length!==batch.rows.length||data.as_of!==batch.as_of||
+    data.rows.some(f=>records.get(f.signal_id)?.snapshot_id!==f.snapshot_id))throw Error();
+  const details=new Map(data.rows.map(x=>[x.signal_id,x]));
+  $("caption").textContent="判定于 "+stamp(data.as_of)+" · 仅统计本批 "+batch.rows.length+" 只 · 研究命中不改变原入选资格";
+  const metric=p=>p.state==="ready"?p.members.length+" 只":p.members.length?"已知 "+p.members.length+" 只":poolStates[p.state];
+  area.innerHTML=`<div class="pool-layout"><aside class="data-panel panel">
+    ${poolGroups.map(([label,start,end])=>`<section><h3>${label}</h3><div class="pool-options">${
+      data.pools.slice(start,end).map((p,i)=>`<button data-pool="${i+start}" aria-pressed="${poolChoice===i+start}">
+      ${esc(p.name)}<small>${metric(p)}</small></button>`).join("")}</div></section>`).join("")}</aside>
+    <div class="pool-main"><section class="data-panel panel">
+    <div class="section-head"><h2 id="pool-title"></h2>
+    <label class="search"><input id="filter-pool" type="search" placeholder="搜索本批证券" aria-label="搜索本批证券"></label></div>
+    <div id="pool-status"></div><div id="pool-members"></div></section>
+    <section class="data-panel panel"><div class="section-head"><h2>逐股核对</h2>
+    <label class="calendar"><select id="pool-stock" aria-label="本批证券"></select></label></div><div id="pool-facts"></div></section>
+    </div></div>`;
+  $("filter-pool").value=poolSearch;
+  function showFacts(){
+    const row=records.get(poolRow), node=$("pool-facts");
+    if(!row){node.innerHTML='<p class="empty">本批无符合搜索条件的证券</p>';return;}
+    const proof=details.get(poolRow);
+    const facts=[...proof.patterns,{...proof.scan,group:"全市场扫描",name:"模型前初筛"}];
+    const groups=[...new Set(facts.map(x=>x.group))];
+    node.innerHTML=`<div class="section-head"><span>${badge(row.status)}　${esc(row.reasons.join(" · "))}</span>
+      <button class="text-link" data-open-stock="${esc(poolRow)}">查看原判与行情 →</button></div>
+      <p class="muted">${proof.history_count?"本次连续窗口 "+proof.history_count+" 根，始于 "+esc(proof.first_date):"缺当日完整价格区间，未接续历史窗口"}
+      ${data.session_at?" · 盘中批次 "+esc(clock(data.session_at)):" · 无同批盘中留档"}</p>
+      ${groups.map(group=>{
+        const tests=facts.filter(t=>t.group===group),known=tests.filter(t=>t.hit!==null).length;
+        const n=tests.filter(t=>t.hit).length;
+        return `<details class="proof-group"><summary class="section-head"><b>${esc(group)}</b><span>${
+          known===tests.length?n+" 项满足":known?n+" 项已满足，"+(tests.length-known)+" 项缺证":"待补证据"} ${icon("down")}</span></summary>
+          ${tests.map(t=>`<div class="check"><b>${esc(t.name)}</b><span class="${t.hit?"hit":"muted"}">${
+            t.hit===null?"待补":t.hit?"满足":"未满足"}</span><p>${esc(t.reasons.join(" · "))}</p></div>`).join("")}</details>`;
+      }).join("")}`;
+  }
+  function choose(){
+    const pool=data.pools[poolChoice];
+    area.querySelectorAll("[data-pool]").forEach(b=>b.setAttribute("aria-pressed",Number(b.dataset.pool)===poolChoice));
+    $("pool-title").textContent=pool.name;
+    $("pool-status").innerHTML=`<div class="muted">${poolStates[pool.state]} · ${esc(pool.reason)}${
+      pool.state==="partial"?" · 有 "+pool.missing+" 只证据不完整":""}</div>`;
+    const search=poolSearch.trim().toLowerCase();
+    const visible=r=>[r.name,code(r),r.sector].some(x=>x.toLowerCase().includes(search));
+    const rows=batch.rows.filter(visible);
+    const members=pool.members.filter(m=>visible(records.get(m.signal_id)));
+    const inactive=(pool.inactive||[]).filter(m=>visible(records.get(m.signal_id)));
+    const entry=m=>{
+      const r=records.get(m.signal_id);
+      return `<button class="pool-item" data-pool-member="${esc(m.signal_id)}">
+        <span><b>${esc(r.name)}</b><small>${esc(code(r))} · ${esc(r.sector)}</small></span>
+        <span>${price(r.price)}　<span class="${changeClass(r)}">${esc(r.pct)}%</span></span>
+        ${badge(r.status)}<small>${esc(m.reasons.join(" · "))}</small></button>`;
+    };
+    $("pool-members").innerHTML=(members.map(entry).join("")||
+      `<p class="empty">${pool.members.length?"当前搜索没有匹配结果":pool.state==="ready"?"本批 0 只命中":"暂无可确认的名单"}</p>`)
+      +(inactive.length?`<details><summary>未生效或已失效的原记录</summary>${inactive.map(entry).join("")}</details>`:"");
+    if(!rows.includes(records.get(poolRow)))poolRow=members[0]?.signal_id||rows[0]?.signal_id;
+    $("pool-stock").replaceChildren(...rows.map(r=>new Option(r.name+" · "+code(r),r.signal_id)));
+    if(poolRow)$("pool-stock").value=poolRow;
+    showFacts();
+  }
+  $("filter-pool").oninput=e=>{poolSearch=e.target.value;choose();};
+  $("pool-stock").onchange=e=>{poolRow=e.target.value;showFacts();};
+  area.onclick=e=>{
+    const select=e.target.closest("[data-pool]"), member=e.target.closest("[data-pool-member]"), open=e.target.closest("[data-open-stock]");
+    if(select){
+      poolChoice=Number(select.dataset.pool);poolRow=null;choose();
+      if(matchMedia("(max-width:850px)").matches)$("pool-title").scrollIntoView({block:"center"});
+    }
+    if(member){
+      poolRow=member.dataset.poolMember;$("pool-stock").value=poolRow;showFacts();
+      $("pool-facts").scrollIntoView({block:"start"});
+    }
+    if(open)openStock(batch,records.get(open.dataset.openStock));
+  };
+  choose();
+}

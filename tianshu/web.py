@@ -14,11 +14,12 @@ from .charts import PERIODS, chart_series
 from .market import overview
 from .pipeline import _fingerprint
 from .session_store import public_session
+from .pool_archive import public_pools
 
 STATIC = Path(__file__).parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/market.js": ("market.js", "text/javascript"), "/market.css": ("market.css", "text/css"),
-          "/session.js": ("session.js", "text/javascript"),
+          "/session.js": ("session.js", "text/javascript"), "/pools.js": ("pools.js", "text/javascript"),
           "/app.js": ("app.js", "text/javascript")}
 
 
@@ -147,6 +148,12 @@ def handler(db, demo):
                     return self.reply(200, mime, (STATIC / name).read_bytes())
                 if path == "/api/runs":
                     return self.send_json(public_runs(db, datetime.now(timezone.utc), demo))
+                if path == "/api/pools":
+                    fields = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if fields.keys() != {"signal", "snapshot"} or any(len(v) != 1 for v in fields.values()):
+                        return self.reply(400, "text/plain", b"Invalid batch")
+                    return self.send_json(public_pools(db, datetime.now(timezone.utc), demo,
+                                                       fields["signal"][0], fields["snapshot"][0]))
                 if path == "/api/session":
                     return self.send_json(public_session(db, datetime.now(timezone.utc), demo))
                 if path == "/api/chart":

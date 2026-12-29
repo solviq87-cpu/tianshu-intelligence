@@ -1,0 +1,179 @@
+"""Read-only projections of existing decisions. A pool cannot grant eligibility.
+
+Pool identities follow architecture v1.0 p18 and V6_BO/public/nova/market.js at
+9afcee50a5de318aa48b6bfa10e152120ec534f1. Rule dependencies stay isolated:
+an unavailable upstream is distinct from a completed empty projection.
+"""
+
+from decimal import Decimal
+from fractions import Fraction
+
+from contracts.observation import parse_timestamp
+from .daily_patterns import analyze_patterns
+from .pool_filters import relay_projections
+
+__all__ = ["project_pools", "analyze_patterns"]
+
+
+# An explicit dependency describes why a projection is not running. In
+# particular, the daily five-rule ensemble is not the original ranked scan.
+_DEPENDENCIES = {
+    "系统精选": "缺原精选评分、完整初筛及可开资格，不能用日线组合分替代前三名",
+    "量化发现": "同一批六条件，按命中数和涨幅排序，最多展示 50 只",
+    "全部命中": "量化扫描按证券去重，保留每条命中依据",
+    "全市场扫描": "缺全市场名册对账和原学习模型的涨停提升值",
+    "十四条件": "至少六项，四连板及以上否决，连板未知不可通过",
+    "盘中动量": "缺原盘中强势扫描的分时量价序列与触发凭据",
+    "竞价共振": "缺原竞价共振结果及实际撮合依据，指示价不可替代",
+    "封板前哨": "缺封板前预警的时序触发和撤销证据",
+    "短线信号": "缺原短线观察窗口与确认记录",
+    "异动轨迹": "只展示已记录的异动事件及状态",
+    "重点跟踪": "按已核时序保留关注状态与进出理由",
+    "趋势轨道": "温和、强势或 V 反通道，须通过主力、流通市值与波动检查",
+    "洗盘观察": "缺原洗盘与出货区分所需的资金轨迹",
+    "稳态上行": "按连续上涨天数排序，限当前输入范围",
+    "小阳线": "近八根小阳数量、最长连涨、涨幅和波动检查",
+    "形态前沿": "缺原涨停前形态模型及校准依据，六类独立形态单列",
+    "蓄势池": "缺原启动前观察条件及资金对应证据",
+    "一进二": "缺首板次日的主线、封板质量和晋级筛选证据",
+    "二进三": "复用连板接力的二板子集，不能用连板数代替入池判据",
+    "连板接力": "缺原板块主线、市场高度与接力筛选结果",
+    "补涨链": "缺同日龙头与补涨候选的联动证据",
+    "涨停图谱": "仅收录具备完整收盘封板凭据的股票，单纯触板不计",
+}
+
+
+def _member(row, reasons):
+    return dict(entity_id=row["entity_id"], signal_id=row["signal_id"], status=row["status"],
+                reasons=list(reasons) + (row["reasons"] if row["status"] != "eligible" else []))
+
+
+def _decisions(rows, group, n):
+    for row in rows:
+        facts = [r for r in row.get("patterns", []) if r["group"] == group]
+        if len(facts) != n or len({r["name"] for r in facts}) != n:
+            yield row, []
+        else:
+            yield row, facts
+
+
+def _quant(rows):
+    hits, gaps = [], 0
+    for row, facts in _decisions(rows, "量化", 6):
+        if not facts or any(f["hit"] is None for f in facts):
+            gaps += 1
+        reasons = [f["name"] + "，" + "、".join(f["reasons"]) for f in facts if f["hit"] is True]
+        if reasons:
+            change = Fraction(row["price"]) / Fraction(row["prior"]) - 1
+            hits.append((len(reasons), change, _member(row, reasons)))
+    hits.sort(key=lambda item: (-item[0], -item[1], item[2]["entity_id"]))
+    return [m for _, _, m in hits], gaps
+
+
+def _fourteen(rows):
+    matches, gaps = [], 0
+    for row, facts in _decisions(rows, "十四条件", 14):
+        if not facts:
+            gaps += 1
+            continue
+        eligible = facts[10]["hit"]
+        known = sum(f["hit"] is not None for f in facts)
+        names = [f["name"] for f in facts if f["hit"] is True]
+        count = len(names)
+        if eligible is False or eligible is True and count + 14 - known < 6:
+            continue
+        if eligible is None or count < 6:
+            gaps += 1
+            continue
+        rate = (200 * count + known) // (2 * known)
+        matches.append((count, rate, _member(row, [f"满足 {count} 项，可判定 {known} 项", *names])))
+    matches.sort(key=lambda item: (-item[0], -item[1], item[2]["entity_id"]))
+    return [m for _, _, m in matches], gaps
+
+
+def _trend(rows, name):
+    hits, gaps = [], 0
+    for row in rows:
+        matches = [p for p in row.get("patterns", []) if p["group"] == "趋势" and p["name"] == name]
+        if len(matches) != 1 or matches[0]["hit"] is None:
+            gaps += 1
+        elif matches[0]["hit"] is True:
+            fact = matches[0]
+            hits.append((fact.get("run_length", 0), _member(row, fact["reasons"])))
+    hits.sort(key=lambda item: (-item[0], item[1]["entity_id"]))
+    return [m for _, m in hits], gaps
+
+
+def _session_members(rows, session, name):
+    source = {r["entity_id"]: r for r in session["rows"]}
+    if len(source) != len(session["rows"]):
+        raise ValueError("盘中证据重复")
+    hits, gaps = [], 0
+    for row in rows:
+        item = source.get(row["entity_id"])
+        if item is None:
+            gaps += 1
+            continue
+        if (item["name"] != row["name"] or item["sector"] != row["sector"]
+                or Decimal(item["prior"]) != Decimal(row["prior"])):
+            raise ValueError("盘中名册或参考前收与日线冲突")
+        if name == "涨停图谱":
+            relay = item.get("relay") or {}
+            if item.get("kind") != "close" or not item.get("price"):
+                gaps += 1
+            elif Decimal(item["price"]) != Decimal(row["price"]):
+                raise ValueError("盘中收盘与已核日线价格冲突")
+            elif relay.get("confirmed_close") is True:
+                hits.append(_member(row, [f"收盘封板，{relay['streak']} 连板，开板 {relay['breaks']} 次"]))
+            elif relay.get("sealed") is not False:
+                gaps += 1
+            continue
+        focused = name == "重点跟踪"
+        kinds = ("focus_in", "focus_out") if focused else ("move",)
+        events = [e for e in item["events"] if e["kind"] in kinds]
+        reasons = [f"{e['source_time']} {e['reason']}（{'有效' if e['active'] else '已失效'}）" for e in events]
+        if focused and item["focus"]:
+            hits.append(_member(row, reasons or ["本批已核关注名单"]))
+        elif not focused and events:
+            hits.append(_member(row, reasons))
+        elif not focused:
+            # A quote alone cannot establish a complete no-event history.
+            gaps += 1
+    return hits, gaps
+
+
+def project_pools(run, *, session=None, relay_reviews=()):
+    """Do not recompute a rule during filtering or promote a candidate to a signal."""
+    rows = run["rows"]
+    if len({r["entity_id"] for r in rows}) != len(rows) or len({r["signal_id"] for r in rows}) != len(rows):
+        raise ValueError("同一批次重复证券或信号")
+    values = {}
+    matches, gaps = _quant(rows)
+    values["量化发现"] = matches[:50], gaps
+    values["全部命中"] = matches, gaps
+    values["十四条件"] = _fourteen(rows)
+    for name in ("趋势轨道", "稳态上行", "小阳线"):
+        values[name] = _trend(rows, name)
+    if session is not None:
+        if (any(session[k] != run[k] for k in ("mode", "trade_date", "batch_id"))
+                or parse_timestamp(session["as_of"]) > parse_timestamp(run["as_of"])):
+            raise ValueError("盘中池与日线的用途、交易日、批次或截止时间不符")
+        for name in ("异动轨迹", "重点跟踪", "涨停图谱"):
+            values[name] = _session_members(rows, session, name)
+
+    archives, annotations = relay_projections(run, session, relay_reviews, _member)
+    values.update(archives)
+    pools = []
+    for name, reason in _DEPENDENCIES.items():
+        members, missing = values.get(name, ([], len(rows)))
+        if name not in values:
+            state = "not_run"
+        elif not rows or missing == len(rows) and not members:
+            state = "missing"
+        elif missing:
+            state = "partial"
+        else:
+            state = "ready"
+        pools.append(dict(name=name, state=state, reason=reason, members=members, missing=missing)
+                     | annotations.get(name, {}))
+    return pools

@@ -1,0 +1,226 @@
+"""Freeze the original rule evidence once, alongside the unchanged formal signals."""
+
+from datetime import date, timedelta
+from decimal import Decimal
+from fractions import Fraction
+import json
+
+from tools.verify_daily import _exchange_close, _quote_number
+from .archive import _transaction, _utc
+from .pipeline import _bound_payload, _canonical, _check, _fingerprint, _scheduled_closure
+from .pool_filters import RELAY_FIELDS, scan_prefilter
+from .pools import analyze_patterns, project_pools
+from .research_rules import research_evidence
+
+
+_FIELDS = {
+    "sector_limit_count", "sector_pct", "profit_pct", "seal_amount_cny", "streak", "breaks",
+    "auction_amount_cny", "auction_price", "auction_minutes", "whale", "whale_net_cny",
+    "lhb_net_cny", "main_inflow_cny", "main_inflow_3d_cny", "float_cap_cny", "total_cap_cny",
+}
+_RESEARCH = ("field", "unit", "value", "observed_at", "recorded_at")
+_POOL_VERSION = "9afcee50a5de318aa48b6bfa10e152120ec534f1"
+
+
+def validate_inputs(evidence, close, verified, known, replay):
+    entity = evidence["entity_id"]
+
+    def validate(packet, fields):
+        return _bound_payload(packet, evidence, entity, fields, close, verified, known, replay)
+
+    if "pattern_inputs" in evidence:
+        claim = validate(evidence["pattern_inputs"], ("sector", "values"))
+        fields = claim["values"]
+        _check(claim["sector"] == evidence["sector"] and isinstance(fields, dict)
+               and fields and fields.keys() <= _FIELDS, "选股分项缺少同板块原始字段")
+        for key, value in fields.items():
+            if key == "whale":
+                _check(type(value) is bool, "席位结论必须有明确的原始判断")
+            elif key == "auction_minutes":
+                _check(isinstance(value, list), "竞价记录须为时序数组")
+                for point in value:
+                    _quote_number(point["price"])
+                    if "volume" in point:
+                        _check(type(point["volume"]) is int and 0 <= point["volume"] < 2**53,
+                               "竞价成交量须为股数")
+            else:
+                _quote_number(value)
+    if "relay_review" in evidence:
+        validate(evidence["relay_review"], RELAY_FIELDS)
+    if "research" in evidence:
+        for packet in evidence["research"]:
+            validate(packet, _RESEARCH)
+        research_evidence(evidence["research"], entity, evidence["trade_date"], known)
+
+
+def _bar_for(row, quote):
+    if "bar" in row:
+        return row["bar"]
+    if "raw_close" in quote:
+        return _exchange_close(quote)[1]["bar"]
+    return {}
+
+
+def _bar(run, row, bar):
+    if not bar:
+        return None
+    prior = Decimal(row["prior"])
+    if "limit_pct" in bar:
+        # Limits for an ordinary A share are quoted in cents. Do not infer a
+        # default percentage from the exchange or today's observed move.
+        move = Fraction(prior) * Fraction(bar["limit_pct"]) / 100
+        for key, sign, field in (("upper_limit", 1, "high"), ("lower_limit", -1, "low")):
+            target = Fraction(prior) + sign * move
+            if key in bar:
+                _check(abs(target - Fraction(bar[key])) <= Fraction(1, 200), "适用限幅与当日限价冲突")
+            _check(sign * (Fraction(bar[field]) - target) <= Fraction(1, 200), "日内价格超出给定限幅")
+    return dict(bar, trade_date=run["trade_date"], entity_id=row["entity_id"], as_of=run["as_of"],
+                prior=row["prior"], turnover=row["turnover"], amount=row["amount"],
+                snapshot_id=row["snapshot_id"])
+
+
+def _previous(day):
+    """A missing expected weekday must break the series. Never fill a price gap."""
+    prev = date.fromisoformat(day) - timedelta(days=1)
+    while _scheduled_closure(prev):
+        prev -= timedelta(days=1)
+    return prev.isoformat()
+
+
+def _history(con, run, row, current):
+    if current is None:
+        return []
+    result = [current]
+    # Each row came from a previously checked ordinary trading day. Keep
+    # exchange reference-price discontinuities out of unadjusted windows.
+    records = con.execute("""SELECT trade_date,bar FROM pool_bars WHERE mode=? AND entity_id=?
+                             AND trade_date<? AND as_of<=? ORDER BY trade_date DESC""",
+                          (run["mode"], row["entity_id"], run["trade_date"], _utc(run["as_of"])))
+    for day, frozen in records:
+        if day != _previous(result[-1]["trade_date"]):
+            break
+        prior = json.loads(frozen)
+        if Decimal(prior["close"]) != Decimal(result[-1]["prior"]):
+            break
+        result.append(prior)
+    return list(reversed(result))
+
+
+def _features(evidence, bar, session_row):
+    values = dict(evidence.get("pattern_inputs", {}).get("payload", {}).get("values", {}))
+    for key in ("float_cap_cny", "total_cap_cny"):
+        if key in bar:
+            _check(key not in values or Decimal(bar[key]) == values[key], "市值原件冲突")
+            values[key] = bar[key]
+    if "open" in bar and "auction_price" in values:
+        _check(values["auction_price"] == Decimal(bar["open"]), "撮合开盘与日线开盘冲突")
+    if "upper_limit" in bar and values.get("streak", 0) > 0:
+        _check(Decimal(bar["close"]) == Decimal(bar["upper_limit"]), "连板依据与收盘限价冲突")
+    if session_row:
+        matched = session_row["auction"].get("matched")
+        if matched and "open" in bar:
+            _check(Decimal(matched["price"]) == Decimal(bar["open"]), "盘中撮合与日线开盘冲突")
+        relay = session_row.get("relay") or {}
+        if relay.get("confirmed_close"):
+            seal = Fraction(session_row["price"]) * relay["seal_shares"]
+            _check("seal_amount_cny" not in values or seal == values["seal_amount_cny"], "封单股数与金额冲突")
+    values["research"] = evidence.get("research", [])
+    if session_row and session_row.get("kind") == "close" and session_row.get("price") and bar:
+        _check(Decimal(session_row["price"]) == Decimal(bar["close"]), "封板行情与日线冲突")
+    return values
+
+
+def _schema(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS pool_batches(
+        run_id INTEGER PRIMARY KEY REFERENCES runs(id), frozen TEXT NOT NULL, digest TEXT NOT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS pool_bars(
+        run_id INTEGER REFERENCES pool_batches(run_id) DEFERRABLE INITIALLY DEFERRED,
+        mode TEXT,entity_id TEXT,trade_date TEXT,as_of TEXT,bar TEXT,
+        PRIMARY KEY(mode,entity_id,trade_date))""")
+
+
+def _proof(run, frozen, bars):
+    return _fingerprint([run["mode"], run["batch_id"], run["trade_date"],
+                         [r["snapshot_id"] for r in run["rows"]], frozen, sorted(bars)])
+
+
+def capture_pools(con, run_id, run, session):
+    """All projections are stored in the same transaction as the source signal."""
+    if not run.get("frozen_inputs"):
+        return run
+    try:
+        _schema(con)
+        _, data = json.loads(run["frozen_inputs"], parse_float=Decimal)
+        quotes = {q["entity_id"]: q for q in data["observations"]}
+        evidence = {x["entity_id"]: x for x in data["evidence"]}
+        readings = {r["entity_id"]: r for r in session["rows"]} if session else {}
+        rows, receipts, details, bars = [], [], [], []
+        for row in run["rows"]:
+            entity = row["entity_id"]
+            ev = evidence[entity]
+            if "relay_review" in ev:
+                receipts.append(ev["relay_review"])
+            bar = _bar_for(row, quotes[entity])
+            current = _bar(run, row, bar)
+            window = _history(con, run, row, current)
+            if current:
+                record = (run["mode"], entity, run["trade_date"], _utc(run["as_of"]), _canonical(current))
+                con.execute("INSERT INTO pool_bars VALUES(?,?,?,?,?,?)", (run_id, *record))
+                bars.append(list(record))
+            reading = readings.get(entity)
+            features = _features(ev, bar, reading)
+            for proof in features["research"]:
+                item = proof["payload"]
+                if item["field"] == "daily_return_pct":
+                    actual = (Fraction(row["price"]) / Fraction(row["prior"]) - 1) * 100
+                    _check(actual == item["value"], "研究涨幅与适用前收冲突")
+            time = dict(as_of=run["as_of"], trade_date=run["trade_date"])
+            patterns = analyze_patterns(row, window, features, session_row=reading, **time)
+            rows.append(row | {"patterns": patterns})
+            details.append(dict(signal_id=row["signal_id"], snapshot_id=row["snapshot_id"],
+                                history_count=len(window), first_date=window[0]["trade_date"] if window else None,
+                                history_digest=_fingerprint([v["snapshot_id"] for v in window]),
+                                patterns=patterns, scan=scan_prefilter(row, window, features, **time)))
+        scored = run | {"rows": rows}
+        pools = project_pools(scored, session=session, relay_reviews=receipts)
+        frozen = _canonical(dict(version=_POOL_VERSION, as_of=run["as_of"], rows=details, pools=pools,
+                                 session_at=session["as_of"] if session else None))
+        con.execute("INSERT INTO pool_batches VALUES(?,?,?)", (run_id, frozen, _proof(run, frozen, bars)))
+        return scored
+    except (ArithmeticError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ValueError("选股原件或时序字段不符，批次未写入") from exc
+
+
+def _exists(con):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pool_batches'").fetchone()
+
+
+def _read(con, run_id, run, frozen, digest):
+    bars = [list(b) for b in con.execute(
+        "SELECT mode,entity_id,trade_date,as_of,bar FROM pool_bars WHERE run_id=?", (run_id,))]
+    _check(_proof(run, frozen, bars) == digest, "选股原件与日线留档不符")
+    return json.loads(frozen)
+
+
+def check_pools(con, only=None):
+    if _exists(con):
+        for key, run, frozen, digest in con.execute(
+                """SELECT r.id,r.frozen,p.frozen,p.digest FROM runs r JOIN pool_batches p ON p.run_id=r.id
+                   WHERE ? IS NULL OR r.id=?""", (only, only)):
+            _read(con, key, json.loads(run), frozen, digest)
+
+
+def public_pools(db, now, demo, signal, snapshot):
+    if not db.exists():
+        return None
+    with _transaction(db, now) as (con, instant):
+        if not _exists(con):
+            return None
+        for key, original, frozen, digest in con.execute(
+                """SELECT r.id,r.frozen,p.frozen,p.digest FROM signals s JOIN runs r ON r.id=s.run_id
+                   JOIN pool_batches p ON p.run_id=r.id WHERE s.signal_id=? AND (r.mode='synthetic')=?
+                   AND r.as_of<=?""", (signal, demo, instant)):
+            run = json.loads(original)
+            if any(r["signal_id"] == signal and r["snapshot_id"] == snapshot for r in run["rows"]):
+                return _read(con, key, run, frozen, digest)
+    return None

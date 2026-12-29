@@ -100,6 +100,8 @@ def save(db: Path, run: dict, now: datetime) -> None:
                 raise ValueError("该批次已有不同内容，原记录保持不变")
             # An identical payload cannot repair a missing signal or review.
             list(_checked_runs(con, existing[0]))
+            from .pool_archive import check_pools
+            check_pools(con, existing[0])
             return
         run_id = con.execute(
             "INSERT INTO runs(mode,trade_date,batch_id,as_of,frozen) VALUES(?,?,?,?,?)",
@@ -114,6 +116,10 @@ def save(db: Path, run: dict, now: datetime) -> None:
             if review_end is not None:
                 con.execute("INSERT INTO reviews(signal,expires_at,expired) VALUES(?,?,?)",
                             (entry_id, review_end, int(review_end <= instant)))
+        from .session_store import session_for_run
+        from .pool_archive import capture_pools
+        session = session_for_run(con, run)
+        capture_pools(con, run_id, run, session)
 
 
 def _checked_runs(con, only_run_id=None):
@@ -182,6 +188,8 @@ def backup(db: Path, destination: Path) -> None:
                     pass
                 from .session_store import check_sessions
                 check_sessions(dest)
+                from .pool_archive import check_pools
+                check_pools(dest)
             # Publish only the verified snapshot. link fails if the target exists.
             os.link(temp, destination)
     except (sqlite3.Error, OSError) as exc:
