@@ -6,6 +6,24 @@ function marketWindow(m){
   if(m.covered_10m==null)return count+"仅在校时有效的当日连续竞价阶段核对十分钟覆盖。";
   return count+"近十分钟有效 "+m.received_10m+" 只，"+(m.covered_10m?"此窗口收齐，持续轮次待验。":"此窗口未覆盖完整范围。");
 }
+function screenLabel(item){
+  const scope=esc(item.phase)+" · "+esc(item.name)+" · "+esc(clock(item.captured_at));
+  return scope+(item.count==null?" · 待补，"+esc(item.gap):" · 当时筛出 "+item.count+" 只");
+}
+function screenPanel(data){
+  if(!data.screens?.length)return "";
+  const stocks=new Map(data.rows.map(row=>[row.entity_id,row]));
+  return `<section class="panel data-panel"><div class="section-head"><h2>盘中筛选</h2><small>只列候选</small></div>
+    <p class="muted">按当时原件排序。筛出后仍须核对独立触发条件、风险和有效窗口，不能据此交易。</p>
+    ${data.screens.map(s=>`<p><b>${screenLabel(s)}</b></p>
+      ${s.order.map(key=>{
+        const stock=stocks.get(key);
+        const e=stock.screens.find(t=>t.name===s.name&&t.phase===s.phase&&t.version===s.version);
+        return `<p class="check"><button type="button" class="text-link" data-screen-stock="${esc(key)}">
+          ${e.rank}　${esc(stock.name)}　${esc(key.split(":").at(-1))} →</button>
+          <br>首次 ${esc(clock(e.first_at))} · ${price(e.first_price)} 元　${esc(e.state)}</p>`;
+      }).join("")}`).join("")}</section>`;
+}
 function sessionEvidence(row){
   const auction=row.auction, relay=row.relay;
   const fields=[];
@@ -21,6 +39,12 @@ function sessionEvidence(row){
         ["盘面",relay.seal_shares+" 股封单 · 成交 "+yuan(relay.amount_cny)+" · 板块最高 "+relay.sector_streak+" 板"]);
     }
   }
+  for(const e of row.screens||[]){
+    fields.push([esc(e.name),esc(e.phase)+" · 首次 "+esc(clock(e.first_at))+" · "+price(e.first_price)+" 元 · 原第 "+e.first_rank+" 名"],
+      ["原依据",esc(e.first_reasons.join(" · "))],["本次核对",esc(clock(e.latest_at))+" · "+esc(e.state)]);
+    if(e.rank!=null&&e.latest_at!==e.first_at)fields.push(["最新依据","第 "+e.rank+" 名 · "+esc(e.reasons.join(" · "))]);
+  }
+  for(const e of row.prefilters||[])fields.push([esc(e.name),esc(e.phase)+" · "+esc(e.reasons.join(" · "))]);
   const kinds={move:"异动",focus_in:"加入重点",focus_out:"退出重点"};
   for(const e of row.events)fields.push([kinds[e.kind],esc(e.reason)+" · "+esc(e.source)+" · "+esc(clock(e.source_time))+(e.active?"":" · 已过期")]);
   if(row.intervals_ms?.length)fields.push(["重点实收间隔",row.intervals_ms.slice(-5).map(n=>(n/1000)+" 秒").join(" / ")]);
@@ -50,6 +74,7 @@ function renderSession(area,data){
     <div class="panel data-panel"><h2>时点与覆盖</h2>
       <p>${esc(data.time_proof.state)}${data.time_proof.measured_at?" · 测于 "+esc(clock(data.time_proof.measured_at))+"，偏差 "+data.time_proof.offsets_ms.at(-1)+" 毫秒":""}。${data.time_proof.valid?"核对时满足报价时效 "+c.timely+" 只。":"即时资格暂停。"}</p>
       <p class="muted">${marketWindow(c.market)}</p></div>
+    ${screenPanel(data)}
     <div class="panel data-panel"><div class="section-head"><h2>竞价、封板与异动</h2>
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>
     ${data.rows.map(r=>`<details data-entity="${esc(r.entity_id)}" ${open.has(r.entity_id)?"open":""}>
@@ -62,6 +87,16 @@ function renderSession(area,data){
     ${plan.waiting.length?'<p>在途或等待　'+plan.waiting.map(ticker).join("、")+'</p>':""}
     ${plan.cancelled.length?'<p>已超时　'+plan.cancelled.map(ticker).join("、")+'</p>':""}
     ${plan.backoff.map(e=>`<p>${ticker(e.entity_id)} · ${why[e.reason]}，暂停重试</p>`).join("")}</div>`;
+  for(const button of area.querySelectorAll("[data-screen-stock]")){
+    button.onclick=()=>{
+      const item=area.querySelector('details[data-entity="'+CSS.escape(button.dataset.screenStock)+'"]');
+      if(item){
+        item.open=true;
+        item.querySelector("summary").focus();
+        item.scrollIntoView({block:"center"});
+      }
+    };
+  }
   const latest=data.last_refresh;
   if(latest){
     const summary=document.createElement("section");

@@ -66,6 +66,8 @@ def _intraday(row, reading, cutoff):
             or Decimal(row["prior"]) != Decimal(reading["prior"])):
         return dict(facts, session_status="冲突")
     facts["session_status"] = reading["status"]
+    if reading.get("screens"):
+        facts["screens"] = reading["screens"]
     bar = row.get("bar", {})
     for kind in ("indicative", "matched"):
         point = reading["auction"].get(kind)

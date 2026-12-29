@@ -5,7 +5,8 @@ from datetime import date, timedelta
 from decimal import Decimal
 from unittest import TestCase
 
-from tianshu.auction import auction_projection, smooth_score, _composite, _roles, _strength
+from tianshu.auction import (auction_projection, opening_ranking, smooth_score,
+                             _composite, _Missing, _roles, _strength)
 from tianshu.pipeline import _scheduled_closure
 from tianshu.pools import _member
 
@@ -156,3 +157,80 @@ class Auction(TestCase):
         tape["rows"][0]["auction"] = original
         data["source_order"]["items"][0]["prior"] = None
         self.assertEqual(result(run, packet, tape, histories)[:2], ([], 2))
+
+
+def opening_inputs(n=2):
+    _, packet, tape, bars = example(n)
+    data = {k: packet["payload"][k] for k in ("trade_date", "captured_at", "opening", "prior_seals")}
+    return data, {r["entity_id"]: r for r in tape["rows"]}, {k: v[:-1] for k, v in bars.items()}
+
+
+class OpeningRanking(TestCase):
+    def test_independent_opening_is_stable_and_agrees_with_the_later_score(self):
+        data, live, history = opening_inputs()
+        before = deepcopy((data, live, history))
+        first, = opening_ranking(data, live, history)
+        self.assertEqual(before, (data, live, history))
+        self.assertEqual(first[0], stock(0))
+        self.assertTrue(all(isinstance(s, str) for s in first[1]))
+        self.assertIn(result(*example())[0][0]["reasons"][0], first[1][0])
+        self.assertNotIn("tick-", str(first[1]))
+        # Both trades have the same price and amount. The supplied order
+        # resolves amount ties, including the higher quantile for the first.
+        a, b = data["opening"]["items"]
+        b.update(amount_cny=a["amount_cny"], main_net_cny=a["main_net_cny"], minutes=a["minutes"])
+        live[stock(1)]["auction"]["matched"]["price"] = "10.2"
+        data["opening"]["items"].reverse()
+        ranking = opening_ranking(data, live, history)
+        self.assertEqual([k for k, _ in ranking], [stock(1), stock(0)])
+        self.assertIn("强势分 62", ranking[0][1][0])
+        self.assertIn("强势分 39", ranking[1][1][0])
+
+    def test_only_previous_seal_role_and_observed_reversal_affect_strength(self):
+        data, live, history = opening_inputs(1)
+        previous_bar = history[stock(0)][-1]
+        previous_bar.update(upper_limit="10")
+        entry = dict(entity_id=stock(0), sector="样本板块", streak=2, amount_cny=10000000)
+        data["prior_seals"]["seals"] = listed([entry])
+        _, reasons = opening_ranking(data, live, history)[0]
+        self.assertIn("强势分 77", reasons[0])
+        self.assertIn("龙头", reasons[-1])
+        data["opening"]["items"][0]["minutes"][0].update(high="10.6")
+        _, reasons = opening_ranking(data, live, history)[0]
+        self.assertIn("强势分 55", reasons[0])
+        self.assertIn("回落", reasons[-1])
+        entry["amount_cny"] -= 1
+        with self.assertRaises(ValueError):
+            opening_ranking(data, live, history)
+
+    def test_missing_match_order_history_or_cash_cannot_prove_zero(self):
+        data, live, history = opening_inputs()
+        self.assertEqual(opening_ranking(data, {k: r | {"name": "ST样本"} for k, r in live.items()}, history), [])
+        for field in ("amount_cny", "volume_shares", "main_pct", "minutes"):
+            partial = deepcopy(data)
+            partial["opening"]["items"][0][field] = None
+            with self.subTest(field=field), self.assertRaises(_Missing):
+                opening_ranking(partial, live, history)
+        with self.assertRaises(_Missing):
+            opening_ranking(data, live, {stock(0): history[stock(0)]})
+        with self.assertRaises(_Missing):
+            opening_ranking(data | {"opening": listed(data["opening"]["items"][:1])}, live, history)
+        auction = live[stock(0)]["auction"]
+        auction["indicative"] = auction.pop("matched")
+        with self.assertRaises(_Missing):
+            opening_ranking(data, live, history)
+
+    def test_reject_later_bar_future_receipt_and_wrong_source(self):
+        data, live, history = opening_inputs(1)
+        for change in (dict(source_time=at("09:24")), dict(received_time=at("09:28")),
+                       dict(price="10.3"), dict(observation_id="different")):
+            altered = deepcopy(live)
+            altered[stock(0)]["auction"]["matched"].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                opening_ranking(data, altered, history)
+        for change in (dict(entity_id=stock(1)), dict(price_basis="qfq"), dict(as_of=at("09:28")),
+                       dict(trade_date=DAY), dict(close="9.99")):
+            altered = deepcopy(history)
+            altered[stock(0)][-1].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                opening_ranking(data, live, altered)
