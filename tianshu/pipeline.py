@@ -7,7 +7,7 @@ from hashlib import sha256
 import json
 
 from contracts.daily_eligibility import DailyFacts, RiskReview, SnapshotKey, assess_daily
-from contracts.observation import parse_timestamp
+from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, daily_measures, normalized_id, verify_daily
 from .strategy import evaluate
 
@@ -136,6 +136,14 @@ def _authorize(data, reference, permit, day, now, cutoff):
     mode = data["mode"]
     _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
     sources = {data["calendar_source"], data["master_source"], reference["source"]}
+    for stock in data["evidence"]:
+        extra = stock.get("measurements", {})
+        _check(isinstance(extra, dict) and extra.keys() <= {"turnover_pct", "volume_ratio"},
+               "补充行情仅接受换手率和量比")
+        for packet in extra.values():
+            validate_observation(packet)
+            _check(packet["quality"] == "available", "补充行情不可用")
+            sources.update((packet["source"], packet["payload"]["upstream"]))
     for record in [data["market"], *data["evidence"]]:
         sources.add(record.get("source"))
         announcements = record.get("announcements")
@@ -164,6 +172,40 @@ def _authorize(data, reference, permit, day, now, cutoff):
                            "local_analysis_and_archive", "valid_until", "calendar", "master"},
            "本地核对材料缺失或含未核验字段")
     _check_session(data, reference, permit, day, cutoff)
+
+
+def _measurements(ev, turnover, close, verified, known, replay):
+    """Bind each supplemental reading before it can enter the existing rules."""
+    values = {"turnover_pct": turnover, "volume_ratio": ev.get("volume_ratio")}
+    evidence = {}
+    for field, packet in ev.get("measurements", {}).items():
+        payload = packet["payload"]
+        _check(payload.keys() == {"entity_id", "trade_date", "batch_id", "upstream",
+                                 "evidence_ref", "known_at", field}
+               and packet["entity_id"] == payload["entity_id"] == ev["entity_id"]
+               and payload["trade_date"] == ev["trade_date"] and payload["batch_id"] == ev["batch_id"]
+               and _text(payload["evidence_ref"]), "补充行情的证券、日期、批次或凭据不符")
+        _check(all(not any(c in name for c in "/?#@") for name in (packet["source"], payload["upstream"])),
+               "补充行情须用不含请求地址的来源名和上游名")
+        source = parse_timestamp(packet["source_time"])
+        receipt = parse_timestamp(packet["received_time"])
+        available = parse_timestamp(payload["known_at"])
+        _check(close <= source <= available <= known and receipt <= verified
+               and (replay or receipt <= available), "补充行情时点不符")
+        value = payload[field]
+        # A zero can be a provider's no-data sentinel on a traded day.
+        _check(type(value) in (int, Decimal), "补充行情数值格式有误")
+        number = Decimal(value)
+        _check(number.is_finite() and number > 0
+               and abs(number.as_tuple().exponent) <= 256 and number.adjusted() <= 256,
+               "补充行情须为口径明确的正数，零占位不可补缺")
+        previous = values[field]
+        _check(previous is None or (type(previous) in (int, Decimal) and previous == value),
+               "补充行情与原始换手率或量比冲突")
+        values[field] = value
+        evidence[field] = {"source": packet["source"], "source_time": packet["source_time"],
+                           "received_time": packet["received_time"], "value": str(value)}
+    return values["turnover_pct"], values["volume_ratio"], evidence
 
 
 def _canonical(value):
@@ -231,7 +273,7 @@ def _run(data, ref, now, permit):
         ev = by_key[entity]
         _check(ev.keys() <= {"entity_id", "trade_date", "batch_id", "known_at", "source",
                              "name", "sector", "turnover_pct", "turnover_bp", "volume_ratio",
-                             "amount", "amount_unit", "amount_parts",
+                             "amount", "amount_unit", "amount_parts", "measurements",
                              "is_st", "tradable", "factors", "sector_risk", "announcements"},
                "个股证据含未核验字段")
         known = _proof(ev, day.isoformat(), batch, cutoff)
@@ -250,6 +292,8 @@ def _run(data, ref, now, permit):
         _check(isinstance(factors, dict), "因子格式有误")
         key = SnapshotKey(entity, day, batch, _fingerprint([original, ev, market]))
         amount, turnover = daily_measures(ev, native)
+        turnover, ratio, measurements = _measurements(
+            ev, turnover, close_time, verified, known, "decision_at" in data)
         facts = DailyFacts(key, obs["quality"], quote["trade_status"], ev.get("is_st"),
                            ev.get("tradable"), turnover, amount,
                            "CNY" if native else ev.get("amount_unit"), factors.get("riskScore"),
@@ -259,7 +303,7 @@ def _run(data, ref, now, permit):
         review = RiskReview(key, market_state, sector, announcements)
         ensemble, rules = evaluate(key, pct, turnover, factors, market_scores,
                                    amount_cny=amount if facts.amount_unit == "CNY" else None,
-                                   volume_ratio=ev.get("volume_ratio"))
+                                   volume_ratio=ratio)
         result = assess_daily(facts, review, ensemble)
         reasons = list(result.reasons)
         if ensemble is None:
@@ -270,6 +314,7 @@ def _run(data, ref, now, permit):
             "signal_id": _fingerprint([data["mode"], entity, day.isoformat(), "close"]),
             "snapshot_id": key.snapshot_id, "source_time": obs["source_time"],
             "received_time": obs["received_time"], "status": result.status,
+            **({"measurements": measurements} if measurements else {}),
             "reasons": reasons, "rules": rules, "price": str(price), "prior": str(prior),
             "pct": f"{Decimal(pct.numerator) / pct.denominator:+.2f}",
             "amount": str(facts.amount) if facts.amount_unit == "CNY"

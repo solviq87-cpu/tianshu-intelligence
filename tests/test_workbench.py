@@ -102,6 +102,23 @@ def exchange_fixture(source):
     return data, ref, permit
 
 
+def measured_fixture(source="SZSE"):
+    data, ref, permit = exchange_fixture(source)
+    stock, = data["evidence"]
+    del stock["factors"]["volumeScore"], stock["factors"]["breakoutScore"]
+    stock["measurements"] = {}
+    for field, value in (("turnover_pct", 2), ("volume_ratio", 2)):
+        provider, upstream = "test-" + field, "origin-" + field
+        permit["sources"].extend([provider, upstream])
+        stock["measurements"][field] = dict(
+            schema_version=0, entity_id=stock["entity_id"], source=provider, quality="available",
+            source_time="2026-07-07T15:30:00+08:00", received_time="2026-07-07T15:31:00+08:00",
+            payload=dict(entity_id=stock["entity_id"], trade_date=stock["trade_date"],
+                         batch_id=ref["batch_id"], upstream=upstream, known_at=stock["known_at"],
+                         evidence_ref="private-test-" + field, **{field: value}))
+    return data, ref, permit
+
+
 class WorkbenchTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -509,6 +526,60 @@ class WorkbenchTests(unittest.TestCase):
                 obs[0]["raw_close"]["data"]["name"] = "合成另一证券"
                 with self.assertRaises(ValueError):
                     analyze(data, ref, now, permit)
+
+    def test_separate_measurements_bind_to_the_same_close(self):
+        data, ref, permit = measured_fixture()
+        readings = data["evidence"][0]["measurements"]
+        reading = readings["turnover_pct"]
+        for name in (reading["source"], reading["payload"]["upstream"]):
+            self.ingest(data, ref, permit | {"sources": [s for s in permit["sources"] if s != name]},
+                        expected=1)
+        self.ingest(data, {k: v for k, v in ref.items() if k != "benchmark"}, permit, expected=1)
+        self.assertFalse(self.db.exists())
+        self.ingest(data, ref, permit)
+        with self.serve(self.db) as port:
+            body = self.request(port)
+        row, = json.loads(body)[0]["rows"]
+        self.assertEqual((row["status"], row["turnover"]), ("eligible", "2"))
+        self.assertIn("量比 2", row["rules"][2]["reasons"][1])
+        self.assertEqual(row["measurements"]["turnover_pct"]["source"], reading["source"])
+        self.assertNotIn("private-test-", body)
+        self.assertNotIn("origin-volume_ratio", body)
+        del readings["turnover_pct"]
+        row, = analyze(data, ref, datetime.fromisoformat(ref["as_of"]), permit)["rows"]
+        self.assertEqual(row["status"], "observe")
+
+    def test_measurement_conflicts_and_late_download(self):
+        data, ref, permit = measured_fixture("SSE")
+        now = datetime.fromisoformat(ref["as_of"])
+        stock, = data["evidence"]
+        readings = stock["measurements"]
+        packet = readings["turnover_pct"]
+        payload = packet["payload"]
+        for patch in ({"quality": "stale"}, {"entity_id": "SZ:stock:009999"},
+                      {"source_time": ref["session_close"].replace("15:", "14:")},
+                      {"source_time": None}, {"received_time": "2026-07-07T15:36:00+08:00"}):
+            readings["turnover_pct"] = packet | patch
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                analyze(data, ref, now, permit)
+        for patch in ({"trade_date": "2026-07-06"}, {"batch_id": "other"}, {"evidence_ref": "未知"},
+                      {"entity_id": "SH:stock:609998"}, {"known_at": ref["session_close"]},
+                      {"turnover_pct": 3}, {"turnover_pct": True}, {"turnover_bp": 200}):
+            readings["turnover_pct"] = packet | {"payload": payload | patch}
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                analyze(data, ref, now, permit)
+        readings["turnover_pct"] = packet
+        packet["received_time"] = "2026-07-08T10:00:00+08:00"
+        ref["as_of"] = (now + timedelta(days=1)).isoformat()
+        data["decision_at"] = now.isoformat()
+        self.ingest(data, ref, permit)
+        stock["volume_ratio"] = 1
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            analyze(data, ref, now + timedelta(days=1), permit)
+        del stock["volume_ratio"]
+        readings["volume_ratio"]["payload"]["volume_ratio"] = 0
+        with self.assertRaisesRegex(ValueError, "零占位"):
+            analyze(data, ref, now + timedelta(days=1), permit)
 
     def test_native_source_clock_column_order_prices_units_and_state(self):
         data, ref, _ = exchange_fixture("SSE")
