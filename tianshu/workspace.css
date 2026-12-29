@@ -144,6 +144,16 @@
 #device-dialog{border:0;border-radius:14px;box-shadow:0 8px 64px #10263b35;overflow-wrap:anywhere}
 #device-dialog::backdrop{background:#10263b80}
 #device-dialog p{margin-top:12px}
+#maintenance{margin-top:18px;border-top:1px solid var(--line);padding:13px 0 2px;font-size:14px}
+#maintenance>summary{font-weight:600;color:var(--teal)}
+#maintenance h3{font-size:15px;margin:18px 0 8px}
+#maintenance table{width:100%;border-collapse:collapse;font-size:12px;line-height:1.4}
+#maintenance th,#maintenance td{padding:7px 3px;border-bottom:1px solid var(--line);text-align:right}
+#maintenance th:first-child,#maintenance td:first-child{text-align:left;width:29%}
+#maintenance th{font-weight:500;background:#f1f6fa}
+#maintenance .capacity-alert{padding:10px;background:#fff3df;color:#8d4906}
+#maintenance .muted{font-size:12px;line-height:1.6}
+#refresh-report{margin-top:14px}
 @media(max-width:680px){
  .top-actions{gap:12px}
  #outbox span{display:none}

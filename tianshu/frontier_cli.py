@@ -13,6 +13,7 @@ from .archive import _checked_runs, _utc
 from .frontier import _AXES, _check
 from .frontier_training import train_frontier
 from .pipeline import _canonical, _fingerprint
+from .storage import layout
 
 
 def _now():
@@ -43,7 +44,9 @@ def _selected(db, grant, inputs):
     allowed = set(grant["authorization_refs"])
     used = set()
     with closing(sqlite3.connect(db.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as con:
+        con.execute("PRAGMA trusted_schema=OFF")
         con.execute("BEGIN")
+        layout(con)
         for key, in con.execute("""SELECT id FROM runs WHERE mode=? AND trade_date BETWEEN ? AND ?
                                    ORDER BY trade_date, id""", (grant["mode"], start, end)):
             run, = _checked_runs(con, key)

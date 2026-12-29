@@ -43,7 +43,7 @@ function recordSummary(batch){
   const verdict=value==="—"?"暂无确认入选":label+" "+value+" 只";
   return ["共 "+batch.rows.length+" 只",verdict,"拦截 "+count(batch,"blocked")+" 只",note].filter(Boolean).join(" · ");
 }
-const mode = r => r.mode==="synthetic"?"合成样例":r.mode==="historical"?"历史回放":r.expired?"历史留档":"盘后日线";
+const mode = r => r.mode==="synthetic"?"合成样例":r.mode==="historical"?"历史回放":r.catalog_only?"日线留档":r.expired?"历史留档":"盘后日线";
 const origin = r => r.mode==="synthetic"?"合成数据":r.source;
 const tabNames = ["策略依据", "风险审核", "行情证据", "图表", "情报"];
 const attribution = proof => proof ? esc(proof.source)+(proof.known_at?" · 可知于 "+esc(stamp(proof.known_at)):"") : "原留档未记录来源";
@@ -77,9 +77,15 @@ const pages={
   shadows:["候选与审批","/api/shadows",renderShadows],
 };
 let workspaceRequest, workspaceTimer;
+const fullPages=new Set(["history","lookup","events","tracking","outbox","review","learning"]);
+const needsHistory=()=>!!priorPage||fullPages.has(section);
 function navigate(key,prior=null){
   if(!Object.hasOwn(pages,key))return;
-  section=key;priorPage=prior;render();
+  section=key;priorPage=prior;
+  if(!prior&&fullPages.has(key)&&runs.some(r=>r.catalog_only)){
+    preparing("正在核对历史批次…");
+    load(true);
+  }else render();
   window.scrollTo(0,0);
   if(section==="lookup")$("query")?.focus({preventScroll:true});
 }
@@ -232,8 +238,24 @@ function renderDetails(){
     $("evidence").innerHTML="<dl>"+Object.entries(values).map(([k,v])=>`<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")+"</dl>";
   }
 }
+function preparing(message){
+  clearChart();
+  workspaceRequest?.abort();
+  clearTimeout(workspaceTimer);
+  syncNavigation();
+  $("title").textContent=pages[section][0];
+  $("screen").hidden=$("archives").hidden=$("market-view").hidden=$("workspace-view").hidden=true;
+  $("caption").textContent=message;
+}
 function openRun(i){
-  run=runs[i];reset();navigate(section==="history"?"home":section);
+  const batch=runs[i];
+  if(!batch)return;
+  if(batch.catalog_only||($("reload").disabled&&batch.batch_ref)){
+    preparing("正在核对所选批次…");
+    load(false,batch.batch_ref);
+    return;
+  }
+  run=batch;reset();navigate(section==="history"?"home":section);
 }
 $("batch").onchange=e=>openRun(Number(e.target.value));
 for(const key of Object.keys(pages))$(key).onclick=()=>navigate(key);
@@ -258,30 +280,35 @@ $("details").onclick=e=>{
   if(b){tab=Number(b.dataset.tab);renderDetails();}
 };
 let expiryTimer, loadRequest, nextRead=Infinity;
-async function load(keepSelection=false){
+async function load(keepSelection=false,reference=null){
   const request=new AbortController();
   loadRequest?.abort();
   loadRequest=request;
   clearTimeout(expiryTimer);
   nextRead=Infinity;
-  const started=Date.now();
+  const started=Date.now(), readStart=performance.now();
   $("reload").disabled=true;
   try{
-    const res=await apiFetch("/api/runs",{cache:"no-store",signal:request.signal});
+    const focus=reference||(keepSelection&&run?.batch_ref)||"latest";
+    const url=needsHistory()?"/api/runs":"/api/runs?focus="+encodeURIComponent(focus);
+    const res=await apiFetch(url,{cache:"no-store",signal:request.signal});
     if(!res.ok)throw Error();
-    const received=await res.json();
+    const received=await res.json(), receivedAt=performance.now();
     if(request.signal.aborted)return;
+    if(fullPages.has(section)&&received.some(r=>r.catalog_only))return load(true);
     runs=received;
-    keepSelection=keepSelection||!!priorPage||section==="lookup";
+    keepSelection=!reference&&(keepSelection||!!priorPage||section==="lookup");
     const next=runs.find(r=>run && r.batch_id===run.batch_id && r.trade_date===run.trade_date && r.mode===run.mode);
     // Manual reload opens the latest decision. A deadline refresh keeps
     // the batch being inspected without changing the selected security.
-    run=keepSelection && next ? next : runs[0];
+    run=keepSelection && next ? next : runs.find(r=>!r.catalog_only);
     $("batch").replaceChildren(...runs.map((r,i)=>new Option(r.trade_date+" · "+mode(r)+(runs.length>1?" "+clock(r.as_of):""),i)));
     if(keepSelection && next){
       selected=next.rows.find(r=>selected && r.signal_id===selected.signal_id);
     }else{priorPage=null;reset();}
     render();
+    if(section==="lookup")$("query")?.focus({preventScroll:true});
+    noteReading(readStart,receivedAt,request,section==="overview");
     // Re-read the archive once at the nearest server deadline. No client
     // eligibility calculation, market polling or notification dispatch.
     for(const r of runs){

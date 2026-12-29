@@ -1,0 +1,85 @@
+"""Cross-check daily evidence and project only its public attribution and time fields."""
+from decimal import Decimal
+import json
+
+from tools.verify_daily import _exchange_close, _price
+from .pipeline import snapshotter
+
+
+def _source(name):
+    # An old local file may have used a request URL instead of a provider name.
+    if not isinstance(name, str) or not name:
+        return "来源未记录"
+    if not all(c.isalnum() or c in " ._-()（）·" for c in name):
+        return "来源详见本机留档"
+    return name
+
+
+def project_evidence(run, *, subset=False):
+    """Consume the private inputs of a disposable copy. Never re-score or contact a source."""
+    if "frozen_inputs" not in run:
+        return
+    try:
+        _project(run, subset)
+    except (KeyError, TypeError, AttributeError, ArithmeticError, IndexError, RecursionError) as exc:
+        raise ValueError("冻结行情证据缺失或结构损坏") from exc
+
+
+def _project(run, subset):
+    """Read only attribution and times from the same snapshot, never score it again."""
+    frozen = run.pop("frozen_inputs")
+    ref, data = json.loads(frozen, parse_float=Decimal)
+    market = data["market"]
+    snapshot = snapshotter(market)
+    stocks = {s["entity_id"]: s for s in data["evidence"]}
+    quotes = {q["entity_id"]: q for q in data["observations"]}
+    entities = {r["entity_id"] for r in run["rows"]}
+    if (len(quotes) != len(data["observations"]) or len(stocks) != len(data["evidence"])
+            or quotes.keys() != stocks.keys() or quotes.keys() != ref["closes"].keys()
+            or quotes.keys() != ref["reference_closes"].keys()
+            or len(entities) != len(run["rows"]) or not entities <= quotes.keys()
+            or not subset and entities != quotes.keys()):
+        raise ValueError("留档证券集合与冻结证据不符")
+    if (ref["batch_id"], ref["source"], data["mode"]) != (run["batch_id"], run["source"], run["mode"]):
+        raise ValueError("日线核对基准与留档不符")
+    if (market["trade_date"], market["batch_id"]) != (run["trade_date"], run["batch_id"]):
+        raise ValueError("市场证据与留档批次不符")
+    run["market_evidence"] = {"source": _source(market["source"]), "known_at": market["known_at"]}
+    if "benchmark_source" in run:
+        check = ref["benchmark"]
+        if (check["source"], check["source_time"]) != (run["benchmark_source"], run["benchmark_time"]):
+            raise ValueError("核价证据与留档记录不符")
+        run["benchmark_received"] = check["received_time"]
+        run["benchmark_known"] = check["known_at"]
+    for row in run["rows"]:
+        entity = row["entity_id"]
+        stock = stocks[entity]
+        if snapshot(quotes[entity], stock) != row["snapshot_id"]:
+            raise ValueError("证券证据与冻结快照不符")
+        packet = quotes[entity]
+        if "raw_close" in packet:
+            packet, native = _exchange_close(packet)
+            row.setdefault("bar", native["bar"])
+        price = packet["payload"]
+        close, prior = _price(price["close_cny_unadjusted"]), _price(price["reference_close_cny"])
+        if ((price["entity_id"], price["trade_date"], price["batch_id"]) !=
+                (entity, run["trade_date"], run["batch_id"])
+                or packet["source"] != run["source"]
+                or packet["source_time"] != row["source_time"] or packet["received_time"] != row["received_time"]
+                or close != _price(ref["closes"][entity]) or prior != _price(ref["reference_closes"][entity])
+                or not isinstance(row["price"], str) or not isinstance(row["prior"], str)
+                or close != Decimal(row["price"]) or prior != Decimal(row["prior"])):
+            raise ValueError("留档收盘、参考前收或行情时间与冻结证据不符")
+        row["stock_evidence"] = {"source": _source(stock["source"]), "known_at": stock["known_at"]}
+        notices = stock.get("announcements") or {}
+        state, reason = {name: (status, text) for name, status, text in row["risk"]}["公告"]
+        # Keep the same scope as the frozen verdict. A hard block lists only
+        # the triggering notices, not every title in the private input.
+        events = []
+        for item in notices.get("items", []):
+            title = item.get("title")
+            if (state in ("block", "clear") and item.get("blocked") is (state == "block")
+                    and isinstance(title, str) and title and title in reason):
+                events.append({"title": title, "published_at": item["published_at"],
+                               "known_at": item["known_at"]})
+        row["announcement_evidence"] = {"source": _source(notices.get("source")), "events": events}
