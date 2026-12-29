@@ -33,6 +33,12 @@ class DailyFacts:
 
 Risk = Literal["clear", "unknown", "block"]
 
+# These are decision outputs, never affirmative evidence for a later review.
+RISK_REASONS = {
+    scope: {"block": scope + "硬风险", "unknown": scope + "风险证据不足"}
+    for scope in ("市场", "板块", "公告")
+}
+
 
 @dataclass(frozen=True)
 class RiskReview:
@@ -146,9 +152,9 @@ def assess_daily(facts: DailyFacts, review: RiskReview | None,
         for name, state in (("市场", review.market), ("板块", review.sector),
                             ("公告", review.announcement)):
             if state == "block":
-                hard.append(name + "硬风险")
+                hard.append(RISK_REASONS[name]["block"])
             elif state != "clear":
-                missing.append(name + "风险证据不足")
+                missing.append(RISK_REASONS[name]["unknown"])
 
     if not isinstance(ensemble, Ensemble) or ensemble.key != key:
         missing.append("组合证据缺失或快照不符")
