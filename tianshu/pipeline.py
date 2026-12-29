@@ -8,7 +8,7 @@ import json
 
 from contracts.daily_eligibility import DailyFacts, RiskReview, SnapshotKey, assess_daily
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, normalized_id, verify_daily
+from tools.verify_daily import CHINA, daily_measures, normalized_id, verify_daily
 from .strategy import evaluate
 
 VERSION = "1.0.0"
@@ -205,7 +205,8 @@ def _run(data, ref, now, permit):
         entity = obs["entity_id"]
         ev = by_key[entity]
         _check(ev.keys() <= {"entity_id", "trade_date", "batch_id", "known_at", "source",
-                             "name", "sector", "turnover_pct", "amount", "amount_unit",
+                             "name", "sector", "turnover_pct", "turnover_bp", "volume_ratio",
+                             "amount", "amount_unit", "amount_parts",
                              "is_st", "tradable", "factors", "sector_risk", "announcements"},
                "个股证据含未核验字段")
         known = _proof(ev, day.isoformat(), batch, cutoff)
@@ -223,14 +224,16 @@ def _run(data, ref, now, permit):
         factors = ev.get("factors", {})
         _check(isinstance(factors, dict), "因子格式有误")
         key = SnapshotKey(entity, day, batch, _fingerprint([obs, ev, market]))
-        turnover = ev.get("turnover_pct")
+        amount, turnover = daily_measures(ev)
         facts = DailyFacts(key, obs["quality"], quote["trade_status"], ev.get("is_st"),
-                           ev.get("tradable"), turnover, ev.get("amount"),
+                           ev.get("tradable"), turnover, amount,
                            ev.get("amount_unit"), factors.get("riskScore"), name=ev["name"])
         sector, sector_reason = _risk(ev.get("sector_risk"))
         announcements, ann_reason = _announcements(ev.get("announcements"), entity, known)
         review = RiskReview(key, market_state, sector, announcements)
-        ensemble, rules = evaluate(key, pct, turnover, factors, market_scores)
+        ensemble, rules = evaluate(key, pct, turnover, factors, market_scores,
+                                   amount_cny=amount if facts.amount_unit == "CNY" else None,
+                                   volume_ratio=ev.get("volume_ratio"))
         result = assess_daily(facts, review, ensemble)
         reasons = list(result.reasons)
         if ensemble is None:

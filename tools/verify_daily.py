@@ -7,6 +7,7 @@ import sys
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 from contracts.observation import parse_timestamp, validate_observation
@@ -47,6 +48,55 @@ def _price(value):
     if abs(number.as_tuple().exponent) > 256 or number.adjusted() > 256:
         raise ValueError("报价超出可精确核对范围")
     return value
+
+
+def _in_units(value, scale):
+    """Convert a documented decimal unit to integer subunits without rounding."""
+    if type(value) not in (int, Decimal):
+        raise ValueError("量额或换手单位数值不正确")
+    number = Decimal(value)
+    if (not number.is_finite() or number < 0 or abs(number.as_tuple().exponent) > 256
+            or number.adjusted() > 256):
+        raise ValueError("量额或换手超出核对范围")
+    units = Fraction(number) * scale
+    if units.denominator != 1:
+        raise ValueError("输入精度与披露口径不符")
+    return units.numerator
+
+
+def daily_measures(record):
+    """Map supplied close evidence only. Never fetch or infer missing trades."""
+    turnover = record.get("turnover_pct")
+    if "turnover_bp" in record:
+        points = record["turnover_bp"]
+        measured = None if points is None else Decimal(f"{_in_units(points, 1)}e-2")
+        if "turnover_pct" in record and (turnover != measured or
+                (turnover is not None and type(turnover) not in (int, Decimal))):
+            raise ValueError("换手率百分点与基点证据冲突")
+        turnover = measured
+
+    amount = record.get("amount")
+    if "amount_parts" not in record:
+        return amount, turnover
+    parts = record["amount_parts"]
+    keys = {"auction_cny", "after_hours_cny", "total_wan_cny"}
+    if not isinstance(parts, dict) or parts.keys() - keys or record.get("amount_unit") != "CNY":
+        raise ValueError("成交额分项或人民币单位未核实")
+    units = {k: _in_units(v, 100 if k == "total_wan_cny" else 1000)
+             for k, v in parts.items() if v is not None}
+    if units.keys() != keys:
+        if amount is not None:
+            raise ValueError("总额与不完整的成交额分项不能混用")
+        return None, turnover
+    # Only for reports whose total is the two disjoint parts, shown to
+    # 0.01 万元. Convert yuan to thousandths, compare in hundreds of yuan.
+    millis = units["auction_cny"] + units["after_hours_cny"]
+    if (millis + 50_000) // 100_000 != units["total_wan_cny"]:
+        raise ValueError("竞价与盘后成交额合计不符，须核实统计范围")
+    exact = Decimal(f"{millis}e-3")
+    if "amount" in record and (type(amount) not in (int, Decimal) or amount != exact):
+        raise ValueError("申报成交额与原始分项冲突")
+    return exact, turnover
 
 
 def normalized_id(value):

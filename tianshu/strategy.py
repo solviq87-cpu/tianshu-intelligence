@@ -74,7 +74,8 @@ def _multipliers(market):
     return {"quality": 115}
 
 
-def _derive_momentum(values, pct, turnover):
+def _derive_scores(values, pct, turnover, amount_cny, volume_ratio):
+    """Only fill absent scores with the reviewed rule and observed inputs."""
     origins = {}
     if _valid_change(pct):
         for field, slope in (("momentumScore", 6), ("closeStrengthScore", 5)):
@@ -84,11 +85,38 @@ def _derive_momentum(values, pct, turnover):
     if "turnoverQualityScore" not in values and _finite(turnover) and turnover >= 0:
         values["turnoverQualityScore"] = 70 if 2 <= turnover <= 20 else 45
         origins["turnoverQualityScore"] = f"（换手率 {turnover}% 折算）"
+    if "liquidityScore" not in values and _finite(amount_cny) and amount_cny >= 0:
+        if amount_cny >= 50_000_000:
+            points = 80
+        elif amount_cny >= 10_000_000:
+            points = 60
+        else:
+            points = 30 if amount_cny else 0
+        values["liquidityScore"] = points
+        origins["liquidityScore"] = f"（成交额 {amount_cny} 元分档）"
+    if volume_ratio is not None:
+        if not (_finite(volume_ratio) and volume_ratio >= 0 and _valid_change(volume_ratio)):
+            raise ValueError("量比必须是口径明确的非负数值")
+        measured = min(100, Fraction(volume_ratio) * 40)
+        if "volumeScore" not in values:
+            values["volumeScore"] = measured
+            origins["volumeScore"] = f"（量比 {volume_ratio} × 40，上限 100）"
+        elif valid_score(values["volumeScore"]) and values["volumeScore"] == measured:
+            origins["volumeScore"] = f"（与量比 {volume_ratio} 折算一致）"
+        # A different direct score may have its own basis. Never use it
+        # to synthesize a missing breakout score.
+        if ("breakoutScore" not in values and "volumeScore" in origins
+                and valid_score(values.get("trendScore"))
+                and valid_score(values.get("relativeStrengthScore"))):
+            inputs = (values["trendScore"], values["relativeStrengthScore"], values["volumeScore"])
+            values["breakoutScore"] = sum(map(Fraction, inputs)) / 3
+            origins["breakoutScore"] = "（趋势、相对强度和量能的均值）"
     return origins
 
 
 def evaluate(key: SnapshotKey, pct: Decimal | Fraction, turnover: Decimal | None,
-             factors: dict, market: dict) -> tuple[Ensemble | None, list[dict]]:
+             factors: dict, market: dict, *, amount_cny=None,
+             volume_ratio=None) -> tuple[Ensemble | None, list[dict]]:
     """Inputs use percentage points. Keep complete rule evidence on partial days."""
     values = factors.copy() if isinstance(factors, dict) else {}
     if values.keys() - {name for _, _, rules in _RULES.values() for name, *_ in rules}:
@@ -98,7 +126,7 @@ def evaluate(key: SnapshotKey, pct: Decimal | Fraction, turnover: Decimal | None
     evidence = []
     contributions = []
     with localcontext(Context(prec=34, rounding=ROUND_HALF_UP)):
-        origins = _derive_momentum(values, pct, turnover)
+        origins = _derive_scores(values, pct, turnover, amount_cny, volume_ratio)
         multipliers = _multipliers(market)
         for family, (name, threshold, rules) in _RULES.items():
             if not all(field in origins or valid_score(values.get(field)) for field, *_ in rules):
