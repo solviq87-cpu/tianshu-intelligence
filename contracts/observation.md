@@ -16,3 +16,52 @@
 - 源端时间晚于接收时间的值暂拒绝；具体时钟偏差策略待审定。
 - 缺失、失败与过期不可自动转成有效信号；新鲜度阈值、证券命名、字段及单位由正式接口规定。
 - 当前示例只检验数据包结构与时间关系，不证明外部数据真实性、来源授权、完整性或实时性。
+
+## 第一阶段日线核对
+
+标识不接受首尾空白、换行或不可打印字符。两个时刻采用 ISO 8601 的明确子集，日期和时分秒齐全，以 T 分隔，秒后可有 1–6 位小数，末尾必须为 Z 或 ±HH:MM。更高精度不可静默截断。
+
+`python3 -m tools.verify_daily private/reference.json private/observations.json` 在仓库根目录离线运行。两个文件仅在本地使用。核对一致返回 0，不一致或输入无效返回非零。以下是合成格式示例，不代表真实交易日、证券或报价。
+
+独立基准由验收方依据获准使用的交易日历、证券主档及独立报价取得。填入截至核验时点最近已完成的交易日收盘时刻、核验时点、预期来源、请求批次和非空证券集合。closes 是不复权收盘价，reference_closes 是该日适用参考前收，均为人民币元。除权除息等情形不得直接拿上一根 K 线收盘价代替。两组价格均不得从待验结果反填。
+
+```json
+{
+  "session_close": "2020-01-02T15:00:00+08:00",
+  "as_of": "2020-01-02T15:05:00+08:00",
+  "source": "synthetic", "batch_id": "sample-A",
+  "reference_closes": {"SH:stock:000000": 12.21, "SZ:stock:000000": 10.00},
+  "closes": {"SH:stock:000000": 12.34, "SZ:stock:000000": 9.87}
+}
+```
+
+待验文件是同一批 v0 数据包的数组。验收时用 SH、SZ、BJ 加 stock 和六位代码区分证券。外层身份来自请求与主档，载荷身份必须独立取自源端回包，不能复制请求值。交易日按北京时间填写，两个价格都用 JSON 数字。报价所属的源端时刻须在交易日当日收盘及以后，接收可以跨日。不得把补录时间改写为行情时刻。
+
+此处只接受已确认正常成交（traded）的完整日线。主工程从冻结批次导出下列固定字段，批次取自实际记录。遇停牌、缺项、未收盘、单位未知、冲突或过期须保留原因并拒绝或降级，不得删掉异常后标为 available。仅当整批核对成功才给出一致结论。该格式只用于离线比对，不限定业务存储或供应商接口。
+
+```json
+[
+  {
+    "schema_version": 0, "entity_id": "SZ:stock:000000", "source": "synthetic",
+    "source_time": "2020-01-02T07:00:00Z", "received_time": "2020-01-02T07:01:00Z",
+    "quality": "available",
+    "payload": {
+      "entity_id": "SZ:stock:000000", "trade_date": "2020-01-02",
+      "batch_id": "sample-A", "trade_status": "traded",
+      "reference_close_cny": 10.00, "close_cny_unadjusted": 9.87
+    }
+  },
+  {
+    "schema_version": 0, "entity_id": "SH:stock:000000", "source": "synthetic",
+    "source_time": "2020-01-02T07:00:00Z", "received_time": "2020-01-02T07:02:00Z",
+    "quality": "available",
+    "payload": {
+      "entity_id": "SH:stock:000000", "trade_date": "2020-01-02",
+      "batch_id": "sample-A", "trade_status": "traded",
+      "reference_close_cny": 12.21, "close_cny_unadjusted": 12.34
+    }
+  }
+]
+```
+
+只核对这一个已收盘批次。按身份匹配，顺序可变，重复、漏项、额外证券、非可用状态或非有限正价均失败。须满足收盘时刻 ≤ 源端时刻 ≤ 接收时刻 ≤ 核验时点 ≤ 当前时刻。历史基准也可核对，结果不能证明今天开市、行情实时、源端身份真实、数据授权有效或信号可用。
