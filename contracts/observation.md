@@ -79,6 +79,30 @@
 
 原表不授予使用权。正式导入仍须核对独立上游和全部许可，原始内容只随获准快照在本地冻结。两所各自的简称、正式名、交易所代码及官网子域不能当作其独立来源。按[深交所域名配置](https://www.szse.cn/szsePath.js)，sse.org.cn 是深交所备用域名。同一主机改协议、端口或报表路径也不能证明来源独立。严禁把含凭据的请求地址当作来源标识。
 
+## 从其他来源补齐日线换手率和量比
+
+同一只股票的 evidence 可选填 measurements。只在来源允许本地分析与留档，数据口径、交易日及收盘状态均核实时使用。每个字段各用一个 v0 观测包。完整合成示例见 [measured_fixture](../tests/test_workbench.py)。下例仅示意换手率。量比用 volume_ratio 同时替换外层和 payload 中的 turnover_pct，单位为倍。
+
+```json
+{
+  "turnover_pct": {
+    "schema_version": 0, "entity_id": "SZ:stock:009999", "source": "synthetic-provider",
+    "source_time": "2026-07-07T15:30:00+08:00", "received_time": "2026-07-07T15:31:00+08:00",
+    "quality": "available",
+    "payload": {
+      "entity_id": "SZ:stock:009999", "trade_date": "2026-07-07", "batch_id": "test-only",
+      "upstream": "synthetic-origin", "evidence_ref": "sample-row-1",
+      "known_at": "2026-07-07T15:31:00+08:00", "turnover_pct": 2
+    }
+  }
+}
+```
+
+- 外层身份取自名册，内层身份和日期来自补充记录。batch_id 是同一冻结批次，evidence_ref 在本机定位原文件、原批次和行。source 和 upstream 用无凭据的名称，两者都须列入许可 sources。分源补数不构成独立核价，不替代 benchmark。
+- 源时刻不得早于收盘，首次可知时刻不得晚于个股证据齐备时刻。当日使用须先接收。历史重取仅在有原判定时刻时允许单列较晚的接收时间。日期、电脑钟、文件保存时间均不可充当源时刻。
+- 换手率单位为百分点，2 表示 2%。补充值必须为正数。零占位、质量不明、口径不明时省去该包，保留缺项。若和同批直接值、基点换算值或原表有冲突则整批拒绝。原件索引、上游和原始包仅在本机冻结。
+- [通达信函数说明](https://www.tdx.com.cn/products/helpfile/tdxw/chm/第三章%20%20版面和公式/3-3/3-3-2/3-3-2-16/3-3-2-16.htm)中 DYNAINFO(37) 原始比例乘 100 得百分点，屏幕已显示为百分数时不能再乘。该函数使用最近流通股本，不能倒推历史。不得改用 (36) 自由流通换手。量比 (17) 仅在已证实与原规则口径一致时使用。[富途快照](https://open.futunn.com/zh-cn/api/quote/realtime/market-snapshot)的 turnover_rate 已是百分点，volume_ratio 是倍数，两项无数据都可能返回 0。字段说明不授予使用权。
+
 ## 独立核价
 
 上面的最小例子仅供字段比对和合成演示。实际工作台 `run` 要求在核对文件中同时提供下列两组原始证据。完整的隔离样例见 [fixture](../tests/test_workbench.py)。
