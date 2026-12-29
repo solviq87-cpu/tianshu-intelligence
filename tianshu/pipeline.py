@@ -19,7 +19,8 @@ from .chart_evidence import validate_chart_evidence
 from .rotation import ROTATION_FIELDS, rotation_evidence
 
 VERSION = "1.0.0"
-_POOL_PACKETS = ("frontier", "shortline", "preseal", "catchup", "system_picks")
+_POOL_PACKETS = ("frontier", "shortline", "preseal", "catchup", "system_picks", "reserve", "auction",
+                 "momentum", "wash_pool")
 _LOW_COVERAGE = "全市场合格覆盖不足 80%，无法核实市场宽度"
 
 _RISK_MARKERS = {
@@ -179,7 +180,7 @@ def _authorize(data, reference, permit, day, now, cutoff):
         if field in data["market"]:
             sources.update(_packet_sources(data["market"][field]))
     for stock in data["evidence"]:
-        for field in ("bar", "minutes", "pattern_inputs", "relay_review", "book", "adjustment"):
+        for field in ("bar", "minutes", "pattern_inputs", "relay_review", "book", "adjustment", "wash"):
             if field in stock:
                 sources.update(_packet_sources(stock[field]))
         _check(isinstance(stock.get("research", []), list), "研究证据必须按分项提供")
@@ -391,7 +392,7 @@ def _run(data, ref, now, permit):
                              "name", "sector", "turnover_pct", "turnover_bp", "volume_ratio",
                              "amount", "amount_unit", "amount_parts", "measurements", "bar", "minutes",
                              "is_st", "tradable", "factors", "sector_risk", "announcements",
-                             "pattern_inputs", "research", "relay_review", "book", "adjustment"},
+                             "pattern_inputs", "research", "relay_review", "book", "adjustment", "wash"},
                "个股证据含未核验字段")
         known = _proof(ev, day.isoformat(), batch, cutoff)
         received = parse_timestamp(obs["received_time"])
@@ -425,7 +426,7 @@ def _run(data, ref, now, permit):
             chart["bar"] = bar
         chart.update(validate_chart_evidence(ev, close_time, verified, known, "decision_at" in data,
                                              prior=prior, bar=bar))
-        if "pattern_inputs" in ev or "research" in ev or "relay_review" in ev:
+        if any(k in ev for k in ("pattern_inputs", "research", "relay_review", "wash")):
             from .pool_archive import validate_inputs
             validate_inputs(ev, close_time, verified, known, "decision_at" in data)
         if "minutes" in ev:
