@@ -132,6 +132,7 @@ class WorkbenchTests(unittest.TestCase):
         run, = payload
         row, = run["rows"]
         self.assertEqual((run["mode"], run["expired"]), ("historical", True))
+        self.assertNotIn("refresh_after_ms", run)
         self.assertNotIn("frozen_inputs", run)
         self.assertNotIn("authorization_ref", run)
         self.assertNotIn("session_evidence", run)
@@ -299,11 +300,17 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(json.loads(run["session_evidence"]), [permit["calendar"], permit["master"]])
         save(self.db, run, AS_OF)
         save(self.db, run, AS_OF)
+        for delta in (timedelta(days=1), timedelta(minutes=30), timedelta(microseconds=1)):
+            self.assertEqual(public_runs(self.db, AS_OF - delta, False), [])
         stored, = public_runs(self.db, AS_OF, False)
         self.assertEqual(stored["rows"][0]["notification"], "待审核")
         self.assertEqual(public_runs(self.db, AS_OF, True), [])
         end = datetime.fromisoformat(data["expires_at"])
+        self.assertEqual(stored["refresh_after_ms"], (end - AS_OF).total_seconds() * 1000)
         self.assertEqual(public_runs(self.db, end, False)[0]["rows"][0]["notification"], "已过期")
+        rolled_back, = public_runs(self.db, AS_OF, False)
+        self.assertTrue(rolled_back["expired"])
+        self.assertNotIn("refresh_after_ms", rolled_back)
         with self.assertRaises(ValueError):
             analyze(data, ref, end, permit)
         hard_announcement = dict(
@@ -376,7 +383,10 @@ class WorkbenchTests(unittest.TestCase):
         save(self.db, analyze(data, ref, AS_OF, permit), AS_OF)
         midnight = datetime.fromisoformat("2020-01-02T16:00:00Z")
         last = midnight - timedelta(microseconds=1)
-        self.assertEqual(public_runs(self.db, last, False)[0]["rows"][0]["notification"], "待审核")
+        active, = public_runs(self.db, last, False)
+        self.assertEqual(active["refresh_after_ms"], 1)
+        self.assertEqual(active["rows"][0]["notification"], "待审核")
         expired, = public_runs(self.db, midnight, False)
+        self.assertNotIn("refresh_after_ms", expired)
         self.assertTrue(expired["expired"])
         self.assertEqual(expired["rows"][0]["notification"], "已过期")

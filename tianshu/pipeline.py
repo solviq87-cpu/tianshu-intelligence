@@ -19,8 +19,16 @@ def _check(condition, message):
         raise ValueError(message)
 
 
-def _text(value):
-    return isinstance(value, str) and value.isprintable() and value.strip() == value and bool(value)
+def _text(value, *, allow_risk_marker=False):
+    # A populated field can still be an explicit marker for missing evidence.
+    try:
+        key = normalized_id(value)
+    except ValueError:
+        return False
+    # Only compare exact status markers. Do not infer a decision from prose.
+    return allow_risk_marker or key not in {
+        "停牌", "不可交易", "风险警示证券", "触发硬风险", "存在已确认的公告风险",
+    }
 
 
 def _proof(data, day, batch, cutoff):
@@ -39,7 +47,7 @@ def _risk(record):
     _check(record.keys() <= {"covered", "blocked", "reason"}, "风险证据含未核验字段")
     reason = record.get("reason")
     if record.get("blocked") is True:
-        return "block", reason if _text(reason) else "触发硬风险"
+        return "block", reason if _text(reason, allow_risk_marker=True) else "触发硬风险"
     if record.get("covered") is True and record.get("blocked") is False and _text(reason):
         return "clear", reason
     return "unknown", "覆盖或审核依据不足"
@@ -54,7 +62,7 @@ def _announcements(record, entity, cutoff):
         return "unknown", "公告覆盖未知"
     _check(isinstance(record["items"], list), "公告明细必须为数组")
     complete = record.get("covered") is True and _text(record.get("source"))
-    titles, blocked = [], False
+    titles, blocked_titles = [], []
     for item in record["items"]:
         _check(isinstance(item, dict) and item.get("entity_id") == entity,
                "公告与证券身份不符")
@@ -63,16 +71,18 @@ def _announcements(record, entity, cutoff):
         published = parse_timestamp(item.get("published_at"))
         known = parse_timestamp(item.get("known_at"))
         _check(published <= known <= cutoff, "公告发布时间或首次获知时间不符")
-        blocked |= item.get("blocked") is True
-        complete &= _text(item.get("title")) and type(item.get("blocked")) is bool
-        if _text(item.get("title")):
+        hard = item.get("blocked") is True
+        has_title = _text(item.get("title"), allow_risk_marker=hard)
+        complete &= has_title and type(item.get("blocked")) is bool
+        if hard:
+            blocked_titles.append(item["title"] if has_title else "存在已确认的公告风险")
+        if has_title:
             titles.append(item["title"])
-    summary = "；".join(titles)
-    if blocked:
-        return "block", summary or "存在已确认的公告风险"
+    if blocked_titles:
+        return "block", "；".join(blocked_titles)
     if not complete:
         return "unknown", "公告覆盖或研判不完整"
-    return "clear", summary or "已核对覆盖范围，无相关公告"
+    return "clear", "；".join(titles) or "已核对覆盖范围，无相关公告"
 
 
 def _check_session(data, ref, permit, day, cutoff):

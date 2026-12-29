@@ -16,7 +16,15 @@ const icons = {
 const icon = key => '<svg viewBox="0 0 24 24" aria-hidden="true">'+icons[key]+'</svg>';
 const badge = status => '<span class="badge '+status+'">'+labels[status]+'</span>';
 const price = n => Number(n).toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:6});
-const readable = s => s.replace(/-?\d+\.\d{5,}/g, n => "约"+Number(n).toFixed(4));
+const readable = s => s.replace(/-?\d+\.\d{5,}(?= 分|%)/g, n => "约"+Number(n).toFixed(4));
+function yuan(value){
+  if(value===null)return "缺失";
+  // The exact amount may differ from a rounded threshold by less than a cent.
+  if(!/^\d+(?:\.\d+)?$/.test(value))return esc(value)+" 元";
+  const [integer, decimals=""]=value.split(".");
+  const fraction=decimals.replace(/0+$/,"");
+  return integer.replace(/\B(?=(\d{3})+(?!\d))/g,",")+(fraction?"."+fraction:"")+" 元";
+}
 const changeClass = r => Number(r.pct)>0 ? "up" : Number(r.pct)<0 ? "down" : "";
 const hits = r => r.rules.filter(x=>x.hit);
 const code = r => r.entity_id.replace(":stock:", " ");
@@ -74,7 +82,7 @@ function renderList(){
 function renderDetails(){
   const r=selected;
   if(!r){$("details").innerHTML='<p class="empty">选择证券查看判定依据</p>';return;}
-  const amount=r.amount===null?"缺失":Number(r.amount)>=1e8?(Number(r.amount)/1e8).toFixed(2)+" 亿":Number(r.amount).toLocaleString("zh-CN")+" 元";
+  const amount=yuan(r.amount);
   const turnover=r.turnover===null?"缺失":esc(r.turnover)+"%";
   $("details").innerHTML=`
     <div class="detailtop"><h2>${icon("lines")}判定详情</h2>${badge(r.status)}</div>
@@ -128,7 +136,11 @@ $("details").onclick=e=>{
   const b=e.target.closest("[data-tab]");
   if(b){tab=Number(b.dataset.tab);renderDetails();}
 };
-async function load(){
+let expiryTimer, nextRead=Infinity;
+async function load(keepSelection=false){
+  clearTimeout(expiryTimer);
+  nextRead=Infinity;
+  const started=Date.now();
   $("reload").disabled=true;
   try{
     const res=await fetch("/api/runs",{cache:"no-store"});
@@ -137,11 +149,23 @@ async function load(){
     const next=runs.find(r=>run && r.batch_id===run.batch_id && r.trade_date===run.trade_date && r.mode===run.mode);
     run=next||runs[0];
     $("batch").replaceChildren(...runs.map((r,i)=>new Option(r.trade_date+" · "+mode(r)+(runs.length>1?" "+clock(r.as_of):""),i)));
-    reset();render();
+    if(keepSelection && next){
+      selected=next.rows.find(r=>selected && r.signal_id===selected.signal_id);
+    }else reset();
+    render();
+    // Re-read the archive once at the nearest server deadline. No client
+    // eligibility calculation, market polling or notification dispatch.
+    for(const r of runs){
+      if(Number.isFinite(r.refresh_after_ms))nextRead=Math.min(nextRead,started+r.refresh_after_ms);
+    }
+    if(Number.isFinite(nextRead))expiryTimer=setTimeout(()=>load(true),Math.max(1,nextRead-Date.now()));
   }catch{
     runs=[];run=null;render();
     $("caption").textContent="收盘记录读取失败，请检查工作台服务或本地留档后重试。";
   }finally{$("reload").disabled=false;}
 }
-$("reload").onclick=load;
+document.addEventListener("visibilitychange",()=>{
+  if(!document.hidden && Date.now()>=nextRead)load(true);
+});
+$("reload").onclick=()=>load();
 load();

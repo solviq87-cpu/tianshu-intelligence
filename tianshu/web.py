@@ -2,12 +2,13 @@
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from math import ceil
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from .archive import list_runs
+from .archive import daily_deadline, list_runs
 
 STATIC = Path(__file__).parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
@@ -22,8 +23,17 @@ def public_runs(db, now, demo):
         run.pop("frozen_inputs", None)
         run.pop("authorization_ref", None)
         run.pop("session_evidence", None)
-        run["expired"] = (parse_timestamp(run["expires_at"]) <= now
-                          or now.astimezone(CHINA).date().isoformat() != run["trade_date"])
+        end = parse_timestamp(run["expires_at"])
+        if run["mode"] == "daily":
+            # A restored database or clock rollback must not expose a future
+            # decision as pending. Keep the original archive untouched.
+            if now < parse_timestamp(run["as_of"]):
+                continue
+            end = daily_deadline(run["trade_date"], end)
+        run["expired"] = (end <= now or now.astimezone(CHINA).date().isoformat() != run["trade_date"]
+                          or any(row["notification"] == "已过期" for row in run["rows"]))
+        if run["mode"] == "daily" and not run["expired"]:
+            run["refresh_after_ms"] = ceil((end - now).total_seconds() * 1000)
         public.append(run)
     return public
 

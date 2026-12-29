@@ -103,8 +103,12 @@ def normalized_id(value):
     if not isinstance(value, str) or not value or not value.isprintable() or value != value.strip():
         raise ValueError("来源、上游、批次或证据索引缺失")
     key = "".join(unicodedata.normalize("NFKC", value).casefold().split())
-    if key in {"", "-", "--", "?", "n/a", "none", "null", "unknown", "unverified",
-               "未知", "不明", "缺失", "未核实", "未授权", "待核实", "无"}:
+    if key in {"", "-", "--", "—", "?", "n/a", "none", "null", "unknown", "unverified",
+               "未知", "不明", "缺失", "未核实", "未授权", "待核实", "无", "未核验",
+               "待核验", "未覆盖", "不详", "资料不足", "未确认", "待确认", "暂无数据",
+               "未审核", "待审核", "待补充", "nan", "暂无", "未分类", "未提供",
+               "待定", "不适用", "缺少风险依据", "覆盖或审核依据不足",
+               "公告覆盖未知", "公告覆盖或研判不完整"}:
         raise ValueError("来源、上游、批次或证据索引不明")
     return key
 
