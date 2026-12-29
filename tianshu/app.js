@@ -76,7 +76,7 @@ const pages={
   learning:["学习日报","/api/studies",renderStudies],
   shadows:["候选与审批","/api/shadows",renderShadows],
 };
-let workspaceRequest, workspaceTimer;
+let workspaceRequest, workspaceTimer, historyRequest;
 const fullPages=new Set(["history","lookup","events","tracking","outbox","review","learning"]);
 const needsHistory=()=>!!priorPage||fullPages.has(section);
 function navigate(key,prior=null){
@@ -84,8 +84,16 @@ function navigate(key,prior=null){
   section=key;priorPage=prior;
   if(!prior&&fullPages.has(key)&&runs.some(r=>r.catalog_only)){
     preparing("正在核对历史批次…");
-    load(true);
-  }else render();
+    // One catalogue expansion serves all pages that need the same archive.
+    if(!historyRequest)load(true,null,true);
+  }else{
+    if(historyRequest){
+      historyRequest.abort();
+      historyRequest=null;
+      $("reload").disabled=false;
+    }
+    render();
+  }
   window.scrollTo(0,0);
   if(section==="lookup")$("query")?.focus({preventScroll:true});
 }
@@ -113,8 +121,6 @@ async function workspacePage(url,display,refresh=false,saved=null){
     if(request.signal.aborted)return;
     $("mode").textContent="";
     area.replaceChildren();
-    area.replaceChildren();
-    $("mode").textContent="";
     $("caption").textContent="读取失败，请检查本机服务和留档后重试。";
   }
 }
@@ -287,12 +293,17 @@ $("details").onclick=e=>{
   if(b){tab=Number(b.dataset.tab);renderDetails();}
 };
 let expiryTimer, loadRequest, nextRead=Infinity;
-async function load(keepSelection=false,reference=null){
+async function load(keepSelection=false,reference=null,expandHistory=false){
   const request=new AbortController();
   loadRequest?.abort();
   loadRequest=request;
-  clearTimeout(expiryTimer);
-  nextRead=Infinity;
+  historyRequest=expandHistory?request:null;
+  // Keep the active decision's deadline while an optional history read
+  // is pending. Leaving that page must not cancel or extend the deadline.
+  if(!expandHistory){
+    clearTimeout(expiryTimer);
+    nextRead=Infinity;
+  }
   const started=Date.now(), readStart=performance.now();
   $("reload").disabled=true;
   try{
@@ -303,6 +314,8 @@ async function load(keepSelection=false,reference=null){
     const received=await res.json(), receivedAt=performance.now();
     if(request.signal.aborted)return;
     if(fullPages.has(section)&&received.some(r=>r.catalog_only))return load(true);
+    clearTimeout(expiryTimer);
+    nextRead=Infinity;
     runs=received;
     keepSelection=!reference&&(keepSelection||!!priorPage||section==="lookup");
     const next=runs.find(r=>run && r.batch_id===run.batch_id && r.trade_date===run.trade_date && r.mode===run.mode);
@@ -326,7 +339,10 @@ async function load(keepSelection=false,reference=null){
     if(request.signal.aborted)return;
     runs=[];run=null;priorPage=null;render();
     $("caption").textContent="收盘记录读取失败，请检查工作台服务或本地留档后重试。";
-  }finally{if(!request.signal.aborted)$("reload").disabled=false;}
+  }finally{
+    if(historyRequest===request)historyRequest=null;
+    if(!request.signal.aborted)$("reload").disabled=false;
+  }
 }
 document.addEventListener("visibilitychange",()=>{
   if(!document.hidden && Date.now()>=nextRead)load(true);
