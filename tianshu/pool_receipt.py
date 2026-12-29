@@ -1,0 +1,76 @@
+"""Read-only views of complete, already licensed market receipts.
+
+The importer must bind each archive to its authorised source, original order,
+roster and coverage audit before calling these functions. Counts and references
+can disprove a match, never establish provenance by themselves.
+"""
+
+from contracts.observation import parse_timestamp, validate_observation
+from tools.verify_daily import STOCK
+from .daily_patterns import _count, _positive
+from .pipeline import _bound_payload, _check
+
+
+MARKET_FIELDS = ("mode", "universe_count", "observed_count", "current_seals")
+
+
+def sequence(group):
+    """A reported zero is different from an absent list or a truncated export."""
+    if group is None:
+        return None
+    _check(isinstance(group, dict) and group.keys() == {"count", "items"}
+           and isinstance(group["items"], list), "缺少原始名单和公示数量")
+    size = _count(group["count"])
+    _check(size is not None and size >= len(group["items"]), "原始名单超过公示数量")
+    return group["items"] if size == len(group["items"]) else None
+
+
+def identities(items):
+    _check(all(isinstance(key, str) and STOCK.fullmatch(key) for key in items)
+           and len(set(items)) == len(items), "证券身份重复或不符")
+    return set(items)
+
+
+def market_receipt(run, packet, fields):
+    validate_observation(packet)
+    if packet["quality"] != "available":
+        return None
+    close = parse_timestamp(run["trade_date"] + "T15:00:00+08:00")
+    cutoff = parse_timestamp(run["as_of"])
+    verified = parse_timestamp(run.get("verified_at", run["as_of"]))
+    replay = run["mode"] == "historical" and "verified_at" in run
+    data = _bound_payload(packet, run, "CN:market:A", (*MARKET_FIELDS, *fields),
+                          close, verified, cutoff, replay)
+    _check(data["mode"] == run["mode"], "原件与批次用途冲突")
+    observed, universe = _count(data["observed_count"]), _count(data["universe_count"])
+    sealed = sequence(data["current_seals"])
+    if sealed is None or None in (observed, universe):
+        return None
+    _check(max(len(run["rows"]), observed) <= universe and universe > 0, "全市场原始覆盖数量冲突")
+    if observed < universe or len(run["rows"]) != universe:
+        return None
+    if (run.get("breadth") or {}).get("universe_size", universe) != universe:
+        return None
+    rows = {r["entity_id"]: r for r in run["rows"]}
+    upper = identities(sealed)
+    _check(len(rows) == universe and upper <= rows.keys(), "同批证券重复或封板名册不符")
+    for key, row in rows.items():
+        limit = _positive((row.get("bar") or {}).get("upper_limit"))
+        if limit is not None:
+            _check((_positive(row["price"]) == limit) == (key in upper), "涨停池与本批收盘限价冲突")
+    return data, rows, upper
+
+
+def missing(name, run, reason):
+    return {name: ([], len(run["rows"]))}, {name: dict(reason=reason)}
+
+
+def projection(name, results, member, reason, **facts):
+    """Apply preserved risk status only after ranking. No filling vacated slots."""
+    active, inactive = [], []
+    for row, why in results:
+        item = member(row, why)
+        blocked = row["status"] == "blocked"
+        item.update(formal=False, active=not blocked)
+        (inactive if blocked else active).append(item)
+    return {name: (active, 0)}, {name: dict(reason=reason, inactive=inactive, **facts)}

@@ -57,10 +57,13 @@ def main():
     study = commands.add_parser("study", help="按原判和获准交易条件冻结后验、模拟和因子评价")
     study.add_argument("specification", type=Path)
     study.add_argument("authorization", type=Path)
+    train = commands.add_parser("train", help="按另行许可的本机历史重算研究模型")
+    train.add_argument("authorization", type=Path)
+    train.add_argument("destination", type=Path)
     owner = commands.add_parser("owner", help="在本人交互终端管理身份、配对设备、撤权与恢复")
     owner.add_argument("operation", choices=("init", "pair", "devices", "revoke", "recover", "audit"))
     shadow = shadow_arguments(commands)
-    for cmd in (view, process, session, events, track, refresh, study, owner, shadow):
+    for cmd in (view, process, session, events, track, refresh, study, train, owner, shadow):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
     copy = commands.add_parser("backup", help="备份或恢复到全新路径")
     copy.add_argument("source", type=Path)
@@ -78,6 +81,10 @@ def main():
             ingest(args.db, args.snapshot, args.reference, args.authorization)
         elif args.command == "serve":
             serve(args.db, "127.0.0.1", args.port, demo=False)
+        elif args.command == "train":
+            from .frontier_cli import write_models
+            days, models = write_models(args.db, _load(args.authorization), args.destination)
+            print(f"已按 {days} 个交易日生成 {models} 份私有研究模型，未切换任何规则。")
         elif args.command == "study":
             key, added, counts = save_study(args.db, _load(args.specification), _load(args.authorization),
                                             datetime.now(timezone.utc))

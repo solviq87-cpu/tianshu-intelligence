@@ -41,6 +41,12 @@ function renderPools(area,data){
       <button class="text-link" data-open-stock="${esc(poolRow)}">查看原判与行情 →</button></div>
       <p class="muted">${proof.history_count?"本次连续窗口 "+proof.history_count+" 根，始于 "+esc(proof.first_date):"缺当日完整价格区间，未接续历史窗口"}
       ${data.session_at?" · 盘中批次 "+esc(clock(data.session_at)):" · 无同批盘中留档"}</p>
+      ${Object.entries(proof.frontier||{}).map(([name,entry])=>
+        `<details class="proof-group"><summary class="section-head"><b>${esc(name)} · 原模型</b>
+        <span>${({calculated:"已核算",excluded:"未通过",missing:"待补"})[entry.state]} ${icon("down")}</span></summary>
+        <p>${esc(entry.reasons.join(" · "))}</p>
+        ${entry.up3_pct!=null?`<small>次日收涨至少 3% 的独立估计 ${esc(entry.up3_pct)}%</small>`:""}
+        <p class="muted">逐股估计不授予入选资格，名单须另核同批全量结果。</p></details>`).join("")}
       ${groups.map(group=>{
         const tests=facts.filter(t=>t.group===group),known=tests.filter(t=>t.hit!==null).length;
         const n=tests.filter(t=>t.hit).length;

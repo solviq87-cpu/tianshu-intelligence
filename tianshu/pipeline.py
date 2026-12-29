@@ -19,6 +19,7 @@ from .chart_evidence import validate_chart_evidence
 from .rotation import ROTATION_FIELDS, rotation_evidence
 
 VERSION = "1.0.0"
+_POOL_PACKETS = ("frontier", "shortline", "preseal", "catchup", "system_picks")
 _LOW_COVERAGE = "全市场合格覆盖不足 80%，无法核实市场宽度"
 
 _RISK_MARKERS = {
@@ -174,7 +175,7 @@ def _authorize(data, reference, permit, day, now, cutoff):
     mode = data["mode"]
     _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
     sources = {data["calendar_source"], data["master_source"], reference["source"]}
-    for field in ("breadth", "context", "next_session", "rotation"):
+    for field in ("breadth", "context", "next_session", "rotation", *_POOL_PACKETS):
         if field in data["market"]:
             sources.update(_packet_sources(data["market"][field]))
     for stock in data["evidence"]:
@@ -343,7 +344,7 @@ def _run(data, ref, now, permit):
     _authorize(data, ref, permit, day.isoformat(), now, cutoff)
     market = data["market"]
     _check(market.keys() <= {"trade_date", "batch_id", "known_at", "source", "scores", "risk",
-                             "breadth", "context", "next_session", "rotation"},
+                             "breadth", "context", "next_session", "rotation", *_POOL_PACKETS},
            "市场证据含未核验字段")
     market_time = _proof(market, day.isoformat(), batch, cutoff)
     _check(market_time >= close_time, "未收盘的市场统计不能用于收盘判定")
@@ -353,6 +354,9 @@ def _run(data, ref, now, permit):
     breadth = None
     context = None
     next_session = None
+    if any(key in market for key in _POOL_PACKETS):
+        from .pool_archive import validate_market_packets
+        validate_market_packets(market, close_time, verified, market_time, "decision_at" in data)
     if "next_session" in market:
         from .review import project_next_session
         packet = market["next_session"]
@@ -376,6 +380,9 @@ def _run(data, ref, now, permit):
     data = data | {field: sorted(data[field], key=lambda r: r["entity_id"])
                    for field in ("observations", "evidence")}
     rows = []
+    # Retain the exact canonical bytes of [observation, evidence, market].
+    # Model tables can be large, so serialize the shared suffix only once.
+    market_suffix = ("," + _canonical(market) + "]").encode()
     for original in data["observations"]:
         entity = original["entity_id"]
         obs, native = quotes[entity]
@@ -400,7 +407,9 @@ def _run(data, ref, now, permit):
         pct = (Fraction(price) - Fraction(prior)) * 100 / Fraction(prior)
         factors = ev.get("factors", {})
         _check(isinstance(factors, dict), "因子格式有误")
-        key = SnapshotKey(entity, day, batch, _fingerprint([original, ev, market]))
+        digest = sha256(("[" + _canonical(original) + "," + _canonical(ev)).encode())
+        digest.update(market_suffix)
+        key = SnapshotKey(entity, day, batch, digest.hexdigest())
         amount, turnover = daily_measures(ev, native)
         turnover, ratio, measurements = _measurements(
             ev, turnover, close_time, verified, known, "decision_at" in data)

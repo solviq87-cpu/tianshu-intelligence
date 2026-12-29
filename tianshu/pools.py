@@ -142,7 +142,7 @@ def _session_members(rows, session, name):
     return hits, gaps
 
 
-def project_pools(run, *, session=None, relay_reviews=()):
+def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_day=None):
     """Do not recompute a rule during filtering or promote a candidate to a signal."""
     rows = run["rows"]
     if len({r["entity_id"] for r in rows}) != len(rows) or len({r["signal_id"] for r in rows}) != len(rows):
@@ -163,6 +163,27 @@ def project_pools(run, *, session=None, relay_reviews=()):
 
     archives, annotations = relay_projections(run, session, relay_reviews, _member)
     values.update(archives)
+    if market:
+        from .shortline import shortline_projection
+        from .preseal import preseal_projection
+        from .catchup import catchup_projection
+        from .system_picks import system_picks_projection
+        from .pool_receipt import missing
+        for field, name, project in (("shortline", "短线信号", shortline_projection),
+                                     ("preseal", "封板前哨", preseal_projection),
+                                     ("catchup", "补涨链", catchup_projection),
+                                     ("system_picks", "系统精选", system_picks_projection)):
+            if field not in market:
+                continue
+            options = {"previous_day": previous_day} if field == "shortline" else {}
+            if field == "system_picks":
+                options["shortline"] = market.get("shortline")
+            additions, labels = project(run, market[field], member=_member, **options)
+            breadth = run.get("breadth") or {}
+            if not breadth or breadth["qualified_observed"] != breadth["universe_size"]:
+                additions, labels = missing(name, run, "本批尚未对齐全市场合格覆盖，未出完整名单")
+            values.update(additions)
+            annotations.update(labels)
     pools = []
     for name, reason in _DEPENDENCIES.items():
         members, missing = values.get(name, ([], len(rows)))

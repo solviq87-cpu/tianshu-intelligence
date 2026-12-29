@@ -6,10 +6,16 @@ from fractions import Fraction
 import json
 
 from tools.verify_daily import _exchange_close, _quote_number
-from .archive import _transaction, _utc
+from .archive import _checked_runs, _transaction, _utc
 from .pipeline import _bound_payload, _canonical, _check, _fingerprint, _scheduled_closure
 from .pool_filters import RELAY_FIELDS, scan_prefilter
 from .pools import analyze_patterns, project_pools
+from .frontier import FRONTIER_FIELDS, frontier_pools, frontier_row, prepare_frontier
+from .pool_receipt import MARKET_FIELDS, sequence, identities
+from .shortline import SHORTLINE_FIELDS
+from .preseal import PRESEAL_FIELDS
+from .catchup import CATCHUP_FIELDS
+from .system_picks import SYSTEM_PICKS_FIELDS
 from .research_rules import research_evidence
 
 
@@ -20,6 +26,46 @@ _FIELDS = {
 }
 _RESEARCH = ("field", "unit", "value", "observed_at", "recorded_at")
 _POOL_VERSION = "9afcee50a5de318aa48b6bfa10e152120ec534f1"
+
+
+def validate_market_packets(market, close, verified, known, replay):
+    sealed = None
+    scope = {"frontier": FRONTIER_FIELDS, "shortline": MARKET_FIELDS + SHORTLINE_FIELDS,
+             "preseal": MARKET_FIELDS + PRESEAL_FIELDS, "catchup": MARKET_FIELDS + CATCHUP_FIELDS,
+             "system_picks": MARKET_FIELDS + SYSTEM_PICKS_FIELDS}
+    for key, fields in scope.items():
+        if key not in market:
+            continue
+        p = _bound_payload(market[key], market, "CN:market:A", fields, close, verified, known, replay)
+        if key != "frontier":
+            observed = sequence(p["current_seals"])
+            if observed is not None:
+                current = identities(observed)
+                _check(sealed is None or current == sealed, "原池对同日封板名单的核对结果存在冲突")
+                sealed = current
+
+
+def _prior_day(con, run, packet):
+    """A weekday step alone cannot certify yesterday's session."""
+    if not packet:
+        return None
+    verified = (run.get("rotation_evidence") or {}).get("previous_trade_date")
+    previous = packet["payload"]["previous_date"]
+    if previous is None:
+        return None
+    _check(isinstance(previous, str) and date.fromisoformat(previous).isoformat() == previous
+           and previous < run["trade_date"], "短线原件的前一交易日不符")
+    rows = con.execute("""SELECT id FROM runs WHERE mode=? AND trade_date=? AND as_of<=?""",
+                       (run["mode"], previous, _utc(run["as_of"])))
+    for key, in rows:
+        prior, = _checked_runs(con, key)
+        if _utc(prior.get("verified_at", prior["as_of"])) > _utc(run.get("verified_at", run["as_of"])):
+            continue
+        if calendar := prior.get("next_session"):
+            _check(calendar["trade_date"] == run["trade_date"] and verified in (None, previous),
+                   "昨日交易日历与当前短线原件不符")
+            verified = previous
+    return verified
 
 
 def validate_inputs(evidence, close, verified, known, replay):
@@ -154,6 +200,7 @@ def capture_pools(con, run_id, run, session):
         quotes = {q["entity_id"]: q for q in data["observations"]}
         evidence = {x["entity_id"]: x for x in data["evidence"]}
         readings = {r["entity_id"]: r for r in session["rows"]} if session else {}
+        frontier = prepare_frontier(data["market"].get("frontier"), run)
         rows, receipts, details, bars = [], [], [], []
         for row in run["rows"]:
             entity = row["entity_id"]
@@ -181,8 +228,13 @@ def capture_pools(con, run_id, run, session):
                                 history_count=len(window), first_date=window[0]["trade_date"] if window else None,
                                 history_digest=_fingerprint([v["snapshot_id"] for v in window]),
                                 patterns=patterns, scan=scan_prefilter(row, window, features, **time)))
+            if frontier:
+                details[-1]["frontier"] = frontier_row(frontier, row, window, details[-1]["scan"])
         scored = run | {"rows": rows}
-        pools = project_pools(scored, session=session, relay_reviews=receipts)
+        source = data["market"]
+        pools = project_pools(scored, session=session, relay_reviews=receipts, market=source,
+                              previous_day=_prior_day(con, run, source.get("shortline")))
+        pools = frontier_pools(frontier, run, details, pools)
         frozen = _canonical(dict(version=_POOL_VERSION, as_of=run["as_of"], rows=details, pools=pools,
                                  session_at=session["as_of"] if session else None))
         con.execute("INSERT INTO pool_batches VALUES(?,?,?)", (run_id, frozen, _proof(run, frozen, bars)))
