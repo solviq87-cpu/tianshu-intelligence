@@ -180,6 +180,8 @@ def backup(db: Path, destination: Path) -> None:
                 # Validate the copy itself before making it visible at destination.
                 for _ in _checked_runs(dest):
                     pass
+                from .session_store import check_sessions
+                check_sessions(dest)
             # Publish only the verified snapshot. link fails if the target exists.
             os.link(temp, destination)
     except (sqlite3.Error, OSError) as exc:

@@ -13,10 +13,12 @@ from .archive import daily_deadline, list_runs
 from .charts import PERIODS, chart_series
 from .market import overview
 from .pipeline import _fingerprint
+from .session_store import public_session
 
 STATIC = Path(__file__).parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/market.js": ("market.js", "text/javascript"), "/market.css": ("market.css", "text/css"),
+          "/session.js": ("session.js", "text/javascript"),
           "/app.js": ("app.js", "text/javascript")}
 
 
@@ -145,6 +147,8 @@ def handler(db, demo):
                     return self.reply(200, mime, (STATIC / name).read_bytes())
                 if path == "/api/runs":
                     return self.send_json(public_runs(db, datetime.now(timezone.utc), demo))
+                if path == "/api/session":
+                    return self.send_json(public_session(db, datetime.now(timezone.utc), demo))
                 if path == "/api/chart":
                     return self.chart(urlsplit(self.path).query)
                 return self.reply(404, "text/plain", b"Not found")

@@ -7,6 +7,7 @@ import os
 from tools.verify_daily import _load
 from .archive import backup, save
 from .pipeline import analyze
+from .session_store import ingest_session
 from .web import serve
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,7 +37,10 @@ def main():
     process = commands.add_parser("run", help="核对授权快照、运行规则并冻结收盘记录")
     for field in ("snapshot", "reference", "authorization"):
         process.add_argument(field, type=Path)
-    for cmd in (view, process):
+    session = commands.add_parser("session", help="核对并留存授权盘中快照，不连接行情源")
+    session.add_argument("snapshot", type=Path)
+    session.add_argument("authorization", type=Path)
+    for cmd in (view, process, session):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
     copy = commands.add_parser("backup", help="备份或恢复到全新路径")
     copy.add_argument("source", type=Path)
@@ -54,6 +58,10 @@ def main():
             ingest(args.db, args.snapshot, args.reference, args.authorization)
         elif args.command == "serve":
             serve(args.db, "127.0.0.1", args.port, demo=False)
+        elif args.command == "session":
+            added = ingest_session(args.db, _load(args.snapshot), _load(args.authorization),
+                                   datetime.now(timezone.utc))
+            print(("盘中观测已留档" if added else "既有盘中观测未重复写入") + "，仅供观察。")
         else:
             args.destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             backup(args.source, args.destination)
