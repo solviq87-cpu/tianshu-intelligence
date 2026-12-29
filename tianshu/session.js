@@ -118,7 +118,7 @@ function renderSession(area,data){
     <div class="panel data-panel"><div class="section-head"><h2>竞价、封板与异动</h2>
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>
     ${sessionRows(data.rows,open,daily)}</div>
-    <div class="panel data-panel"><div class="section-head"><h2>刷新安排</h2><small>仅按本批预算核算，未发起外部请求</small></div>
+    <div class="panel data-panel"><div class="section-head"><h2>刷新安排</h2><small>按本批预算核算，页面本身不采集行情</small></div>
     ${plan.batches.map(s=>`<p class="check">${lanes[s.lane]}　${s.entities.map(ticker).join("、")}</p>`).join("")||'<p class="muted">当前没有可执行的刷新批次</p>'}
     ${plan.waiting.length?'<p>在途或等待　'+plan.waiting.map(ticker).join("、")+'</p>':""}
     ${plan.cancelled.length?'<p>已超时　'+plan.cancelled.map(ticker).join("、")+'</p>':""}
@@ -139,12 +139,14 @@ function renderSession(area,data){
     const summary=document.createElement("section");
     summary.className="panel data-panel last-refresh";
     const route={primary:"主要来源",fallback:"独立补缺"};
-    summary.innerHTML='<div class="section-head"><h2>最近一次本机到件</h2><small>'+esc(stamp(latest.checked_at))+'</small></div>'+
+    const title=latest.active?"最近一次主动采集":"最近一次本机到件";
+    summary.innerHTML='<div class="section-head"><h2>'+title+'</h2><small>'+esc(stamp(latest.checked_at))+'</small></div>'+
       '<p>已留存 '+latest.accepted+' 条 · 取消 '+latest.cancelled+' · 忽略 '+latest.discarded+' · 拒收 '+latest.rejected+'</p>'+
       Object.entries(latest.circuits).map(([k,c])=>'<p class="check">'+route[k]+' · '+esc(c.source)+'　'+esc(c.state)+
         (c.reason?' · '+why[c.reason]+' · 连续 '+c.consecutive+' 次':'')+'</p>').join("")+
       latest.batches.map(s=>'<p class="check">'+lanes[s.lane]+' · '+route[s.route]+(s.probe?' · 小批试探':'')+
-        ' · '+(why[s.status]||'已核对')+' · 接收 '+esc(clock(s.received_time))+' · '+s.accepted+' 条<br><small>'+
+        ' · '+(why[s.status]||'已核对')+(s.received_time?' · 接收 '+esc(clock(s.received_time)):' · 未核到实收时刻')+
+        ' · '+s.accepted+' 条<br><small>'+
         s.entities.map(ticker).join("、")+'</small></p>').join("")+
       (latest.waiting.length?'<p>等待中的证券　'+latest.waiting.map(ticker).join("、")+'</p>':'');
     area.append(summary);

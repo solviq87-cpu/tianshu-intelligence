@@ -9,6 +9,8 @@ from tools.verify_daily import CHINA
 from . import owner_cli
 from .archive import _utc
 from .auto_close import EvidenceConflict, _window, auto_close
+from .auto_session import collect_session, next_tick
+from .session import market_phase
 from .collection import Reader, decode, private_read, validate
 from .operations import _exclusive, capacity
 from .pipeline import _check, _scheduled_closure
@@ -95,6 +97,8 @@ def collect_close(reader, db, required_bytes):
 
 
 def _close_at(plan):
+    if "daily" not in plan["routes"]:
+        return time(15)
     at = time.fromisoformat(plan["daily_at"])
     _check(at.tzinfo is None and at >= time(15), "自动收盘时刻须为北京时间 15 点或以后")
     return at
@@ -138,11 +142,23 @@ def _cycle(db, plan, clock, required_bytes, current):
     local = clock().astimezone(CHINA)
     if _scheduled_closure(local.date()):
         return {"state": "closed"}
-    if local.time() < _close_at(plan):
+    live = "intraday" in plan and local.time() < time(15)
+    if live:
+        phase = market_phase(local)
+        if local.time() < time.fromisoformat(plan["intraday"]["prepare_at"]) or phase == "午休":
+            return {"state": "pause"}
+    elif "daily" not in plan["routes"]:
+        return {"state": "finished"}
+    elif local.time() < _close_at(plan):
         return {"state": "waiting"}
     if required_bytes is not None and not capacity(db, required_bytes)["enough"]:
         return {"state": "capacity"}
     reader = Reader(db, plan, clock, current)
+    if live:
+        name = "session-" + phase
+        job = _execute(reader, name, lambda: collect_session(reader, db, _rights(reader, "intraday"),
+                                                            _context, required_bytes))
+        return {"session": dict(job, phase=phase)}
     result = _execute(reader, "close", lambda: collect_close(reader, db, required_bytes))
     return {"close": result}
 
@@ -178,7 +194,9 @@ def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, rep
                 today = last.astimezone(CHINA).date()
                 midnight = datetime.combine(today + timedelta(days=1), time(), CHINA)
                 due = datetime.combine(today, _close_at(plan), CHINA)
-                if result.get("state") == "waiting":
+                if "session" in result or result.get("state") == "pause":
+                    wake = next_tick(plan["intraday"], now, result.get("session", {}))
+                elif result.get("state") == "waiting":
                     wake = due
                 elif result.get("state") == "capacity":
                     wake = last + timedelta(seconds=plan["retry_seconds"])

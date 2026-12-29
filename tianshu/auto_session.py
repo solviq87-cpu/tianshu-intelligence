@@ -1,0 +1,149 @@
+"""Drive the existing intraday queues directly from approved source receipts."""
+from datetime import datetime, time, timedelta
+
+from contracts.observation import parse_timestamp
+from tools.verify_daily import CHINA
+from .archive import _utc
+from .operations import _read, writer
+from .pipeline import _check, _fingerprint
+from .refresh import _latest, refresh_source
+from .session import market_phase, _PHASES
+from .session_store import _decode, ingest_session
+
+
+def validate_settings(plan):
+    opts = plan["intraday"]
+    start = time.fromisoformat(opts["prepare_at"])
+    budget = opts["refresh"]
+    _check(opts.keys() - {"clock_policy"} == {"prepare_at", "refresh", "focus", "tick_seconds",
+           "context_seconds", "base_seconds", "trip_after", "probe_size"}
+           and start.tzinfo is None and start <= _PHASES[0][0]
+           and all(type(opts[k]) is int and 0 < opts[k] <= 86400
+                   for k in ("context_seconds", "tick_seconds", "base_seconds", "trip_after", "probe_size"))
+           and budget.keys() == {"limits", "batch_size", "focus_seconds"}
+           and set(budget["limits"]) == {"event", "focus", "market"}
+           and all(type(n) is int and n >= 0 for n in budget["limits"].values())
+           and type(budget["batch_size"]) is int and budget["batch_size"] > 0
+           and type(budget["focus_seconds"]) is int and 5 <= budget["focus_seconds"] <= 10
+           and opts["tick_seconds"] <= budget["focus_seconds"] and isinstance(opts["focus"], list),
+           "须核准盘前时刻、重点、分组、退避和采集预算")
+    routes = plan["routes"]
+    if "moves" in routes:
+        _check(all(routes["moves"][k] == routes["primary"][k] for k in ("source", "upstream")),
+               "异动订阅须关联已核准的主源")
+
+
+def _controls(reader):
+    plan = reader.plan
+    routes, opts = plan["routes"], plan["intraday"]
+    policy = {k: opts[k] for k in ("base_seconds", "trip_after", "probe_size")}
+    for name in ("primary", "fallback"):
+        if name in routes:
+            policy[name] = {k: routes[name][k] for k in ("source", "upstream")}
+    return dict(policy, timeout_ms=plan["timeout_ms"], trade_date=reader.day,
+                evidence_ref=plan["evidence_ref"], batch_id=plan["batch_id"])
+
+
+def _prepare(reader, db, rights, phase, validate_context, required_bytes):
+    opts = reader.plan["intraday"]
+    previous = None
+    if db.exists():
+        with _read(db) as con:
+            latest = _latest(con)
+        if latest and latest[1] == reader.day:
+            _check(latest[2] == rights["batch_id"], "当前盘中批次已切换")
+            previous, original = _decode(latest)
+            _check(all(original[k] == value for k, value in rights.items())
+                   and previous.get("focus", []) == opts["focus"]
+                   and all(previous["refresh"][k] == v for k, v in opts["refresh"].items()),
+                   "当日获准批次或预算已变更")
+    now = reader.checked_time()
+    prior = reader.state.get("session_context")
+    if previous and prior and original["calendar"]["phase"] == phase and prior["phase"] == phase:
+        _check(prior["digest"] == _fingerprint(original), "当日盘中许可与采集记录不符")
+        if now < parse_timestamp(prior["next"]):
+            return True
+    data, received, _ = reader.request("context", "intraday", phase=phase)
+    validate_context(reader, data, received)
+    _check(market_phase(received) == phase, "交易阶段已变化")
+    if not data["calendar"]["is_open"]:
+        return False
+    _check(data.keys() - {"market_roster", "clock_samples"} == {"calendar", "master"}
+           and data["calendar"]["phase"] == phase, "盘中名册或阶段不符")
+    permit = dict(rights, calendar=data["calendar"], master=data["master"])
+    if "clock_policy" in opts:
+        permit["clock_policy"] = opts["clock_policy"]
+    if "market_roster" in data:
+        permit["market_roster"] = data["market_roster"]
+    snapshot = dict(previous) if previous else dict(mode="intraday", trade_date=reader.day,
+        batch_id=rights["batch_id"], observations=[], focus=opts["focus"], refresh=opts["refresh"])
+    snapshot.pop("screen", None)
+    history = list(snapshot.get("clock_samples", []))
+    for sample in data.get("clock_samples", []):
+        _check(parse_timestamp(sample["known_at"]) <= received, "校时证据尚未收到")
+        if sample not in history:
+            history.append(sample)
+    if history:
+        snapshot["clock_samples"] = history
+    if not previous or original != permit or previous.get("clock_samples", []) != history:
+        snapshot["as_of"] = _utc(received)
+        now = reader.checked_time()
+        _check(phase == market_phase(now), "阶段已经切换")
+        ingest_session(db, snapshot, permit, now, guarded=True, required_bytes=required_bytes)
+    reader.state["session_context"] = dict(phase=phase, digest=_fingerprint(permit), at=_utc(received),
+                                          next=_utc(received + timedelta(seconds=opts["context_seconds"])))
+    reader.save()
+    return True
+
+
+def collect_session(reader, db, rights, validate_context, required_bytes):
+    phase = market_phase(reader.checked_time())
+    if not _prepare(reader, db, rights, phase, validate_context, required_bytes):
+        return dict(state="closed")
+    if phase == "盘前":
+        return dict(state="prepared", phase=phase)
+
+    def fetch(kind, entities):
+        _check(market_phase(reader.checked_time()) == phase, "阶段已经切换")
+        data, at, _ = reader.request(kind, "intraday", phase=phase, entity_id=entities)
+        _check(market_phase(at) == phase and isinstance(data, list), "盘中回包阶段或封装不符")
+        # The adapter records arrival after the entire response. Never trust
+        # remote claims of how quickly this machine received a tick.
+        packets = []
+        for p in data:
+            if isinstance(p, dict) and "received_time" not in p:
+                packets.append(dict(p, received_time=_utc(at)))
+            else:
+                packets.append(None)
+        return packets
+
+    moves = []
+    missed = False
+    if "moves" in reader.plan["routes"]:
+        try:
+            moves = fetch("moves", [])
+        except (ValueError, OSError, RecursionError):
+            missed = True
+    with writer(db, required_bytes=required_bytes):
+        stats = refresh_source(db, _controls(reader), fetch, clock=reader.checked_time, events=moves)
+    return dict(state="partial" if missed or stats["rejected"] or stats["cancelled"]
+                or any(b["status"] != "ok" for b in stats["batches"]) else "observed",
+                phase=phase, accepted=stats["accepted"], rejected=stats["rejected"],
+                screens=stats["screens"], waiting=len(stats["waiting"]), formal=False)
+
+
+def next_tick(opts, start, job):
+    local = start.astimezone(CHINA)
+    phase = market_phase(start)
+    targets = [datetime.combine(local.date(), at, CHINA) for at, _ in _PHASES if at > local.time()]
+    if job.get("state") == "closed":
+        return datetime.combine(local.date(), time(15), CHINA)
+    if job.get("phase") == phase and "next" in job:
+        targets.append(parse_timestamp(job["next"]))
+    elif phase not in ("午休", "收盘及盘后", "盘前"):
+        targets.append(start + timedelta(seconds=opts["tick_seconds"]))
+    elif phase == "盘前":
+        prepare = datetime.combine(local.date(), time.fromisoformat(opts["prepare_at"]), CHINA)
+        if start < prepare:
+            targets.append(prepare)
+    return min(targets) if targets else start
