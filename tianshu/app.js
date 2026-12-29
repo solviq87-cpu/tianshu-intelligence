@@ -45,7 +45,7 @@ function recordSummary(batch){
 }
 const mode = r => r.mode==="synthetic"?"合成样例":r.mode==="historical"?"历史回放":r.expired?"历史留档":"盘后日线";
 const origin = r => r.mode==="synthetic"?"合成数据":r.source;
-const tabNames = ["策略依据", "风险审核", "行情证据", "图表"];
+const tabNames = ["策略依据", "风险审核", "行情证据", "图表", "情报"];
 const attribution = proof => proof ? esc(proof.source)+(proof.known_at?" · 可知于 "+esc(stamp(proof.known_at)):"") : "原留档未记录来源";
 function riskEvidence(r,name,reason){
   if(name==="市场"){
@@ -68,6 +68,7 @@ const pages={
   home:["日线选股"],market:["市场与板块"],history:["收盘留档"],
   session:["盘中观察","/api/session",renderSession],
   pools:["选股池",poolQuery,renderPools],
+  events:["新闻与公告","/api/events",renderEvents],
 };
 let workspaceRequest, workspaceTimer;
 function navigate(key){
@@ -136,6 +137,7 @@ function render(){
   $("batch").value=String(runs.indexOf(run));
   if(bound){workspacePage(url(run),display);return;}
   if(showingMarket){renderMarket(run);return;}
+  renderNewsSummary(run);
   $("summary").innerHTML=Object.entries(labels).map(([key,label])=>
     `<button class="metric ${key} ${filter===key?'active':''}" aria-pressed="${filter===key}" data-filter="${key}">
     <i>${icon(key)}</i><span>${key==="eligible"?result.label:label}<strong>${key==="eligible"?result.value:count(run,key)}</strong></span></button>`).join("");
@@ -167,7 +169,7 @@ function renderDetails(){
     <small>${esc(r.sector)}</small></div>
     <div class="price"><b>${price(r.price)}</b><span class="${changeClass(r)}">${esc(r.pct)}%</span></div></div>
     <div class="numbers"><div><small>参考前收</small><b>${price(r.prior)}</b></div><div><small>换手率</small><b>${turnover}</b></div><div><small>成交额</small><b>${amount}</b></div></div>
-    <div class="verdict ${r.status}">${esc(r.reasons.join("；"))}</div>
+    ${ongoingRisk(r)}<div class="verdict ${r.original_status||r.status}">${r.original_status?"原判 · "+labels[r.original_status]+"　":""}${esc(r.reasons.join("；"))}</div>
     <div class="tabbar">${tabNames.map((name,i)=>`<button class="${tab===i?"active":""}" data-tab="${i}" aria-pressed="${tab===i}">${name}</button>`).join("")}</div>
     <div id="evidence"></div>
     <div class="tail"><span>行情时点 ${clock(r.source_time)}</span><span>私密通知 · ${esc(r.notification)}</span></div>
@@ -184,6 +186,8 @@ function renderDetails(){
   } else if(tab===1){
     $("evidence").innerHTML=r.risk.map(([name,state,reason])=>
       `<div class="check"><b>${esc(name)}</b><span class="badge ${state==="block"?"blocked":state==="clear"?"eligible":"observe"}">${state==="block"?"拦截":state==="clear"?"通过":"资料不足"}</span><p>${esc(reason)}</p><small>${riskEvidence(r,name,reason)}</small></div>`).join("");
+  } else if(tab===4){
+    renderStockNews(r);
   } else if(tab===3){
     renderChart(run,r);
   } else {

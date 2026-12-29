@@ -40,9 +40,11 @@ function renderMarket(batch){
         '<span>'+esc(limits(g))+'</span><span>'+esc(leader?.name??"未认定")+icon("down")+'</span></summary>'+
         '<div class="sector-members"><small>相对本批均值 '+esc(g.relative_pct)+' 个百分点 · '+esc(limits(g))+'</small>'+
         batch.rows.filter(r=>g.members.includes(r.entity_id)).map(r=>'<button data-sector-stock="'+batch.rows.indexOf(r)+'">'+
-          esc(r.name)+' · '+esc(r.pct)+'% '+badge(r.status)+'</button>').join("")+'</div></details>';
+          esc(r.name)+' · '+esc(r.pct)+'% '+badge(r.status)+'</button>').join("")+'</div>'+sectorNews(batch,g.members)+'</details>';
     }).join("")+'</section>';
   view.onclick=e=>{
+    const news=e.target.closest("[data-news-stock]");
+    if(news&&batch===run){openStock(batch,batch.rows[Number(news.dataset.newsStock)],4);return;}
     const target=e.target.closest("[data-sector-stock]");
     if(!target||batch!==run)return;
     const row=batch.rows[Number(target.dataset.sectorStock)];

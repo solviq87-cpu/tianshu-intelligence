@@ -190,6 +190,8 @@ def backup(db: Path, destination: Path) -> None:
                 check_sessions(dest)
                 from .pool_archive import check_pools
                 check_pools(dest)
+                from .events import check_events
+                check_events(dest)
             # Publish only the verified snapshot. link fails if the target exists.
             os.link(temp, destination)
     except (sqlite3.Error, OSError) as exc:
