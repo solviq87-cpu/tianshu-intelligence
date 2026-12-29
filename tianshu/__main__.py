@@ -1,0 +1,68 @@
+"""Local daily workstation. No feed, deployment or outbound messaging client."""
+import argparse
+from datetime import datetime, timezone
+from pathlib import Path
+import os
+
+from tools.verify_daily import _load
+from .archive import backup, save
+from .pipeline import analyze
+from .web import serve
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DB = Path("private/tianshu.sqlite")
+
+
+def ingest(db, snapshot, reference, authorization=None, *, demo=False):
+    data = _load(snapshot)
+    if not isinstance(data, dict) or (data.get("mode") == "synthetic") != demo:
+        raise ValueError("样例和私有行情必须使用各自入口")
+    now = datetime.now(timezone.utc)
+    run = analyze(data, _load(reference), now, _load(authorization) if authorization else None)
+    db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    save(db, run, now)
+    print(f"{run['trade_date']} 已核对并留档 {len(run['rows'])} 只证券。未发送通知。", flush=True)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description="天枢智策 · 日线工作台")
+    commands = parser.add_subparsers(dest="command", required=True)
+    demo = commands.add_parser("demo", help="启动合成样例，数据隔离")
+    demo.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1")
+    view = commands.add_parser("serve", help="本机查看私有留档")
+    for cmd in (view, demo):
+        cmd.add_argument("--port", type=int, default=3000)
+    process = commands.add_parser("run", help="核对授权快照、运行规则并冻结收盘记录")
+    for field in ("snapshot", "reference", "authorization"):
+        process.add_argument(field, type=Path)
+    for cmd in (view, process):
+        cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
+    copy = commands.add_parser("backup", help="备份或恢复到全新路径")
+    copy.add_argument("source", type=Path)
+    copy.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.command == "demo":
+            db = ROOT / "runtime" / "synthetic-v1.sqlite"
+            examples = ROOT / "examples"
+            ingest(db, examples / "synthetic.json", examples / "reference.json", demo=True)
+            serve(db, args.host, args.port, demo=True)
+        elif args.command == "run":
+            ingest(args.db, args.snapshot, args.reference, args.authorization)
+        elif args.command == "serve":
+            serve(args.db, "127.0.0.1", args.port, demo=False)
+        else:
+            args.destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            backup(args.source, args.destination)
+            print("留档副本已校验。原库保持不变。")
+    except ValueError as exc:
+        parser.exit(1, (str(exc) if not str(exc).isascii() else "格式或时间校验失败") + "\n")
+    except (OSError, ArithmeticError, RecursionError):
+        parser.exit(1, "无法处理，请检查文件、权限、输入格式和端口。\n")
+    except KeyboardInterrupt:
+        return
+
+
+if __name__ == "__main__":
+    main()

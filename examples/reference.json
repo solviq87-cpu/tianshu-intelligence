@@ -1,0 +1,16 @@
+{
+  "session_close": "2020-01-02T15:00:00+08:00",
+  "as_of": "2020-01-02T15:10:00+08:00",
+  "source": "synthetic",
+  "batch_id": "sample-A",
+  "reference_closes": {
+    "SH:stock:990001": 28.60, "SH:stock:990002": 16.80,
+    "SH:stock:990003": 37.50, "SZ:stock:990004": 22.10,
+    "SZ:stock:990005": 12.50, "SZ:stock:990006": 19.36
+  },
+  "closes": {
+    "SH:stock:990001": 29.60, "SH:stock:990002": 17.02,
+    "SH:stock:990003": 39.12, "SZ:stock:990004": 22.74,
+    "SZ:stock:990005": 12.75, "SZ:stock:990006": 18.95
+  }
+}

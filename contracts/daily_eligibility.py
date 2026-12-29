@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from decimal import Context, Decimal, localcontext
+from fractions import Fraction
 from typing import Literal
 
 
@@ -81,7 +82,9 @@ def _number(value: object) -> bool:
 
 
 def _score(value: object) -> bool:
-    return _number(value) and 0 <= value <= 100
+    # Bound the size of denominators before converting decimals to exact ratios.
+    return (_number(value) and 0 <= value <= 100
+            and (type(value) is int or abs(value.as_tuple().exponent) <= 256))
 
 
 def _complete(parts: tuple[Contribution, ...]) -> bool:
@@ -152,10 +155,12 @@ def assess_daily(facts: DailyFacts, review: RiskReview | None,
     parts = ensemble.components
     if not any(p.hit for p in parts):
         return Decision(key, "no_match", ("组合内没有策略命中",))
-    # Caller code may have reduced decimal precision for UI formatting.
+    # All threshold arithmetic is exact. Decimal precision affects display only.
+    weighted = sum(_WEIGHTS[p.name] * Fraction(p.adjusted) for p in parts)
+    net = weighted / sum(_WEIGHTS.values()) - Fraction(22, 100) * Fraction(facts.risk_score)
     with localcontext(Context(prec=34)):
-        weighted = sum(_WEIGHTS[p.name] * p.adjusted for p in parts)
-        minimum = (45 + Decimal("0.22") * facts.risk_score) * sum(_WEIGHTS.values())
-    if weighted < minimum:
-        return Decision(key, "no_match", ("扣除风险后组合分不足45",))
-    return Decision(key, "eligible", ("完整组合达标且必要风险审核通过",))
+        display = f"{max(0, Decimal(net.numerator) / net.denominator):.2f}"
+    if net < 45:
+        score = "未舍入组合分" if display == "45.00" else f"组合分 {display}"
+        return Decision(key, "no_match", (f"扣除风险后{score}，低于 45 分门槛",))
+    return Decision(key, "eligible", (f"扣除风险后组合分 {display}，达到 45 分门槛，风险审核通过",))

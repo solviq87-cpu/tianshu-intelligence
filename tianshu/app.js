@@ -1,0 +1,143 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"}[c]));
+const clock = (s) => new Date(s).toLocaleTimeString("zh-CN", {timeZone:"Asia/Shanghai",hour12:false});
+const labels = {all:"全部证券",eligible:"入选",observe:"观察",blocked:"风险拦截",no_match:"未入选"};
+const icons = {
+  all:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+  eligible:'<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+  observe:'<path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/>',
+  blocked:'<path d="m12 2 8 3v7q0 6-8 10-8-4-8-10V5Z M12 8v5m0 3v.1"/>',
+  no_match:'<circle cx="12" cy="12" r="9"/><path d="M8 12h8"/>',
+  lines:'<path d="M4 3v18h17M9 16v-4m5 4V6m5 10V9"/>',
+  down:'<path d="m6 9 6 6 6-6"/>'
+};
+const icon = key => '<svg viewBox="0 0 24 24" aria-hidden="true">'+icons[key]+'</svg>';
+const badge = status => '<span class="badge '+status+'">'+labels[status]+'</span>';
+const price = n => Number(n).toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:6});
+const readable = s => s.replace(/-?\d+\.\d{5,}/g, n => "约"+Number(n).toFixed(4));
+const changeClass = r => Number(r.pct)>0 ? "up" : Number(r.pct)<0 ? "down" : "";
+const hits = r => r.rules.filter(x=>x.hit);
+const code = r => r.entity_id.replace(":stock:", " ");
+const count = (run, status) => run.rows.filter(x=>status==="all" || x.status===status).length;
+const mode = r => r.mode==="synthetic"?"合成样例":r.mode==="historical"?"历史回放":r.expired?"历史留档":"盘后日线";
+const origin = r => r.mode==="synthetic"?"合成数据":r.source;
+const tabNames = ["策略依据", "风险审核", "行情证据"];
+let runs=[], run, selected, filter="all", tab=0, archiving=false;
+function reset(){
+  selected=null; tab=0; filter="all"; $("search").value="";
+}
+function render(){
+  $("history").classList.toggle("active",archiving);
+  $("home").classList.toggle("active",!archiving);
+  $("title").textContent=archiving?"收盘留档":"日线选股";
+  $("screen").hidden=archiving || !run;
+  $("archives").hidden=!archiving || !run;
+  $("batch").parentElement.hidden=archiving || !run;
+  $("mode").textContent=run && !archiving ? mode(run) : "";
+  if(!run){
+    $("caption").textContent="暂无留档，请先在本机运行获授权的日线批次。";
+    return;
+  }
+  if(archiving){
+    $("caption").textContent="按判定时间倒序排列，保留原始价格、策略依据和风险结论。";
+    $("archives").innerHTML='<div class="toolbar"><h2>已保存批次</h2><span class="muted">共 '+runs.length+' 批</span></div>'+
+      runs.map((r,i)=>`<button class="record" data-run="${i}">
+        <strong>${esc(r.trade_date)}</strong><span>${mode(r)}</span>
+        <span>共 ${r.rows.length} 只 · 入选 ${count(r,"eligible")} 只 · 拦截 ${count(r,"blocked")} 只 · 观察 ${count(r,"observe")} 只</span>
+        <span class="muted">${esc(origin(r))} · 判定于 ${clock(r.as_of)}</span><span class="open">查看留档 →</span></button>`).join("");
+    return;
+  }
+  $("caption").textContent="判定于 "+clock(run.as_of)+"（北京） · "+(run.mode==="synthetic"?
+    "虚构证券与行情，非实时":origin(run)+" · 仅显示本批次覆盖范围");
+  $("batch").value=String(runs.indexOf(run));
+  $("summary").innerHTML=Object.entries(labels).map(([key,label])=>
+    `<button class="metric ${key} ${filter===key?'active':''}" aria-pressed="${filter===key}" data-filter="${key}">
+    <i>${icon(key)}</i><span>${label}<strong>${count(run,key)}</strong></span></button>`).join("");
+  renderList();
+}
+function renderList(){
+  const search=$("search").value.toLowerCase().trim();
+  const rows=run.rows.filter(r=>(filter==="all"||filter===r.status)&&[r.name,code(r),r.sector].some(t=>t.toLowerCase().includes(search)));
+  if(!rows.includes(selected)) {selected=rows[0];tab=0;}
+  $("list").innerHTML='<div class="row columns"><span>证券</span><span>所属板块</span><span>收盘价</span><span>涨跌幅</span><span>策略命中</span><span>结果</span></div>'+
+    (rows.length?rows.map(r=>`<button class="row ${r===selected?"selected":""}" aria-pressed="${r===selected}" data-stock="${run.rows.indexOf(r)}">
+      <span><strong>${esc(r.name)}</strong><small>${esc(code(r))}</small></span>
+      <span>${esc(r.sector)}</span><span class="num">${price(r.price)}</span>
+      <span class="num ${changeClass(r)}">${esc(r.pct)}%</span>
+      <span>${r.rules.length===5?hits(r).length+' / 5':'资料不足'}</span>${badge(r.status)}</button>`).join(""):
+      '<p class="empty">'+(search?"没有符合搜索条件的证券":filter==="eligible"&&count(run,"observe")?"暂无确认入选，仍有证券资料不足":"本批次没有此类结果")+'</p>');
+  $("foot").innerHTML=`<span>显示 ${rows.length} / ${run.rows.length} 只</span><span>收盘价为判定时价格</span>`;
+  renderDetails();
+}
+function renderDetails(){
+  const r=selected;
+  if(!r){$("details").innerHTML='<p class="empty">选择证券查看判定依据</p>';return;}
+  const amount=r.amount===null?"缺失":Number(r.amount)>=1e8?(Number(r.amount)/1e8).toFixed(2)+" 亿":Number(r.amount).toLocaleString("zh-CN")+" 元";
+  const turnover=r.turnover===null?"缺失":esc(r.turnover)+"%";
+  $("details").innerHTML=`
+    <div class="detailtop"><h2>${icon("lines")}判定详情</h2>${badge(r.status)}</div>
+    <div class="detailbody"><div class="stock"><div><div class="identity"><strong>${esc(r.name)}</strong><small>${esc(code(r))}</small></div>
+    <small>${esc(r.sector)}</small></div>
+    <div class="price"><b>${price(r.price)}</b><span class="${changeClass(r)}">${esc(r.pct)}%</span></div></div>
+    <div class="numbers"><div><small>参考前收</small><b>${price(r.prior)}</b></div><div><small>换手率</small><b>${turnover}</b></div><div><small>成交额</small><b>${amount}</b></div></div>
+    <div class="verdict ${r.status}">${esc(r.reasons.join("；"))}</div>
+    <div class="tabbar">${tabNames.map((name,i)=>`<button class="${tab===i?"active":""}" data-tab="${i}" aria-pressed="${tab===i}">${name}</button>`).join("")}</div>
+    <div id="evidence"></div>
+    <div class="tail"><span>行情时点 ${clock(r.source_time)}</span><span>私密通知 · ${esc(r.notification)}</span></div>
+    <button class="back" id="back">↑ 返回证券清单</button></div>`;
+  $("back").onclick=()=>$("stocks").scrollIntoView();
+  if(tab===0){
+    $("evidence").innerHTML=(r.rules.length<5?'<p class="check muted">缺少部分数据，仅展示可复算的策略。</p>':'')+
+      r.rules.map(s=>`<details><summary class="rulehead"><b>${esc(s.name)}</b>
+        <span class="points">${s.score} 分 · 门槛 ${s.threshold}</span>
+        <span class="${s.hit?"hit":"muted"}">${s.hit?"命中":"未命中"}</span>${icon("down")}</summary>
+        <ul>${s.reasons.map(x=>'<li>'+esc(readable(x))+'</li>').join("")}</ul></details>`).join("");
+  } else if(tab===1){
+    $("evidence").innerHTML=r.risk.map(([name,state,reason])=>
+      `<div class="check"><b>${esc(name)}</b><span class="badge ${state==="block"?"blocked":state==="clear"?"eligible":"observe"}">${state==="block"?"拦截":state==="clear"?"通过":"资料不足"}</span><p>${esc(reason)}</p></div>`).join("");
+  } else {
+    const values={"数据用途":mode(run),"行情来源":origin(run),"交易日期":run.trade_date,"报价时间":clock(r.source_time),"接收时间":clock(r.received_time),"判定时间":clock(run.as_of),"价格口径":"人民币元 · 不复权","原规则版本":run.version,"通知状态":r.notification};
+    $("evidence").innerHTML="<dl>"+Object.entries(values).map(([k,v])=>`<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")+"</dl>";
+  }
+}
+function openRun(i){
+  run=runs[i];archiving=false;reset();render();
+}
+$("batch").onchange=e=>openRun(Number(e.target.value));
+$("history").onclick=()=>{archiving=true;render();};
+$("home").onclick=()=>{archiving=false;render();};
+$("archives").onclick=e=>{const b=e.target.closest("[data-run]");if(b)openRun(Number(b.dataset.run));};
+$("summary").onclick=e=>{
+  const b=e.target.closest("[data-filter]");
+  if(b){filter=b.dataset.filter;tab=0;selected=null;render();}
+};
+$("search").oninput=renderList;
+$("list").onclick=e=>{
+  const b=e.target.closest("[data-stock]");
+  if(!b)return;
+  selected=run.rows[Number(b.dataset.stock)];tab=selected.status==="blocked"?1:0;
+  renderList();
+  if(matchMedia("(max-width:850px)").matches)$("details").scrollIntoView();
+};
+$("details").onclick=e=>{
+  const b=e.target.closest("[data-tab]");
+  if(b){tab=Number(b.dataset.tab);renderDetails();}
+};
+async function load(){
+  $("reload").disabled=true;
+  try{
+    const res=await fetch("/api/runs",{cache:"no-store"});
+    if(!res.ok)throw Error();
+    runs=await res.json();
+    const next=runs.find(r=>run && r.batch_id===run.batch_id && r.trade_date===run.trade_date && r.mode===run.mode);
+    run=next||runs[0];
+    $("batch").replaceChildren(...runs.map((r,i)=>new Option(r.trade_date+" · "+mode(r)+(runs.length>1?" "+clock(r.as_of):""),i)));
+    reset();render();
+  }catch{
+    runs=[];run=null;render();
+    $("caption").textContent="收盘记录读取失败，请检查工作台服务或本地留档后重试。";
+  }finally{$("reload").disabled=false;}
+}
+$("reload").onclick=load;
+load();

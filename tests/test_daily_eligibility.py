@@ -110,10 +110,24 @@ class DailyEligibilityTests(unittest.TestCase):
                 self.assertEqual(assess_daily(self.facts, review, none_hit).status, "observe")
                 self.assertEqual(assess_daily(self.facts, review, self.strong).status, "observe")
 
+    def uniform_score_status(self, raw, risk):
+        parts = tuple(replace(p, adjusted=Decimal(raw)) for p in self.strong.components)
+        ensemble = replace(self.strong, components=parts)
+        facts = replace(self.facts, risk_score=Decimal(risk))
+        return assess_daily(facts, self.clear, ensemble).status
+
     def test_threshold_precedes_display_rounding(self):
-        for raw, status in [("49.3999", "no_match"), ("49.4000", "eligible")]:
-            with self.subTest(raw=raw), localcontext() as context:
+        for raw, risk, status in [
+            ("49.3999", "20", "no_match"),
+            ("49.39999999999999999999999999999999999999999999", "20", "no_match"),
+            ("49.4", "20", "eligible"),
+            ("49.4", "20.0000000000000000000000000000000000000000001", "no_match"),
+        ]:
+            with self.subTest(raw=raw, risk=risk), localcontext() as context:
                 context.prec = 4
-                parts = tuple(replace(p, adjusted=Decimal(raw)) for p in self.strong.components)
-                ensemble = replace(self.strong, components=parts)
-                self.assertEqual(assess_daily(self.facts, self.clear, ensemble).status, status)
+                self.assertEqual(self.uniform_score_status(raw, risk), status)
+
+    def test_extreme_exponent_does_not_round_a_positive_penalty_to_zero(self):
+        for raw, risk in [("45", "1e-100000000"), ("1e-100000000", "20")]:
+            with self.subTest(raw=raw, risk=risk):
+                self.assertIn(self.uniform_score_status(raw, risk), ("no_match", "observe"))
