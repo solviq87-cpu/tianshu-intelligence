@@ -7,7 +7,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
-from tests.test_events import event_fixture
+from tests.test_events import event_fixture, revision
 from tests.test_workbench import fixture
 from tianshu.archive import backup, list_runs, save
 from tianshu.events import ingest_events
@@ -95,3 +95,97 @@ class StudyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             save_study(self.db, self.spec | {"end_date": "2020-01-07"}, self.grant, self.now)
         self.assertEqual(public_studies(self.db, self.now, False), [])
+
+    def test_daily_correction_on_older_signal_uses_local_arrival_and_cannot_be_undone(self):
+        for impact, arrival, blocked in (("risk", "14:59", True), ("unknown", "15:00", True),
+                                        ("risk", "15:01", False)):
+            with self.subTest(impact=impact, arrival=arrival):
+                db = self.db.with_name(impact + arrival.replace(":", "") + ".db")
+                batches, spec, grant = study_fixture()
+                spec["mode"] = grant["mode"] = "daily"
+                for i, (data, ref, permit) in enumerate([fixture(day="2019-12-31"), *batches]):
+                    data["mode"] = permit["mode"] = "daily"
+                    now = datetime.fromisoformat(ref["as_of"])
+                    run = analyze(data, ref, now, permit)
+                    save(db, run, now)
+                    if i == 0:
+                        batch, rights = event_fixture(run)
+                        first, = batch["events"]
+                        first["impact"] = "catalyst"
+                        ingest_events(db, batch, rights, now + timedelta(minutes=1))
+                    if i == 1:
+                        correction = revision(first, "change", "correct", impact, "新证据")
+                        correction["known_at"] = "2020-01-03T14:59:00+08:00"
+                        ingest_events(db, batch | dict(events=[correction]), rights,
+                                      datetime.fromisoformat(f"2020-01-03T{arrival}:00+08:00"))
+                        release = revision(correction, "end", "resolve", "resolved", "其后解除")
+                        ingest_events(db, batch | dict(events=[release]), rights,
+                                      datetime.fromisoformat("2020-01-03T15:02:00+08:00"))
+                key, _, _ = save_study(db, spec, grant, self.now)
+                one, two, _ = public_studies(db, self.now, False, key)["outcomes"]["rows"]
+                self.assertEqual((one["invalidated"], two["invalidated"]), (blocked, True))
+                self.assertEqual((two["status"], two["state"], two["entry_interrupted"]),
+                                 ("eligible", "mature", blocked))
+                self.assertEqual((two["execution"], two["net_pct"]), ("blocked", None) if blocked
+                                 else ("simulated", "4.77970252"))
+
+    def test_prior_chains_replay_independently_and_late_release_delays_label(self):
+        # An unrelated, still active official risk must not enter this stock's timeline.
+        data, ref, permit = fixture(day="2019-12-27")
+        stock, = data["evidence"]
+        old, other = stock["entity_id"], "SZ:stock:990088"
+        stock["entity_id"] = data["observations"][0]["entity_id"] = other
+        data["observations"][0]["payload"]["entity_id"] = other
+        for mapping in (ref["closes"], ref["reference_closes"], permit["master"]["securities"]):
+            mapping[other] = mapping.pop(old)
+        unrelated = analyze(data, ref, self.now, permit)
+        save(self.db, unrelated, self.now)
+        ingest_events(self.db, *event_fixture(unrelated), self.now)
+        # Two older signals use the same local event ID for independent risks.
+        for day, impact in (("2019-12-30", "unknown"), ("2019-12-31", "risk")):
+            data, ref, permit = fixture(day=day)
+            run = analyze(data, ref, self.now, permit)
+            save(self.db, run, self.now)
+            batch, rights = event_fixture(run)
+            event, = batch["events"]
+            event["impact"] = impact
+            release = revision(event, "end", "resolve", "resolved", "原判前解除")
+            if impact == "risk":
+                batch["events"].append(release)
+            else:
+                later = batch | dict(events=[release]), rights
+            ingest_events(self.db, batch, rights, self.now)
+        key, _, _ = save_study(self.db, self.spec, self.grant, self.now)
+        frozen = public_studies(self.db, self.now, False, key)
+        row = frozen["outcomes"]["rows"][1]
+        self.assertEqual((row["invalidation_date"], row["execution"]), ("2020-01-02", "blocked"))
+        self.assertIn("复核", row["invalidation_reason"])
+        late = self.now + timedelta(days=1)
+        ingest_events(self.db, *later, late)
+        revised, _, _ = save_study(self.db, self.spec, self.grant, late)
+        row = public_studies(self.db, late, False, revised)["outcomes"]["rows"][1]
+        self.assertEqual((row["invalidated"], row["execution"]), (False, "simulated"))
+        self.assertEqual(datetime.fromisoformat(row["known_at"]), late)
+        self.assertEqual(public_studies(self.db, late, False, key), frozen)
+
+    def test_later_signal_only_interrupts_after_its_decision_and_within_its_mode(self):
+        data, ref, permit = fixture("daily")
+        now = datetime.fromisoformat(ref["as_of"])
+        run = analyze(data, ref, now, permit)
+        save(self.db, run, now)
+        ingest_events(self.db, *event_fixture(run), now + timedelta(minutes=1))
+        entry = next(r for r in list_runs(self.db, self.now) if r["trade_date"] == "2020-01-03")
+        batch, rights = event_fixture(entry)
+        event, = batch["events"]
+        event.update(published_at=run["as_of"], received_time=run["as_of"], known_at=run["as_of"])
+        ingest_events(self.db, batch, rights, self.now)
+        key, _, _ = save_study(self.db, self.spec, self.grant, self.now)
+        one, two, _ = public_studies(self.db, self.now, False, key)["outcomes"]["rows"]
+        self.assertFalse(one["invalidated"])
+        self.assertEqual((two["invalidation_date"], two["execution"]), ("2020-01-03", "simulated"))
+        # An announcement first known after the last eligible observation
+        # cannot change the frozen research inputs, even on the same chain.
+        late = revision(event, "late", "resolve", "resolved", "窗口之后解除")
+        late["known_at"] = "2020-01-06T15:00:01+08:00"
+        ingest_events(self.db, batch | dict(events=[late]), rights, self.now)
+        self.assertEqual(save_study(self.db, self.spec, self.grant, self.now)[:2], (key, False))

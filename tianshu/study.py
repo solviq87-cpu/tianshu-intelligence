@@ -43,19 +43,54 @@ def _records(con, mode, start, through, instant):
                        AND as_of<=? ORDER BY trade_date,batch_id""", (mode, start, through, instant))
 
 
+def _interruptions(con, spec, runs, inputs, through, instant):
+    """Share a security's timeline across observations, freezing each revision only once."""
+    check_events(con)
+    events = [e for e in events_for_connection(con, parse_timestamp(instant), False)
+              if e["mode"] == spec["mode"] and (e["hold"] or e["action"] == "resolve")]
+    if not events:
+        return
+    last_close = _utc(through + "T15:00:00+08:00")
+    affected = {e["entity_id"] for e in events}
+    history, anchors, first = {}, {}, {}
+    for run, evidence in zip(runs, inputs):
+        for row, identity in zip(run["rows"], evidence["rows"]):
+            if row["entity_id"] not in affected:
+                continue
+            anchors[row["signal_id"]] = _utc(run["as_of"]), identity
+            if run["trade_date"] <= spec["end_date"]:
+                first.setdefault(row["entity_id"], identity)
+                row["interruptions"] = history.setdefault(row["entity_id"], [])
+
+    # events_for_connection is newest first, breaking equal times by descending
+    # insertion order. Reverse it so same-time versions replay in chain order.
+    for event in reversed(events):
+        entity = event["entity_id"]
+        if entity not in first:
+            continue
+        known = _utc(event["known_at"])
+        if event["mode"] == "daily":
+            known = max(known, event["imported_at"])
+        if event["trade_date"] < spec["start_date"]:
+            # A still active chain can predate every sampled decision.
+            identity = first[entity]
+        else:
+            if event["signal_id"] not in anchors:
+                continue
+            decision, identity = anchors[event["signal_id"]]
+            known = max(known, decision)
+        if known > last_close:
+            continue
+        change = dict(known_at=known, recorded_at=event["imported_at"], hold=event["hold"],
+                      chain=_fingerprint([event["signal_id"], event["root_id"]]),
+                      digest=_fingerprint([event[k] for k in ("event_id", "signal_id", "known_at", "hold")]))
+        history[entity].append(change)
+        identity.setdefault("interruptions", []).append(change)
+
+
 def _samples(con, spec, through, instant):
     runs, inputs = [], []
     has_pools = pool_archive._exists(con)
-    check_events(con)
-    interruptions = {}
-    for event in events_for_connection(con, parse_timestamp(instant), False):
-        if event["mode"] == spec["mode"] and event["hold"]:
-            known = _utc(event["known_at"])
-            if event["mode"] == "daily":
-                known = max(known, event["imported_at"])
-            interruptions.setdefault(event["signal_id"], []).append(dict(
-                known_at=known, recorded_at=event["imported_at"], hold=event["hold"],
-                digest=_fingerprint([event[k] for k in ("event_id", "signal_id", "known_at", "hold")])))
     for key, frozen in _records(con, spec["mode"], spec["start_date"], through, instant):
         run, = _checked_runs(con, key)
         if _utc(run.get("verified_at", run["as_of"])) > instant:
@@ -76,11 +111,9 @@ def _samples(con, spec, through, instant):
                        "选股分项与原信号不匹配")
                 row["patterns"] = detail["patterns"]
             evidence.update(pool_version=details["version"], pool_digest=pool[1])
-        for row, identity in zip(run["rows"], evidence["rows"]):
-            if row["signal_id"] in interruptions:
-                identity["interruptions"] = row["interruptions"] = interruptions[row["signal_id"]]
         inputs.append(evidence)
         runs.append(run)
+    _interruptions(con, spec, runs, inputs, through, instant)
     return runs, inputs
 
 

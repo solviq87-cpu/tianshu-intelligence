@@ -200,6 +200,26 @@ def _execution(result, quotes, conditions, costs):
     return "simulated", ""
 
 
+def _window_risk(row, start, until, known):
+    """Replay each earlier chain to the decision, then retain the first interruption."""
+    active, first = {}, None
+    for change in row.get("interruptions", []):
+        when = parse_timestamp(change["known_at"])
+        if when > until:
+            continue
+        known = max(known, when, parse_timestamp(change["recorded_at"]))
+        hold = change["hold"]
+        if when <= start:
+            active[change["chain"]] = hold
+        elif hold and (not first or when < first[0] or when == first[0] and hold == "block"):
+            # A later release cannot retroactively restore an interrupted opportunity.
+            first = when, hold
+    for hold in ("block", "review"):
+        if hold in active.values():
+            return (start, hold), known
+    return first, known
+
+
 def _label(origin, horizon, calendar, quotes, conditions, costs):
     run, row, verified = origin
     entity, start = row["entity_id"], run["trade_date"]
@@ -287,19 +307,20 @@ def _label(origin, horizon, calendar, quotes, conditions, costs):
                 lows = [p * f for p, f in zip(lows, ratios)]
             result["adjusted"] = True
     if dates:
-        # A later correction never rewrites an already interrupted original signal.
         until = datetime.combine(_date(dates[-1]), time(15), CHINA)
         entry_cutoff = datetime.combine(_date(dates[0]), time(15), CHINA)
-        for event in row.get("interruptions", []):
-            when = parse_timestamp(event["known_at"])
-            if not parse_timestamp(run["as_of"]) <= when <= until:
-                continue
-            known = max(known, when, parse_timestamp(event["recorded_at"]))
-            result["entry_interrupted"] |= when <= entry_cutoff
+        start_time = parse_timestamp(run["as_of"])
+        interruption, known = _window_risk(row, start_time, until, known)
+        if interruption:
+            when, hold = interruption
+            result["entry_interrupted"] = when <= entry_cutoff
             day = when.astimezone(CHINA).date().isoformat()
             if not result["invalidation_date"] or day < result["invalidation_date"]:
-                result.update(invalidation_date=day, invalidation_reason=(
-                    "后续官方公告触发硬风险" if event["hold"] == "block" else "后续情报暂停原信号"))
+                if when == start_time:
+                    reason = "原判时官方风险尚未解除" if hold == "block" else "原判时情报仍待复核"
+                else:
+                    reason = "后续官方公告触发硬风险" if hold == "block" else "后续情报暂停原信号"
+                result.update(invalidation_date=day, invalidation_reason=reason)
     if result["invalidation_date"]:
         result["invalidated"] = True
     if coherent and enough and dates:
