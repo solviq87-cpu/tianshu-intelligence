@@ -1,4 +1,4 @@
-"""Same-origin, read-only view over the local archive."""
+"""Same-origin local archive viewer. Only owner pairing and logout accept a POST."""
 from datetime import datetime, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,6 +9,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close
+from .access import Access
+from .owner import configured
 from .archive import daily_deadline, _checked_runs, _transaction
 from .events import apply_events, public_events
 from .tracking import public_tracking
@@ -35,6 +37,7 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/events.js": ("events.js", "text/javascript"),
           "/workspace.js": ("workspace.js", "text/javascript"),
           "/workspace.css": ("workspace.css", "text/css"),
+          "/access.js": ("access.js", "text/javascript"),
           "/app.js": ("app.js", "text/javascript")}
 
 
@@ -123,7 +126,13 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False):
 
 
 def handler(db, demo):
-    class Workbench(BaseHTTPRequestHandler):
+    demonstration = demo
+
+    class Workbench(Access, BaseHTTPRequestHandler):
+        demo = demonstration
+        business_db = db
+        cookie = None
+
         def log_message(self, *args):
             pass
 
@@ -132,6 +141,9 @@ def handler(db, demo):
             self.send_header("Content-Type", mime + "; charset=utf-8")
             self.send_header("Content-Length", str(len(content)))
             self.send_header("Cache-Control", "no-store")
+            if self.cookie:
+                self.send_header("Set-Cookie", self.cookie)
+                self.cookie = None
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
@@ -167,15 +179,14 @@ def handler(db, demo):
 
         def do_GET(self):
             try:
-                if not demo:
-                    host = self.headers.get("Host", "")
-                    allowed = {f"{h}:{self.server.server_port}" for h in ("localhost", "127.0.0.1")}
-                    if host not in allowed or self.headers.get("Sec-Fetch-Site") == "cross-site":
-                        return self.reply(403, "text/plain", b"Forbidden")
+                if not demo and not self.acceptable_host():
+                    return self.reply(403, "text/plain", b"Forbidden")
                 path = urlsplit(self.path).path
                 if path in ASSETS:
                     name, mime = ASSETS[path]
                     return self.reply(200, mime, (STATIC / name).read_bytes())
+                if path.startswith("/api/") and not self.access(path):
+                    return
                 if path == "/api/runs":
                     return self.send_json(public_runs(db, datetime.now(timezone.utc), demo))
                 if path == "/api/pools":
@@ -214,6 +225,8 @@ def handler(db, demo):
 def serve(db, host, port, *, demo):
     if not demo and host != "127.0.0.1":
         raise ValueError("私有工作台只允许本机访问")
+    if not demo and not configured(db):
+        raise ValueError("请先在本机终端为此私有库执行 owner init，新建本人身份")
     with ThreadingHTTPServer((host, port), handler(db, demo)) as server:
         print(f"日线工作台 http://{host}:{server.server_port}/", flush=True)
         server.serve_forever()

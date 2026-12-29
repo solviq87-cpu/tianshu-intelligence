@@ -13,6 +13,7 @@ from .session_store import ingest_session
 from .refresh import refresh_local
 from .web import serve
 from .study import save_study
+from .owner_cli import owner_command, confirm_tracking
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = Path("private/tianshu.sqlite")
@@ -55,7 +56,9 @@ def main():
     study = commands.add_parser("study", help="按原判和获准交易条件冻结后验、模拟和因子评价")
     study.add_argument("specification", type=Path)
     study.add_argument("authorization", type=Path)
-    for cmd in (view, process, session, events, track, refresh, study):
+    owner = commands.add_parser("owner", help="在本人交互终端管理身份、配对设备、撤权与恢复")
+    owner.add_argument("operation", choices=("init", "pair", "devices", "revoke", "recover", "audit"))
+    for cmd in (view, process, session, events, track, refresh, study, owner):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
     copy = commands.add_parser("backup", help="备份或恢复到全新路径")
     copy.add_argument("source", type=Path)
@@ -79,8 +82,12 @@ def main():
             print(("已留存" if added else "复用已有") + f"学习报告 {key}")
             print(f"后验 {counts['total']} 条，成熟 {counts['mature']}，可模拟 {counts['simulated']}。"
                   "研究不修改原判、正式权重或通知。")
+        elif args.command == "owner":
+            owner_command(args.db, args.operation)
         elif args.command == "track":
-            added = save_tracking(args.db, _load(args.declaration), datetime.now(timezone.utc))
+            change = _load(args.declaration)
+            confirm_tracking(args.db, change)
+            added = save_tracking(args.db, change, datetime.now(timezone.utc))
             print("本人申报已留档。" if added else "已有相同记录，未重复变更。")
         elif args.command == "events":
             data = _load(args.snapshot)
@@ -104,6 +111,8 @@ def main():
         parser.exit(1, (str(exc) if not str(exc).isascii() else "格式或时间校验失败") + "\n")
     except (OSError, ArithmeticError, RecursionError):
         parser.exit(1, "无法处理，请检查文件、权限、输入格式和端口。\n")
+    except EOFError:
+        parser.exit(1, "已取消本机确认。\n")
     except KeyboardInterrupt:
         return
 

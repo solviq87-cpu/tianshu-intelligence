@@ -6,6 +6,7 @@ from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -14,6 +15,8 @@ import unittest
 from urllib.parse import urlsplit
 
 from tianshu.archive import save
+from tianshu import owner
+from tianshu.access import cookie_name
 from tianshu.pipeline import _scheduled_closure, analyze
 from tianshu.web import public_runs
 from tools.verify_daily import SSE_COLUMNS, verify_daily
@@ -158,6 +161,13 @@ class WorkbenchTests(unittest.TestCase):
 
     @contextmanager
     def serve(self, db):
+        now = datetime.now(timezone.utc)
+        if not hasattr(self, "test_password"):
+            self.test_password = secrets.token_urlsafe(24)
+        if not owner.configured(db):
+            owner.initialize(db, self.test_password, now)
+        code = owner.pairing_code(db, self.test_password, "隔离测试", now)
+        self.test_session = owner.pair(db, code, now)
         with subprocess.Popen([*CLI, "serve", "--port", "0", "--db", db], **self.process) as app:
             guard = Timer(15, app.kill)
             guard.start()
@@ -175,6 +185,7 @@ class WorkbenchTests(unittest.TestCase):
 
     def request(self, port, path="/api/runs", expected=200, **headers):
         with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+            headers.setdefault("Cookie", cookie_name(port) + "=" + self.test_session)
             conn.request("GET", path, headers=headers)
             response = conn.getresponse()
             self.assertEqual(response.status, expected)

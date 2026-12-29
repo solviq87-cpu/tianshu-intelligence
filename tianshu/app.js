@@ -94,7 +94,7 @@ async function workspacePage(url,display,refresh=false,saved=null){
     $("caption").textContent="正在读取本机留档…";
   }
   try{
-    const res=await fetch(url,{signal:request.signal,cache:"no-store"});
+    const res=await apiFetch(url,{signal:request.signal,cache:"no-store"});
     if(!res.ok)throw Error();
     const data=await res.json();
     if(request.signal.aborted)return;
@@ -266,7 +266,7 @@ async function load(keepSelection=false){
   const started=Date.now();
   $("reload").disabled=true;
   try{
-    const res=await fetch("/api/runs",{cache:"no-store",signal:request.signal});
+    const res=await apiFetch("/api/runs",{cache:"no-store",signal:request.signal});
     if(!res.ok)throw Error();
     const received=await res.json();
     if(request.signal.aborted)return;
@@ -297,4 +297,4 @@ document.addEventListener("visibilitychange",()=>{
   if(!document.hidden && Date.now()>=nextRead)load(true);
 });
 $("reload").onclick=()=>load();
-load();
+startAccess();

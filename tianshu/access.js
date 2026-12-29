@@ -1,0 +1,114 @@
+"use strict";
+let accessState, accessTimer, exiting=false;
+function leaveWorkspace(){
+  if(exiting)return;
+  exiting=true;
+  $("device-dialog").close();
+  $("app-window").hidden=true;
+  clearTimeout(accessTimer);
+  clearTimeout(workspaceTimer);
+  clearTimeout(expiryTimer);
+  workspaceRequest?.abort();
+  loadRequest?.abort();
+  clearChart();
+  location.replace("/");
+}
+async function apiFetch(url,options){
+  const res=await fetch(url,{...options,credentials:"same-origin",redirect:"error"});
+  if(res.status===401||res.status===403)leaveWorkspace();
+  return res;
+}
+async function sendAccess(action,body){
+  return fetch("/api/"+action,{method:"POST",cache:"no-store",credentials:"same-origin",redirect:"error",
+    headers:{"Content-Type":"application/json","X-Tianshu-Local":"1"},body:JSON.stringify(body)});
+}
+async function checkDevice(){
+  clearTimeout(accessTimer);
+  if(exiting||accessState?.state!=="paired")return;
+  try{
+    const res=await apiFetch("/api/access",{cache:"no-store"});
+    if(!res.ok)throw Error();
+    const info=await res.json();
+    if(info.state!=="paired"||info.expires_at!==accessState.expires_at)return leaveWorkspace();
+    $("private-gate").hidden=true;
+    $("app-window").hidden=document.hidden;
+  }catch{
+    $("device-dialog").close();
+    $("app-window").hidden=true;
+    $("private-gate").hidden=false;
+    $("pair-form").hidden=true;
+    $("pair-message").textContent="暂时无法核对设备，请检查本机服务并刷新。";
+    return;
+  }
+  accessTimer=setTimeout(checkDevice,30000);
+}
+async function startAccess(){
+  try{
+    const res=await fetch("/api/access",{cache:"no-store",credentials:"same-origin",redirect:"error"});
+    if(!res.ok)throw Error();
+    accessState=await res.json();
+    if(accessState.state==="locked"){
+      $("private-gate").hidden=false;
+      $("pair-code").focus();
+      return;
+    }
+    const paired=accessState.state==="paired";
+    if(!paired&&accessState.state!=="demo")throw Error();
+    $("app-window").hidden=false;
+    $("sign-out").hidden=!paired;
+    $("device-details").innerHTML=paired?`<p><b>${esc(accessState.device)}</b> · 本机已配对</p>
+      <p class="muted">有效至 ${esc(stamp(accessState.expires_at))}（北京）</p>
+      <p>在本人终端管理其他设备、撤权或恢复。配对不授予批准策略、发送、交易或发布权限。</p>`:
+      "<p>独立合成样例，未连接私有资料库。</p>";
+    if(paired)accessTimer=setTimeout(checkDevice,30000);
+    load();
+  }catch{
+    $("app-window").hidden=true;
+    $("private-gate").hidden=false;
+    $("pair-form").hidden=true;
+    $("pair-message").textContent="暂时无法核对本机服务，请检查后刷新。";
+  }
+}
+document.addEventListener("DOMContentLoaded",()=>{
+  $("settings").onclick=()=>$("device-dialog").showModal();
+  $("close-settings").onclick=()=>$("device-dialog").close();
+  $("pair-form").onsubmit=async e=>{
+    e.preventDefault();
+    $("pair-submit").disabled=true;
+    $("pair-message").textContent="正在核对一次性配对码…";
+    try{
+      const pending=sendAccess("pair",{code:$("pair-code").value});
+      $("pair-code").value="";
+      const res=await pending;
+      if(!res.ok)throw Error();
+      const check=await fetch("/api/access",{cache:"no-store",credentials:"same-origin",redirect:"error"});
+      if(!check.ok||(await check.json()).state!=="paired"){
+        $("pair-message").textContent="浏览器未保留本机会话，请核对本地安全 Cookie 支持后重新配对。";
+        return;
+      }
+      location.replace("/");
+    }catch{
+      $("pair-message").textContent="配对没有生效，请检查本机服务或生成新的配对码。";
+    }finally{$("pair-submit").disabled=false;}
+  };
+  $("sign-out").onclick=async()=>{
+    $("sign-out").disabled=true;
+    try{
+      const res=await sendAccess("logout",{});
+      if(!res.ok&&res.status!==401)throw Error();
+      leaveWorkspace();
+    }catch{
+      $("access-message").textContent="退出未获确认，请检查本机服务或从终端撤销此设备。";
+      $("sign-out").disabled=false;
+    }
+  };
+});
+document.addEventListener("visibilitychange",()=>{
+  if(accessState?.state!=="paired")return;
+  if(document.hidden){
+    $("device-dialog").close();
+    $("app-window").hidden=true;
+    clearTimeout(accessTimer);
+  }else checkDevice();
+});
+window.addEventListener("pageshow",e=>{if(e.persisted)leaveWorkspace();});

@@ -1,0 +1,299 @@
+"""Local owner authentication. No credential is stored in the business database."""
+
+from contextlib import closing, contextmanager
+from datetime import timedelta
+import hashlib
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+
+from .archive import _utc
+
+_ACTIONS = {"shadow_approve", "shadow_reject", "shadow_rollback", "tracking"}
+_UNAVAILABLE = "本人身份配置缺失、损坏或与本机库不匹配，请检查私有目录"
+_REJECTED = "本人验证未通过，凭据可能无效、已到期或已撤销"
+
+
+class _Denied(Exception):
+    """Authentication failed. Commit the audit entry but never echo inputs."""
+
+
+def _require(ok):
+    if not ok:
+        raise _Denied()
+
+
+def _paths(db, create=False):
+    if not hasattr(os, "geteuid") or not hasattr(os, "O_NOFOLLOW"):
+        raise ValueError("本机暂不支持所需的私有文件权限校验")
+    original = Path(db)
+    path = Path(os.path.abspath(original))
+    if original.is_symlink() or original.resolve() != path or path.parent.name == "credentials":
+        raise ValueError(_UNAVAILABLE)
+    if path.exists():
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            raise ValueError(_UNAVAILABLE)
+    store = path.parent / "credentials" / (path.name + ".owner.sqlite")
+    marker = path.parent / "runtime" / (path.name + ".owner-bound")
+    if create:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for folder in (path.parent, store.parent, marker.parent):
+        if create and folder != path.parent:
+            folder.mkdir(mode=0o700, exist_ok=True)
+        if folder.is_symlink():
+            raise ValueError(_UNAVAILABLE)
+        if folder.exists():
+            info = folder.lstat()
+            mask = 0o077 if folder == store.parent else 0o022
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & mask:
+                raise ValueError(_UNAVAILABLE)
+    for file in (store, marker):
+        if file.is_symlink():
+            raise ValueError(_UNAVAILABLE)
+        if file.exists():
+            info = file.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600):
+                raise ValueError(_UNAVAILABLE)
+    return path, store, marker
+
+
+def _private_file(path, content=b""):
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _new_password(password):
+    if (not isinstance(password, str) or password.isspace()
+            or len(password) < 15 or len(password.encode()) > 1024):
+        raise ValueError("新口令至少需要 15 个字符，最长 1024 字节")
+
+
+def _derive(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600_000)
+
+
+def _digest(secret):
+    _require(isinstance(secret, str) and re.fullmatch("[A-Za-z0-9_-]{43}", secret))
+    return hashlib.sha256(secret.encode()).digest()
+
+
+def _connect(store):
+    return sqlite3.connect(store.as_uri() + "?mode=rw", uri=True)
+
+
+def _identity(con, path, marker):
+    rows = con.execute("SELECT owner,binding,salt,password,recovery FROM identity").fetchall()
+    if (len(rows) != 1 or rows[0][1] != str(path) or rows[0][0] != marker.read_text(encoding="ascii")
+            or not re.fullmatch("[a-f0-9]{32}", rows[0][0])
+            or not all(isinstance(x, bytes) for x in rows[0][2:])
+            or [len(x) for x in rows[0][2:]] != [16, 32, 32]):
+        raise ValueError(_UNAVAILABLE)
+    return rows[0]
+
+
+@contextmanager
+def _checked_storage():
+    try:
+        yield
+    except (OSError, sqlite3.Error, UnicodeError, TypeError, RuntimeError) as exc:
+        raise ValueError(_UNAVAILABLE) from exc
+
+
+def configured(db):
+    """Only a genuinely new path is unconfigured. A partial installation fails closed."""
+    with _checked_storage():
+        path, store, marker = _paths(db)
+        if not store.exists() and not marker.exists():
+            return False
+        with closing(_connect(store)) as con:
+            _identity(con, path, marker)
+            con.execute("SELECT digest FROM tokens LIMIT 0")
+            con.execute("SELECT operation FROM audit LIMIT 0")
+            return True
+
+
+def initialize(db, password, now):
+    """Explicit one-time setup. The caller shows recovery material on the owner TTY only."""
+    _new_password(password)
+    instant = _utc(now)
+    with _checked_storage():
+        path, store, marker = _paths(db, create=True)
+        if store.exists() or marker.exists():
+            raise ValueError("已存在本人身份或绑定标记，不能重复初始化")
+        owner, salt, recovery = secrets.token_hex(16), secrets.token_bytes(16), secrets.token_urlsafe(32)
+        _private_file(marker, owner.encode())
+        _private_file(store)
+        with closing(_connect(store)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("""CREATE TABLE identity(
+                owner TEXT PRIMARY KEY,binding TEXT NOT NULL,salt BLOB NOT NULL,
+                password BLOB NOT NULL,recovery BLOB NOT NULL)""")
+            con.execute("""CREATE TABLE tokens(
+                digest BLOB PRIMARY KEY,kind TEXT NOT NULL,issued TEXT NOT NULL,expires TEXT NOT NULL,
+                used TEXT,device_id TEXT,device TEXT,action TEXT,target TEXT)""")
+            con.execute("""CREATE TABLE audit(
+                at TEXT NOT NULL,operation TEXT NOT NULL,success INTEGER NOT NULL,
+                device_id TEXT,action TEXT,target TEXT)""")
+            con.execute("INSERT INTO identity VALUES(?,?,?,?,?)",
+                        (owner, str(path), salt, _derive(password, salt), _digest(recovery)))
+            con.execute("INSERT INTO audit VALUES(?,?,1,NULL,NULL,NULL)", (instant, "initialize"))
+        return recovery
+
+
+@contextmanager
+def _access(db, now, operation):
+    with _checked_storage():
+        path, store, marker = _paths(db)
+        instant = _utc(now)
+        with closing(_connect(store)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            owner = _identity(con, path, marker)
+            # Once expired, even a later clock rollback cannot revive a token.
+            con.execute("UPDATE tokens SET used=? WHERE used IS NULL AND expires<=?", (instant, instant))
+            context = {"device_id": None, "action": None, "target": None}
+            success = True
+            try:
+                yield con, owner, context
+            except _Denied:
+                success = False
+            if operation != "authenticate" or not success:
+                con.execute("INSERT INTO audit VALUES(?,?,?,?,?,?)",
+                            (instant, operation, int(success), context["device_id"],
+                             context["action"], context["target"]))
+        if not success:
+            raise ValueError(_REJECTED)
+
+
+def _verify(identity, password):
+    _require(isinstance(password, str) and len(password.encode()) <= 1024
+             and secrets.compare_digest(_derive(password, identity[2]), identity[3]))
+
+
+def verify_owner(db, password, now):
+    with _access(db, now, "verify_owner") as (_, owner, _):
+        _verify(owner, password)
+        return owner[0]
+
+
+def _issue(con, kind, now, lifetime, context, device=None):
+    token = secrets.token_urlsafe(32)
+    con.execute("INSERT INTO tokens VALUES(?,?,?,?,NULL,?,?,?,?)",
+                (_digest(token), kind, _utc(now), _utc(now + lifetime), context["device_id"],
+                 device, context["action"], context["target"]))
+    return token
+
+
+def _token(con, kind, value, now, context):
+    digest = _digest(value)
+    row = con.execute("""SELECT device_id,device,action,target FROM tokens
+        WHERE digest=? AND kind=? AND used IS NULL AND issued<=? AND expires>?""",
+                      (digest, kind, _utc(now), _utc(now))).fetchone()
+    _require(row)
+    context["device_id"] = row[0]
+    if kind != "session":
+        con.execute("UPDATE tokens SET used=? WHERE digest=?", (_utc(now), digest))
+    return row
+
+
+def pairing_code(db, password, device, now):
+    with _access(db, now, "pairing_code") as (con, owner, context):
+        _verify(owner, password)
+        _require(isinstance(device, str) and device.strip() == device and device.isprintable()
+                 and 1 <= len(device) <= 80)
+        context["device_id"] = secrets.token_hex(16)
+        return _issue(con, "pair", now, timedelta(minutes=5), context, device)
+
+
+def pair(db, code, now):
+    with _access(db, now, "pair") as (con, _, context):
+        _, device, _, _ = _token(con, "pair", code, now, context)
+        return _issue(con, "session", now, timedelta(hours=12), context, device)
+
+
+def authenticate(db, session, now):
+    with _access(db, now, "authenticate") as (con, _, context):
+        return _token(con, "session", session, now, context)[0]
+
+
+def session_info(db, session, now):
+    with _access(db, now, "authenticate") as (con, _, context):
+        device_id, device, _, _ = _token(con, "session", session, now, context)
+        expiry, = con.execute("SELECT expires FROM tokens WHERE device_id=? AND kind='session'",
+                              (device_id,)).fetchone()
+        return dict(state="paired", device=device, expires_at=expiry)
+
+
+def logout(db, session, now):
+    with _access(db, now, "logout") as (con, _, context):
+        _token(con, "session", session, now, context)
+        con.execute("UPDATE tokens SET used=? WHERE digest=?", (_utc(now), _digest(session)))
+
+
+def devices(db, password, now):
+    with _access(db, now, "devices") as (con, owner, _):
+        _verify(owner, password)
+        rows = con.execute("""SELECT device_id,device,expires,used,kind FROM tokens
+                            WHERE kind='session' OR (kind='pair' AND used IS NULL) ORDER BY rowid DESC""")
+        return [dict(device_id=key, device=name, expires_at=expires, revoked=used is not None,
+                     pending=kind == "pair") for key, name, expires, used, kind in rows]
+
+
+def revoke(db, password, device_id, now):
+    with _access(db, now, "revoke") as (con, owner, context):
+        _verify(owner, password)
+        _require(isinstance(device_id, str) and re.fullmatch("[a-f0-9]{32}", device_id))
+        context["device_id"] = device_id
+        changed = con.execute("UPDATE tokens SET used=? WHERE device_id=? AND used IS NULL",
+                              (_utc(now), device_id))
+        _require(changed.rowcount == 1)
+
+
+def recover(db, recovery, new_password, now):
+    """Replace the password and recovery secret. Invalidate all pending grants and sessions."""
+    _new_password(new_password)
+    with _access(db, now, "recover") as (con, owner, _):
+        _require(secrets.compare_digest(_digest(recovery), owner[4]))
+        _require(not secrets.compare_digest(_derive(new_password, owner[2]), owner[3]))
+        salt, replacement = secrets.token_bytes(16), secrets.token_urlsafe(32)
+        con.execute("UPDATE identity SET salt=?,password=?,recovery=?",
+                    (salt, _derive(new_password, salt), _digest(replacement)))
+        con.execute("UPDATE tokens SET used=? WHERE used IS NULL", (_utc(now),))
+        return replacement
+
+
+def _scope(action, target, context):
+    _require(action in _ACTIONS and isinstance(target, str) and re.fullmatch("[a-f0-9]{64}", target))
+    context.update(action=action, target=target)
+
+
+def challenge(db, password, action, target, now):
+    with _access(db, now, "challenge") as (con, owner, context):
+        _verify(owner, password)
+        _scope(action, target, context)
+        return _issue(con, "confirmation", now, timedelta(minutes=5), context)
+
+
+def consume_confirmation(db, code, action, target, now):
+    """Consume in the separate identity store, even if a business update later fails."""
+    with _access(db, now, "consume_confirmation") as (con, owner, context):
+        _scope(action, target, context)
+        _, _, expected, bound = _token(con, "confirmation", code, now, context)
+        _require(expected == action and secrets.compare_digest(bound, target))
+        return owner[0]
+
+
+def audit(db, password, now):
+    with _access(db, now, "audit") as (con, owner, _):
+        _verify(owner, password)
+        rows = con.execute("SELECT at,operation,success,device_id,action,target FROM audit ORDER BY rowid DESC")
+        return [dict(at=at, operation=op, success=bool(ok), device_id=device, action=action, target=target)
+                for at, op, ok, device, action, target in rows]

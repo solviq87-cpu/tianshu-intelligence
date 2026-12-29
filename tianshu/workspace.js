@@ -31,7 +31,7 @@ function restoreScroll(saved){
 }
 function syncNavigation(){
   const group={market:"overview",session:"overview",events:"overview",pools:"home",outbox:"tracking",history:"review",learning:"review"}[section]||section;
-  for(const el of document.querySelectorAll("#main-nav button,#sections button,.top>button[id]")){
+  for(const el of document.querySelectorAll("#main-nav button,#sections button,#outbox")){
     const active=(el.dataset.route||el.id)===(el.closest("#main-nav")?group:section);
     el.classList.toggle("active",active);
     if(active)el.setAttribute("aria-current","page");else el.removeAttribute("aria-current");
@@ -95,7 +95,7 @@ async function summarizeSession(batch){
   const node=$("pulse"), request=new AbortController();
   workspaceRequest=request;
   try{
-    const res=await fetch("/api/session",{signal:request.signal,cache:"no-store"});
+    const res=await apiFetch("/api/session",{signal:request.signal,cache:"no-store"});
     if(!res.ok)throw Error();
     const data=await res.json();
     if(request.signal.aborted||batch!==run||!node.isConnected)return;

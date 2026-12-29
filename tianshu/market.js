@@ -76,7 +76,7 @@ function renderChart(batch,row){
     if(e.target.dataset.period){period=e.target.dataset.period;renderChart(batch,row);}
   };
   const query=new URLSearchParams({signal:row.signal_id,snapshot:row.snapshot_id,period:requested,basis});
-  fetch("/api/chart?"+query,{cache:"no-store",signal:request.signal}).then(response=>{
+  apiFetch("/api/chart?"+query,{cache:"no-store",signal:request.signal}).then(response=>{
     if(!response.ok)throw Error();
     return response.json();
   }).then(series=>{

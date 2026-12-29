@@ -117,7 +117,7 @@ async function renderStudies(area,reports){
     const id=studyChoice=reports[menu.selectedIndex].id;
     content.textContent="正在核对原判与研究留档…";
     try{
-      const res=await fetch("/api/studies?"+new URLSearchParams({report:id}),{signal:request.signal,cache:"no-store"});
+      const res=await apiFetch("/api/studies?"+new URLSearchParams({report:id}),{signal:request.signal,cache:"no-store"});
       if(!res.ok)throw Error();
       const report=await res.json();
       if(request.signal.aborted||!content.isConnected)return;
