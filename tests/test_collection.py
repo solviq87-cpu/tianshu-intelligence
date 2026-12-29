@@ -1,0 +1,204 @@
+"""The only network here is a disposable HTTP source on 127.0.0.1."""
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread, Event
+from urllib.parse import parse_qs, urlsplit
+from unittest import TestCase
+from unittest.mock import patch
+
+from tests.test_review import with_next
+from tianshu.archive import list_runs
+from tianshu.collection import Reader
+from tianshu.operations import verify_archive
+from tianshu.outbox import public_outbox
+from tianshu.review import public_reviews
+from tianshu.scheduler import run
+
+
+@contextmanager
+def feeds(values, calls):
+    class Endpoint(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            u = urlsplit(self.path)
+            key = u.path[1:]
+            query = parse_qs(u.query)
+            calls.append((key, query))
+            answer = values[key]
+            if callable(answer):
+                answer = answer(query)
+            if type(answer) is int:
+                self.send_response(answer)
+                self.send_header("Location", "/daily")
+                self.end_headers()
+                return
+            payload = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as http:
+        t = Thread(target=http.serve_forever, args=(0.01,), daemon=True)
+        t.start()
+        try:
+            yield f"http://127.0.0.1:{http.server_port}/"
+        finally:
+            http.shutdown()
+            t.join(4)
+
+
+def endpoint(url, source, upstream):
+    return dict(url=url, source=source, upstream=upstream, daily_limit=12, min_interval_ms=0)
+
+
+def inputs(url):
+    data, ref, rights, at = with_next()
+    routes = dict(context=endpoint(url+"context", rights["calendar"]["source"], rights["master"]["source"]),
+                  daily=endpoint(url+"daily", ref["source"], ref["quote_origin"]["upstream"]),
+                  reference=endpoint(url+"reference", ref["benchmark"]["source"], ref["benchmark"]["upstream"]))
+    plan = {k: rights[k] for k in ("batch_id", "sources", "evidence_ref", "local_analysis_and_archive")}
+    plan.update(routes=routes, valid_from=(at-timedelta(days=2)).isoformat(),
+                valid_until=(at+timedelta(days=2)).isoformat(), no_added_cost=True, automated_collection=True,
+                timeout_ms=3000, max_bytes=100000, daily_at="15:08:00", retry_seconds=3)
+    return plan, dict(context={k: rights[k] for k in ("calendar", "master")},
+                      daily=dict(snapshot=data, quote_origin=ref["quote_origin"]),
+                      reference={k: v for k, v in ref.items() if k not in ("batch_id", "source", "quote_origin")}), at
+
+
+class CollectionTests(TestCase):
+    def setUp(self):
+        self.db = Path(self.enterContext(TemporaryDirectory()))/"office.sqlite"
+        self.values, self.calls = {}, []
+        url = self.enterContext(feeds(self.values, self.calls))
+        self.plan, data, self.at = inputs(url)
+        self.values.update(data)
+
+    def cycle(self):
+        return run(self.db, self.plan, clock=lambda: self.at, once=True)
+
+    def test_background_http_close_freezes_once_and_recovers_partial_response(self):
+        ref = self.values["reference"]
+        self.values["reference"] = 429
+        self.at -= timedelta(seconds=1)
+        self.assertEqual(self.cycle()["state"], "waiting")
+        self.assertFalse(self.calls)
+        self.at += timedelta(seconds=1)
+        self.assertEqual(self.cycle()["close"]["state"], "rate_limit")
+        self.assertFalse(self.db.exists())
+        self.values["reference"] = ref
+        self.at += timedelta(seconds=1)
+        self.assertEqual(self.cycle()["close"]["state"], "rate_limit")
+        self.at += timedelta(seconds=2)
+        first = self.at
+        with patch("tianshu.auto_close.save", side_effect=ValueError("中断")):
+            self.assertEqual(self.cycle()["close"]["state"], "rejected")
+        self.assertEqual(verify_archive(self.db)["runs"], 0)
+        self.at += timedelta(seconds=9)
+        result = self.cycle()["close"]
+        self.assertEqual((result["state"], result["eligible"]), ("resume", 1))
+        self.assertEqual(self.cycle()["close"]["state"], "complete")
+        self.assertEqual([k for k,q in self.calls], ["context", "daily", "reference", "reference"])
+        for _, query in self.calls:
+            self.assertEqual(query, dict(mode=["daily"], trade_date=["2026-09-30"], batch_id=["test-only"]))
+        decision, = list_runs(self.db, self.at)
+        self.assertEqual(datetime.fromisoformat(decision["as_of"]), first)
+        review, = public_reviews(self.db, self.at, False)
+        self.assertEqual((review["state"], review["next_date"]), ("已冻结", "2026-10-08"))
+        self.assertEqual(len(public_outbox(self.db, self.at, False)["items"]), 1)
+        self.assertNotIn("private-", json.dumps(result))
+
+    def test_no_network_without_rights_or_before_close_and_no_following_redirects(self):
+        for change in (dict(no_added_cost=1), dict(automated_collection=False), dict(valid_until=self.at.isoformat()),
+                       dict(local_analysis_and_archive=False), dict(daily_at="11:00")):
+            with self.assertRaises(ValueError):
+                run(self.db, self.plan | change, once=True, clock=lambda: self.at)
+        route = self.plan["routes"]["reference"]
+        for change in (dict(upstream="unit-primary"), dict(url="http://example.invalid/reader"),
+                       dict(url="https://example.invalid/p?secret=x"), dict(daily_limit=0)):
+            plan = deepcopy(self.plan)
+            plan["routes"]["reference"] = route | change
+            with self.assertRaises(ValueError):
+                run(self.db, plan, once=True, clock=lambda: self.at)
+        self.assertFalse(self.calls)
+        self.values["context"] = 302
+        self.assertEqual(self.cycle()["close"]["state"], "rejected")
+        self.assertEqual(len(self.calls), 1)
+        self.at += timedelta(seconds=4)
+        self.values["context"] = b'{"x":1,"x":2}'
+        self.assertEqual(self.cycle()["close"]["state"], "rejected")
+        self.assertFalse(self.db.exists())
+
+    def test_one_worker_works_without_browser_and_does_not_replay_next_day(self):
+        stop = Event()
+        seen = []
+        def report(result):
+            seen.append(result)
+            with self.assertRaises(ValueError):
+                self.cycle()
+            if len(seen) == 2:
+                stop.set()
+        self.at -= timedelta(seconds=1)
+        def tick(seconds):
+            self.at += timedelta(seconds=seconds)
+        with patch.object(stop, "wait", tick):
+            run(self.db, self.plan, clock=lambda: self.at, stop=stop, report=report)
+        self.assertEqual(seen[0]["state"], "waiting")
+        self.assertEqual(seen[1]["close"]["state"], "new")
+        self.assertEqual(self.at.time().isoformat(), "15:08:00")
+        self.at += timedelta(days=1)
+        self.assertEqual(self.cycle()["state"], "closed")
+        self.assertEqual(len(self.calls), 3)
+
+    def test_revocation_during_collection_and_conflict_stop(self):
+        valid = True
+        context = self.values["context"]
+
+        def revoke(query):
+            nonlocal valid
+            valid = False
+            return context
+
+        self.values["context"] = revoke
+        run(self.db, self.plan, once=True, clock=lambda: self.at, current=lambda: valid)
+        self.assertEqual([k for k, q in self.calls], ["context"])
+        self.values["context"] = context
+        self.at += timedelta(seconds=4)
+        self.values["reference"]["closes"]["SZ:stock:990099"] += 1
+        self.assertEqual(self.cycle()["close"]["state"], "conflict")
+        self.at += timedelta(minutes=1)
+        self.assertEqual(self.cycle()["close"]["state"], "conflict")
+        self.assertEqual(len(self.calls), 4)
+        self.assertFalse(self.db.exists())
+
+    def test_next_open_day_does_not_overwrite_prior_receipts(self):
+        self.plan["valid_until"] = (self.at+timedelta(days=12)).isoformat()
+        self.cycle()
+        path = Reader(self.db, self.plan, lambda: self.at).path
+        audit = path.read_bytes()
+        self.at += timedelta(days=8)
+        self.assertEqual(self.cycle()["close"]["state"], "rejected")
+        self.assertEqual(path.with_name(path.name + ".2026-09-30").read_bytes(), audit)
+        self.assertEqual(self.calls[-1][1]["trade_date"], ["2026-10-08"])
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_reserved_quota_and_tamper_check_survive_restart(self):
+        self.plan["routes"]["reference"]["daily_limit"] = 1
+        self.values["reference"] = 429
+        self.cycle()
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle()["close"]["state"], "rate_limit")
+        self.assertEqual(len(self.calls), 3)
+        path = Reader(self.db, self.plan, lambda: self.at).path
+        path.write_text("{}")
+        with self.assertRaises(ValueError):
+            self.cycle()
+        self.assertEqual(len(self.calls), 3)
