@@ -157,6 +157,9 @@ def save_study(db, spec, grant, now):
                        "原报告内容或记录时间冲突，拒绝覆盖")
             else:
                 con.execute("INSERT INTO study_reports VALUES(?,?,?,?,?)", (key, spec["mode"], instant, frozen, key))
+                if spec["mode"] == "daily":
+                    from .notice_topics import capture_learning
+                    capture_learning(con, db, report, key, now)
         return key, not existing, outcomes["counts"]
     except (KeyError, TypeError, AttributeError, OverflowError, RecursionError, ArithmeticError) as exc:
         raise ValueError("研究证据、授权、数值或设置不完整") from exc

@@ -222,7 +222,11 @@ def ingest_events(db, data, permit, now, *, on_change=None):
         for event in data["events"]:
             row = rows.get(event["entity_id"])
             _check(row and row["sector"] == event["sector"], "事件与该批次的证券或板块不符")
-            count += _append(con, data, event, row["signal_id"], permit, now, on_change)
+            inserted = _append(con, data, event, row["signal_id"], permit, now, on_change)
+            if inserted and data["mode"] == "daily":
+                from .notice_topics import capture_official
+                capture_official(con, db, row["signal_id"], event, now)
+            count += inserted
         return count
 
 

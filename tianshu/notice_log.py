@@ -15,11 +15,15 @@ def _exists(con):
     return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notice_steps'").fetchone()
 
 
-def append_step(con, event, stage, at, data):
-    _check(con.in_transaction, "通知证据须与状态同事务留存")
+def create_steps(con):
     con.execute("""CREATE TABLE IF NOT EXISTS notice_steps(
         event INTEGER NOT NULL REFERENCES notice_events(id),stage TEXT NOT NULL,
         at TEXT NOT NULL,record TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(event,stage))""")
+
+
+def append_step(con, event, stage, at, data):
+    _check(con.in_transaction, "通知证据须与状态同事务留存")
+    create_steps(con)
     origin, = con.execute("SELECT digest FROM notice_events WHERE id=?", (event,)).fetchone()
     last = con.execute("SELECT stage,at,digest FROM notice_steps WHERE event=? ORDER BY rowid DESC LIMIT 1",
                        (event,)).fetchone()

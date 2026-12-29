@@ -9,7 +9,8 @@ from . import feishu, owner
 from .archive import _checked_runs, _transaction, _utc
 from .events import check_events, event_holds
 from .evidence import project_evidence
-from .notice_binding import private_policy, protect_claim
+from .notice_binding import TOPICS, private_policy, protect_claim
+from . import notice_topics
 from .notice_log import append_step
 from .outbox import _LABELS, _transition, capture_reviews, check_outbox, linked_change
 from .pipeline import _check, _fingerprint
@@ -18,6 +19,10 @@ from .review import check_reviews
 
 def _event(con, selection):
     day, entity, version = selection
+    if isinstance(entity, str) and notice_topics.TOPIC_ID.fullmatch(entity):
+        record = notice_topics.find(con, selection)
+        _check(record and type(version) is int and version > 0, "没有对应的可选通知版本")
+        return record
     _check(isinstance(entity, str) and STOCK.fullmatch(entity) and type(version) is int and version > 0,
            "请指定证券市场、代码及通知版本")
     record = con.execute("""SELECT s.run_id,s.signal_id,e.id,e.kind,e.digest,e.known_at,v.expires_at,v.expired,
@@ -59,16 +64,22 @@ def _review(con, selection, app, recipient, db, now, *, claimed=False):
         protect_claim(db, policy, now)
     used, = con.execute("SELECT COUNT(*) FROM notice_status WHERE attempt_day=?", (day,)).fetchone()
     _check(used - int(claimed) < policy["daily_limit"], "当日本人核准额度已用完")
-    hold = event_holds(con, now).get(signal)
-    _check((kind in ("selection", "recovery") and not hold)
-           or (kind in ("risk", "correction", "withdrawal") and hold == "block"),
-           "最新风险与该通知不符")
     run, = _checked_runs(con, run_id)
     check_reviews(con, run_id)
     _check(run["mode"] == "daily" and run.get("authorization_ref") and run.get("frozen_inputs")
            and run.get("session_evidence") and run.get("benchmark_source"),
            "正式日线核对依据不足，不可外发")
     project_evidence(run)
+    if kind in TOPICS:
+        body, source = notice_topics.content(con, run, run_id, event, signal, kind, known, policy, now)
+        text = (f"天枢智策 · {TOPICS[kind]} · 第 {version} 版\n{day} · {body}\n"
+                f"记录 {_local(known)} · 有效至 {_local(end)}（北京时间）\n仅供本人核对，以本机原件及最新风险为准。")
+        target = _fingerprint([event, signal, version, digest, text, end, policy])
+        return dict(target=target, text=text, policy=policy, event=event, end=end, known=known, source=source)
+    hold = event_holds(con, now).get(signal)
+    _check((kind in ("selection", "recovery") and not hold)
+           or (kind in ("risk", "correction", "withdrawal") and hold == "block"),
+           "最新风险与该通知不符")
     row, = [r for r in run["rows"] if r["signal_id"] == signal and r["entity_id"] == entity]
     _check(row["status"] == "eligible" and row["notification"] == "待审核"
            and all(state == "clear" for _, state, _ in row["risk"]),

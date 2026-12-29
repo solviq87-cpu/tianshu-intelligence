@@ -9,7 +9,8 @@ from tools.verify_daily import CHINA, normalized_id
 from .archive import _checked_runs, _transaction, _utc
 from .events import change_reference, check_events, event_holds
 from .notice_log import append_step, traces, public_steps
-from .notice_binding import action_id, active_binding, claimed_actions
+from .notice_binding import TOPICS, action_id, active_binding, claimed_actions
+from . import notice_topics
 
 _LABELS = {"selection": "首次入选", "risk": "风险变化", "review": "风险待核实",
            "correction": "关联更正", "withdrawal": "关联撤回", "recovery": "风险解除"}
@@ -54,6 +55,21 @@ def _add(con, signal, version, kind, digest, known, queued_at=None):
     con.execute("INSERT INTO notice_jobs(event,target) VALUES(?, 'owner')", (event,))
     if queued_at is not None:
         append_step(con, event, "queued", queued_at, {})
+    return event
+
+
+def create_queue(con):
+    con.execute("""CREATE TABLE notice_events(
+        id INTEGER PRIMARY KEY, signal INTEGER REFERENCES signals(id),
+        version INTEGER NOT NULL CHECK(version>=1), kind TEXT NOT NULL,
+        digest TEXT NOT NULL, known_at TEXT NOT NULL,
+        UNIQUE(signal,version), UNIQUE(signal,digest))""")
+    con.execute("""CREATE TABLE notice_jobs(
+        event INTEGER PRIMARY KEY REFERENCES notice_events(id),
+        target TEXT NOT NULL CHECK(target='owner'))""")
+    con.execute("""CREATE TABLE notice_status(
+        event INTEGER PRIMARY KEY REFERENCES notice_events(id), channel TEXT NOT NULL,
+        state TEXT NOT NULL, updated TEXT NOT NULL, attempt_day TEXT, proof TEXT UNIQUE)""")
 
 
 def capture_reviews(con, instant, run_id=None):
@@ -64,17 +80,7 @@ def capture_reviews(con, instant, run_id=None):
     if not _present(con):
         # A pre-extension database already has durable reviews. Import their
         # original decision times without changing any persisted expiry state.
-        con.execute("""CREATE TABLE notice_events(
-            id INTEGER PRIMARY KEY, signal INTEGER NOT NULL REFERENCES signals(id),
-            version INTEGER NOT NULL CHECK(version>=1), kind TEXT NOT NULL,
-            digest TEXT NOT NULL, known_at TEXT NOT NULL,
-            UNIQUE(signal,version), UNIQUE(signal,digest))""")
-        con.execute("""CREATE TABLE notice_jobs(
-            event INTEGER PRIMARY KEY REFERENCES notice_events(id),
-            target TEXT NOT NULL CHECK(target='owner'))""")
-        con.execute("""CREATE TABLE notice_status(
-            event INTEGER PRIMARY KEY REFERENCES notice_events(id), channel TEXT NOT NULL,
-            state TEXT NOT NULL, updated TEXT NOT NULL, attempt_day TEXT, proof TEXT UNIQUE)""")
+        create_queue(con)
         run_id = None
     elif run_id is None:
         return
@@ -140,7 +146,7 @@ def check_outbox(con):
     if not _present(con):
         return
     if con.execute("""SELECT 1 FROM notice_events e LEFT JOIN reviews v ON v.signal=e.signal
-                      WHERE v.signal IS NULL LIMIT 1""").fetchone():
+                      WHERE e.signal IS NOT NULL AND v.signal IS NULL LIMIT 1""").fetchone():
         raise ValueError("通知缺少关联待审记录")
     last = {}
     for signal, key, _, _, start, end, _, _, version, kind, digest, known, target in _entries(con):
@@ -153,10 +159,14 @@ def check_outbox(con):
             raise ValueError("通知与原信号、版本或待审记录不一致")
         last[signal] = version, known
     states = {"已入队", "派发中", "网关受理", "状态未知", "失败", "实收证据已核"}
-    for state, channel, stamp, day, proof, start, end, trade_day in con.execute("""
-            SELECT d.state,d.channel,d.updated,d.attempt_day,d.proof,e.known_at,r.expires_at,s.trade_date
+    query = """SELECT d.state,d.channel,d.updated,d.attempt_day,d.proof,e.known_at,r.expires_at,s.trade_date
             FROM notice_status d JOIN notice_events e ON d.event=e.id
-            JOIN signals s ON e.signal=s.id JOIN reviews r ON s.id=r.signal"""):
+            JOIN signals s ON e.signal=s.id JOIN reviews r ON s.id=r.signal"""
+    if notice_topics._exists(con):
+        query += """ UNION ALL SELECT d.state,d.channel,d.updated,d.attempt_day,d.proof,e.known_at,
+                        t.expires_at,t.trade_date FROM notice_status d JOIN notice_events e ON d.event=e.id
+                        JOIN notice_topics t ON t.event=e.id"""
+    for state, channel, stamp, day, proof, start, end, trade_day in con.execute(query):
         if (state not in states or not re.fullmatch("owner:[a-f0-9]{64}", channel)
                 or _utc(stamp) != stamp or stamp < start
                 or (state == "已入队" and (day is not None or stamp >= end))
@@ -164,6 +174,7 @@ def check_outbox(con):
                 or (proof is not None) != (state == "实收证据已核")
                 or proof is not None and not re.fullmatch("[a-f0-9]{64}", proof)):
             raise ValueError("通知占用、回执或设备关联有误")
+    notice_topics.check_topics(con)
     return traces(con)
 
 
@@ -210,7 +221,8 @@ def public_outbox(db, now, demo):
     if demo or not db.exists():
         return result
     claims = claimed_actions(db, now)
-    if active_binding(db, now):
+    binding = active_binding(db, now)
+    if binding:
         result.update(enabled=True, reason="已绑定本人私聊，仍需终端逐条确认")
     with _transaction(db, now) as (con, instant):
         for _ in _checked_runs(con):
@@ -246,6 +258,7 @@ def public_outbox(db, now, demo):
                 item["origin"] = origin
             latest[signal] = item
             result["items"].append(item)
+        result["items"].extend(notice_topics.public_items(con, instant, binding, holds, claims, steps))
         result["items"].sort(key=lambda r: (r["known_at"], r["version"]), reverse=True)
     return result
 
@@ -263,7 +276,8 @@ def _transition(con, signal_id, version, operation, now, policy=None, *, proof=N
     check_outbox(con)
     instant = _utc(now)
     day = now.astimezone(CHINA).date().isoformat()
-    row = con.execute("""SELECT e.id,e.kind,e.known_at,v.expires_at,v.expired,
+    topic = notice_topics.TOPIC_ID.fullmatch(signal_id) if isinstance(signal_id, str) else None
+    row = notice_topics.transition_row(con, signal_id, version) if topic else con.execute("""SELECT e.id,e.kind,e.known_at,v.expires_at,v.expired,
                      (SELECT MAX(version) FROM notice_events WHERE signal=s.id),s.trade_date
         FROM signals s JOIN reviews v ON v.signal=s.id JOIN notice_events e ON e.signal=s.id
         JOIN notice_jobs j ON j.event=e.id AND j.target='owner'
@@ -277,8 +291,11 @@ def _transition(con, signal_id, version, operation, now, policy=None, *, proof=N
         raise ValueError("不能回拨通知状态")
     if operation in ("approve", "claim"):
         if expired or instant >= end or day != trade_day:
-            con.execute("UPDATE reviews SET expired=1 WHERE signal IN "
-                        "(SELECT signal FROM notice_events WHERE id=?)", (event,))
+            if topic:
+                con.execute("UPDATE notice_topics SET expired=1 WHERE event=?", (event,))
+            else:
+                con.execute("UPDATE reviews SET expired=1 WHERE signal IN "
+                            "(SELECT signal FROM notice_events WHERE id=?)", (event,))
             return "已过期"
         if (version != latest or kind == "review"
                 or kind == "selection" and signal_id in event_holds(con, now)):
@@ -286,6 +303,7 @@ def _transition(con, signal_id, version, operation, now, policy=None, *, proof=N
         if (operation == "approve" and previous) or (operation == "claim" and state != "已入队"):
             return state
         if (not isinstance(policy, dict) or policy.get("new_private_binding") is not True
+                or kind in TOPICS and kind not in policy.get("topics", ())
                 or policy.get("owner_approved") is not True or policy.get("signal_id") != signal_id
                 or type(policy.get("version")) is not int or policy["version"] != version
                 or not isinstance(policy.get("channel"), str)

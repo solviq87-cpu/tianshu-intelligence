@@ -21,6 +21,7 @@ _COLUMNS = {
     "tracking_alerts": "mode signal_id previous_id kind change_id known_at",
     "notice_events": "id signal version kind digest known_at",
     "notice_jobs": "event target",
+    "notice_topics": "event topic version trade_date run_id origin expires_at expired revision",
     "notice_steps": "event stage at record digest",
     "notice_status": "event channel state updated attempt_day proof",
     "close_reviews": "run_id frozen digest",
