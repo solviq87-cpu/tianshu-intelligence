@@ -11,12 +11,12 @@ function moneyShort(s){
   if(!Number.isFinite(n))return String(s)+" 元";
   return n>=1e8?(n/1e8).toFixed(2)+" 亿":n>=1e4?(n/1e4).toFixed(2)+" 万":price(n)+" 元";
 }
+const balance=(up,flat,down,total)=>'<svg class="balance" viewBox="0 0 100 2" preserveAspectRatio="none" aria-hidden="true">'+
+    (total?'<rect width="100" height="2" fill="#178978"/><rect width="'+((up+flat)*100/total)+'" height="2" fill="#c3cdd7"/><rect width="'+(up*100/total)+'" height="2" fill="#d54c54"/>':'')+'</svg>';
 function renderMarket(batch){
   const v=batch.market_view, m=batch.breadth, c=batch.context;
   const data=v.sectors, view=$("market-view");
   const metric=(name,value,hint)=>'<div><small>'+esc(name)+'</small><strong>'+esc(value)+'</strong><small>'+esc(hint)+'</small></div>';
-  const balance=(up,flat,down,total)=>'<svg class="balance" viewBox="0 0 100 2" preserveAspectRatio="none" aria-hidden="true">'+
-    (total?'<rect width="100" height="2" fill="#178978"/><rect width="'+((up+flat)*100/total)+'" height="2" fill="#c3cdd7"/><rect width="'+(up*100/total)+'" height="2" fill="#d54c54"/>':'')+'</svg>';
   const counts=m?[m.qualified_up,m.qualified_flat,m.qualified_down,m.qualified_observed]:[v.up,v.flat,v.down,v.count];
   const limits=(g)=>g.limit_count?g.sealed+" / "+g.opened+" · 已核 "+g.limit_count+" 家":"限价缺证";
   view.innerHTML='<div class="market-grid"><section class="panel breadth"><div class="section-head"><h2>'+
@@ -54,8 +54,8 @@ function renderMarket(batch){
 }
 function openStock(batch,row,t=0){
   if(!runs.includes(batch)||!batch.rows.includes(row))return;
-  run=batch;reset();selected=row;tab=t;navigate("home");
-  $("details").scrollIntoView({block:"nearest"});
+  const prior=rememberPage();
+  run=batch;reset();selected=row;tab=t;navigate("home",prior);
 }
 const periods={intraday:"分时","5m":"5分","15m":"15分","30m":"30分","60m":"60分",day:"日",week:"周",month:"月",quarter:"季",year:"年"};
 let chartBasis="unadjusted";

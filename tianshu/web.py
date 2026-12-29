@@ -31,6 +31,8 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/outbox.js": ("outbox.js", "text/javascript"),
           "/tracking.js": ("tracking.js", "text/javascript"),
           "/events.js": ("events.js", "text/javascript"),
+          "/workspace.js": ("workspace.js", "text/javascript"),
+          "/workspace.css": ("workspace.css", "text/css"),
           "/app.js": ("app.js", "text/javascript")}
 
 
