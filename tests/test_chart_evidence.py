@@ -110,6 +110,27 @@ class ChartEvidenceTests(unittest.TestCase):
         self.assertEqual(earlier["points"][0]["close"], "10")
         self.assertEqual(len(earlier["adjustments"]), 1)
 
+    def test_rename_breaks_price_markers_and_factor_basis_even_after_name_returns(self):
+        runs = adjusted_history()
+        for run, name in zip(runs, ("合成甲", "合成乙", "合成乙", "合成甲", "合成甲")):
+            run["rows"][0]["name"] = name
+        old = runs[2]
+        old["rows"][0]["announcement_evidence"] = {"events": [
+            dict(published_at=old["as_of"], known_at=old["as_of"], title="仅旧名公告")]}
+        frozen = deepcopy(runs)
+        for basis in ("unadjusted", "forward", "backward"):
+            view = chart_series(runs[::-1], runs[-1], ENTITY, "day", basis)
+            self.assertEqual([p["close"] for p in view["points"]], ["5", "6"])
+            self.assertIsNone(view["points"][-1]["ma5"])
+            self.assertEqual([f["trade_date"] for f in view["adjustments"]], [r["trade_date"] for r in runs[3:]])
+            self.assertNotIn("仅旧名公告", json.dumps(view, ensure_ascii=False))
+            self.assertTrue(any("身份延续待核" in note for note in view["notes"]))
+            week, = chart_series(runs, runs[-1], ENTITY, "week", basis)["points"]
+            self.assertEqual((week["count"], week["complete"], week["volume"]), (2, False, "2000"))
+        earlier = chart_series(runs, old, ENTITY, "day")
+        self.assertEqual(earlier["markers"][-1]["title"], "仅旧名公告")
+        self.assertEqual(runs, frozen)
+
     def test_gap_or_future_factor_never_silently_falls_back(self):
         for change in ({"factor": "3"}, {"series": "other"}, {"action": "none"},
                        {"known_at": "2026-07-07T17:00:00+08:00"}):
