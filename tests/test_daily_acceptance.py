@@ -68,6 +68,18 @@ class DailyAcceptanceTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "共用上游"):
             verify_daily(shared, rows, require_independent=True)
+        # DNS aliases are not two independent prices, even in different files.
+        for name, relay in (("SSE", "https://www。sse。com。cn/table"),
+                            ("SZSE", "www｡sse｡org｡cn.:443/quotes"),
+                            ("深交所", "WWW．SZSE．CN。"),
+                            ("行情.example", "https://" + "行情.example".encode("idna").decode("ascii")),
+                            ("test-original", "https://TEST-ORIGINAL:443/prices")):
+            with self.subTest(relay=relay), self.assertRaisesRegex(ValueError, "共用上游"):
+                verify_daily(ref | {"quote_origin": origin | {"upstream": name},
+                                    "benchmark": bench | {"upstream": relay}}, rows, require_independent=True)
+        for host in ("www%2esse.com.cn", "https://unknown/report", "https:///missing", "quotes.example.."):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                verify_daily(ref | {"benchmark": bench | {"upstream": host}}, rows, require_independent=True)
         for patch in [
             {"source": "SYNTHETIC"}, {"source": "test-original"},
             {"upstream": "synthetic"}, {"upstream": "ＴＥＳＴ-original"},
