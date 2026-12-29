@@ -40,6 +40,8 @@ def _header(run):
         raise ValueError("留档模式或日期无效")
     as_of, end = _utc(run["as_of"]), _utc(run["expires_at"])
     if mode == "daily":
+        if "authorization_until" in run and end > _utc(run["authorization_until"]):
+            raise ValueError("当日日线有效期超过许可期限")
         end = _utc(daily_deadline(day, datetime.fromisoformat(end)))
     if as_of >= end or not isinstance(run["rows"], list) or not run["rows"]:
         raise ValueError("留档时段或记录无效")
@@ -111,6 +113,8 @@ def save(db: Path, run: dict, now: datetime) -> None:
             from .review import check_reviews
             check_reviews(con, existing[0])
             return
+        if mode == "daily" and "authorization_until" in run and instant >= _utc(run["authorization_until"]):
+            raise ValueError("本批日线授权已到期，不新增留档或待审记录")
         run_id = con.execute(
             "INSERT INTO runs(mode,trade_date,batch_id,as_of,frozen) VALUES(?,?,?,?,?)",
             (*key, as_of, frozen),

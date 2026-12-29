@@ -69,6 +69,8 @@ def _review(con, selection, app, recipient, db, now, *, claimed=False):
     _check(run["mode"] == "daily" and run.get("authorization_ref") and run.get("frozen_inputs")
            and run.get("session_evidence") and run.get("benchmark_source"),
            "正式日线核对依据不足，不可外发")
+    _check(run.get("authorization_until") and end <= _utc(run["authorization_until"]),
+           "原日线缺少覆盖本次通知的许可期限，不可外发")
     project_evidence(run)
     if kind in TOPICS:
         body, source = notice_topics.content(con, run, run_id, event, signal, kind, known, policy, now)
