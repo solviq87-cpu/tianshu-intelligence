@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"}[c]));
 const clock = (s) => new Date(s).toLocaleTimeString("zh-CN", {timeZone:"Asia/Shanghai",hour12:false});
+const stamp = s => new Date(s).toLocaleDateString("sv-SE", {timeZone:"Asia/Shanghai"})+" "+clock(s);
 const labels = {all:"全部证券",eligible:"入选",observe:"观察",blocked:"风险拦截",no_match:"未入选"};
 const icons = {
   all:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
@@ -97,7 +98,10 @@ function renderDetails(){
     $("evidence").innerHTML=r.risk.map(([name,state,reason])=>
       `<div class="check"><b>${esc(name)}</b><span class="badge ${state==="block"?"blocked":state==="clear"?"eligible":"observe"}">${state==="block"?"拦截":state==="clear"?"通过":"资料不足"}</span><p>${esc(reason)}</p></div>`).join("");
   } else {
-    const values={"数据用途":mode(run),"行情来源":origin(run),"交易日期":run.trade_date,"报价时间":clock(r.source_time),"接收时间":clock(r.received_time),"判定时间":clock(run.as_of),"价格口径":"人民币元 · 不复权","原规则版本":run.version,"通知状态":r.notification};
+    const values={"数据用途":mode(run),"行情来源":origin(run),"交易日期":run.trade_date,"报价时间":stamp(r.source_time),"接收时间":stamp(r.received_time),"判定时间":stamp(run.as_of),
+      ...(run.benchmark_source?{"核价来源":run.benchmark_source,"核价源时间":stamp(run.benchmark_time)}:{}),
+      ...(run.verified_at?{"核验时间":stamp(run.verified_at)}:{}),
+      "价格口径":"人民币元 · 不复权","原规则版本":run.version,"通知状态":r.notification};
     $("evidence").innerHTML="<dl>"+Object.entries(values).map(([k,v])=>`<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")+"</dl>";
   }
 }

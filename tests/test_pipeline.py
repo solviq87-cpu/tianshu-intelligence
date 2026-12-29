@@ -129,6 +129,12 @@ class PipelineTests(unittest.TestCase):
         # Isolated stand-ins exercise the scope checks without any real grant or I/O.
         self.data.update(mode=mode, calendar_source="unit-calendar", master_source="unit-master")
         self.ref["source"] = "unit-quotes"
+        self.ref["quote_origin"] = dict(upstream="unit-quotes", evidence_ref="unit-price-packet")
+        self.ref["benchmark"] = dict(
+            source="unit-prices", upstream="unit-prices", trade_date="2020-01-02",
+            source_time=self.ref["session_close"], received_time=self.ref["as_of"],
+            known_at=self.ref["as_of"], evidence_ref="unit-price-report", batch_id="unit-price-check",
+        )
         self.data["market"]["source"] = "unit-market"
         for item in self.data["observations"]:
             item["source"] = "unit-quotes"
@@ -137,7 +143,7 @@ class PipelineTests(unittest.TestCase):
             item["announcements"]["source"] = "unit-disclosures"
         return dict(
             mode=mode, batch_id=self.ref["batch_id"], trade_date="2020-01-02",
-            sources=["unit-calendar", "unit-master", "unit-quotes", "unit-market",
+            sources=["unit-calendar", "unit-master", "unit-quotes", "unit-market", "unit-prices",
                      "unit-factors", "unit-disclosures"],
             local_analysis_and_archive=True, evidence_ref="unit-test",
             calendar=dict(source="unit-calendar", trade_date="2020-01-02",
@@ -166,6 +172,32 @@ class PipelineTests(unittest.TestCase):
         permit["sources"].append("合成名册")
         with self.assertRaises(ValueError):
             analyze(self.data, self.ref, self.now, permit)
+
+    def test_exact_price_ratio_and_market_thresholds_do_not_add_false_signals(self):
+        first = self.data["evidence"][0]
+        entity = first["entity_id"]
+        factors = first["factors"]
+        factors.update(dict.fromkeys(factors, 0), positionScore=50, trendScore=60,
+                       maAlignmentScore=55, riskScore=20)
+        quote = next(o["payload"] for o in self.data["observations"] if o["entity_id"] == entity)
+        self.ref["reference_closes"][entity] = quote["reference_close_cny"] = 60
+        for close, expected, score in [
+            (61, "eligible", 65), (Decimal("60." + "9" * 45), "no_match", 35)
+        ]:
+            with self.subTest(close=close):
+                self.ref["closes"][entity] = quote["close_cny_unadjusted"] = close
+                row = self.rows(self.data)[entity]
+                self.assertEqual((row["status"], row["rules"][1]["score"]), (expected, score))
+        factors.update(dict.fromkeys(factors, 0), fundFlowScore=100, riskScore=20,
+                       oversoldScore=100, reversalScore=100, momentumScore=100,
+                       turnoverQualityScore=100, closeStrengthScore=0)
+        market = self.data["market"]["scores"]
+        market.update(dict.fromkeys(market, 75), riskScore=0)
+        for breadth, status in [(75, "eligible"), (Decimal("74." + "9" * 45), "no_match"),
+                                (Decimal("1e-500000"), "observe")]:
+            with self.subTest(breadth=breadth):
+                market["breadthScore"] = breadth
+                self.assertEqual(self.rows(self.data)[entity]["status"], status)
 
     def test_daily_expires_while_permitted_history_remains_separate(self):
         daily = self.permit_fixture("daily")

@@ -51,6 +51,29 @@ class DailyAcceptanceTests(unittest.TestCase):
         verify_daily(self.ref, [self.sz, self.sh])
         verify_daily(self.ref, [self.sh, self.sz])
 
+    def test_matching_prices_do_not_make_a_relay_independent(self):
+        rows = [self.sh, self.sz]
+        with self.assertRaises(ValueError):
+            verify_daily(self.ref, rows, require_independent=True)
+        origin = dict(upstream="test-original", evidence_ref="primary-file")
+        bench = dict(source="test-reader", upstream="test-external", evidence_ref="other-file",
+                     batch_id="other-batch", trade_date="2020-01-02",
+                     source_time=self.ref["session_close"], received_time=self.ref["as_of"],
+                     known_at=self.ref["as_of"])
+        ref = self.ref | {"quote_origin": origin, "benchmark": bench}
+        verify_daily(ref, rows, require_independent=True)
+        for patch in [
+            {"source": "SYNTHETIC"}, {"source": "test-original"},
+            {"upstream": "synthetic"}, {"upstream": "ＴＥＳＴ-original"},
+            {"upstream": "unknown"}, {"upstream": "未知"}, {"evidence_ref": ""},
+            {"evidence_ref": "primary-file"}, {"batch_id": "sample-A"},
+            {"source_time": "2020-01-02"}, {"source_time": None},
+            {"known_at": "2020-01-02T14:59:59+08:00"},
+            {"received_time": "2020-01-02T15:05:01+08:00"},
+        ]:
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                verify_daily(ref | {"benchmark": bench | patch}, rows, require_independent=True)
+
     def test_single_security_reference_and_empty_batch(self):
         one = self.ref | {"closes": {SH: 10}, "reference_closes": {SH: 9}}
         verify_daily(one, [self.sh])
@@ -78,7 +101,7 @@ class DailyAcceptanceTests(unittest.TestCase):
                       {"reference_closes": {SH: 9, SZ: 12, "BJ:stock:000000": 10}}]:
             with self.subTest(patch=patch), self.assertRaises(ValueError):
                 verify_daily(self.ref | patch, [self.sh, self.sz])
-        for bad in [0, -1, True, Decimal("NaN")]:
+        for bad in [0, -1, True, Decimal("NaN"), Decimal("1e-300000"), Decimal("1e300000")]:
             with self.subTest(value=bad), self.assertRaises(ValueError):
                 ref = self.ref | {"reference_closes": {SH: bad, SZ: 12}}
                 row = self.sh | {"payload": self.sh["payload"] | {"reference_close_cny": bad}}

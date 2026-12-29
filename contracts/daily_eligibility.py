@@ -1,6 +1,7 @@
 """Eligibility for one verified daily snapshot. No fetching, signals or dispatch."""
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date
 from decimal import Context, Decimal, localcontext
@@ -27,6 +28,7 @@ class DailyFacts:
     amount: Decimal | int | None
     amount_unit: str | None
     risk_score: Decimal | int | None
+    name: str | None = None
 
 
 Risk = Literal["clear", "unknown", "block"]
@@ -81,7 +83,7 @@ def _number(value: object) -> bool:
     return type(value) is int or (type(value) is Decimal and value.is_finite())
 
 
-def _score(value: object) -> bool:
+def valid_score(value: object) -> bool:
     # Bound the size of denominators before converting decimals to exact ratios.
     return (_number(value) and 0 <= value <= 100
             and (type(value) is int or abs(value.as_tuple().exponent) <= 256))
@@ -91,7 +93,7 @@ def _complete(parts: tuple[Contribution, ...]) -> bool:
     if not isinstance(parts, tuple) or len(parts) != len(_WEIGHTS):
         return False
     if not all(isinstance(p, Contribution) and isinstance(p.name, str)
-               and type(p.hit) is bool and _score(p.adjusted) for p in parts):
+               and type(p.hit) is bool and valid_score(p.adjusted) for p in parts):
         return False
     return {p.name for p in parts} == _WEIGHTS.keys()
 
@@ -110,7 +112,11 @@ def assess_daily(facts: DailyFacts, review: RiskReview | None,
         hard.append("停牌")
     elif facts.trade_status != "traded":
         missing.append("当日成交状态未确认")
-    if facts.is_st is True:
+    # A stale negative flag must not erase an explicit warning in the dated name.
+    name = unicodedata.normalize("NFKC", facts.name).strip() if isinstance(facts.name, str) else ""
+    if re.search(r"^(?:S\*?ST|\*+\s*ST|ST)|退市", name, re.IGNORECASE):
+        hard.append("证券简称含风险警示或退市标记")
+    elif facts.is_st is True:
         hard.append("风险警示证券")
     elif facts.is_st is not False:
         missing.append("风险警示状态未知")
@@ -125,7 +131,7 @@ def assess_daily(facts: DailyFacts, review: RiskReview | None,
         missing.append("成交额或人民币单位未核实")
     elif facts.amount < 5_000_000:
         hard.append("成交额不足500万元")
-    if not _score(facts.risk_score):
+    if not valid_score(facts.risk_score):
         missing.append("个股风险分缺失或无效")
     elif facts.risk_score >= 85:
         hard.append("个股风险分达到85")

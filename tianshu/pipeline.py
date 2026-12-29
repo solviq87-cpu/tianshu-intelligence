@@ -2,12 +2,13 @@
 
 from datetime import datetime, time
 from decimal import Context, Decimal, localcontext
+from fractions import Fraction
 from hashlib import sha256
 import json
 
 from contracts.daily_eligibility import DailyFacts, RiskReview, SnapshotKey, assess_daily
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, verify_daily
+from tools.verify_daily import CHINA, normalized_id, verify_daily
 from .strategy import evaluate
 
 VERSION = "1.0.0"
@@ -45,9 +46,13 @@ def _risk(record):
 
 
 def _announcements(record, entity, cutoff):
-    if not isinstance(record, dict) or not isinstance(record.get("items"), list):
+    if record is None:
         return "unknown", "公告覆盖未知"
-    _check(record.keys() <= {"covered", "source", "items"}, "公告汇总含未核验字段")
+    _check(isinstance(record, dict) and record.keys() <= {"covered", "source", "items"},
+           "公告汇总格式有误或含未核验字段")
+    if "items" not in record:
+        return "unknown", "公告覆盖未知"
+    _check(isinstance(record["items"], list), "公告明细必须为数组")
     complete = record.get("covered") is True and _text(record.get("source"))
     titles, blocked = [], False
     for item in record["items"]:
@@ -70,9 +75,8 @@ def _announcements(record, entity, cutoff):
     return "clear", summary or "已核对覆盖范围，无相关公告"
 
 
-def _check_session(data, ref, permit, day):
-    """Match the independent, effective-dated calendar and security master."""
-    cutoff = parse_timestamp(ref["as_of"])
+def _check_session(data, ref, permit, day, cutoff):
+    """All external evidence must have been knowable at the original decision."""
     calendar, master = permit.get("calendar"), permit.get("master")
     for record, source in ((calendar, data["calendar_source"]), (master, data["master_source"])):
         _check(isinstance(record, dict) and record.get("source") == source
@@ -80,6 +84,10 @@ def _check_session(data, ref, permit, day):
                and parse_timestamp(record.get("known_at")) <= cutoff,
                "日历或名册来源、日期、可知时刻不符")
     shared = {"source", "trade_date", "known_at"}
+    benchmark = ref["benchmark"]
+    known = parse_timestamp(benchmark["known_at"])
+    _check(known <= cutoff and ("decision_at" in data or parse_timestamp(benchmark["received_time"]) <= known),
+           "核价证据晚于原判定或当日尚未接收")
     _check(calendar.keys() == shared | {"is_open", "session_close"}
            and master.keys() == shared | {"securities"}, "日历或名册含未核验字段")
     _check(calendar.get("is_open") is True
@@ -98,23 +106,28 @@ def _check_session(data, ref, permit, day):
                        for k in ("tradable", "is_st")), "证券身份、板块或交易状态与独立名册不符")
 
 
-def _authorize(data, reference, permit, day, now):
+def _authorize(data, reference, permit, day, now, cutoff):
     mode = data["mode"]
     _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
     sources = {data["calendar_source"], data["master_source"], reference["source"]}
     for record in [data["market"], *data["evidence"]]:
         sources.add(record.get("source"))
         announcements = record.get("announcements")
-        if isinstance(announcements, dict) and announcements.get("source"):
-            sources.add(announcements["source"])
+        if isinstance(announcements, dict):
+            if announcements.get("items"):
+                _check(_text(announcements.get("source")), "含公告明细时必须提供获准来源")
+            if announcements.get("source"):
+                sources.add(announcements["source"])
     _check(all(map(_text, sources)), "缺少数据、日历或证券名册来源")
     if mode == "synthetic":
         _check(reference["source"] == "synthetic", "合成输入须使用合成来源")
         return
-    _check(not any("synthetic" in s.lower() or "合成" in s for s in sources),
+    sources.update((reference["quote_origin"]["upstream"], reference["benchmark"]["source"],
+                    reference["benchmark"]["upstream"]))
+    _check(not any("synthetic" in key or "合成" in key for key in map(normalized_id, sources)),
            "禁止将合成输入改标为真实或历史数据")
     # The operator must verify the underlying agreement outside the program.
-    _check(isinstance(permit, dict) and _text(permit.get("evidence_ref"))
+    _check(isinstance(permit, dict) and normalized_id(permit.get("evidence_ref"))
            and permit.get("mode") == mode and permit.get("trade_date") == day
            and permit.get("batch_id") == reference["batch_id"]
            and isinstance(permit.get("sources"), list) and sources <= set(permit["sources"])
@@ -124,7 +137,7 @@ def _authorize(data, reference, permit, day, now):
     _check(set(permit) == {"mode", "trade_date", "batch_id", "sources", "evidence_ref",
                            "local_analysis_and_archive", "valid_until", "calendar", "master"},
            "本地核对材料缺失或含未核验字段")
-    _check_session(data, reference, permit, day)
+    _check_session(data, reference, permit, day, cutoff)
 
 
 def _canonical(value):
@@ -146,10 +159,14 @@ def _fingerprint(obj):
 
 def _run(data, ref, now, permit):
     _check(now.utcoffset() is not None, "当前时刻缺少时区")
-    _check(data.keys() <= {"observations", "mode", "expires_at", "calendar_source",
+    _check(data.keys() <= {"observations", "mode", "decision_at", "expires_at", "calendar_source",
                            "master_source", "evidence", "market"}, "快照含未核验字段")
-    verify_daily(ref, data["observations"])
-    cutoff = parse_timestamp(ref["as_of"])
+    verify_daily(ref, data["observations"], require_independent=data.get("mode") != "synthetic")
+    verified = parse_timestamp(ref["as_of"])
+    _check("decision_at" not in data or data["mode"] == "historical",
+           "仅历史回放可另列原判定时刻")
+    decision_at = data.get("decision_at", ref["as_of"])
+    cutoff = parse_timestamp(decision_at)
     close_time = parse_timestamp(ref["session_close"])
     expires = parse_timestamp(data["expires_at"])
     session = close_time.astimezone(CHINA)
@@ -159,7 +176,9 @@ def _run(data, ref, now, permit):
     _check(day.weekday() < 5 and session.time() == time(15),
            "仅支持沪深北普通交易日北京时间15点收盘的股票日线")
     batch = ref["batch_id"]
-    _check(cutoff <= now and cutoff < expires, "判定时间越界或有效窗口无效")
+    _check(close_time <= cutoff <= verified <= now and cutoff < expires
+           and cutoff.astimezone(CHINA).date() == day,
+           "原判定须在交易日收盘后且处于有效窗口内，跨日核验须提供当时判定时刻")
     if data["mode"] == "daily":
         _check(day == now.astimezone(CHINA).date() and now < expires,
                "非当日日线或已过期，请按获准历史用途复核")
@@ -169,7 +188,7 @@ def _run(data, ref, now, permit):
     by_key = {e["entity_id"]: e for e in records}
     _check(len(records) == len(by_key) and by_key.keys() == ref["closes"].keys(),
            "证券证据重复、缺失或超出核对范围")
-    _authorize(data, ref, permit, day.isoformat(), now)
+    _authorize(data, ref, permit, day.isoformat(), now, cutoff)
     market = data["market"]
     _check(market.keys() <= {"trade_date", "batch_id", "known_at", "source", "scores", "risk"},
            "市场证据含未核验字段")
@@ -190,18 +209,24 @@ def _run(data, ref, now, permit):
                              "is_st", "tradable", "factors", "sector_risk", "announcements"},
                "个股证据含未核验字段")
         known = _proof(ev, day.isoformat(), batch, cutoff)
-        _check(known >= parse_timestamp(obs["received_time"]), "当日因子早于本次行情接收")
+        received = parse_timestamp(obs["received_time"])
+        # A later download of a historical quote cannot change the original
+        # information set. Current decisions still require actual receipt.
+        if "decision_at" in data:
+            _check(known >= parse_timestamp(obs["source_time"]), "历史因子早于行情源时刻")
+        else:
+            _check(known >= received, "当日因子早于本次行情接收")
         _check(_text(ev.get("name")) and _text(ev.get("sector")), "缺少证券名称或板块")
         quote = obs["payload"]
         price, prior = quote["close_cny_unadjusted"], quote["reference_close_cny"]
-        pct = (Decimal(price) - prior) * 100 / prior
+        pct = (Fraction(price) - Fraction(prior)) * 100 / Fraction(prior)
         factors = ev.get("factors", {})
         _check(isinstance(factors, dict), "因子格式有误")
         key = SnapshotKey(entity, day, batch, _fingerprint([obs, ev, market]))
         turnover = ev.get("turnover_pct")
         facts = DailyFacts(key, obs["quality"], quote["trade_status"], ev.get("is_st"),
                            ev.get("tradable"), turnover, ev.get("amount"),
-                           ev.get("amount_unit"), factors.get("riskScore"))
+                           ev.get("amount_unit"), factors.get("riskScore"), name=ev["name"])
         sector, sector_reason = _risk(ev.get("sector_risk"))
         announcements, ann_reason = _announcements(ev.get("announcements"), entity, known)
         review = RiskReview(key, market_state, sector, announcements)
@@ -217,7 +242,8 @@ def _run(data, ref, now, permit):
             "snapshot_id": key.snapshot_id, "source_time": obs["source_time"],
             "received_time": obs["received_time"], "status": result.status,
             "reasons": reasons, "rules": rules, "price": str(price), "prior": str(prior),
-            "pct": f"{pct:+.2f}", "amount": str(facts.amount) if facts.amount_unit == "CNY"
+            "pct": f"{Decimal(pct.numerator) / pct.denominator:+.2f}",
+            "amount": str(facts.amount) if facts.amount_unit == "CNY"
             and type(facts.amount) in (int, Decimal) and facts.amount >= 0 else None,
             "turnover": str(turnover) if type(turnover) in (int, Decimal) and turnover >= 0 else None,
             "risk": [["市场", market_state, market_reason], ["板块", sector, sector_reason],
@@ -225,7 +251,10 @@ def _run(data, ref, now, permit):
         })
     return {
         "trade_date": day.isoformat(), "batch_id": batch, "source": ref["source"],
-        "mode": data["mode"], "as_of": ref["as_of"], "expires_at": data["expires_at"],
+        "mode": data["mode"], "as_of": decision_at, "expires_at": data["expires_at"],
+        **({"verified_at": ref["as_of"]} if "decision_at" in data else {}),
+        **({"benchmark_source": ref["benchmark"]["source"],
+            "benchmark_time": ref["benchmark"]["source_time"]} if data["mode"] != "synthetic" else {}),
         "version": VERSION, "rows": rows,
         # Retain the actual point-in-time evidence locally, never return it over HTTP.
         "frozen_inputs": _canonical([ref, data]),

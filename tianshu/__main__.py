@@ -44,7 +44,9 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "demo":
-            db = ROOT / "runtime" / "synthetic-v1.sqlite"
+            # The exact arithmetic changes some frozen example explanations.
+            # Preserve any previous demo snapshot for rollback.
+            db = ROOT / "runtime" / "synthetic-v1-exact.sqlite"
             examples = ROOT / "examples"
             ingest(db, examples / "synthetic.json", examples / "reference.json", demo=True)
             serve(db, args.host, args.port, demo=True)
