@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"}[c]));
 const clock = (s) => new Date(s).toLocaleTimeString("zh-CN", {timeZone:"Asia/Shanghai",hour12:false});
-const stamp = s => new Date(s).toLocaleDateString("sv-SE", {timeZone:"Asia/Shanghai"})+" "+clock(s);
+const stamp = s => new Date(s).toLocaleDateString("sv-SE", {timeZone:"Asia/Shanghai"})+" "+clock(s)+(s.match(/\.\d+/)?.[0]||"");
 const labels = {all:"全部证券",eligible:"入选",observe:"观察",blocked:"风险拦截",no_match:"未入选"};
 const icons = {
   all:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
@@ -46,6 +46,15 @@ function recordSummary(batch){
 const mode = r => r.mode==="synthetic"?"合成样例":r.mode==="historical"?"历史回放":r.expired?"历史留档":"盘后日线";
 const origin = r => r.mode==="synthetic"?"合成数据":r.source;
 const tabNames = ["策略依据", "风险审核", "行情证据"];
+const attribution = proof => proof ? esc(proof.source)+(proof.known_at?" · 可知于 "+esc(stamp(proof.known_at)):"") : "原留档未记录来源";
+function riskEvidence(r,name,reason){
+  if(name==="市场")return attribution(run.market_evidence);
+  if(name==="板块")return "个股证据 · "+attribution(r.stock_evidence);
+  const proof=r.announcement_evidence;
+  return attribution(proof)+(proof?.events||[]).map(event=>
+    "<br>"+(reason===event.title?"":esc(event.title)+" · ")+"发布 "+esc(stamp(event.published_at))+
+    " · 首次可知 "+esc(stamp(event.known_at))).join("");
+}
 let runs=[], run, selected, filter="all", tab=0, archiving=false;
 function reset(){
   selected=null; tab=0; filter="all"; $("search").value="";
@@ -112,17 +121,20 @@ function renderDetails(){
     <button class="back" id="back">↑ 返回证券清单</button></div>`;
   $("back").onclick=()=>$("stocks").scrollIntoView();
   if(tab===0){
-    $("evidence").innerHTML=(r.rules.length<5?'<p class="check muted">缺少部分数据，仅展示可复算的策略。</p>':'')+
+    $("evidence").innerHTML='<div class="check muted">个股因子 · '+attribution(r.stock_evidence)+
+      '<br>市场分项 · '+attribution(run.market_evidence)+'</div>'+
+      (r.rules.length<5?'<p class="check muted">缺少部分数据，仅展示可复算的策略。</p>':'')+
       r.rules.map(s=>`<details><summary class="rulehead"><b>${esc(s.name)}</b>
         <span class="points">${s.score} 分 · 门槛 ${s.threshold}</span>
         <span class="${s.hit?"hit":"muted"}">${s.hit?"命中":"未命中"}</span>${icon("down")}</summary>
         <ul>${s.reasons.map(x=>'<li>'+esc(readable(x))+'</li>').join("")}</ul></details>`).join("");
   } else if(tab===1){
     $("evidence").innerHTML=r.risk.map(([name,state,reason])=>
-      `<div class="check"><b>${esc(name)}</b><span class="badge ${state==="block"?"blocked":state==="clear"?"eligible":"observe"}">${state==="block"?"拦截":state==="clear"?"通过":"资料不足"}</span><p>${esc(reason)}</p></div>`).join("");
+      `<div class="check"><b>${esc(name)}</b><span class="badge ${state==="block"?"blocked":state==="clear"?"eligible":"observe"}">${state==="block"?"拦截":state==="clear"?"通过":"资料不足"}</span><p>${esc(reason)}</p><small>${riskEvidence(r,name,reason)}</small></div>`).join("");
   } else {
     const values={"数据用途":mode(run),"行情来源":origin(run),"交易日期":run.trade_date,"报价时间":stamp(r.source_time),"接收时间":stamp(r.received_time),"判定时间":stamp(run.as_of),
       ...(run.benchmark_source?{"核价来源":run.benchmark_source,"核价源时间":stamp(run.benchmark_time)}:{}),
+      ...(run.benchmark_received?{"核价接收":stamp(run.benchmark_received),"核价可知":stamp(run.benchmark_known)}:{}),
       ...(run.verified_at?{"核验时间":stamp(run.verified_at)}:{}),
       "价格口径":"人民币元 · 不复权","原规则版本":run.version,"通知状态":r.notification};
     for(const [field,label,unit] of [["turnover_pct","换手率","%"],["volume_ratio","量比"," 倍"]]){
@@ -169,7 +181,9 @@ async function load(keepSelection=false){
     if(!res.ok)throw Error();
     runs=await res.json();
     const next=runs.find(r=>run && r.batch_id===run.batch_id && r.trade_date===run.trade_date && r.mode===run.mode);
-    run=next||runs[0];
+    // Manual reload opens the latest decision. A deadline refresh keeps
+    // the batch being inspected without changing the selected security.
+    run=keepSelection && next ? next : runs[0];
     $("batch").replaceChildren(...runs.map((r,i)=>new Option(r.trade_date+" · "+mode(r)+(runs.length>1?" "+clock(r.as_of):""),i)));
     if(keepSelection && next){
       selected=next.rows.find(r=>selected && r.signal_id===selected.signal_id);
