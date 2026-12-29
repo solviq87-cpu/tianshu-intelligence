@@ -20,7 +20,8 @@ from tianshu.pipeline import _canonical, _fingerprint, analyze
 from tianshu.pool_archive import _previous
 from tianshu.review import public_reviews
 from tianshu.session import market_phase
-from tianshu.session_store import ingest_session, public_session
+from tianshu.session_store import ingest_session, public_session, session_scope
+from tianshu.web import public_runs
 
 
 def close_inputs(day=DAY):
@@ -172,6 +173,12 @@ class SelectionTests(TestCase):
         p["quotes"]["items"][0]["speed_pct"] = 0
         with patch("tianshu.momentum.momentum_ranking", side_effect=AssertionError):
             save(self.db, analyze(daily, ref, now, grant), now)
+        daily = public_runs(self.db, now, False, focus="latest")[0]
+        scope = result["session_scope"]
+        self.assertNotIn("batch_id", result)
+        self.assertEqual(scope, daily["session_scope"])
+        for change in (dict(batch_id="different"), dict(mode="historical"), dict(trade_date=_previous(DAY))):
+            self.assertNotEqual(scope, session_scope(daily | change))
         review = public_reviews(self.db, now, False)[0]["rows"][0]
         self.assertEqual([s["first_price"] for s in review["screens"]], ["10.2", "10.4"])
         self.assertEqual(review["price"], "10")

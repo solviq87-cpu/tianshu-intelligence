@@ -113,6 +113,8 @@ async function workspacePage(url,display,refresh=false,saved=null){
     if(request.signal.aborted)return;
     $("mode").textContent="";
     area.replaceChildren();
+    area.replaceChildren();
+    $("mode").textContent="";
     $("caption").textContent="读取失败，请检查本机服务和留档后重试。";
   }
 }
@@ -141,6 +143,7 @@ function render(saved=null){
   if(!run){
     $("caption").textContent="暂无留档，请先在本机运行获授权的日线批次。";
     if(section==="overview")renderOverview(area,run);
+    if(section==="lookup")renderLookup(area,saved);
     return;
   }
   if(archiving){
@@ -159,7 +162,7 @@ function render(saved=null){
   if(bound){workspacePage(url(run),display,false,saved);return;}
   if(showingMarket){renderMarket(run);restoreScroll(saved);return;}
   if(section==="overview"){renderOverview(area,run);restoreScroll(saved);return;}
-  if(section==="lookup"){renderLookup(area);restoreScroll(saved);return;}
+  if(section==="lookup"){renderLookup(area,saved);return;}
   if(priorPage&&selected){
     $("title").textContent="个股详情";
     $("caption").textContent=stamp(run.as_of)+" · "+origin(run)+" · 原批次";

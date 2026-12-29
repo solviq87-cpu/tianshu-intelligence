@@ -51,6 +51,40 @@ function sessionEvidence(row){
   if(row.reasons.length)fields.push(["需注意",esc(row.reasons.join(" · "))]);
   return fields.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
 }
+function sessionMode(data){
+  return data.mode==="intraday"?"本机观测":data.mode==="historical"?"历史回放":"合成样例";
+}
+function sameSession(batch,data){
+  return batch?.session_scope&&batch.session_scope===data.session_scope;
+}
+function sessionDaily(data){
+  const linked=new Map();
+  const batch=runs.find(r=>sameSession(r,data));
+  if(!batch)return linked;
+  const prior=v=>String(v).replace(/(\.\d*?)0+$/,"$1").replace(/\.$/,"");
+  const tape=new Map(data.rows.map(r=>[r.entity_id,r]));
+  for(const row of batch.rows){
+    const item=tape.get(row.entity_id);
+    if(item&&row.name===item.name&&row.sector===item.sector&&prior(row.prior)===prior(item.prior)){
+      linked.set(row.entity_id,{batch,row});
+    }
+  }
+  return linked;
+}
+function wireSessionDaily(area,daily){
+  for(const b of area.querySelectorAll("[data-session-daily]")){
+    const link=daily.get(b.dataset.sessionDaily);
+    if(link)b.onclick=()=>openStock(link.batch,link.row);
+  }
+}
+function sessionRows(rows,open,daily){
+  return rows.map(r=>`<details data-entity="${esc(r.entity_id)}" ${open.has(r.entity_id)?"open":""}>
+      <summary class="session-row"><span><b>${esc(r.name)}</b><small>${esc(code(r))}</small></span>
+      <span>${r.price===null?"—":price(r.price)}<small>前收 ${price(r.prior)}</small></span>
+      <span>${r.focus?"重点 · ":""}${esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
+      ${icon("down")}</summary><dl>${sessionEvidence(r)}</dl>
+      ${daily.has(r.entity_id)?`<button class="text-link" data-session-daily="${esc(r.entity_id)}">查看同批日线判定 →</button>`:""}</details>`).join("");
+}
 function renderSession(area,data){
   if(!data||data.unavailable){
     $("caption").textContent=data?.unavailable||"尚无盘中留档。导入有效的盘中快照后可查看观测轨迹。";
@@ -59,11 +93,14 @@ function renderSession(area,data){
     return;
   }
   const c=data.coverage, plan=data.refresh, live=data.mode==="intraday";
-  $("mode").textContent=live?"本机观测":data.mode==="historical"?"历史回放":"合成样例";
+  $("mode").textContent=sessionMode(data);
   $("caption").textContent=data.phase+" · 批次 "+stamp(data.as_of)+" · "+(live?"核对于 ":"按原时点核对 ")+clock(data.checked_at)+" · 仅供观察";
   const lanes={event:"事件优先",focus:"重点轮转",market:"基础覆盖"};
   const delays=c.delays_ms;
-  const open=new Set([...area.querySelectorAll("details[open]")].map(e=>e.dataset.entity));
+  const daily=sessionDaily(data);
+  const open=new Set(area.dataset.scopeRef===data.session_scope?
+    [...area.querySelectorAll("details[open]")].map(e=>e.dataset.entity):[]);
+  area.dataset.scopeRef=data.session_scope;
   const ticker=id=>esc(id.replace(":stock:"," "));
   const statistics=[["本批可见价格",c.available+" / "+c.total],["报价距核对时点 ≤ 15 秒",c.fresh],
     ["重点证券",c.focus],["最慢接收",delays.length?delays.at(-1)+" 毫秒":"无有效回包"]];
@@ -77,16 +114,13 @@ function renderSession(area,data){
     ${screenPanel(data)}
     <div class="panel data-panel"><div class="section-head"><h2>竞价、封板与异动</h2>
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>
-    ${data.rows.map(r=>`<details data-entity="${esc(r.entity_id)}" ${open.has(r.entity_id)?"open":""}>
-      <summary class="session-row"><span><b>${esc(r.name)}</b><small>${ticker(r.entity_id)}</small></span>
-      <span>${r.price===null?"—":price(r.price)}<small>前收 ${price(r.prior)}</small></span>
-      <span>${r.focus?"重点 · ":""}${esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
-      ${icon("down")}</summary><dl>${sessionEvidence(r)}</dl></details>`).join("")}</div>
+    ${sessionRows(data.rows,open,daily)}</div>
     <div class="panel data-panel"><div class="section-head"><h2>刷新安排</h2><small>仅按本批预算核算，未发起外部请求</small></div>
     ${plan.batches.map(s=>`<p class="check">${lanes[s.lane]}　${s.entities.map(ticker).join("、")}</p>`).join("")||'<p class="muted">当前没有可执行的刷新批次</p>'}
     ${plan.waiting.length?'<p>在途或等待　'+plan.waiting.map(ticker).join("、")+'</p>':""}
     ${plan.cancelled.length?'<p>已超时　'+plan.cancelled.map(ticker).join("、")+'</p>':""}
     ${plan.backoff.map(e=>`<p>${ticker(e.entity_id)} · ${why[e.reason]}，暂停重试</p>`).join("")}</div>`;
+  wireSessionDaily(area,daily);
   for(const button of area.querySelectorAll("[data-screen-stock]")){
     button.onclick=()=>{
       const item=area.querySelector('details[data-entity="'+CSS.escape(button.dataset.screenStock)+'"]');
