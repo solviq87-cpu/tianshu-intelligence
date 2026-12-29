@@ -17,7 +17,7 @@ from tests.test_session import A, B, BATCH, DAY, packet, ts
 from tests.test_session_proof import proof_fixture
 from tianshu.archive import backup, save
 from tianshu.pipeline import _canonical, _fingerprint, analyze
-from tianshu.pool_archive import _previous
+from tianshu.pool_archive import _bar_source, _previous
 from tianshu.review import public_reviews
 from tianshu.session import market_phase
 from tianshu.session_store import ingest_session, public_session, session_scope
@@ -218,6 +218,20 @@ class SelectionTests(TestCase):
         view = public_session(self.db, now, False)
         self.assertIn("名册", view["screens"][0]["gap"])
         self.assertEqual(view["coverage"]["available"], 2)
+
+    def test_opening_rejects_a_different_name_and_checks_the_shared_close_once(self):
+        data, ref, grant = close_inputs(_previous(DAY))
+        data["evidence"][1]["name"] = grant["master"]["securities"][B]["name"] = "合成旧名"
+        prior = datetime.fromisoformat(ref["as_of"])
+        save(self.db, analyze(data, ref, prior, grant), prior)
+        snapshot, permit, now = screen_fixture(True)
+        with patch("tianshu.pool_archive._bar_source", wraps=_bar_source) as verify:
+            ingest_session(self.db, snapshot, permit, now)
+            self.assertEqual(verify.call_count, 1)
+        view = public_session(self.db, now, False)
+        self.assertEqual(view["coverage"]["available"], 2)
+        self.assertIsNone(view["screens"][0]["count"])
+        self.assertIn("相邻交易日", view["screens"][0]["gap"])
 
     def test_reject_future_unsupported_and_misbound_packets_atomically(self):
         for target, update in [

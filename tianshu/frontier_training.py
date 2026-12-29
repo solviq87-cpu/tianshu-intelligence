@@ -66,6 +66,7 @@ def _histories(runs, cutoff):
             value = series[0]
             prior = histories[entity]
             if prior:
+                _check(prior[-1]["name"] == row["name"], "训练证券名称变化，身份延续待核")
                 _check(prior[-1]["trade_date"] == last_day and prior[-1]["close"] == value["prior"],
                        "训练个股日线有缺口或价格口径中断")
             prior.append(value | {"name": row["name"], "as_of": run["as_of"]})

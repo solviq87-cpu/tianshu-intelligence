@@ -249,24 +249,46 @@ def _previous(day):
     return prev.isoformat()
 
 
-def _history(con, run, row, current):
-    if current is None:
-        return []
-    return prior_bars(con, run, row) + [current]
+def _bar_source(con, run_id):
+    """Get the identity from the frozen decision, including for old unnamed bars."""
+    record = con.execute("SELECT frozen,digest FROM pool_batches WHERE run_id=?", (run_id,)).fetchone()
+    _check(bool(record), "日线来源批次缺失")
+    source, = _checked_runs(con, run_id)
+    _read(con, run_id, source, *record)
+    stocks = {r["entity_id"]: (r.get("name"), r["snapshot_id"]) for r in source["rows"]}
+    if source.get("session_evidence"):
+        _, master = json.loads(source["session_evidence"])
+        _check(all(not name or master["securities"][entity]["name"] == name
+                   for entity, (name, _) in stocks.items()), "历史判定名称与当时证券名册冲突")
+    return (source["mode"], source["trade_date"], _utc(source["as_of"]),
+            _utc(source.get("verified_at", source["as_of"])), stocks)
 
 
-def prior_bars(con, run, row, *, limit=-1, verified=None):
-    """Only adjacent closes matching each day's applicable reference price."""
+def prior_bars(con, run, row, *, limit=-1, sources=None):
+    """Take only the contiguous suffix matching the current identity and reference chain."""
     result = []
-    day, price = run["trade_date"], row["prior"]
-    records = con.execute("""SELECT trade_date,bar,run_id FROM pool_bars WHERE mode=? AND entity_id=?
+    # Share compact identity indexes within one closing batch or live scan.
+    # Do not cache a complete archived batch for every historical date.
+    if sources is None:
+        sources = {}
+    day, price, entity = run["trade_date"], row["prior"], row["entity_id"]
+    through = _utc(run.get("verified_at", run["as_of"]))
+    records = con.execute("""SELECT trade_date,bar,run_id,as_of FROM pool_bars WHERE mode=? AND entity_id=?
                              AND trade_date<? AND as_of<=? ORDER BY trade_date DESC LIMIT ?""",
-                          (run["mode"], row["entity_id"], day, _utc(run["as_of"]), limit))
-    for previous, frozen, run_id in records:
-        if previous != _previous(day) or (verified and not verified(run_id)):
+                          (run["mode"], entity, day, _utc(run["as_of"]), limit))
+    for previous, frozen, run_id, as_of in records:
+        if previous != _previous(day):
             break
         prior = json.loads(frozen)
         if Decimal(prior["close"]) != Decimal(price):
+            break
+        if run_id not in sources:
+            sources[run_id] = _bar_source(con, run_id)
+        mode, date_key, stamp, verified_at, stocks = sources[run_id]
+        _check((mode, date_key, stamp) == (run["mode"], previous, as_of)
+               and (prior["entity_id"], prior["trade_date"], _utc(prior["as_of"])) == (entity, previous, as_of)
+               and entity in stocks and stocks[entity][1] == prior["snapshot_id"], "历史行情与原判证券或快照不符")
+        if verified_at > through or not stocks[entity][0] or stocks[entity][0] != row.get("name"):
             break
         result.append(prior)
         day, price = previous, prior["prior"]
@@ -325,7 +347,7 @@ def capture_pools(con, run_id, run, session):
         readings = {r["entity_id"]: r for r in session["rows"]} if session else {}
         source = data["market"]
         frontier = prepare_frontier(source.get("frontier"), run)
-        histories, samples = {}, {}
+        histories, samples, sources = {}, {}, {}
         _closing_facts(source, evidence)
         if "momentum" in source:
             _verify_intraday(con, run, source["momentum"], session)
@@ -345,7 +367,7 @@ def capture_pools(con, run_id, run, session):
                 receipts.append(ev["relay_review"])
             bar = _bar_for(row, quotes[entity])
             current = _bar(run, row, bar)
-            window = _history(con, run, row, current)
+            window = prior_bars(con, run, row, sources=sources) + [current] if current else []
             if any(k in source for k in ("reserve", "auction", "momentum", "relay")):
                 histories[entity] = window[-61:]
             if current:

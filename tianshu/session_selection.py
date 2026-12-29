@@ -14,7 +14,7 @@ from .auction import _Missing, _ordered, opening_ranking
 from .daily_patterns import _count
 from .momentum import MOMENTUM_FIELDS, momentum_ranking
 from .pipeline import _canonical, _check, _fingerprint, _text
-from .pool_archive import _POOL_VERSION, _exists as has_bars, _read, prior_bars
+from .pool_archive import _POOL_VERSION, _exists as has_bars, prior_bars
 from .session import _source, market_phase
 
 _COMMON = {"trade_date", "batch_id", "entity_id", "upstream", "evidence_ref", "known_at",
@@ -50,27 +50,16 @@ class _Prior:
     """Read only the names that require an adjustment, verifying each source batch once."""
 
     def __init__(self, con, p, rows):
-        self.con, self.rows, self.checked = con, rows, {}
+        self.con, self.rows, self.sources = con, rows, {}
         self.limit = 1 if p["kind"] == "opening" else 59
         self.run = dict(mode="daily" if p["mode"] == "intraday" else p["mode"],
                         trade_date=p["trade_date"], as_of=p["captured_at"])
         self.has_data = has_bars(con)
 
-    def _known(self, run_id):
-        if run_id not in self.checked:
-            record = self.con.execute("""SELECT r.frozen,p.frozen,p.digest FROM runs r
-                JOIN pool_batches p ON p.run_id=r.id WHERE r.id=?""", (run_id,)).fetchone()
-            _check(bool(record), "日线来源批次缺失")
-            run = json.loads(record[0])
-            _read(self.con, run_id, run, *record[1:])
-            self.checked[run_id] = (run["mode"] == self.run["mode"] and run["trade_date"] < self.run["trade_date"]
-                                    and _utc(run.get("verified_at", run["as_of"])) <= _utc(self.run["as_of"]))
-        return self.checked[run_id]
-
     def get(self, key, default=None):
         if not self.has_data:
             return default
-        return prior_bars(self.con, self.run, self.rows[key], limit=self.limit, verified=self._known)
+        return prior_bars(self.con, self.run, self.rows[key], limit=self.limit, sources=self.sources)
 
 
 def _rank(con, p, permit, view, rows, filters):
