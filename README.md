@@ -21,9 +21,15 @@ python3 -m tianshu demo
 在受信任的个人电脑本机操作。先由使用者核实来源允许本次用途、本地计算和保存，参考[来源与字段说明](contracts/daily_eligibility.md)。不得通过复制样例、改换标签或手填不存在的授权来获得真实结果。没有被授权的行情和完整点时证据时，请只运行 demo。
 
 ```sh
+python3 -m tianshu owner init
 python3 -m tianshu run private/snapshot.json private/reference.json private/authorization.json
+python3 -m tianshu owner pair
 python3 -m tianshu serve --port 3001
 ```
+
+私有身份当前需支持 POSIX 文件权限的个人目录。使用自己的本机终端，数据库仅本人可读写。首次为该路径执行 owner init，新口令至少 15 个字符。恢复码仅显示一次，另行离线保管。口令、恢复码和配对码均不得上传、发送或写进命令。owner pair 生成 5 分钟内有效的一次性配对码。只在本机对应页面输入配对码。浏览器须支持回环地址的安全 Cookie。配对 12 小时内有效，设置中可主动退出。
+
+使用 `python3 -m tianshu owner devices` 查看设备，子命令 revoke 用于撤销，recover 使用一次性恢复码更换口令并注销所有旧授权，audit 查验本机身份操作。自选路径时给各条命令传同一 `--db`。身份绑定该路径，凭据与业务备份隔离。身份文件不完整时停止访问，勿删文件重新注册。配对仅授权本机查阅，持仓与关注变更须在终端核对本人申报并输入口令，无法据此发布、交易或外发。
 
 私有入口为 [本机 3001 端口](http://127.0.0.1:3001/)。私有服务不提供互联网登录，不开放远程监听，不要做端口转发。后续批次重复运行 run，再刷新工作台。错误批次整批拒绝，旧记录保留其原日期和用途。所有私有输入、授权记录、数据库和备份须留在受保护且不提交的目录中。
 
@@ -62,6 +68,8 @@ python3 -m tianshu serve --port 3001
 ```sh
 python3 -m tianshu backup private/tianshu.sqlite private/before.sqlite
 python3 -m tianshu backup private/before.sqlite private/restored.sqlite
+python3 -m tianshu owner init --db private/restored.sqlite
+python3 -m tianshu owner pair --db private/restored.sqlite
 python3 -m tianshu serve --db private/restored.sqlite --port 3002
 ```
 

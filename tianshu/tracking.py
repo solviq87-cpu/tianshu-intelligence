@@ -48,11 +48,13 @@ def _money(value):
            and number.adjusted() <= 256, "金额无效或超出可核算范围")
 
 
-def _validate(data, now):
-    _check(isinstance(data, dict) and _FIELDS < data.keys() <= _FIELDS | _PARTS
+def _validate(data, now, *, by_date=False):
+    key = "trade_date" if by_date else "signal_id"
+    fields = (_FIELDS - {"signal_id"}) | {key}
+    _check(isinstance(data, dict) and fields < data.keys() <= fields | _PARTS
            and data["confirmed"] is True and data["mode"] in ("daily", "historical", "synthetic"),
            "须由本人确认跟踪变更，不接受账户或交易字段")
-    for field in ("change_id", "signal_id", "entity_id", "name"):
+    for field in ("change_id", key, "entity_id", "name"):
         normalized_id(data[field])
     _check(parse_timestamp(data["effective_at"]) <= parse_timestamp(data["known_at"]) <= now,
            "生效、获知或当前时刻不符")

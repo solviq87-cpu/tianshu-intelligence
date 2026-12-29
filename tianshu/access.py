@@ -1,0 +1,88 @@
+"""Loopback-only pairing and session checks. Secrets never travel in URLs or logs."""
+from datetime import datetime, timezone
+import json
+import re
+
+from . import owner
+
+
+def cookie_name(port):
+    return f"tianshu_local_{port}"
+
+
+class Access:
+    def acceptable_host(self):
+        host = self.headers.get_all("Host", [])
+        allowed = {f"{h}:{self.server.server_port}" for h in ("localhost", "127.0.0.1")}
+        return (len(host) == 1 and host[0] in allowed
+                and self.headers.get_all("Sec-Fetch-Site", ["none"]) in (["same-origin"], ["none"])
+                and self.headers.get_all("Origin", []) in ([], ["http://" + host[0]]))
+
+    def current_session(self):
+        headers = self.headers.get_all("Cookie", [])
+        if len(headers) != 1:
+            return None
+        name = cookie_name(self.server.server_port)
+        values = [item.strip().partition("=")[2] for item in headers[0].split(";")
+                  if item.strip().partition("=")[0] == name]
+        if len(values) == 1 and re.fullmatch("[A-Za-z0-9_-]{43}", values[0]):
+            return values[0]
+        return None
+
+    def access(self, path):
+        if self.demo:
+            if path == "/api/access":
+                self.send_json({"state": "demo"})
+                return False
+            return True
+        try:
+            session = self.current_session()
+            if not session:
+                raise ValueError()
+            info = owner.session_info(self.business_db, session, datetime.now(timezone.utc))
+        except ValueError:
+            if path == "/api/access":
+                self.send_json({"state": "locked"})
+            else:
+                self.reply(401, "text/plain", b"Unauthorized")
+            return False
+        if path == "/api/access":
+            self.send_json(info)
+            return False
+        return True
+
+    def do_POST(self):
+        if (self.demo or not self.acceptable_host()
+                or self.headers.get_all("Origin") != ["http://" + self.headers["Host"]]
+                or self.headers.get_all("Content-Type") != ["application/json"]
+                or self.headers.get_all("X-Tianshu-Local") != ["1"]
+                or "Transfer-Encoding" in self.headers):
+            return self.reply(403, "text/plain", b"Forbidden")
+        if self.path not in ("/api/pair", "/api/logout"):
+            return self.reply(404, "text/plain", b"Not found")
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,3}", lengths[0]) or not 2 <= int(lengths[0]) <= 128:
+            return self.reply(400, "text/plain", b"Invalid request")
+        self.connection.settimeout(5)
+        try:
+            body = self.rfile.read(int(lengths[0]))
+            if len(body) != int(lengths[0]):
+                raise ValueError()
+            data = json.loads(body.decode("ascii"), object_pairs_hook=lambda pairs: pairs)
+            now = datetime.now(timezone.utc)
+            if self.path == "/api/pair":
+                if (not isinstance(data, list) or len(data) != 1 or type(data[0]) is not tuple
+                        or data[0][0] != "code" or not isinstance(data[0][1], str)):
+                    raise ValueError()
+                session = owner.pair(self.business_db, data[0][1], now)
+                lifetime = 43200
+            else:
+                if body.strip() != b"{}":
+                    raise ValueError()
+                owner.logout(self.business_db, self.current_session(), now)
+                session, lifetime = "", 0
+            self.cookie = (f"{cookie_name(self.server.server_port)}={session}; Path=/api/; "
+                           f"HttpOnly; Secure; SameSite=Strict; Max-Age={lifetime}")
+            self.send_json({"ok": True})
+        except (ValueError, OSError, RecursionError):
+            self.reply(401, "text/plain", b"Unauthorized")

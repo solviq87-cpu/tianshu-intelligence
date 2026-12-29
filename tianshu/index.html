@@ -17,9 +17,23 @@
   <script defer src="/pools.js"></script>
   <link rel="stylesheet" href="/workspace.css">
   <script defer src="/workspace.js"></script>
+  <script defer src="/access.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
+<section id="private-gate" class="panel" hidden aria-label="本机浏览器配对">
+  <svg class="gate-symbol" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2 27 6v10q0 8-11 14Q5 24 5 16V6Z M11 15l4 4 7-8"/></svg>
+  <small>天枢智策 · 私有工作台</small>
+  <h1>配对本机浏览器</h1>
+  <p>在本机终端为此资料库生成配对码。配对码 5 分钟内有效，使用一次即失效。</p>
+  <form id="pair-form" autocomplete="off">
+    <label>一次性配对码<input required type="password" id="pair-code" minlength="43" maxlength="43" autocomplete="off" spellcheck="false"></label>
+    <button id="pair-submit" class="access-action" type="submit">配对并进入</button>
+  </form>
+  <p class="muted">不要在这里输入本人口令或恢复码。</p>
+  <p role="status" id="pair-message"></p>
+</section>
+<div id="app-window" hidden>
 <header><div class="shell top">
   <div class="brand">
     <svg viewBox="0 0 40 40" width="40" height="40" aria-hidden="true">
@@ -36,7 +50,10 @@
     <button id="tracking"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 2 3 6.4 7 .9-5.2 5 1.5 7.2-6.3-3.6-6.3 3.6 1.5-7.2-5.2-5 7-.9Z"/></svg>关注</button>
     <button id="review"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5q5-2 9 1 4-3 9-1v15q-5-2-9 1-4-3-9-1ZM12 6v15M6 9h3m-3 4h3m6-4h3m-3 4h3"/></svg>复盘</button>
   </nav>
-  <button class="lock" id="outbox"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg>私密通知未启用</button>
+  <div class="top-actions"><button class="lock" id="outbox" aria-label="私密通知未启用"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg><span>私密通知未启用</span></button>
+  <button id="settings" class="lock" aria-label="设置与维护" title="设置与维护">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>
+  </button></div>
 </div></header>
 <main class="shell">
   <div id="sections">
@@ -54,7 +71,7 @@
         <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4m8-4v4"/></svg>
         <select aria-label="选择收盘批次" id="batch"></select>
       </label>
-      <button class="reload" id="reload" title="重新读取留档" aria-label="重新读取留档"><svg viewBox="0 0 24 24"><path d="M20 5v5h-5M4 19v-5h5M20 10a8 8 0 0 0-15-2m-1 6a8 8 0 0 0 15 2"/></svg></button>
+      <button class="reload" id="reload" disabled title="重新读取留档" aria-label="重新读取留档"><svg viewBox="0 0 24 24"><path d="M20 5v5h-5M4 19v-5h5M20 10a8 8 0 0 0-15-2m-1 6a8 8 0 0 0 15 2"/></svg></button>
     </div>
   </section>
   <button class="text-link" id="return-page" hidden></button>
@@ -77,5 +94,12 @@
   </div>
   <footer>北京时间 · 原判价格不复权 · 人民币元 <span>仅供研究，不执行交易</span></footer>
 </main>
+<dialog id="device-dialog" aria-labelledby="settings-title">
+  <div class="section-head"><h2 id="settings-title">设置与维护</h2><button class="text-link" id="close-settings">关闭</button></div>
+  <div id="device-details"></div>
+  <button id="sign-out" class="access-action" hidden>退出此设备</button>
+  <p class="muted" id="access-message" role="status"></p>
+</dialog>
+</div>
 </body>
 </html>

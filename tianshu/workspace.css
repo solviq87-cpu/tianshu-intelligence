@@ -129,3 +129,23 @@
 #study-daily{padding:12px 14px;background:#f4f8fa;border-radius:7px}
 #study-daily p+p{margin-top:6px}
 @media(max-width:620px){.study .calendar{width:100%}}
+.top-actions{margin-left:auto;display:flex;align-items:center;gap:20px}
+#settings{padding:7px}
+#settings svg{width:22px;height:22px}
+#private-gate,#device-dialog{max-width:min(440px,calc(100% - 32px));color:var(--ink);padding:clamp(18px,4vw,32px)}
+#private-gate{margin:clamp(36px,13vh,185px) auto;border-top:4px solid var(--teal)}
+#private-gate .gate-symbol{display:block;color:var(--teal);width:40px;height:40px;margin-bottom:18px}
+#private-gate h1{margin:5px 0 14px;font-size:24px}
+#pair-form{margin:24px 0 12px}
+#pair-form input{display:block;margin-top:8px;border:1px solid #cbd6df;border-radius:7px;padding:11px;font-size:16px}
+.access-action{background:var(--teal);color:white;border-radius:8px;padding:12px;width:100%;margin:14px 0 5px}
+.access-action:disabled{opacity:.7}
+#pair-message,#access-message:not(:empty){color:#aa501d;margin-top:12px}
+#device-dialog{border:0;border-radius:14px;box-shadow:0 8px 64px #10263b35;overflow-wrap:anywhere}
+#device-dialog::backdrop{background:#10263b80}
+#device-dialog p{margin-top:12px}
+@media(max-width:680px){
+ .top-actions{gap:12px}
+ #outbox span{display:none}
+ #outbox{padding:8px}
+}

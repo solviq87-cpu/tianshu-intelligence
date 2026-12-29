@@ -7,7 +7,7 @@ function loadRotation(batch,view){
   const r=batch.rows[0], query=new URLSearchParams({signal:r.signal_id,snapshot:r.snapshot_id});
   const request=new AbortController();
   workspaceRequest=request;
-  fetch("/api/rotation?"+query,{cache:"no-store",signal:request.signal})
+  apiFetch("/api/rotation?"+query,{cache:"no-store",signal:request.signal})
     .then(response=>{if(!response.ok)throw Error();return response.json();})
     .then(data=>{
       if(request.signal.aborted||!area.isConnected||batch!==run)return;
