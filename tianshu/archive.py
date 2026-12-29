@@ -196,6 +196,8 @@ def backup(db: Path, destination: Path) -> None:
                     pass
                 from .session_store import check_sessions
                 check_sessions(dest)
+                from .refresh import check_refresh
+                check_refresh(dest)
                 from .pool_archive import check_pools
                 check_pools(dest)
                 from .events import check_events

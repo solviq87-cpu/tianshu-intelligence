@@ -29,7 +29,7 @@ def check_sessions(con):
             _decode(record)
 
 
-def ingest_session(db, snapshot, permit, now, *, demo=False):
+def ingest_session(db, snapshot, permit, now, *, demo=False, on_commit=None):
     _check(isinstance(snapshot, dict) and (snapshot.get("mode") == "synthetic") == demo,
            "盘中样例与私有观测必须分开")
     view = analyze_session(snapshot, permit, now)
@@ -68,6 +68,8 @@ def ingest_session(db, snapshot, permit, now, *, demo=False):
                            parse_timestamp(rights["master"]["known_at"]), "名册更正须有更新的时点")
         con.execute("INSERT INTO captures VALUES(?,?,?,?,?,?)",
                     (*scope, cutoff, digest, _canonical([snapshot, permit])))
+        if on_commit is not None:
+            on_commit(con)
     return True
 
 
@@ -111,10 +113,13 @@ def public_session(db, now, demo):
                 return {"unavailable": "本机时间发生回拨，请校准时钟再读取盘中观测。"}
             if data["trade_date"] != now.astimezone(CHINA).date().isoformat():
                 return {"unavailable": "上一交易日盘中观测已过期，请导入当日原件。"}
+        from .refresh import last_refresh
+        last = last_refresh(con, record, rights, now)
         if now >= parse_timestamp(rights["valid_until"]):
             return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
     result = analyze_session(data, rights, now)
     result["checked_at"] = now.isoformat() if data["mode"] == "intraday" else result["as_of"]
+    result["last_refresh"] = last
     result.pop("batch_id")
     for row in result["rows"]:
         for detail in (row, *row["events"], row["auction"].get("indicative", {}), row["auction"].get("matched", {})):

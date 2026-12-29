@@ -10,6 +10,7 @@ from .pipeline import analyze
 from .events import ingest_events
 from .tracking import save_tracking
 from .session_store import ingest_session
+from .refresh import refresh_local
 from .web import serve
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -47,7 +48,10 @@ def main():
     events.add_argument("authorization", type=Path)
     track = commands.add_parser("track", help="本人在本机申报持仓或变更关注和价格提醒")
     track.add_argument("declaration", type=Path)
-    for cmd in (view, process, session, events, track):
+    refresh = commands.add_parser("refresh", help="按批准预算接收本机盘中到件，单轮处理")
+    refresh.add_argument("policy", type=Path)
+    refresh.add_argument("inbox", type=Path)
+    for cmd in (view, process, session, events, track, refresh):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
     copy = commands.add_parser("backup", help="备份或恢复到全新路径")
     copy.add_argument("source", type=Path)
@@ -74,6 +78,10 @@ def main():
                 raise ValueError("样例事件不可写入私有留档")
             count = ingest_events(args.db, data, _load(args.authorization), datetime.now(timezone.utc))
             print(f"新增 {count} 条关联事件。原判定保留，未发送通知。")
+        elif args.command == "refresh":
+            stats = refresh_local(args.db, _load(args.policy), args.inbox)
+            print(f"本机已留存 {stats['accepted']} 条观测，拒收 {stats['rejected']}，"
+                  f"忽略 {stats['discarded']}，超时取消 {stats['cancelled']}。未发送外部请求。")
         elif args.command == "session":
             added = ingest_session(args.db, _load(args.snapshot), _load(args.authorization),
                                    datetime.now(timezone.utc))

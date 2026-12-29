@@ -51,6 +51,21 @@ function renderSession(area,data){
     ${plan.waiting.length?'<p>在途或等待　'+plan.waiting.map(ticker).join("、")+'</p>':""}
     ${plan.cancelled.length?'<p>已超时　'+plan.cancelled.map(ticker).join("、")+'</p>':""}
     ${plan.backoff.map(e=>`<p>${ticker(e.entity_id)} · ${why[e.reason]}，暂停重试</p>`).join("")}</div>`;
+  const latest=data.last_refresh;
+  if(latest){
+    const summary=document.createElement("section");
+    summary.className="panel data-panel last-refresh";
+    const route={primary:"主要来源",fallback:"独立补缺"};
+    summary.innerHTML='<div class="section-head"><h2>最近一次本机到件</h2><small>'+esc(stamp(latest.checked_at))+'</small></div>'+
+      '<p>已留存 '+latest.accepted+' 条 · 取消 '+latest.cancelled+' · 忽略 '+latest.discarded+' · 拒收 '+latest.rejected+'</p>'+
+      Object.entries(latest.circuits).map(([k,c])=>'<p class="check">'+route[k]+' · '+esc(c.source)+'　'+esc(c.state)+
+        (c.reason?' · '+why[c.reason]+' · 连续 '+c.consecutive+' 次':'')+'</p>').join("")+
+      latest.batches.map(s=>'<p class="check">'+lanes[s.lane]+' · '+route[s.route]+(s.probe?' · 小批试探':'')+
+        ' · '+(why[s.status]||'已核对')+' · 接收 '+esc(clock(s.received_time))+' · '+s.accepted+' 条<br><small>'+
+        s.entities.map(ticker).join("、")+'</small></p>').join("")+
+      (latest.waiting.length?'<p>等待中的证券　'+latest.waiting.map(ticker).join("、")+'</p>':'');
+    area.append(summary);
+  }
   // Refresh only the active local projection. Freshness is computed by the server.
   if(live)return 5000;
 }
