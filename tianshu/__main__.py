@@ -8,6 +8,7 @@ from tools.verify_daily import _load
 from .archive import backup, save
 from .pipeline import analyze
 from .events import ingest_events
+from .tracking import save_tracking
 from .session_store import ingest_session
 from .web import serve
 
@@ -44,7 +45,9 @@ def main():
     events = commands.add_parser("events", help="追加当时可知的获准事件及相关更正")
     events.add_argument("snapshot", type=Path)
     events.add_argument("authorization", type=Path)
-    for cmd in (view, process, session, events):
+    track = commands.add_parser("track", help="本人在本机申报持仓或变更关注和价格提醒")
+    track.add_argument("declaration", type=Path)
+    for cmd in (view, process, session, events, track):
         cmd.add_argument("--db", type=Path, default=DEFAULT_DB)
     copy = commands.add_parser("backup", help="备份或恢复到全新路径")
     copy.add_argument("source", type=Path)
@@ -62,6 +65,9 @@ def main():
             ingest(args.db, args.snapshot, args.reference, args.authorization)
         elif args.command == "serve":
             serve(args.db, "127.0.0.1", args.port, demo=False)
+        elif args.command == "track":
+            added = save_tracking(args.db, _load(args.declaration), datetime.now(timezone.utc))
+            print("本人申报已留档。" if added else "已有相同记录，未重复变更。")
         elif args.command == "events":
             data = _load(args.snapshot)
             if not isinstance(data, dict) or data.get("mode") == "synthetic":

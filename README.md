@@ -91,3 +91,11 @@ python3 tools/release_preflight.py
 在日线入库后用 `python3 -B -m tianshu events 事件批次.json 事件许可.json --db private/tianshu.sqlite`。参见 [独立事件及更正结构](tests/test_events.py) 的 event_fixture 和 revision。批次关联原用途、交易日、批号、证券与板块。事件逐条列明来源、可公开原文链接、原件索引、发布、接收、首次可知、关联依据、重要性和影响。使用依据中分开列获准来源和官方来源。禁止放入凭据、带参数的请求地址和无权留档的原文。事件只能在本人打开原文链接时离开工作台，程序不会抓取或转发原文。
 
 「情报」支持按证券、板块和类型筛选，可回到个股原判、查看更正、撤回及解除链。官方风险持续拦截，待核消息暂停机会，单条利好不授予资格。解除须有原官方来源更新的独立依据，同一证券的其他风险仍有效。历史仅供复核，原判和当时价格不回写。
+
+## 关注、价格提醒与本人申报
+
+私下准备本人确认的 JSON，用 `python3 -B -m tianshu track 本人申报.json --db private/tianshu.sqlite` 写入本机，再在「关注」查看。结构参见 [手工变更示例](tests/test_tracking.py) 的 tracking_fixture。可将 signal_id 换成 trade_date，按用途、市场证券代码、名称和交易日唯一关联。change_id 每次变更新建，重试复用原值。effective_at、known_at 要有时区，confirmed 仅在本人核实后为 true。不要填写账户、凭据、委托或资金指令。
+
+- watch 指定 active 和上穿 above、下穿 below 的价格。未设置用 null。取消时为 false 且两个价格均为 null。独立申报不影响原持仓。
+- position 指定 status（held、closed 或 unknown）、单位成本 cost、股数 quantity 和已知可卖量 sellable。未知用 null。已平仓数量须为 0。估值与盈亏以同股已核收盘价计算，集中度仅对同用途且同日、分母完整的申报计算。
+- 仅记录关注开始后的收盘穿越、状态变化、失效和相关事件。到期不补发。历史回放仅作隔离研究，查看不产生交易或外部消息。

@@ -69,6 +69,7 @@ const pages={
   session:["盘中观察","/api/session",renderSession],
   pools:["选股池",poolQuery,renderPools],
   events:["新闻与公告","/api/events",renderEvents],
+  tracking:["关注与持仓","/api/tracking",renderTracking],
 };
 let workspaceRequest, workspaceTimer;
 function navigate(key){
