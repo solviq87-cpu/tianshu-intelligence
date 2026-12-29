@@ -89,6 +89,11 @@ def _validate_inputs(con, inputs):
         row = con.execute("""SELECT id,frozen FROM runs WHERE mode=? AND trade_date=? AND batch_id=?""",
                           tuple(original[k] for k in ("mode", "trade_date", "batch_id"))).fetchone()
         _check(row and _fingerprint(row[1]) == original["original"], "研究引用的日线已缺失或更改")
+        batch = json.loads(row[1])
+        fields = ("signal_id", "entity_id", "snapshot_id")
+        _check(all(batch[k] == original[k] for k in ("as_of", "version"))
+               and [[r[k] for k in fields] for r in batch["rows"]] ==
+               [[r[k] for k in fields] for r in original["rows"]], "研究输入的版本、快照或信号不一致")
         if original["pool_digest"]:
             pool = con.execute("SELECT digest FROM pool_batches WHERE run_id=?", (row[0],)).fetchone()
             _check(pool and pool[0] == original["pool_digest"], "研究引用的选股分项已缺失或更改")
@@ -137,6 +142,18 @@ def _read(con, row):
     _authorize(report["spec"], report["authorization"], parse_timestamp(recorded))
     _validate_inputs(con, report["inputs"])
     return report
+
+
+def reproduce_study(con, report, recorded):
+    """Before governance, reconstruct only the research layer from frozen evidence."""
+    now = parse_timestamp(recorded)
+    spec = report["spec"]
+    through = _authorize(spec, report["authorization"], now)
+    runs, inputs = _samples(con, spec, through, _utc(now))
+    _check(inputs == report["inputs"], "复核时的原件范围与冻结样本不一致")
+    outcomes = evaluate_outcomes(runs, spec, now)
+    _check(outcomes == report["outcomes"] and evaluate_factors(runs, outcomes, spec) == report["evaluation"],
+           "后验或因子窗口无法按当时输入复现，禁止提交审批")
 
 
 def check_studies(con):
