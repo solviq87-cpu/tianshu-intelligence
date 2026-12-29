@@ -29,6 +29,11 @@ python3 -m tianshu serve --port 3001
 - 独立核对文件与 [reference.json](examples/reference.json) 同结构。使用独立日历、主档和报价填写收盘时刻、实际核验时刻、来源、批次、各证券收盘及适用前收。禁止由待验结果反填。日线当天过期或跨日，不能再按当日用途导入。
 - 授权记录是本地 JSON 对象。mode、trade_date、batch_id 与批次一致，sources 是获准来源名的数组，含行情、日历、名册、市场、因子、公告。evidence_ref 填本地授权依据的非敏感索引，valid_until 为带时区的授权截止时刻，local_analysis_and_archive 仅在许可涵盖本地分析与留档时为 true。程序检查范围、时效和一致性，无法鉴定外部授权、原始数据或覆盖声明的真伪。不得放入账号或密钥。
 
+授权文件还须包含独立于行情导出的当日日历 calendar 和名册 master，不得由待验行情反填。两者都要提供 source、trade_date 和首次可知时刻 known_at。来源分别与快照的 calendar_source 和 master_source 匹配。
+
+- calendar 另含 is_open 和 session_close。入口仅处理已确认开市、周一至周五且北京时间 15:00 正常收盘的沪深北股票日线。特殊时段拒绝。周一至周五也可能休市，仍须从合法日历核对。
+- master 另含 securities，以带市场与品种的完整证券标识为键，逐只提供当日生效的 name、sector、is_st、tradable、trade_status。须与本批范围、行情和个股证据一致。结构示例见 [隔离测试的 fixture](tests/test_workbench.py)，其中的测试许可无实际效力。
+
 ## 留档与回退
 
 私有数据库默认为 private/tianshu.sqlite。同一日线窗口每只证券只冻结一次。重复相同内容不会增加记录，冲突不会重写旧证据。仅有效的当日入选产生待审记录，过期不恢复。没有外发实现，待审不能视为已送达。

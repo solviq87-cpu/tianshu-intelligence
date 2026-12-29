@@ -21,6 +21,7 @@ def public_runs(db, now, demo):
             continue
         run.pop("frozen_inputs", None)
         run.pop("authorization_ref", None)
+        run.pop("session_evidence", None)
         run["expired"] = (parse_timestamp(run["expires_at"]) <= now
                           or now.astimezone(CHINA).date().isoformat() != run["trade_date"])
         public.append(run)

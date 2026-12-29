@@ -1,6 +1,6 @@
 """One daily run, from a frozen data export to auditable decisions."""
 
-from datetime import datetime
+from datetime import datetime, time
 from decimal import Context, Decimal, localcontext
 from hashlib import sha256
 import json
@@ -70,6 +70,34 @@ def _announcements(record, entity, cutoff):
     return "clear", summary or "已核对覆盖范围，无相关公告"
 
 
+def _check_session(data, ref, permit, day):
+    """Match the independent, effective-dated calendar and security master."""
+    cutoff = parse_timestamp(ref["as_of"])
+    calendar, master = permit.get("calendar"), permit.get("master")
+    for record, source in ((calendar, data["calendar_source"]), (master, data["master_source"])):
+        _check(isinstance(record, dict) and record.get("source") == source
+               and record.get("trade_date") == day
+               and parse_timestamp(record.get("known_at")) <= cutoff,
+               "日历或名册来源、日期、可知时刻不符")
+    shared = {"source", "trade_date", "known_at"}
+    _check(calendar.keys() == shared | {"is_open", "session_close"}
+           and master.keys() == shared | {"securities"}, "日历或名册含未核验字段")
+    _check(calendar.get("is_open") is True
+           and parse_timestamp(calendar.get("session_close")) == parse_timestamp(ref["session_close"]),
+           "独立日历不支持该交易日或收盘时刻")
+    securities = master.get("securities")
+    _check(isinstance(securities, dict) and securities.keys() == ref["closes"].keys(),
+           "当日证券名册没有覆盖同一核对范围")
+    for record in data["evidence"]:
+        stock = securities[record["entity_id"]]
+        _check(isinstance(stock, dict)
+               and stock.keys() == {"name", "sector", "trade_status", "is_st", "tradable"}
+               and stock.get("trade_status") == "traded"
+               and stock.get("name") == record.get("name") and stock.get("sector") == record.get("sector")
+               and all(type(stock.get(k)) is bool and stock[k] is record.get(k)
+                       for k in ("tradable", "is_st")), "证券身份、板块或交易状态与独立名册不符")
+
+
 def _authorize(data, reference, permit, day, now):
     mode = data["mode"]
     _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
@@ -93,6 +121,10 @@ def _authorize(data, reference, permit, day, now):
            and permit.get("local_analysis_and_archive") is True
            and parse_timestamp(permit.get("valid_until")) > now,
            "未提供匹配本批次、用途和全部来源的有效本地分析与留档授权记录")
+    _check(set(permit) == {"mode", "trade_date", "batch_id", "sources", "evidence_ref",
+                           "local_analysis_and_archive", "valid_until", "calendar", "master"},
+           "本地核对材料缺失或含未核验字段")
+    _check_session(data, reference, permit, day)
 
 
 def _canonical(value):
@@ -120,7 +152,12 @@ def _run(data, ref, now, permit):
     cutoff = parse_timestamp(ref["as_of"])
     close_time = parse_timestamp(ref["session_close"])
     expires = parse_timestamp(data["expires_at"])
-    day = close_time.astimezone(CHINA).date()
+    session = close_time.astimezone(CHINA)
+    day = session.date()
+    # This first adapter only covers ordinary mainland A-share closing sessions.
+    # A weekday and a plausible time alone do not establish that an exchange opened.
+    _check(day.weekday() < 5 and session.time() == time(15),
+           "仅支持沪深北普通交易日北京时间15点收盘的股票日线")
     batch = ref["batch_id"]
     _check(cutoff <= now and cutoff < expires, "判定时间越界或有效窗口无效")
     if data["mode"] == "daily":
@@ -193,6 +230,8 @@ def _run(data, ref, now, permit):
         # Retain the actual point-in-time evidence locally, never return it over HTTP.
         "frozen_inputs": _canonical([ref, data]),
         "authorization_ref": permit["evidence_ref"] if data["mode"] != "synthetic" else None,
+        "session_evidence": _canonical([permit["calendar"], permit["master"]])
+        if data["mode"] != "synthetic" else None,
     }
 
 

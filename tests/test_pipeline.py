@@ -140,6 +140,14 @@ class PipelineTests(unittest.TestCase):
             sources=["unit-calendar", "unit-master", "unit-quotes", "unit-market",
                      "unit-factors", "unit-disclosures"],
             local_analysis_and_archive=True, evidence_ref="unit-test",
+            calendar=dict(source="unit-calendar", trade_date="2020-01-02",
+                          known_at=self.ref["session_close"], is_open=True,
+                          session_close=self.ref["session_close"]),
+            master=dict(source="unit-master", trade_date="2020-01-02",
+                        known_at=self.ref["session_close"],
+                        securities={r["entity_id"]: dict(name=r["name"], sector=r["sector"],
+                                    is_st=False, tradable=True, trade_status="traded")
+                                    for r in self.data["evidence"]}),
             valid_until=(self.now + timedelta(days=2)).isoformat(),
         )
 

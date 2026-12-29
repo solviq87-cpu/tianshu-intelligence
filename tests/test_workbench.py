@@ -23,19 +23,20 @@ CLI = [sys.executable, "-B", "-m", "tianshu"]
 AS_OF = datetime.fromisoformat("2020-01-02T15:08:00+08:00")
 
 
-def fixture(mode="historical"):
+def fixture(mode="historical", *, day="2020-01-02", hour=15):
     """Create fictitious inputs from scratch, never a copy of any private data."""
     entity = "SZ:stock:990099"
-    day = "2020-01-02"
+    close = datetime.fromisoformat(f"{day}T{hour:02d}:00:00+08:00")
+    as_of = (close + timedelta(minutes=8)).isoformat()
     batch = "test-only"
     source = "fixture-local"
     common = dict(trade_date=day, batch_id=batch)
-    proof = dict(common, source=source, known_at=AS_OF.isoformat())
+    proof = dict(common, source=source, known_at=as_of)
     clear = dict(covered=True, blocked=False, reason="合成风险条件未触发")
-    ref = dict(session_close=day + "T15:00:00+08:00", as_of=AS_OF.isoformat(),
+    ref = dict(session_close=close.isoformat(), as_of=as_of,
                source=source, batch_id=batch, closes={entity: 102}, reference_closes={entity: 100})
     quote = dict(schema_version=0, entity_id=entity, source=source, quality="available",
-                 source_time=ref["session_close"], received_time=day + "T15:01:00+08:00",
+                 source_time=ref["session_close"], received_time=(close + timedelta(minutes=1)).isoformat(),
                  payload=dict(common, entity_id=entity, trade_status="traded",
                               close_cny_unadjusted=102, reference_close_cny=100))
     market = dict(proof, risk=clear, scores=dict(breadthScore=50, indexTrendScore=50,
@@ -49,7 +50,12 @@ def fixture(mode="historical"):
                               oversoldScore=80, reversalScore=80))
     data = dict(mode=mode, expires_at=day + "T16:00:00+08:00", calendar_source=source,
                 master_source=source, market=market, observations=[quote], evidence=[stock])
+    scope = dict(source=source, trade_date=day, known_at=ref["session_close"])
+    security = dict(name=stock["name"], sector=stock["sector"], is_st=False,
+                    tradable=True, trade_status="traded")
     permit = dict(common, mode=mode, sources=[source], evidence_ref="private-test-marker",
+                  calendar=dict(scope, is_open=True, session_close=ref["session_close"]),
+                  master=dict(scope, securities={entity: security}),
                   local_analysis_and_archive=True,
                   valid_until=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
     return data, ref, permit
@@ -122,6 +128,7 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual((run["mode"], run["expired"]), ("historical", True))
         self.assertNotIn("frozen_inputs", run)
         self.assertNotIn("authorization_ref", run)
+        self.assertNotIn("session_evidence", run)
         self.assertEqual((row["status"], row["notification"]), ("eligible", "不发送"))
         self.assertEqual((row["price"], row["prior"], row["pct"]), ("102", "100", "+2.00"))
         self.assertTrue(row["signal_id"] and row["reasons"] and row["risk"] and row["rules"])
@@ -152,9 +159,36 @@ class WorkbenchTests(unittest.TestCase):
         self.ingest(*fixture("daily"), expected=1)
         self.assertFalse(self.db.exists())
 
+    def test_calendar_and_master_must_confirm_snapshot(self):
+        data, ref, permit = fixture()
+        calendar, master = permit["calendar"], permit["master"]
+        entity, = master["securities"]
+        security = master["securities"][entity]
+        for field in ("calendar", "master"):
+            with self.subTest(missing=field):
+                self.ingest(data, ref, {k: v for k, v in permit.items() if k != field}, expected=1)
+        for patch in ({"is_open": False}, {"session_close": "2020-01-02T14:59:00+08:00"}):
+            with self.subTest(calendar=patch):
+                self.ingest(data, ref, permit | {"calendar": calendar | patch}, expected=1)
+        for patch in ({"name": "另一只测试股"}, {"trade_status": "suspended"}):
+            with self.subTest(security=patch):
+                disputed = master | {"securities": {entity: security | patch}}
+                self.ingest(data, ref, permit | {"master": disputed}, expected=1)
+        self.assertFalse(self.db.exists())
+
+    def test_mutually_consistent_but_impossible_session(self):
+        # Align all three files, including the claimed calendar, with the same
+        # impossible A-share close. No mismatch or prior batch can mask it.
+        for day, hour in (("2020-01-04", 10), ("2020-01-04", 15), ("2020-01-02", 10)):
+            with self.subTest(day=day, hour=hour):
+                self.db = self.directory / f"{day}-{hour}.sqlite"
+                self.ingest(*fixture(day=day, hour=hour), expected=1)
+                self.assertFalse(self.db.exists())
+
     def test_daily_eligibility_review_and_expiry_on_injected_clock(self):
         data, ref, permit = fixture("daily")
         run = analyze(data, ref, AS_OF, permit)
+        self.assertEqual(json.loads(run["session_evidence"]), [permit["calendar"], permit["master"]])
         save(self.db, run, AS_OF)
         save(self.db, run, AS_OF)
         stored, = public_runs(self.db, AS_OF, False)
