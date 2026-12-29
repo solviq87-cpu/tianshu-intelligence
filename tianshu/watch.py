@@ -1,7 +1,7 @@
 """Local crossings between consecutive published observations of one watch."""
 import json
 
-from .archive import _utc
+from .archive import _checked_runs, _utc
 from .pipeline import _canonical, _check, _fingerprint
 from .tracking import _declarations, _present, crossings
 
@@ -44,6 +44,24 @@ def _proof(entry, previous, declaration, capture):
     return _fingerprint([*entry, previous[-1] if previous else None, declaration, capture])
 
 
+def _close_names(con, entities, cutoff):
+    """Look up one closing identity per security using the daily window index."""
+    latest = {}
+    for entity, run_id in con.execute("""SELECT s.entity_id,s.run_id FROM signals s JOIN runs r ON r.id=s.run_id
+            WHERE s.mode='daily' AND r.as_of<=? ORDER BY s.trade_date DESC""", (cutoff,)):
+        if entity in entities:
+            latest.setdefault(entity, run_id)
+            if len(latest) == len(entities):
+                break
+    names = {}
+    for run_id in set(latest.values()):
+        run, = _checked_runs(con, run_id)
+        for row in run["rows"]:
+            if latest.get(row["entity_id"]) == run_id:
+                names[row["entity_id"]] = row["name"]
+    return names
+
+
 def capture_watch(con, view, now, capture_digest):
     """Bind the current projection to the declaration in the capture transaction."""
     if not _present(con) or view["mode"] != "intraday":
@@ -51,25 +69,27 @@ def capture_watch(con, view, now, capture_digest):
     _check(con.in_transaction, "盘中价格提醒须与原到件同一事务")
     current = {data["entity_id"]: (data, digest)
                for data, digest in _declarations(con, daily=True) if "watch" in data}
-    if not current:
-        return
-    rows = {r["entity_id"]: r for r in view["rows"]}
     scope = view["trade_date"], view["batch_id"], _utc(view["as_of"])
     instant = _utc(now)
-    ready = False
+    active = {}
     for entity, (change, digest) in current.items():
         watch = change["watch"]
         if (not watch["active"] or watch["above"] is None and watch["below"] is None
                 or change["recorded_at"] > scope[2]):
             continue
-        if not ready:
-            _create(con)
-            ready = True
+        active[entity] = change, digest
+    if not active:
+        return
+    _create(con)
+    rows = {r["entity_id"]: r for r in view["rows"]}
+    names = _close_names(con, active, scope[2])
+    for entity, (change, digest) in active.items():
+        watch = change["watch"]
         key = change["change_id"]
         previous = con.execute("""SELECT trade_date,batch_id,as_of,checked_at,sample,digest FROM watch_ticks
                                 WHERE mode='daily' AND change_id=? ORDER BY rowid DESC LIMIT 1""",
                                (key,)).fetchone()
-        sample = _sample(view, rows.get(entity), change)
+        sample = _sample(view, rows.get(entity), change) if names.get(entity) == change["name"] else None
         raw = _canonical(sample)
         if not previous and sample is None:
             continue
@@ -82,7 +102,7 @@ def capture_watch(con, view, now, capture_digest):
                     (*entry, _proof(entry, previous, digest, capture_digest)))
 
 
-def intraday_alerts(con, history):
+def intraday_alerts(con, history, quotes):
     """Verify compact links, leaving private authorizations and raw inputs in storage."""
     if not con.execute("SELECT 1 FROM sqlite_master WHERE name='watch_ticks'").fetchone():
         return
@@ -107,6 +127,13 @@ def intraday_alerts(con, history):
         _check(kind == expected, "盘中穿越与原始价格不符")
         previous[key] = day, batch, cutoff, instant, raw, digest
         if reason:
+            # Verify old samples as written, then suppress an alert if its
+            # contemporary close disagreed with the declaration.
+            name = next((row["name"] for (purpose, _), (run, row) in quotes.items()
+                         if purpose == "daily" and row["entity_id"] == change["entity_id"]
+                         and _utc(run["as_of"]) <= cutoff), None)
+            if name != change["name"]:
+                continue
             yield dict(mode=mode, entity_id=change["entity_id"], name=change["name"],
                        signal_id=change["signal_id"], kind=kind, title="盘中价" + reason,
                        intraday=True, price=sample["price"], known_at=instant, source_time=sample["source_time"])

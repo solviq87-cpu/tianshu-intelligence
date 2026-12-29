@@ -21,6 +21,8 @@ def _day(at):
 
 def _reading(row, item, session, readings, now):
     position = item["position"]
+    if position.get("unmatched_name"):
+        return "持仓申报名称与收盘名册不一致"
     if position["status"] != "held":
         return "持仓状态待核"
     if not _natural(position["quantity"]) or not position["quantity"]:

@@ -92,3 +92,38 @@ class WatchTests(TestCase):
         self.step(98)
         self.assertEqual(self.alerts(), [])
         self.assertFalse(public_tracking(self.db, self.now, False)["intraday"]["rows"][0]["timely"])
+
+    def test_watch_renewal_cannot_rebind_an_old_position_to_a_new_name(self):
+        prior, current = (sample(day, 100, code=A[-6:]) for day in (-3, 0))
+        current["rows"][0]["name"] = self.change["name"]
+        at = datetime.fromisoformat(current["as_of"])
+
+        def prepare(name):
+            db = self.db.with_name(name)
+            earlier = datetime.fromisoformat(prior["as_of"])
+            save(db, prior, earlier)
+            save_tracking(db, tracking_fixture(prior), earlier)
+            save(db, current, at)
+            return db
+
+        # Matching the watch name alone cannot override a different closing name.
+        db = prepare("rename.sqlite")
+        self.permit["master"]["securities"][A]["name"] = prior["rows"][0]["name"]
+        ingest_session(db, self.snapshot, self.permit, self.now)
+        with closing(sqlite3.connect(db)) as con:
+            self.assertFalse(con.execute("SELECT 1 FROM watch_ticks").fetchone())
+        self.permit["master"]["securities"][A]["name"] = self.change["name"]
+        # Use a distinct isolated database to exercise the matching quote case.
+        db = prepare("watch-only.sqlite")
+        change = self.change | {"change_id": "new-watch"}
+        del change["position"]
+        save_tracking(db, change, at)
+        ingest_session(db, self.snapshot, self.permit, self.now)
+        self.now += timedelta(seconds=1)
+        ingest_session(db, tick(self.snapshot, self.now, 100), self.permit, self.now)
+        self.assertEqual([a["kind"] for a in self.alerts(db)], ["below"])
+        view = public_tracking(db, self.now, False)
+        self.assertNotIn("unmatched_name", view["items"][0]["watch"])
+        self.assertIsNone(view["items"][0]["market_value"])
+        self.assertFalse(view["intraday"]["complete"])
+        self.assertIn("名称", view["intraday"]["rows"][0]["status"])
