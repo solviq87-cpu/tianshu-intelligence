@@ -6,12 +6,19 @@ from fractions import Fraction
 from hashlib import sha256
 import json
 
-from contracts.daily_eligibility import DailyFacts, RiskReview, SnapshotKey, assess_daily
+from contracts.daily_eligibility import RISK_REASONS, DailyFacts, RiskReview, SnapshotKey, assess_daily
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, daily_measures, normalized_id, verify_daily
 from .strategy import evaluate
 
 VERSION = "1.0.0"
+
+_RISK_MARKERS = {
+    "停牌", "不可交易", "风险警示证券", "触发硬风险", "存在已确认的公告风险",
+    "证券简称含风险警示或退市标记", "风险警示状态未知", "交易资格未知",
+    "成交额不足500万元", "个股风险分达到85", "个股风险分缺失或无效",
+    "风险证据缺失或快照不符",
+} | {reason for states in RISK_REASONS.values() for reason in states.values()}
 
 # Published mainland A-share closures (month, first day, last day), inclusive.
 # These can disprove an opening claim, never establish one. See README for notices.
@@ -39,12 +46,14 @@ def _text(value, *, allow_risk_marker=False):
     # A populated field can still be an explicit marker for missing evidence.
     try:
         key = normalized_id(value)
+        if allow_risk_marker:
+            return True
+        # The workbench joins verdicts with a semicolon, folded to ASCII by NFKC.
+        # Compare whole markers only. Never infer a hard block from prose.
+        parts = [part for part in key.split(";") if part]
+        return bool(parts) and all(normalized_id(part) not in _RISK_MARKERS for part in parts)
     except ValueError:
         return False
-    # Only compare exact status markers. Do not infer a decision from prose.
-    return allow_risk_marker or key not in {
-        "停牌", "不可交易", "风险警示证券", "触发硬风险", "存在已确认的公告风险",
-    }
 
 
 def _proof(data, day, batch, cutoff):

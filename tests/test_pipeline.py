@@ -167,6 +167,10 @@ class PipelineTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "名称或板块"):
                 analyze(data, self.ref, self.now, grant)
         for name, marker in (("市场", "未核实"), ("板块", "Ｎ／Ａ"), ("公告", "待确认"),
+                             ("市场", "市场硬风险"), ("市场", "市场风险证据不足"),
+                             ("板块", "板块风险证据不足"), ("板块", "板块硬风险"),
+                             ("公告", "公告硬风险"), ("公告", "公 告 风 险 证 据 不 足"),
+                             ("板块", "公告硬风险；板块风险证据不足"),
                              ("板块", "触发硬风险"), ("公告", "停牌")):
             data = deepcopy(self.data)
             ev = data["evidence"][0]
