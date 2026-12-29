@@ -296,6 +296,15 @@ def _exchange_close(record):
         raise ValueError("盘后固定价格成交量额不符")
     normalized_id(q["name"])
     measures.update(name=q["name"], auction_cny=q["amount"], after_hours_cny=post_amount)
+    # SZSE's whole-lot display does not establish an exact share count.
+    bar = dict(open=str(opening), high=str(high), low=str(low), close=str(last),
+               volume=str(volume + shares) if source == "SSE" else None)
+    if source == "SSE":
+        if upper:
+            bar["upper_limit"] = str(upper)
+        if lower:
+            bar["lower_limit"] = str(lower)
+    measures["bar"] = bar
     row = {k: record[k] for k in ("entity_id", "source", "quality", "received_time")}
     row.update(schema_version=0, source_time=at.isoformat(), payload=dict(
         entity_id=entity, batch_id=record["batch_id"], trade_date=at.date().isoformat(),
