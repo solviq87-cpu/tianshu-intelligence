@@ -1,8 +1,9 @@
 """Daily rule evidence and individual contributions for the 1.0.0 ensemble."""
 
 from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
+from fractions import Fraction
 
-from contracts.daily_eligibility import Contribution, Ensemble, SnapshotKey
+from contracts.daily_eligibility import Contribution, Ensemble, SnapshotKey, valid_score
 
 
 # Raw points for a satisfied condition. Only the individual risk limit is a maximum.
@@ -40,8 +41,16 @@ def _finite(value):
     return type(value) is int or (type(value) is Decimal and value.is_finite())
 
 
-def _valid_score(value):
-    return _finite(value) and 0 <= value <= 100
+def _valid_change(value):
+    if type(value) is Fraction:
+        return True
+    return _finite(value) and (type(value) is int or abs(value.as_tuple().exponent) <= 256)
+
+
+def _display(value):
+    if type(value) is Fraction:
+        return str(Decimal(value.numerator) / value.denominator)
+    return str(value)
 
 
 def _multipliers(market):
@@ -49,9 +58,9 @@ def _multipliers(market):
     if not isinstance(market, dict):
         return None
     values = [market.get(field) for field in _MARKET_FIELDS]
-    if not all(map(_valid_score, values)):
+    if not all(map(valid_score, values)):
         return None
-    breadth, trend, volume, risk, volatility, sentiment = values
+    breadth, trend, volume, risk, volatility, sentiment = map(Fraction, values)
     attack = 28 * (breadth + trend) + 16 * (volume + sentiment) - 12 * risk
     defense = 45 * risk + 30 * volatility + 25 * (100 - breadth)
     if attack >= 6600 and defense < 4800:
@@ -67,18 +76,18 @@ def _multipliers(market):
 
 def _derive_momentum(values, pct, turnover):
     origins = {}
-    if _finite(pct):
+    if _valid_change(pct):
         for field, slope in (("momentumScore", 6), ("closeStrengthScore", 5)):
             if field not in values:
-                values[field] = min(100, max(0, 50 + slope * pct))
-                origins[field] = f"（涨跌幅 {pct}% 折算）"
+                values[field] = min(100, max(0, 50 + slope * Fraction(pct)))
+                origins[field] = f"（涨跌幅 {_display(pct)}% 折算）"
     if "turnoverQualityScore" not in values and _finite(turnover) and turnover >= 0:
         values["turnoverQualityScore"] = 70 if 2 <= turnover <= 20 else 45
         origins["turnoverQualityScore"] = f"（换手率 {turnover}% 折算）"
     return origins
 
 
-def evaluate(key: SnapshotKey, pct: Decimal, turnover: Decimal | None,
+def evaluate(key: SnapshotKey, pct: Decimal | Fraction, turnover: Decimal | None,
              factors: dict, market: dict) -> tuple[Ensemble | None, list[dict]]:
     """Inputs use percentage points. Keep complete rule evidence on partial days."""
     values = factors.copy() if isinstance(factors, dict) else {}
@@ -92,7 +101,7 @@ def evaluate(key: SnapshotKey, pct: Decimal, turnover: Decimal | None,
         origins = _derive_momentum(values, pct, turnover)
         multipliers = _multipliers(market)
         for family, (name, threshold, rules) in _RULES.items():
-            if not all(_valid_score(values.get(field)) for field, *_ in rules):
+            if not all(field in origins or valid_score(values.get(field)) for field, *_ in rules):
                 continue
             score = 0
             reasons = []
@@ -102,7 +111,10 @@ def evaluate(key: SnapshotKey, pct: Decimal, turnover: Decimal | None,
                 if (value <= limit if maximum else value >= limit):
                     score += points
                 op = "≤" if maximum else "≥"
-                reasons.append(f"{label} {value} 分{origins.get(field, '')}，要求 {op} {limit} 分")
+                display = _display(value)
+                if value != limit and abs(Fraction(value) - limit) < Fraction(1, 10000):
+                    display = ("略低于" if value < limit else "略高于") + str(limit)
+                reasons.append(f"{label} {display} 分{origins.get(field, '')}，要求 {op} {limit} 分")
             hit = score >= threshold
             evidence.append(dict(name=name, hit=hit, score=score, threshold=threshold, reasons=reasons))
             if multipliers is not None:
@@ -110,7 +122,7 @@ def evaluate(key: SnapshotKey, pct: Decimal, turnover: Decimal | None,
                 scaled = Decimal(min(score, threshold)) * multipliers.get(family, 100) / threshold
                 adjusted = min(Decimal(100), scaled).quantize(Decimal("0.01"))
                 contributions.append(Contribution(family, hit, adjusted))
-    if (len(contributions) != len(_RULES) or not _finite(pct)
+    if (len(contributions) != len(_RULES) or not _valid_change(pct)
             or not _finite(turnover) or turnover < 0):
         return None, evidence
     return Ensemble(key, "1.0.0", tuple(contributions)), evidence

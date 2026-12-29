@@ -26,8 +26,10 @@ python3 -m tianshu serve --port 3001
 私有入口为 [本机 3001 端口](http://127.0.0.1:3001/)。私有服务不提供互联网登录，不开放远程监听，不要做端口转发。后续批次重复运行 run，再刷新工作台。错误批次整批拒绝，旧记录保留其原日期和用途。所有私有输入、授权记录、数据库和备份须留在受保护且不提交的目录中。
 
 - 快照的结构见 [synthetic.json](examples/synthetic.json)，行情为 [v0 数据包](contracts/observation.md)。当日盘后用 daily，获准历史回放用 historical。来自名册、市场与日历的输入由提供方按该交易日冻结。市场分项和原策略因子按 0–100 分输入，不能用中性默认值补齐。换手率用百分点，成交额用人民币元。个股证据的 known_at 表示整条证据齐备的时刻，公告单独保留发布和首次可知时刻。风险字段 covered 表示已核对完整覆盖，blocked 表示已知硬风险。未知不能填成通过。
-- 独立核对文件与 [reference.json](examples/reference.json) 同结构。使用独立日历、主档和报价填写收盘时刻、实际核验时刻、来源、批次、各证券收盘及适用前收。禁止由待验结果反填。日线当天过期或跨日，不能再按当日用途导入。
-- 授权记录是本地 JSON 对象。mode、trade_date、batch_id 与批次一致，sources 是获准来源名的数组，含行情、日历、名册、市场、因子、公告。evidence_ref 填本地授权依据的非敏感索引，valid_until 为带时区的授权截止时刻，local_analysis_and_archive 仅在许可涵盖本地分析与留档时为 true。程序检查范围、时效和一致性，无法鉴定外部授权、原始数据或覆盖声明的真伪。不得放入账号或密钥。
+- 核对文件在 [reference.json](examples/reference.json) 的基础上补齐 [两侧来源证据](contracts/observation.md#独立核价)。source、batch_id 用于匹配待验行情。收盘及当日适用参考前收来自独立报价，禁止由待验结果反填。quote_origin 记录行情上游与原始凭据索引，benchmark 另列核价源、上游、原批次、凭据索引、日期及实际时刻。同所另一张表或同一上游的转发只能对照字段。
+- 授权记录是本地 JSON 对象。mode、trade_date、batch_id 与批次一致，sources 是许可涵盖的来源名数组，含行情和核价双方及各自上游、日历、名册、市场、因子、公告。evidence_ref 指向覆盖全部用途及来源的本地许可材料，valid_until 须在所有适用授权期限内。local_analysis_and_archive 仅在许可涵盖本地分析与留档时为 true。程序检查范围、时效和一致性，无法鉴定许可、原始数据或覆盖声明的真伪。不得放入账号或密钥。
+
+当日日线过期或跨日后，不能再按当日用途导入。获准历史回放如有跨日核验，快照须提供交易日当时的 decision_at。它来自原判定记录，须在当日收盘后且早于 expires_at。reference.as_of 是实际核验时刻。保留行情与核价实际接收时刻，包括事后下载时间。所有业务依据须在原判定时已可知，缺少原始时点不得用下载时间、报告日期或固定的收盘钟点替代。历史回放不进入待审队列。
 
 授权文件还须包含独立于行情导出的当日日历 calendar 和名册 master，不得由待验行情反填。两者都要提供 source、trade_date 和首次可知时刻 known_at。来源分别与快照的 calendar_source 和 master_source 匹配。
 

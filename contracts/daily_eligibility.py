@@ -81,7 +81,7 @@ def _number(value: object) -> bool:
     return type(value) is int or (type(value) is Decimal and value.is_finite())
 
 
-def _score(value: object) -> bool:
+def valid_score(value: object) -> bool:
     # Bound the size of denominators before converting decimals to exact ratios.
     return (_number(value) and 0 <= value <= 100
             and (type(value) is int or abs(value.as_tuple().exponent) <= 256))
@@ -91,7 +91,7 @@ def _complete(parts: tuple[Contribution, ...]) -> bool:
     if not isinstance(parts, tuple) or len(parts) != len(_WEIGHTS):
         return False
     if not all(isinstance(p, Contribution) and isinstance(p.name, str)
-               and type(p.hit) is bool and _score(p.adjusted) for p in parts):
+               and type(p.hit) is bool and valid_score(p.adjusted) for p in parts):
         return False
     return {p.name for p in parts} == _WEIGHTS.keys()
 
@@ -125,7 +125,7 @@ def assess_daily(facts: DailyFacts, review: RiskReview | None,
         missing.append("成交额或人民币单位未核实")
     elif facts.amount < 5_000_000:
         hard.append("成交额不足500万元")
-    if not _score(facts.risk_score):
+    if not valid_score(facts.risk_score):
         missing.append("个股风险分缺失或无效")
     elif facts.risk_score >= 85:
         hard.append("个股风险分达到85")

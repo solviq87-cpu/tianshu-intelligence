@@ -35,6 +35,11 @@ def fixture(mode="historical", *, day="2020-01-02", hour=15):
     clear = dict(covered=True, blocked=False, reason="合成风险条件未触发")
     ref = dict(session_close=close.isoformat(), as_of=as_of,
                source=source, batch_id=batch, closes={entity: 102}, reference_closes={entity: 100})
+    ref["quote_origin"] = dict(upstream="fixture-primary", evidence_ref="private-test-quote")
+    ref["benchmark"] = dict(source="fixture-price", upstream="fixture-secondary",
+                            evidence_ref="private-test-price-reference", batch_id="test-reference",
+                            trade_date=day, source_time=close.isoformat(),
+                            received_time=as_of, known_at=as_of)
     quote = dict(schema_version=0, entity_id=entity, source=source, quality="available",
                  source_time=ref["session_close"], received_time=(close + timedelta(minutes=1)).isoformat(),
                  payload=dict(common, entity_id=entity, trade_status="traded",
@@ -53,7 +58,8 @@ def fixture(mode="historical", *, day="2020-01-02", hour=15):
     scope = dict(source=source, trade_date=day, known_at=ref["session_close"])
     security = dict(name=stock["name"], sector=stock["sector"], is_st=False,
                     tradable=True, trade_status="traded")
-    permit = dict(common, mode=mode, sources=[source], evidence_ref="private-test-marker",
+    permit = dict(common, mode=mode, evidence_ref="private-test-marker",
+                  sources=[source, "fixture-primary", "fixture-price", "fixture-secondary"],
                   calendar=dict(scope, is_open=True, session_close=ref["session_close"]),
                   master=dict(scope, securities={entity: security}),
                   local_analysis_and_archive=True,
@@ -175,6 +181,91 @@ class WorkbenchTests(unittest.TestCase):
                 disputed = master | {"securities": {entity: security | patch}}
                 self.ingest(data, ref, permit | {"master": disputed}, expected=1)
         self.assertFalse(self.db.exists())
+
+    def test_historical_download_keeps_original_cutoff_and_later_receipt(self):
+        data, ref, permit = fixture()
+        data["decision_at"] = ref["as_of"]
+        ref["as_of"] = "2020-01-03T10:05:00+08:00"
+        later = "2020-01-03T10:00:00+08:00"
+        data["observations"][0]["received_time"] = later
+        ref["benchmark"]["received_time"] = later
+        self.ingest(data, ref, permit)
+        with self.serve(self.db) as port:
+            body = self.request(port)
+            self.assertNotIn("private-test-price-reference", body)
+            run, = json.loads(body)
+        row, = run["rows"]
+        self.assertEqual((run["as_of"], run["verified_at"]), (data["decision_at"], ref["as_of"]))
+        self.assertEqual((run["benchmark_source"], run["benchmark_time"]),
+                         (ref["benchmark"]["source"], ref["benchmark"]["source_time"]))
+        self.assertEqual((row["received_time"], row["notification"]), (later, "不发送"))
+        self.assertEqual(row["status"], "eligible")
+        # A later retrieval cannot authorise using information first known after the decision.
+        for field in ("calendar", "master"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                analyze(data, ref, AS_OF + timedelta(days=1),
+                        permit | {field: permit[field] | {"known_at": later}})
+        with self.assertRaises(ValueError):
+            analyze(data, ref | {"benchmark": ref["benchmark"] | {
+                "known_at": "2020-01-02T15:08:01+08:00"}}, AS_OF + timedelta(days=1), permit)
+        for invalid in [
+            {k: v for k, v in data.items() if k != "decision_at"},
+            data | {"decision_at": later, "expires_at": ref["as_of"]},
+            data | {"decision_at": data["expires_at"]},
+            data | {"decision_at": "2020-01-02T14:59:59+08:00"},
+            data | {"market": data["market"] | {"known_at": later}},
+            data | {"evidence": [data["evidence"][0] | {"known_at": later}]},
+            data | {"observations": [data["observations"][0] | {
+                "source_time": "2020-01-02T15:08:01+08:00"}]},
+        ]:
+            with self.assertRaises(ValueError):
+                analyze(invalid, ref, AS_OF + timedelta(days=1), permit)
+        data, ref, permit = fixture("daily")
+        with self.assertRaises(ValueError):
+            analyze(data | {"decision_at": ref["as_of"]}, ref, AS_OF, permit)
+
+    def test_missing_or_unapproved_sources_do_not_enter_archive(self):
+        data, ref, permit = fixture()
+        for missing in ("benchmark", "quote_origin"):
+            self.ingest(data, ref={k: v for k, v in ref.items() if k != missing},
+                        permit=permit, expected=1)
+        for provider in permit["sources"]:
+            permitted = [s for s in permit["sources"] if s != provider]
+            self.ingest(data, ref, permit | {"sources": permitted}, expected=1)
+        for patch in ({"source": "unapproved"}, {"source": "synthetic"}, {"evidence_ref": ""},
+                      {"trade_date": "2020-01-01"}, {"known_at": "2020-01-02T14:00:00+08:00"},
+                      {"source": ref["source"]}, {"upstream": ref["quote_origin"]["upstream"]},
+                      {"source_time": "2020-01-02"}, {"source_time": None}):
+            with self.subTest(patch=patch):
+                self.ingest(data, ref | {"benchmark": ref["benchmark"] | patch}, permit, expected=1)
+        self.ingest(data, ref | {"reference_closes": {data["evidence"][0]["entity_id"]: 99}},
+                    permit, expected=1)
+        ev, = data["evidence"]
+        item = dict(entity_id=ev["entity_id"], title="合成公告", blocked=True,
+                    published_at=ref["session_close"], known_at=ref["as_of"])
+        for patch in ({}, {"source": " "}, {"source": "unapproved"}):
+            with self.subTest(patch=patch):
+                ev["announcements"] = {"items": [item], "covered": False} | patch
+                self.ingest(data, ref, permit, expected=1)
+        for malformed in ([item], {"details": [item]}, {"items": "无来源明细"}):
+            ev["announcements"] = malformed
+            self.ingest(data, ref, permit, expected=1)
+        self.assertFalse(self.db.exists())
+
+    def test_delayed_download_never_rewrites_the_information_set(self):
+        data, ref, permit = fixture()
+        data["decision_at"] = ref["as_of"]
+        ref["as_of"] = "2020-01-03T10:05:00+08:00"
+        data["evidence"][0]["known_at"] = "2020-01-02T15:02:00+08:00"
+        for receipt in ("2020-01-02T15:04:00+08:00", "2020-01-02T15:08:01+08:00",
+                        "2020-01-03T10:00:00+08:00"):
+            data["observations"][0]["received_time"] = receipt
+            row, = analyze(data, ref, AS_OF + timedelta(days=1), permit)["rows"]
+            self.assertEqual(row["status"], "eligible")
+        data, ref, permit = fixture("daily")
+        data["evidence"][0]["known_at"] = ref["session_close"]
+        with self.assertRaises(ValueError):
+            analyze(data, ref, AS_OF, permit)
 
     def test_mutually_consistent_but_impossible_session(self):
         # Align all three files, including the claimed calendar, with the same

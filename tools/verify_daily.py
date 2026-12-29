@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -42,14 +43,52 @@ def _load(path):
 def _price(value):
     if type(value) not in (int, Decimal) or not Decimal(value).is_finite() or value <= 0:
         raise ValueError("收盘价与参考前收必须是有限正数")
+    number = Decimal(value)
+    if abs(number.as_tuple().exponent) > 256 or number.adjusted() > 256:
+        raise ValueError("报价超出可精确核对范围")
     return value
 
 
-def verify_daily(reference, observations):
-    """Compare a single completed session. Trust the external reference, never infer it."""
-    if not isinstance(reference, dict) or set(reference) != {
-        "session_close", "as_of", "source", "batch_id", "closes", "reference_closes"
-    }:
+def normalized_id(value):
+    if not isinstance(value, str) or not value or not value.isprintable() or value != value.strip():
+        raise ValueError("核价来源、上游、批次或原始依据缺失")
+    key = "".join(unicodedata.normalize("NFKC", value).casefold().split())
+    if key in {"", "-", "--", "?", "n/a", "null", "unknown", "未知", "不明", "缺失", "待核实"}:
+        raise ValueError("核价来源、上游、批次或原始依据不明")
+    return key
+
+
+def _verify_origins(reference, day, end, cutoff):
+    primary, other = reference["quote_origin"], reference["benchmark"]
+    common = {"upstream", "evidence_ref"}
+    if (not isinstance(primary, dict) or primary.keys() != common
+            or not isinstance(other, dict) or other.keys() != common | {
+                "source", "batch_id", "trade_date", "source_time", "received_time", "known_at"}):
+        raise ValueError("行情或独立核价来源字段缺失或多余")
+    primary_ids = {normalized_id(reference["source"]), normalized_id(primary["upstream"])}
+    other_ids = {normalized_id(other["source"]), normalized_id(other["upstream"])}
+    if primary_ids & other_ids:
+        raise ValueError("行情与核价基准为同源或共用上游")
+    if (normalized_id(primary["evidence_ref"]) == normalized_id(other["evidence_ref"])
+            or normalized_id(reference["batch_id"]) == normalized_id(other["batch_id"])):
+        raise ValueError("核价不能复用待验批次或同一份原始证据")
+    try:
+        source = parse_timestamp(other["source_time"])
+        received = parse_timestamp(other["received_time"])
+        known = parse_timestamp(other["known_at"])
+    except ValueError as exc:
+        raise ValueError("核价基准须提供真实源时刻、接收和可知时刻") from exc
+    if (other["trade_date"] != day or source.astimezone(CHINA).date().isoformat() != day
+            or known.astimezone(CHINA).date().isoformat() != day
+            or not end <= source <= received <= cutoff or not source <= known <= cutoff):
+        raise ValueError("独立核价交易日或时点不符")
+
+
+def verify_daily(reference, observations, *, require_independent=False):
+    """Compare one close batch. Only field checks may omit the two origins."""
+    basic = {"session_close", "as_of", "source", "batch_id", "closes", "reference_closes"}
+    origins = {"quote_origin", "benchmark"}
+    if not isinstance(reference, dict) or set(reference) not in (basic, basic | origins):
         raise ValueError("核对基准字段不完整或多余")
     try:
         end = parse_timestamp(reference["session_close"])
@@ -59,6 +98,10 @@ def verify_daily(reference, observations):
     if not end <= cutoff <= datetime.now(timezone.utc):
         raise ValueError("核验时点早于收盘或晚于当前时间")
     day = end.astimezone(CHINA).date().isoformat()
+    if "benchmark" in reference:
+        _verify_origins(reference, day, end, cutoff)
+    elif require_independent:
+        raise ValueError("缺少独立核价来源与原始证据，只能核对价格字段")
     batch = reference["batch_id"]
     if not isinstance(batch, str) or not batch or not batch.isprintable() or batch.strip() != batch:
         raise ValueError("核对基准缺少有效批次")
@@ -114,7 +157,7 @@ def main():
     except ValueError as exc:
         print(f"核对失败：{exc}", file=sys.stderr)
         return 1
-    print("收盘价与参考前收均与给定基准一致。未验证授权、日历真实性或实时性。")
+    print("收盘价与参考前收字段一致。此项核对不能证明上游独立、授权、日历真实性或实时性。")
     return 0
 
 
