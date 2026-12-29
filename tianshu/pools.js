@@ -19,6 +19,7 @@ function renderPools(area,data){
   const details=new Map(data.rows.map(x=>[x.signal_id,x]));
   const momentum=data.pools.find(p=>p.name==="盘中动量");
   const filters=new Map((momentum?.prefilter||[]).map(x=>[x.signal_id,x]));
+  const relayFacts=new Map(data.pools.flatMap(p=>(p.screen||[]).map(f=>[f.signal_id,{...f,name:p.name,group:"收盘接力"}])));
   $("caption").textContent="判定于 "+stamp(data.as_of)+" · 仅统计本批 "+batch.rows.length+" 只 · 研究命中不改变原入选资格";
   const metric=p=>p.state==="ready"?p.members.length+" 只":p.members.length?"已知 "+p.members.length+" 只":poolStates[p.state];
   area.innerHTML=`<div class="pool-layout"><aside class="data-panel panel">
@@ -39,6 +40,7 @@ function renderPools(area,data){
     const proof=details.get(poolRow);
     const facts=[...proof.patterns,{...proof.scan,group:"全市场扫描",name:"模型前初筛"}];
     if(filters.has(poolRow))facts.push({...filters.get(poolRow),group:"盘中动量",name:"扫描时量价初筛"});
+    if(relayFacts.has(poolRow))facts.push(relayFacts.get(poolRow));
     if(proof.wash)facts.push({...proof.wash,group:"洗盘观察",name:"洗盘、中继与吸筹核对"});
     const groups=[...new Set(facts.map(x=>x.group))];
     node.innerHTML=`<div class="section-head"><span>${badge(row.status)}　${esc(row.reasons.join(" · "))}</span>

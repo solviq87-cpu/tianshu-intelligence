@@ -13,6 +13,7 @@ from .pools import _member, analyze_patterns, project_pools
 from .frontier import FRONTIER_FIELDS, frontier_pools, frontier_row, prepare_frontier
 from .pool_receipt import MARKET_FIELDS, sequence, identities
 from .shortline import SHORTLINE_FIELDS
+from .relay import RELAY_SCAN_FIELDS
 from .preseal import PRESEAL_FIELDS
 from .catchup import CATCHUP_FIELDS
 from .system_picks import SYSTEM_PICKS_FIELDS
@@ -39,7 +40,7 @@ def validate_market_packets(market, close, verified, known, replay):
              "preseal": MARKET_FIELDS + PRESEAL_FIELDS, "catchup": MARKET_FIELDS + CATCHUP_FIELDS,
              "system_picks": MARKET_FIELDS + SYSTEM_PICKS_FIELDS, "reserve": MARKET_FIELDS + RESERVE_FIELDS,
              "auction": MARKET_FIELDS + AUCTION_FIELDS, "momentum": MARKET_FIELDS + MOMENTUM_FIELDS,
-             "wash_pool": MARKET_FIELDS + WASH_POOL_FIELDS}
+             "wash_pool": MARKET_FIELDS + WASH_POOL_FIELDS, "relay": MARKET_FIELDS + RELAY_SCAN_FIELDS}
     for key, fields in scope.items():
         if key not in market:
             continue
@@ -79,6 +80,10 @@ def _closing_facts(market, evidence):
             for flow in group["flows"] or ():
                 if flow["trade_date"] == market["trade_date"]:
                     bind(("sector", group["name"]), "main_inflow_cny", flow["main_net_cny"])
+    if "relay" in market:
+        for item in sequence(market["relay"]["payload"]["boards"]) or ():
+            for field in ("streak", "main_inflow_cny", "main_pct"):
+                bind(item["entity_id"], field, item[field])
     if "shortline" in market:
         p = market["shortline"]["payload"]
         for field in ("candidates", "preselection"):
@@ -341,7 +346,7 @@ def capture_pools(con, run_id, run, session):
             bar = _bar_for(row, quotes[entity])
             current = _bar(run, row, bar)
             window = _history(con, run, row, current)
-            if any(k in source for k in ("reserve", "auction", "momentum")):
+            if any(k in source for k in ("reserve", "auction", "momentum", "relay")):
                 histories[entity] = window[-61:]
             if current:
                 record = (run["mode"], entity, run["trade_date"], _utc(run["as_of"]), _canonical(current))
