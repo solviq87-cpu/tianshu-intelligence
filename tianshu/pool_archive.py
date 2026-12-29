@@ -247,19 +247,24 @@ def _previous(day):
 def _history(con, run, row, current):
     if current is None:
         return []
-    result = [current]
-    # Each row came from a previously checked ordinary trading day. Keep
-    # exchange reference-price discontinuities out of unadjusted windows.
-    records = con.execute("""SELECT trade_date,bar FROM pool_bars WHERE mode=? AND entity_id=?
-                             AND trade_date<? AND as_of<=? ORDER BY trade_date DESC""",
-                          (run["mode"], row["entity_id"], run["trade_date"], _utc(run["as_of"])))
-    for day, frozen in records:
-        if day != _previous(result[-1]["trade_date"]):
+    return prior_bars(con, run, row) + [current]
+
+
+def prior_bars(con, run, row, *, limit=-1, verified=None):
+    """Only adjacent closes matching each day's applicable reference price."""
+    result = []
+    day, price = run["trade_date"], row["prior"]
+    records = con.execute("""SELECT trade_date,bar,run_id FROM pool_bars WHERE mode=? AND entity_id=?
+                             AND trade_date<? AND as_of<=? ORDER BY trade_date DESC LIMIT ?""",
+                          (run["mode"], row["entity_id"], day, _utc(run["as_of"]), limit))
+    for previous, frozen, run_id in records:
+        if previous != _previous(day) or (verified and not verified(run_id)):
             break
         prior = json.loads(frozen)
-        if Decimal(prior["close"]) != Decimal(result[-1]["prior"]):
+        if Decimal(prior["close"]) != Decimal(price):
             break
         result.append(prior)
+        day, price = previous, prior["prior"]
     return list(reversed(result))
 
 
@@ -319,6 +324,14 @@ def capture_pools(con, run_id, run, session):
         _closing_facts(source, evidence)
         if "momentum" in source:
             _verify_intraday(con, run, source["momentum"], session)
+        if session and ("momentum" in source or "auction" in source):
+            from .session_selection import reconcile_screen
+            if "auction" in source:
+                reconcile_screen(con, session, source["auction"], "opening", run["as_of"])
+            if "momentum" in source:
+                verified = reconcile_screen(con, session, source["momentum"], "momentum", run["as_of"])
+                if verified:
+                    session = dict(session, frozen_momentum=verified)
         rows, receipts, details, bars = [], [], [], []
         for row in run["rows"]:
             entity = row["entity_id"]

@@ -230,6 +230,31 @@ def _adjust_at_capture(data, top, rows, quotes, histories):
     return [(rows[row["entity_id"]], reasons) for row, reasons in adjusted]
 
 
+def momentum_ranking(data, rows, live, histories, filters):
+    """One ranking for both the original time and subsequent reconciliation."""
+    stamp, board, limit = data["captured_at"], data["board"], _count(data["max_items"])
+    capture = parse_timestamp(stamp)
+    _check(capture.astimezone(CHINA).date().isoformat() == data["trade_date"]
+           and market_phase(capture) in ("上午连续竞价", "下午连续竞价")
+           and board in ("all", "main", "gem") and limit and limit <= 50,
+           "动量时点、原板块范围或展示数量不符")
+    quotes, shortlist = {}, []
+    for item in _ordered(data["quotes"], rows.keys()):
+        key = item["entity_id"]
+        cap = _quote(item, rows[key], capture, live.get(key))
+        quotes[key] = item
+        decision = momentum_prefilter(item, board, cap)
+        filters.append(dict(signal_id=rows[key]["signal_id"], **decision))
+        if decision["hit"]:
+            shortlist.append((item, cap))
+    heat = _sector_order(data, quotes, capture)
+    candidates = _pool(data, rows, quotes, capture)
+    ranked = [_rank(item, cap, heat, candidates.get(item["entity_id"]), stamp) for item, cap in shortlist]
+    ranked.sort(key=lambda t: (-t[0], -t[1]))
+    results = _adjust_at_capture(data, ranked[:limit], rows, quotes, histories)
+    return results, len(ranked)
+
+
 def momentum_projection(run, packet, *, member, histories=None, session=None):
     """Research-only reconstruction. The original publication resolves all ties."""
     if packet is None:
@@ -241,34 +266,30 @@ def momentum_projection(run, packet, *, member, histories=None, session=None):
         if not breadth.get("universe_size") == breadth.get("qualified_observed") == len(rows):
             raise _Missing("盘中名册未与完整合格分母核对")
         stamp, board, limit = data["captured_at"], data["board"], _count(data["max_items"])
-        capture = parse_timestamp(stamp)
-        _check(capture.astimezone(CHINA).date().isoformat() == run["trade_date"]
-               and market_phase(capture) in ("上午连续竞价", "下午连续竞价")
-               and capture < parse_timestamp(packet["source_time"])
-               and board in ("all", "main", "gem") and limit and limit <= 50,
-               "动量时点、原板块范围或展示数量不符")
+        _check(parse_timestamp(stamp) < parse_timestamp(packet["source_time"]), "动量时点晚于对账时刻")
         live = {}
         if session:
             _check(all(run[k] == session[k] for k in ("trade_date", "batch_id", "mode")), "分时证据批次冲突")
             live = {r["entity_id"]: r for r in session["rows"]}
             _check(len(live) == len(session["rows"]), "同一分时证券重复")
-        quotes, shortlist = {}, []
-        for item in _ordered(data["quotes"], rows.keys()):
-            key = item["entity_id"]
-            cap = _quote(item, rows[key], capture, live.get(key))
-            quotes[key] = item
-            decision = momentum_prefilter(item, board, cap)
-            filters.append(dict(signal_id=rows[key]["signal_id"], **decision))
-            if decision["hit"]:
-                shortlist.append((item, cap))
-        heat = _sector_order(data, quotes, capture)
-        candidates = _pool(data, rows, quotes, capture)
-        ranked = [_rank(item, cap, heat, candidates.get(item["entity_id"]), stamp) for item, cap in shortlist]
-        ranked.sort(key=lambda t: (-t[0], -t[1]))
-        results = _adjust_at_capture(data, ranked[:limit], rows, quotes, histories)
+        frozen = (session or {}).get("frozen_momentum")
+        if frozen:
+            # The store has verified identity, the raw inputs and the closing
+            # reconciliation. Never grade that decision again with later bars.
+            if frozen["count"] is None:
+                raise _Missing(frozen["gap"])
+            _check(rows.keys() == frozen["filters"].keys() and all(
+                (row["name"], row["sector"], _positive(row["prior"])) ==
+                (live[k]["name"], live[k]["sector"], _positive(live[k]["prior"])) for k, row in rows.items()),
+                "动量原筛选与收盘名册不符")
+            results = [(rows[e["entity_id"]], e["reasons"]) for e in frozen["entries"]]
+            filters = [dict(signal_id=rows[k]["signal_id"], **result) for k, result in frozen["filters"].items()]
+            count = sum(f["hit"] for f in filters)
+        else:
+            results, count = momentum_ranking(data, rows, live, histories, filters)
         return projection(_NAME, results, member,
                           f"{stamp} 连续竞价研究，先按共享平滑分和原同分项取前 {limit}，再按成交分布与量能调整",
-                          prefilter=filters, captured_at=stamp, board=board, candidate_count=len(ranked))
+                          prefilter=filters, captured_at=stamp, board=board, candidate_count=count)
     except _Missing as gap:
         values, status = missing(_NAME, run, str(gap))
         if filters:

@@ -387,8 +387,11 @@ def analyze_session(snapshot, permit, now, *, decision_time=None):
     """
     try:
         _check(set(snapshot) <= {"mode", "trade_date", "batch_id", "as_of", "observations",
-                                 "focus", "suspected", "refresh", "clock_samples"}, "盘中批次含未核验字段")
+                                 "focus", "suspected", "refresh", "clock_samples", "screen"}, "盘中批次含未核验字段")
         mode, day, batch, cutoff, sources, stocks = _scope(snapshot, permit, now)
+        if "screen" in snapshot:
+            from .session_selection import validate_screen
+            validate_screen(snapshot, sources, cutoff)
         current = now if mode == "intraday" else cutoff
         if decision_time is not None:
             _check(cutoff <= decision_time <= now and decision_time.astimezone(CHINA).date().isoformat() == day,

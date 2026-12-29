@@ -67,8 +67,11 @@ function renderReview(area,reviews){
         <div class="section-head"><button class="text-link" data-review-stock="${i}">${esc(t.name||code(t))}　${esc(code(t))} →</button>
           <span>原判 ${t.price?price(t.price)+" 元":"价缺失"}　${badge(t.status)}</span></div>
         <p>${esc(t.reasons.join(" · "))}</p>
+        ${(t.screens||[]).map(s=>`<p>${esc(s.name)} · ${esc(s.phase)}　首次 ${esc(clock(s.first_at))}
+          按 ${price(s.first_price)} 元筛出 · ${esc(s.state)}。收盘原判单独核对。</p>`).join("")}
         <p>原计划 · ${esc(t.plan)}${t.event_hold?" · 后续风险待复核，暂停适用":""}</p>
         <details><summary>当日依据与风险</summary>
+          ${(t.screens||[]).map(s=>`<p>${esc(s.name)} · 原第 ${s.first_rank} 名 · ${esc(s.first_reasons.join(" · "))}</p>`).join("")}
           <p>竞价指示 ${t.indicative?price(t.indicative)+" 元":"缺证"} · 撮合 ${t.matched?price(t.matched)+" 元":"缺证"} · 收盘封板 ${t.streak?t.streak+" 板":"未确认"}</p>
           ${t.hits.length?"<p>原日线命中 · "+esc(t.hits.join("、"))+"</p>":""}
           ${t.research.length?"<p>独立研究 · "+esc(t.research.join("、"))+"</p>":""}

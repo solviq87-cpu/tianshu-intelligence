@@ -138,32 +138,44 @@ def _ordered(group, expected):
     return items
 
 
-def _strong(day, opening, rows, live, capture, roles):
+def _strong(day, opening, live, capture, roles, *, closing=None):
+    """Only verified matches enter the common opening calculation.
+
+    A later close provides independent checks, never replacement inputs.
+    """
     start = parse_timestamp(day + "T09:25:00+08:00")
     _check(start <= capture < start + timedelta(minutes=5), "竞价实报须在撮合后、连续竞价前取得")
     valid, amounts = [], {}
     for item in opening:
         _fields(item, "entity_id observation_id listed_date amount_cny volume_shares main_net_cny main_pct float_cap_cny minutes")
         key = item["entity_id"]
-        row, reading = rows[key], live[key]
-        proof = _need(reading["auction"].get("matched"), "缺实际开盘撮合，指示价不能替代")
-        stock = row.get("bar") or {}
-        price, prior = _positive(proof["price"]), _positive(row["prior"])
-        _check(item["observation_id"] == proof["observation_id"] and _text(item["observation_id"])
-               and start <= parse_timestamp(proof["source_time"]) <= parse_timestamp(proof["received_time"]) <= capture
-               and price and _positive(reading["prior"]) == prior and reading["name"] == row["name"]
-               and reading["sector"] == row["sector"], "竞价原始撮合、时点或证券身份冲突")
-        if not stock.get("open") or row.get("amount") is None or stock.get("volume") is None:
-            raise _Missing("缺同日不复权开盘价或成交量额")
-        amount, volume = _positive(item["amount_cny"]), _count(item["volume_shares"])
-        _check(amount and volume and price == _positive(stock["open"]) and amount == price * volume
-               and amount <= _positive(row["amount"]) and volume <= _positive(stock["volume"]),
-               "竞价成交价量额与同批行情不符")
+        reading = live[key]
+        proof = _need((reading.get("auction") or {}).get("matched"), "缺实际开盘撮合，指示价不能替代")
+        price = _need(_positive(proof.get("price")), "缺实际开盘撮合价")
+        prior = _need(_positive(reading.get("prior")), "缺适用参考前收")
+        ref = _need(proof.get("observation_id"), "缺实际撮合的原始观测标识")
+        observed = _need(proof.get("source_time"), "缺实际撮合源时刻")
+        received = _need(proof.get("received_time"), "缺实际撮合实收时刻")
+        _check(reading["entity_id"] == key and item["observation_id"] == ref and _text(ref)
+               and start <= parse_timestamp(observed) <= parse_timestamp(received) <= capture,
+               "竞价原始撮合、时点或证券身份冲突")
+        amount = _need(_positive(item["amount_cny"]), "缺实报撮合额")
+        volume = _need(_count(item["volume_shares"]), "缺实报撮合股数")
+        _check(volume and amount == price * volume, "竞价成交价量额不符")
+        if closing is not None:
+            row = closing[key]
+            stock = row.get("bar") or {}
+            _check(reading["name"] == row["name"] and reading["sector"] == row["sector"]
+                   and prior == _positive(row["prior"]), "竞价原始撮合、时点或证券身份冲突")
+            if not stock.get("open") or row.get("amount") is None or stock.get("volume") is None:
+                raise _Missing("缺同日不复权开盘价或成交量额")
+            _check(price == _positive(stock["open"]) and amount <= _positive(row["amount"])
+                   and volume <= _positive(stock["volume"]), "竞价成交价量额与同批行情不符")
         amounts[key] = amount
         listed = _need(item["listed_date"], "缺上市日原件")
         _check(isinstance(listed, str) and date.fromisoformat(listed).isoformat() == listed and listed <= day,
                "上市日期与交易日冲突")
-        if _JUNK.search(row["name"]) or (date.fromisoformat(day) - date.fromisoformat(listed)).days < 60:
+        if _JUNK.search(reading["name"]) or (date.fromisoformat(day) - date.fromisoformat(listed)).days < 60:
             continue
         gain = _rounded((float(price) - float(prior)) / float(prior) * 100, 2)
         valid.append((key, gain, item))
@@ -179,36 +191,40 @@ def _strong(day, opening, rows, live, capture, roles):
             raise _Missing("缺竞价主力资金、占比或流通市值原件")
         _check(abs(main) <= 100 and abs(net) <= amounts[key] and main * net >= 0
                and abs(main - 100 * net / amounts[key]) <= Fraction(1, 200), "竞价资金与实际撮合额冲突")
-        reversal = i < 40 and _reversal(item["minutes"], _positive(rows[key]["prior"]), day, capture,
+        reversal = i < 40 and _reversal(item["minutes"], _positive(live[key]["prior"]), day, capture,
                                          _positive(live[key]["auction"]["matched"]["price"]))
         score = _strength(gain, ranks[key], float(main), net, reversal, roles.get(key), cap)
-        scored.append((key, score, gain, cap))
+        scored.append((key, score, gain, cap, reversal))
     scored.sort(key=lambda r: r[1], reverse=True)
-    return {k: (s, g) for k, s, g, cap in scored[:60] if cap >= 3_500_000_000 or g > 9 or s >= 85}
+    return {k: (s, g, reversal) for k, s, g, cap, reversal in scored[:60]
+            if cap >= 3_500_000_000 or g > 9 or s >= 85}
 
 
-def _ladders(p, rows, live, histories, capture, rotation):
+def _prior_roles(p, rows, previous_bars, capture, rotation):
     prior = _need(p["prior_seals"], "缺撮合时可见的原封板名册")
     _fields(prior, "trade_date known_at seals")
     previous = prior["trade_date"]
     _check(rotation.get("previous_trade_date") in (None, previous) and previous < p["trade_date"]
            and parse_timestamp(previous + "T15:00:00+08:00")
            <= parse_timestamp(prior["known_at"]) <= capture, "前日封板原件在撮合时不可知")
-    before, after = [], []
+    before = []
     for item in _need(sequence(prior["seals"]), "原封板名册不完整"):
         _fields(item, "entity_id sector streak amount_cny")
-        before.append((item["entity_id"], item["sector"], _count(item["streak"]), _positive(item["amount_cny"])))
+        height = _need(_count(item["streak"]), "缺前日连板高度")
+        amount = _need(_positive(item["amount_cny"]), "缺前日封板金额")
+        before.append((item["entity_id"], item["sector"], height, amount))
     prior_ids = identities([v[0] for v in before])
     if not prior_ids <= rows.keys():
         raise _Missing("前日封板缺同股历史对照")
     for key in rows:
-        history = histories.get(key, ())
-        if (len(history) < 2 or history[-1]["trade_date"] != p["trade_date"]
-                or history[-2]["trade_date"] != previous):
+        ref = previous_bars.get(key)
+        if not ref or ref["trade_date"] != previous:
             raise _Missing("相邻交易日与原封板归属缺证")
-        ref = history[-2]
-        _check(ref.get("entity_id", key) == key and (not ref.get("as_of") or parse_timestamp(ref["as_of"]) <= capture),
-               "前日封板引用他股或竞价后才可知的历史")
+        _check(ref.get("entity_id", key) == key and (not ref.get("as_of") or parse_timestamp(ref["as_of"]) <= capture)
+               and ref.get("price_basis", "unadjusted") == "unadjusted",
+               "前日封板引用他股、价基不符或竞价后才可知的历史")
+        _check(_need(_positive(ref.get("close")), "缺上一交易日收盘价") == _positive(rows[key]["prior"]),
+               "竞价前收与上一交易日不符")
         if ref.get("upper_limit"):
             _check((_positive(ref["close"]) == _positive(ref["upper_limit"])) == (key in prior_ids),
                    "上一交易日封板名册冲突")
@@ -216,7 +232,61 @@ def _ladders(p, rows, live, histories, capture, rotation):
     for key, height in rotation.get("previous_streaks", {}).items():
         _check((prior_roles[key][1] if key in prior_roles else 0) == height, "上一交易日连板高度冲突")
     for key, _, _, amount in before:
-        _check(amount == _positive(histories[key][-2]["amount"]), "上一交易日封板金额冲突")
+        _check(amount == _need(_positive(previous_bars[key].get("amount")), "缺上一交易日封板金额"),
+               "上一交易日封板金额冲突")
+    return prior_roles
+
+
+def opening_ranking(data, live, histories):
+    """Return the opening strength list at capture, before any closing evidence.
+
+    The caller checks the original market scope and the publication time.
+    Previous unadjusted sessions must end strictly before today's opening.
+    """
+    from .pool_archive import _previous
+
+    day, capture = data["trade_date"], parse_timestamp(data["captured_at"])
+    boards = {k for k in live if _BOARD.fullmatch(k)}
+    if not boards or not histories:
+        raise _Missing("缺主板、创业板撮合或前日历史")
+    opening = _ordered(data["opening"], boards)
+    last_day = _previous(day)
+    previous = {}
+    for key in live:
+        history = histories.get(key)
+        if not history:
+            raise _Missing("缺相邻交易日原件")
+        bar = history[-1]
+        _check(bar["trade_date"] < day, "开盘核验不可使用当天或未来日线")
+        if bar["trade_date"] != last_day:
+            raise _Missing("历史未覆盖前一交易日")
+        previous[key] = bar
+    roles = _prior_roles(data, live, previous, capture, {})
+    strong = _strong(day, opening, live, capture, roles)
+    records = {r["entity_id"]: r for r in opening}
+    result = []
+    for key, (score, gain, reversal) in strong.items():
+        item = records[key]
+        why = [f"开盘撮合强势分 {score}，较前收 {gain:+.2f}%",
+               f"实报撮合 {item['volume_shares']} 股，成交 {item['amount_cny']} 元，主力净占比 {item['main_pct']}%"]
+        if key in roles:
+            title, height, count = roles[key]
+            why.append(f"前日板块封板 {count} 只，原角色为{title}，{height} 连板")
+        if reversal:
+            why.append("九点二十分后指示价从此前高位回落，触发原扣分项")
+        result.append((key, why))
+    return result
+
+
+def _ladders(p, rows, live, histories, capture, rotation):
+    previous = {}
+    for key in rows:
+        history = histories.get(key, ())
+        if len(history) < 2 or history[-1]["trade_date"] != p["trade_date"]:
+            raise _Missing("相邻交易日与原封板归属缺证")
+        previous[key] = history[-2]
+    prior_roles = _prior_roles(p, rows, previous, capture, rotation)
+    after = []
     for key in p["current_seals"]["items"]:
         tape = _need(live.get(key), "缺当日封板原件")
         relay = tape.get("relay") or {}
@@ -347,7 +417,7 @@ def auction_projection(run, packet, *, member, session=None, histories=None):
         opening = _ordered(p["opening"], boards)
         histories = {key: [bar for bar in histories.get(key, ()) if bar["trade_date"] <= day][-60:] for key in rows}
         prior, roles = _ladders(p, rows, live, histories, capture, run.get("rotation_evidence") or {})
-        strong = _strong(day, opening, rows, live, capture, prior)
+        strong = _strong(day, opening, live, capture, prior, closing=rows)
         top = _resonance(run, p, rows, boards, strong, roles, histories, stamp)
         return projection(_NAME, _adjust(run, top, histories), member,
                           "收盘研究。竞价强势榜或强板块量价入围，先按共享平滑分取二十，再按成交分布和量能调整")

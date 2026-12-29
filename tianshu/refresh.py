@@ -206,6 +206,8 @@ class _Round:
         _check(now > parse_timestamp(self.snapshot["as_of"]), "本机批次时刻未前进，不改写原件")
         snapshot = self.snapshot | dict(as_of=now.isoformat(), observations=self.snapshot["observations"] + packets,
             refresh=self.budget | dict(after=self.data["after"], failures=self.data["failures"].copy()))
+        # A price refresh is never another ranking publication.
+        snapshot.pop("screen", None)
         self.view = analyze_session(snapshot, self.permit, now)
         expected = _fingerprint([snapshot, self.permit])
         _check(ingest_session(self.db, snapshot, self.permit, now,

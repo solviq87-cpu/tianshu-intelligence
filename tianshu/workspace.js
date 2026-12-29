@@ -107,6 +107,7 @@ async function summarizeSession(batch){
     const moves=data.rows.filter(r=>r.events.some(e=>e.kind==="move"&&e.active));
     node.innerHTML=`<p>${esc(stamp(data.as_of))} · ${esc(data.phase)} · 仅观察</p>
       <p>可见报价 ${c.available} / ${c.total}　重点 ${c.focus}　${moves.length?"有异动原件 "+moves.length+" 只":"暂无有效异动原件"}</p>
+      ${(data.screens||[]).map(s=>`<p>${screenLabel(s)}</p>`).join("")}
       ${moves.slice(0,3).map(r=>`<b>${esc(r.name)} </b>`).join("")}`;
   }catch{if(!request.signal.aborted)node.textContent="盘中留档暂时不可读，请检查本机服务。";}
 }

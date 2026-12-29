@@ -25,8 +25,8 @@ def _decode(record):
 
 def check_sessions(con):
     if _exists(con):
-        for record in con.execute("SELECT * FROM captures"):
-            _decode(record)
+        from .session_selection import check_screens
+        check_screens(con, _decode)
 
 
 def ingest_session(db, snapshot, permit, now, *, demo=False, on_commit=None, guarded=False, required_bytes=None):
@@ -87,6 +87,9 @@ def _persist(db, snapshot, permit, view, now, on_commit):
                            parse_timestamp(rights["master"]["known_at"]), "名册更正须有更新的时点")
         con.execute("INSERT INTO captures VALUES(?,?,?,?,?,?)",
                     (*scope, cutoff, digest, _canonical([snapshot, permit])))
+        if "screen" in snapshot:
+            from .session_selection import capture_screen
+            capture_screen(con, snapshot, permit, view, now, digest)
         if view["mode"] == "intraday":
             from .watch import capture_watch
             capture_watch(con, view, now, digest)
@@ -110,6 +113,8 @@ def session_for_run(con, run):
     if parse_timestamp(rights["valid_until"]) <= cutoff:
         return None
     view = analyze_session(data, rights, cutoff, decision_time=cutoff)
+    from .session_selection import apply_screens
+    apply_screens(con, view, cutoff)
     view["mode"] = run["mode"]
     return view
 
@@ -152,6 +157,8 @@ def session_at(con, now, demo):
     result = analyze_session(data, rights, now)
     result["checked_at"] = now.isoformat() if data["mode"] == "intraday" else result["as_of"]
     result["last_refresh"] = last
+    from .session_selection import apply_screens
+    apply_screens(con, result, now if data["mode"] == "intraday" else parse_timestamp(result["as_of"]))
     result.pop("batch_id")
     for row in result["rows"]:
         for detail in (row, *row["events"], row["auction"].get("indicative", {}), row["auction"].get("matched", {})):
