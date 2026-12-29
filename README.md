@@ -109,6 +109,12 @@ python3 tools/release_preflight.py
 
 如另获模型训练许可，可在本地运行 `python3 -B -m tianshu train private/训练许可.json private/训练结果.json --db private/tianshu.sqlite`。训练许可须列 mode（historical 或 daily）、start_date 和 end_date（首尾交易日）、targets（全市场扫描或形态前沿的数组）、authorization_refs（所涉各日授权索引）、training_ref、evidence_ref、valid_until，并明确 training_permitted 和 local_analysis_and_archive。先核对实际协议和证据，再填字段。仅处理连续且完整的同用途原件。结果只写入新文件，包含许可、批次摘要和 models。在取得使用许可且时序符合时，后续批次可将 models 放入 frontier 的 payload。不会倒填历史，不会自动启用模型。许可、统计和样本均留在本人私有目录。
 
+同日收盘还可核对下列研究原件。结构见[跨池与跨日合成输入](tests/test_pool_states.py)。不得用收盘值填盘中空缺，不能把研究结果当作交易指令。
+
+- `market.reserve` 复用同批扫描模型的涨停目标，用收盘板块、成分、封板、资金、流通市值和完整连续量价核对蓄势。只支持收盘后的复核。
+- `market.auction` 关联已归档的真实撮合，开盘阶段仅看当时已有的原始依据。共振排名使用收盘后已知的板块、量能及原次序。`market.momentum` 另按连续竞价时点核查当时的原涨速、完整名册、资金与部分日线。均须提供与原扫描顺序对应的实际平滑前值，起点也要有凭据。
+- `evidence[].wash` 逐股区分洗盘、中继和吸筹。全量观察另用 `market.wash_pool` 的原顺序、行业资金和连续跟踪证明。只有具备起点原件的首批才能用 origin。下一交易日用 continue 和「洗盘观察 → 本批跟踪摘要」提供 previous_digest。系统自行核对前一交易日留档，不接受外填候选或重置旧跟踪。缺证时可查逐股依据，保留名单未定状态。
+
 ## 新闻、公告与后续风险
 
 在日线入库后用 `python3 -B -m tianshu events 事件批次.json 事件许可.json --db private/tianshu.sqlite`。参见 [独立事件及更正结构](tests/test_events.py) 的 event_fixture 和 revision。批次关联原用途、交易日、批号、证券与板块。事件逐条列明来源、可公开原文链接、原件索引、发布、接收、首次可知、关联依据、重要性和影响。使用依据中分开列获准来源和官方来源。禁止放入凭据、带参数的请求地址和无权留档的原文。事件只能在本人打开原文链接时离开工作台，程序不会抓取或转发原文。

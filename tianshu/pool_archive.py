@@ -9,13 +9,18 @@ from tools.verify_daily import _exchange_close, _quote_number
 from .archive import _checked_runs, _transaction, _utc
 from .pipeline import _bound_payload, _canonical, _check, _fingerprint, _scheduled_closure
 from .pool_filters import RELAY_FIELDS, scan_prefilter
-from .pools import analyze_patterns, project_pools
+from .pools import _member, analyze_patterns, project_pools
 from .frontier import FRONTIER_FIELDS, frontier_pools, frontier_row, prepare_frontier
 from .pool_receipt import MARKET_FIELDS, sequence, identities
 from .shortline import SHORTLINE_FIELDS
 from .preseal import PRESEAL_FIELDS
 from .catchup import CATCHUP_FIELDS
 from .system_picks import SYSTEM_PICKS_FIELDS
+from .reserve import RESERVE_FIELDS
+from .auction import AUCTION_FIELDS
+from .momentum import MOMENTUM_FIELDS
+from .wash_pool import WASH_POOL_FIELDS, wash_pool_projection
+from .wash import WASH_FIELDS, wash_evidence
 from .research_rules import research_evidence
 
 
@@ -32,7 +37,9 @@ def validate_market_packets(market, close, verified, known, replay):
     sealed = None
     scope = {"frontier": FRONTIER_FIELDS, "shortline": MARKET_FIELDS + SHORTLINE_FIELDS,
              "preseal": MARKET_FIELDS + PRESEAL_FIELDS, "catchup": MARKET_FIELDS + CATCHUP_FIELDS,
-             "system_picks": MARKET_FIELDS + SYSTEM_PICKS_FIELDS}
+             "system_picks": MARKET_FIELDS + SYSTEM_PICKS_FIELDS, "reserve": MARKET_FIELDS + RESERVE_FIELDS,
+             "auction": MARKET_FIELDS + AUCTION_FIELDS, "momentum": MARKET_FIELDS + MOMENTUM_FIELDS,
+             "wash_pool": MARKET_FIELDS + WASH_POOL_FIELDS}
     for key, fields in scope.items():
         if key not in market:
             continue
@@ -43,6 +50,108 @@ def validate_market_packets(market, close, verified, known, replay):
                 current = identities(observed)
                 _check(sealed is None or current == sealed, "原池对同日封板名单的核对结果存在冲突")
                 sealed = current
+
+
+def _closing_facts(market, evidence):
+    """Compare the same closing facts, never an earlier intraday observation."""
+    facts = {}
+
+    def bind(key, field, value):
+        if value is not None:
+            _check(facts.setdefault((key, field), value) == value, "同股或同板块收盘原件有冲突")
+
+    for entity, ev in evidence.items():
+        measures = ev.get("pattern_inputs", {}).get("payload", {}).get("values", {})
+        for k in ("float_cap_cny", "main_inflow_cny", "streak"):
+            bind(entity, k, measures.get(k))
+        if "wash" in ev:
+            proof = ev["wash"]["payload"]
+            bind(entity, "main_inflow_cny", proof["main_net_cny"])
+            bind(entity, "main_pct", proof["main_pct"])
+            bind(None, "market_mean_pct", proof["market_mean_pct"])
+            bind(("sector", ev["sector"]), "sector_hot", proof["sector_hot"])
+
+    if "wash_pool" in market:
+        for item in sequence(market["wash_pool"]["payload"]["sector_funds"]) or ():
+            bind(("sector", item["sector"]), "main_inflow_cny", item["net_cny"])
+    if "auction" in market:
+        for group in sequence(market["auction"]["payload"]["sectors"]) or ():
+            for flow in group["flows"] or ():
+                if flow["trade_date"] == market["trade_date"]:
+                    bind(("sector", group["name"]), "main_inflow_cny", flow["main_net_cny"])
+    if "shortline" in market:
+        p = market["shortline"]["payload"]
+        for field in ("candidates", "preselection"):
+            for item in sequence(p[field]) or ():
+                bind(item["entity_id"], "streak", item["streak"])
+    for field in ("reserve", "catchup"):
+        if field not in market:
+            continue
+        for group in sequence(market[field]["payload"]["sectors"]) or ():
+            bind(("sector", group["name"]), "main_inflow_cny", group["main_inflow_cny"])
+            for item in sequence(group.get("seals")) or ():
+                bind(item["entity_id"], "streak", item["streak"])
+            for item in sequence(group["members"]) or ():
+                for k in ("float_cap_cny", "main_inflow_cny", "main_pct", "streak"):
+                    bind(item["entity_id"], k, item.get(k))
+
+
+def _verify_intraday(con, run, packet, session):
+    """Only compare overlapping fields. No closing value goes into a live feature."""
+    from .session_store import _decode
+    raw = sequence(packet["payload"]["quotes"])
+    if not raw:
+        return
+    quotes = {item["entity_id"]: item for item in raw}
+    for row in run["rows"]:
+        q = quotes.get(row["entity_id"])
+        if not q:
+            continue
+        bar = row.get("bar") or {}
+        for name, field in (("open", "open_cny"), ("upper_limit", "upper_limit_cny"), ("limit_pct", "limit_pct")):
+            if name in bar and q[field] is not None:
+                _check(Decimal(bar[name]) == q[field], "盘中开盘价、限幅或限价与当日不符")
+        for daily, field, sign in ((row.get("amount"), "amount_cny", 1), (bar.get("volume"), "volume_shares", 1),
+                                   (bar.get("high"), "high_cny", 1), (bar.get("low"), "low_cny", -1)):
+            if daily is not None and q[field] is not None:
+                _check(sign * Decimal(daily) >= sign * q[field], "盘中量额或区间超出同日原件")
+    if not session:
+        return
+    mode = "intraday" if run["mode"] == "daily" else run["mode"]
+    original = con.execute("SELECT * FROM captures WHERE mode=? AND trade_date=? AND batch_id=? AND as_of=?",
+                           (mode, run["trade_date"], run["batch_id"], _utc(session["as_of"]))).fetchone()
+    _check(bool(original), "盘中证据原件缺失")
+    data, _ = _decode(original)
+    for entry in data["observations"]:
+        claim = entry["payload"] or {}
+        q = quotes.get(entry["entity_id"])
+        if (not q or entry["quality"] != "available" or claim.get("kind") != "trade"
+                or _utc(entry["source_time"]) != _utc(q["source_time"])):
+            continue
+        for field, name in (("price_cny_unadjusted", "price_cny"), ("reference_close_cny", "reference_close_cny")):
+            _check(q[name] in (None, claim[field]), "同刻原始盘中行情与动量原件冲突")
+        if "board" in claim:
+            for name in ("amount_cny", "seal_shares"):
+                _check(q[name] in (None, claim["board"][name]), "同刻盘中封单或成交额冲突")
+
+
+def _wash_previous(con, run):
+    """Only a verified local predecessor can carry a position to the next day."""
+    for key, source, record, digest in con.execute(
+            """SELECT r.id,r.frozen,p.frozen,p.digest FROM runs r
+               JOIN pool_batches p ON p.run_id=r.id WHERE r.mode=?
+               ORDER BY r.trade_date DESC,r.id DESC""", (run["mode"],)):
+        original = json.loads(source)
+        entry = _read(con, key, original, record, digest)
+        if "wash_journal" not in entry:
+            continue
+        journal = entry["wash_journal"]
+        _check(all(journal[k] == original[k] for k in ("trade_date", "as_of", "mode", "batch_id"))
+               and original["trade_date"] < run["trade_date"]
+               and _utc(original.get("verified_at", original["as_of"])) <= _utc(run.get("verified_at", run["as_of"])),
+               "洗盘跨日原件乱序、回填或批次不符")
+        return journal
+    return False
 
 
 def _prior_day(con, run, packet):
@@ -91,6 +200,8 @@ def validate_inputs(evidence, close, verified, known, replay):
                                "竞价成交量须为股数")
             else:
                 _quote_number(value)
+    if "wash" in evidence:
+        _check(validate(evidence["wash"], WASH_FIELDS)["sector"] == evidence["sector"], "洗盘行业与本批不符")
     if "relay_review" in evidence:
         validate(evidence["relay_review"], RELAY_FIELDS)
     if "research" in evidence:
@@ -170,6 +281,8 @@ def _features(evidence, bar, session_row):
         if relay.get("confirmed_close"):
             seal = Fraction(session_row["price"]) * relay["seal_shares"]
             _check("seal_amount_cny" not in values or seal == values["seal_amount_cny"], "封单股数与金额冲突")
+    if "wash" in evidence:
+        values["wash"] = evidence["wash"]["payload"]
     values["research"] = evidence.get("research", [])
     if session_row and session_row.get("kind") == "close" and session_row.get("price") and bar:
         _check(Decimal(session_row["price"]) == Decimal(bar["close"]), "封板行情与日线冲突")
@@ -200,7 +313,12 @@ def capture_pools(con, run_id, run, session):
         quotes = {q["entity_id"]: q for q in data["observations"]}
         evidence = {x["entity_id"]: x for x in data["evidence"]}
         readings = {r["entity_id"]: r for r in session["rows"]} if session else {}
-        frontier = prepare_frontier(data["market"].get("frontier"), run)
+        source = data["market"]
+        frontier = prepare_frontier(source.get("frontier"), run)
+        histories, samples = {}, {}
+        _closing_facts(source, evidence)
+        if "momentum" in source:
+            _verify_intraday(con, run, source["momentum"], session)
         rows, receipts, details, bars = [], [], [], []
         for row in run["rows"]:
             entity = row["entity_id"]
@@ -210,6 +328,8 @@ def capture_pools(con, run_id, run, session):
             bar = _bar_for(row, quotes[entity])
             current = _bar(run, row, bar)
             window = _history(con, run, row, current)
+            if any(k in source for k in ("reserve", "auction", "momentum")):
+                histories[entity] = window[-61:]
             if current:
                 record = (run["mode"], entity, run["trade_date"], _utc(run["as_of"]), _canonical(current))
                 con.execute("INSERT INTO pool_bars VALUES(?,?,?,?,?,?)", (run_id, *record))
@@ -228,15 +348,27 @@ def capture_pools(con, run_id, run, session):
                                 history_count=len(window), first_date=window[0]["trade_date"] if window else None,
                                 history_digest=_fingerprint([v["snapshot_id"] for v in window]),
                                 patterns=patterns, scan=scan_prefilter(row, window, features, **time)))
+            if "wash" in features:
+                details[-1]["wash"] = wash_evidence(row, window, features, **time)
+                features["wash_fact"] = details[-1]["wash"]
+            if "wash_pool" in source:
+                samples[entity] = window[-120:], features
             if frontier:
                 details[-1]["frontier"] = frontier_row(frontier, row, window, details[-1]["scan"])
         scored = run | {"rows": rows}
-        source = data["market"]
+        wash, annotations, journal = wash_pool_projection(
+            scored, source.get("wash_pool"), member=_member, samples=samples,
+            previous=_wash_previous(con, run) if "wash_pool" in source else None)
         pools = project_pools(scored, session=session, relay_reviews=receipts, market=source,
+                              wash=(wash, annotations),
+                              frontier=frontier, histories=histories,
                               previous_day=_prior_day(con, run, source.get("shortline")))
         pools = frontier_pools(frontier, run, details, pools)
-        frozen = _canonical(dict(version=_POOL_VERSION, as_of=run["as_of"], rows=details, pools=pools,
-                                 session_at=session["as_of"] if session else None))
+        document = dict(version=_POOL_VERSION, as_of=run["as_of"], rows=details, pools=pools,
+                        session_at=session["as_of"] if session else None)
+        if journal is not None:
+            document["wash_journal"] = journal
+        frozen = _canonical(document)
         con.execute("INSERT INTO pool_batches VALUES(?,?,?)", (run_id, frozen, _proof(run, frozen, bars)))
         return scored
     except (ArithmeticError, KeyError, TypeError, AttributeError, RecursionError) as exc:
@@ -274,5 +406,8 @@ def public_pools(db, now, demo, signal, snapshot):
                    AND r.as_of<=?""", (signal, demo, instant)):
             run = json.loads(original)
             if any(r["signal_id"] == signal and r["snapshot_id"] == snapshot for r in run["rows"]):
-                return _read(con, key, run, frozen, digest)
+                view = _read(con, key, run, frozen, digest)
+                if (journal := view.pop("wash_journal", None)) is not None:
+                    view["wash_digest"] = journal["digest"]
+                return view
     return None

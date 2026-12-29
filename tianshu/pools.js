@@ -17,6 +17,8 @@ function renderPools(area,data){
   if(data.rows.length!==batch.rows.length||data.as_of!==batch.as_of||
     data.rows.some(f=>records.get(f.signal_id)?.snapshot_id!==f.snapshot_id))throw Error();
   const details=new Map(data.rows.map(x=>[x.signal_id,x]));
+  const momentum=data.pools.find(p=>p.name==="盘中动量");
+  const filters=new Map((momentum?.prefilter||[]).map(x=>[x.signal_id,x]));
   $("caption").textContent="判定于 "+stamp(data.as_of)+" · 仅统计本批 "+batch.rows.length+" 只 · 研究命中不改变原入选资格";
   const metric=p=>p.state==="ready"?p.members.length+" 只":p.members.length?"已知 "+p.members.length+" 只":poolStates[p.state];
   area.innerHTML=`<div class="pool-layout"><aside class="data-panel panel">
@@ -36,6 +38,8 @@ function renderPools(area,data){
     if(!row){node.innerHTML='<p class="empty">本批无符合搜索条件的证券</p>';return;}
     const proof=details.get(poolRow);
     const facts=[...proof.patterns,{...proof.scan,group:"全市场扫描",name:"模型前初筛"}];
+    if(filters.has(poolRow))facts.push({...filters.get(poolRow),group:"盘中动量",name:"扫描时量价初筛"});
+    if(proof.wash)facts.push({...proof.wash,group:"洗盘观察",name:"洗盘、中继与吸筹核对"});
     const groups=[...new Set(facts.map(x=>x.group))];
     node.innerHTML=`<div class="section-head"><span>${badge(row.status)}　${esc(row.reasons.join(" · "))}</span>
       <button class="text-link" data-open-stock="${esc(poolRow)}">查看原判与行情 →</button></div>
@@ -61,7 +65,10 @@ function renderPools(area,data){
     area.querySelectorAll("[data-pool]").forEach(b=>b.setAttribute("aria-pressed",Number(b.dataset.pool)===poolChoice));
     $("pool-title").textContent=pool.name;
     $("pool-status").innerHTML=`<div class="muted">${poolStates[pool.state]} · ${esc(pool.reason)}${
-      pool.state==="partial"?" · 有 "+pool.missing+" 只证据不完整":""}</div>`;
+      pool.state==="partial"?" · 有 "+pool.missing+" 只证据不完整":""}</div>${
+      pool.name==="洗盘观察"&&data.wash_digest?`<details class="proof-group"><summary>本批跟踪摘要</summary>
+      <p class="muted">仅用于下一交易日核对连续性。原始资金与跟踪记录留在本机。</p>
+      <code>${esc(data.wash_digest)}</code></details>`:""}`;
     const search=poolSearch.trim().toLowerCase();
     const visible=r=>[r.name,code(r),r.sector].some(x=>x.toLowerCase().includes(search));
     const rows=batch.rows.filter(visible);

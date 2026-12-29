@@ -71,6 +71,7 @@ nav{min-width:0;overflow-x:auto;scrollbar-width:thin}
 .text-link{color:var(--teal);font-weight:600}
 .data-panel .calendar,.data-panel .search{max-width:100%}
 #pool-status{margin:6px 0 12px}
+#pool-status code{display:block;overflow-wrap:anywhere;user-select:all;padding:6px 0}
 @media(max-width:850px){
   .pool-layout{display:block}
   .pool-layout aside{display:flex;gap:18px;overflow-x:auto;scroll-snap-type:x proximity}

@@ -142,7 +142,8 @@ def _session_members(rows, session, name):
     return hits, gaps
 
 
-def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_day=None):
+def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_day=None,
+                  frontier=None, histories=None, wash=None):
     """Do not recompute a rule during filtering or promote a candidate to a signal."""
     rows = run["rows"]
     if len({r["entity_id"] for r in rows}) != len(rows) or len({r["signal_id"] for r in rows}) != len(rows):
@@ -163,19 +164,32 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
 
     archives, annotations = relay_projections(run, session, relay_reviews, _member)
     values.update(archives)
+    if wash:
+        values.update(wash[0])
+        annotations.update(wash[1])
     if market:
         from .shortline import shortline_projection
         from .preseal import preseal_projection
         from .catchup import catchup_projection
         from .system_picks import system_picks_projection
+        from .reserve import reserve_projection
+        from .auction import auction_projection
+        from .momentum import momentum_projection
         from .pool_receipt import missing
         for field, name, project in (("shortline", "短线信号", shortline_projection),
                                      ("preseal", "封板前哨", preseal_projection),
                                      ("catchup", "补涨链", catchup_projection),
-                                     ("system_picks", "系统精选", system_picks_projection)):
+                                     ("system_picks", "系统精选", system_picks_projection),
+                                     ("reserve", "蓄势池", reserve_projection),
+                                     ("auction", "竞价共振", auction_projection),
+                                     ("momentum", "盘中动量", momentum_projection)):
             if field not in market:
                 continue
             options = {"previous_day": previous_day} if field == "shortline" else {}
+            if field in ("auction", "momentum"):
+                options.update(session=session, histories=histories or {})
+            if field == "reserve":
+                options.update(frontier=frontier, histories=histories or {})
             if field == "system_picks":
                 options["shortline"] = market.get("shortline")
             additions, labels = project(run, market[field], member=_member, **options)
