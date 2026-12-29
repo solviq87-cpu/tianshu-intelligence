@@ -33,8 +33,11 @@ _RULES = {
         ("reversalScore", "反转确认", 55, 25),
     )),
 }
-_MARKET_FIELDS = ("breadthScore", "indexTrendScore", "marketVolumeScore",
-                  "riskScore", "volatilityScore", "sentimentScore")
+_MARKET_FIELDS = {
+    "breadthScore": "市场宽度", "indexTrendScore": "指数趋势",
+    "marketVolumeScore": "市场量能", "riskScore": "市场风险分",
+    "volatilityScore": "波动率", "sentimentScore": "市场情绪",
+}
 
 
 def _finite(value):
@@ -116,7 +119,7 @@ def _derive_scores(values, pct, turnover, amount_cny, volume_ratio):
 
 def evaluate(key: SnapshotKey, pct: Decimal | Fraction, turnover: Decimal | None,
              factors: dict, market: dict, *, amount_cny=None,
-             volume_ratio=None) -> tuple[Ensemble | None, list[dict]]:
+             volume_ratio=None, gaps: list[str] | None = None) -> tuple[Ensemble | None, list[dict]]:
     """Inputs use percentage points. Keep complete rule evidence on partial days."""
     values = factors.copy() if isinstance(factors, dict) else {}
     if values.keys() - {name for _, _, rules in _RULES.values() for name, *_ in rules}:
@@ -128,8 +131,19 @@ def evaluate(key: SnapshotKey, pct: Decimal | Fraction, turnover: Decimal | None
     with localcontext(Context(prec=34, rounding=ROUND_HALF_UP)):
         origins = _derive_scores(values, pct, turnover, amount_cny, volume_ratio)
         multipliers = _multipliers(market)
+        if multipliers is None and gaps is not None:
+            missing = [label for field, label in _MARKET_FIELDS.items()
+                       if not isinstance(market, dict) or not valid_score(market.get(field))]
+            gaps.append("市场分项缺失或无效（" + "、".join(missing) + "）")
         for family, (name, threshold, rules) in _RULES.items():
-            if not all(field in origins or valid_score(values.get(field)) for field, *_ in rules):
+            missing = [(field, label) for field, label, *_ in rules
+                       if field not in origins and not valid_score(values.get(field))]
+            if missing:
+                # Missing raw turnover already has a dedicated eligibility reason.
+                labels = [label for field, label in missing
+                          if field != "turnoverQualityScore" or field in values]
+                if gaps is not None and labels:
+                    gaps.append(name + "因子缺失或无效（" + "、".join(labels) + "）")
                 continue
             score = 0
             reasons = []

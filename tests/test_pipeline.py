@@ -58,6 +58,24 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(len(row["rules"]), 5)
             self.assertFalse(any(rule["hit"] for rule in row["rules"]))
 
+    def test_gaps_explain_why_raw_hits_cannot_decide_the_batch(self):
+        market = self.data["market"]["scores"]
+        del market["breadthScore"]
+        market.update(sentimentScore=False, riskScore=0)
+        self.data["evidence"][0]["factors"].update(oversoldScore=80, reversalScore=80)
+        stock = self.data["evidence"][1]
+        del stock["factors"]["maAlignmentScore"], stock["factors"]["liquidityScore"]
+        rows = self.rows(self.data)
+        first = rows["SH:stock:990001"]
+        self.assertEqual((first["status"], sum(s["hit"] for s in first["rules"])), ("observe", 5))
+        self.assertIn("市场分项缺失或无效（市场宽度、市场情绪）", first["reasons"])
+        partial = rows[stock["entity_id"]]
+        self.assertIn("趋势因子缺失或无效（均线结构）", partial["reasons"])
+        self.assertNotIn("流动性", "".join(partial["reasons"]))  # derived from verified amount
+        blocked = rows["SH:stock:990003"]
+        self.assertEqual((blocked["status"], blocked["reasons"][0]), ("blocked", "公告硬风险"))
+        self.assertIn("市场宽度", "".join(blocked["reasons"]))
+
     def test_archive_preserves_decimal_types_and_snapshot_identity(self):
         run = analyze(self.data, self.ref, self.now)
         ref, data = json.loads(run["frozen_inputs"], parse_float=Decimal)

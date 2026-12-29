@@ -310,14 +310,16 @@ def _run(data, ref, now, permit):
         sector, sector_reason = _risk(ev.get("sector_risk"))
         announcements, ann_reason = _announcements(ev.get("announcements"), entity, known)
         review = RiskReview(key, market_state, sector, announcements)
+        gaps = []
         ensemble, rules = evaluate(key, pct, turnover, factors, market_scores,
                                    amount_cny=amount if facts.amount_unit == "CNY" else None,
-                                   volume_ratio=ratio)
+                                   volume_ratio=ratio, gaps=gaps)
         result = assess_daily(facts, review, ensemble)
         reasons = list(result.reasons)
         if ensemble is None:
             reasons = [r for r in reasons if r != "组合证据缺失或快照不符"]
-            reasons.append("必要因子、换手率或市场分项不完整，无法判定组合")
+            reasons.extend(gaps)
+            reasons.append("无法判定组合" if gaps else "必要因子、换手率或市场分项不完整，无法判定组合")
         rows.append({
             "entity_id": entity, "name": ev["name"], "sector": ev["sector"],
             "signal_id": _fingerprint([data["mode"], entity, day.isoformat(), "close"]),
