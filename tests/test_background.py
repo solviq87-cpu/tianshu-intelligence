@@ -3,14 +3,17 @@ from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import secrets
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
+from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from tests.test_auto_events import daily, Subscription
 from tests.test_collection import endpoint, feeds, inputs
+from tianshu import owner, scheduler
 from tianshu.background import launch, request_stop, schedule_status
 from tianshu.collection import Reader
 from tianshu.maintenance import status
@@ -88,6 +91,36 @@ class BackgroundTests(TestCase):
         self.assertEqual(schedule_status(self.db)["state"], "unknown")
         with self.assertRaises(ValueError):
             request_stop(self.db)
+
+    def test_recovery_during_request_rejects_reply_until_new_approval(self):
+        replies, calls = {}, []
+        plan, packets, at = inputs(self.enterContext(feeds(replies, calls)))
+        profile = self.db.with_suffix(".json")
+        profile.touch(mode=0o600)
+        profile.write_text(json.dumps(plan))
+        args = SimpleNamespace(db=self.db, profile=profile, stop=False, once=True,
+                               background=False, required_bytes=None)
+        first, replacement = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+        recovery = owner.initialize(self.db, first, at)
+
+        def during_request(query):
+            owner.recover(self.db, recovery, replacement, at)
+            return packets["context"]
+
+        replies.update(packets, context=during_request)
+        with (patch("tianshu.owner_cli.read_secret", side_effect=[first, replacement]),
+              patch("tianshu.scheduler.datetime", wraps=datetime) as clock,
+              patch("tianshu.scheduler.print") as output):
+            clock.now.return_value = at
+            scheduler.execute(args)
+            self.assertEqual([key for key, _ in calls], ["context"])
+            self.assertFalse(self.db.exists())
+            replies.update(packets)
+            clock.now.return_value = at + timedelta(seconds=plan["retry_seconds"])
+            scheduler.execute(args)
+        self.assertEqual([key for key, _ in calls], ["context", "context", "daily", "reference"])
+        self.assertEqual([json.loads(item.args[0])["close"]["state"] for item in output.call_args_list],
+                         ["rejected", "new"])
 
     def test_waiting_and_space_shortage_expose_the_actual_pause(self):
         states, stop = [], Event()

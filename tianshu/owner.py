@@ -185,6 +185,15 @@ def verify_owner(db, password, now):
         return owner[0]
 
 
+def recovery_revision(db):
+    """The owner ID survives recovery, but the random salt is replaced atomically."""
+    with _checked_storage():
+        path, store, marker = _paths(db)
+        with closing(_connect(store)) as con:
+            identity, _, salt, _, _ = _identity(con, path, marker)
+            return hashlib.sha256(identity.encode("ascii") + salt).digest()
+
+
 def _issue(con, kind, now, lifetime, context, device=None):
     token = secrets.token_urlsafe(32)
     con.execute("INSERT INTO tokens VALUES(?,?,?,?,NULL,?,?,?,?)",
