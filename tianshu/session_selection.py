@@ -23,7 +23,7 @@ from .pool_archive import _POOL_VERSION, _exists as has_bars, prior_bars
 from .session_proof import confirmation, evidence_cap, scan_deadline, screen_risks
 from .session import _source, _timeline, _reading, market_phase, phase_end, validate_screen as validate_screen
 from .session_receipt import (_read_screen, _screens_exist, check_aggregates, reconcile_screen as reconcile_screen,
-                              signal_chain, signal_key, signal_quote)
+                              signal_chain, signal_key, signal_scan)
 
 _NAMES = {"opening": "开盘强势", "momentum": "盘中动量", "preseal": "封板前哨"}
 
@@ -163,7 +163,11 @@ def _risk_stops(con, p, rows, frozen, risk, records):
             source = _utc(item["source_time"])
             row = rows[key]
             if row.get("source_time") and not veto.get(key):
-                _check(_utc(row["source_time"]) == source, "盘中风险与成交时点不符")
+                if _utc(row["source_time"]) != source:
+                    _check(any(veto.values()), "盘中风险与成交时点不符")
+                    # A stale clearance cannot cancel a valid hard stop on
+                    # another security or extend the old decision.
+                    continue
             if not valid_score(item.get("riskScore")) or any(pair[0] != "clear" for pair in records[key].values()):
                 gaps[key] = max(known, gaps.get(key, known))
                 continue
@@ -391,6 +395,13 @@ def _current(con, day):
     return {s["signal_id"]: s for s in signal_chain(con, day)}
 
 
+def signal_anchors(current, batch, phase):
+    """Old prints may still affect a live trigger or its recovery clock."""
+    return {s["entity_id"]: parse_timestamp(s.get("reset_at") or s["source_time"])
+            for s in current.values() if s["batch_id"] == batch and s["first"]["phase"] == phase
+            and (s["status"] == "有效" or s.get("reset_at"))}
+
+
 def _actionable(s, now):
     return (s["status"] == "有效" and not s["expired"]
             and s["known_at"] <= _utc(now) < s["expires_at"])
@@ -443,7 +454,7 @@ def _crossed(prior, packets, permit, now, con, scans):
             # The trigger might have arrived as a price-only tick. A later
             # disclosure must also agree with its frozen cumulative scan.
             if quote is None:
-                quote = signal_quote(con, prior, scans)
+                quote = signal_scan(con, prior, scans)[key]
             detail = p["trade_detail"]
             if instant < anchor:
                 broken |= not comparable(detail, quote, later=True)
@@ -459,6 +470,43 @@ def _crossed(prior, packets, permit, now, con, scans):
         elif Decimal(info["price"]) < Decimal(first["decision"]["invalid_below_cny"]):
             points.append(info)
     return points, broken
+
+
+def _changed_scan(quotes, snapshot, permit, now):
+    """Recheck the facts behind a ranking without ranking new prices as old ones."""
+    stocks = permit["master"]["securities"]
+    sources = set(permit["sources"])
+    receipts = {}
+    stamps = {k: parse_timestamp(q["source_time"]) for k, q in quotes.items()}
+    for packet in snapshot["observations"]:
+        p = packet["payload"]
+        key = packet["entity_id"]
+        if key not in quotes or not p or p["kind"] not in ("trade", "matched"):
+            continue
+        quote = quotes[key]
+        stamp = parse_timestamp(packet["source_time"])
+        anchor = stamps[key]
+        detail = p.get("trade_detail")
+        if stamp != anchor:
+            # A different price at a new time is ordinary. A reversal in
+            # cumulative facts contradicts the scan even if the price rose.
+            if detail:
+                earlier, later = (detail, quote) if stamp < anchor else (quote, detail)
+                if not comparable(earlier, later, later=True):
+                    return True
+            continue
+        if (p["price_cny_unadjusted"] != quote["price_cny"] or not comparable(detail, quote)):
+            return True
+        reading = _reading(packet, stocks[key], snapshot["trade_date"], snapshot["batch_id"],
+                           "intraday", sources, now)
+        receipts.setdefault(key, []).append(reading)
+    if receipts.keys() != quotes.keys():
+        return True
+    for values in receipts.values():
+        (_, conflict), = _timeline(values, now)[1]
+        if conflict:
+            return True
+    return False
 
 
 def update_signals(con, snapshot, permit, view, screen, now, digest):
@@ -478,7 +526,7 @@ def update_signals(con, snapshot, permit, view, screen, now, digest):
         for packet in snapshot["observations"]:
             if packet["entity_id"] in active:
                 active[packet["entity_id"]].append(packet)
-    suspended, resets, scans = set(), {}, {}
+    suspended, resets, scans, revised = set(), {}, {}, {}
     for prior in previous.values():
         entity = prior["entity_id"]
         row = rows.get(entity)
@@ -516,6 +564,11 @@ def update_signals(con, snapshot, permit, view, screen, now, digest):
         if prior["status"] != "有效" and not prior.get("reset_at"):
             continue
         resets[entity], broken = _crossed(prior, active[entity], permit, now, con, scans)
+        if _actionable(prior, now):
+            original = prior["origin"]["capture"]
+            if original not in revised:
+                revised[original] = _changed_scan(signal_scan(con, prior, scans), snapshot, permit, now)
+            broken |= revised[original]
         if resets[entity] and prior["status"] == "有效":
             reset = resets[entity][0]
             level = first["decision"]["invalid_below_cny"]
@@ -605,11 +658,15 @@ def _summary(s, now):
                 formal=active)
 
 
-def apply_signals(con, view, now):
+def apply_signals(con, view, now, *, anchors=None):
     if view["mode"] != "intraday":
         return
     rows = {r["entity_id"]: r for r in view["rows"]}
-    for s in _current(con, view["trade_date"]).values():
+    current = _current(con, view["trade_date"])
+    if anchors is not None:
+        anchors.clear()
+        anchors.update(signal_anchors(current, view["batch_id"], view["phase"]))
+    for s in current.values():
         row = rows.get(s["entity_id"])
         if not row or s["batch_id"] != view["batch_id"] or s["known_at"] > _utc(now):
             continue

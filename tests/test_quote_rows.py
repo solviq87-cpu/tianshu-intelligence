@@ -141,6 +141,21 @@ class QuoteRowsTests(TestCase):
         self.assertEqual(good["entity_id"], star)
         self.assertIsNone(wrong_lots)
 
+    def test_exact_share_amount_conflict_never_reconstructs_lots_or_rounded_cash(self):
+        snapshot, permit, now = session_fixture()
+        star = "SH:stock:688001"
+        stocks = permit["master"]["securities"]
+        stocks[star] = dict(stocks[B])
+        lots = project(clist(row(f6=990000)))
+        rounded = project(text_row(star, patch={6: "10000", 37: "99"}), "tencent-quote", entities=[star])
+        for amount, expected in (("990008.99", "冲突"), ("990009", "观察")):
+            exact = project(text_row(sina=True, patch={9: amount}), "sina-quote")
+            view = analyze_session(snapshot | dict(observations=exact + lots + rounded), permit, now)
+            rows = {r["entity_id"]: r for r in view["rows"]}
+            self.assertEqual([rows[k]["status"] for k in (A, star, B)], ["观察", "观察", expected])
+            if expected == "冲突":
+                self.assertIsNone(rows[B]["price"])
+
     def test_active_reader_consumes_first_receipt_then_fills_only_gaps(self):
         db = Path(self.enterContext(TemporaryDirectory())) / "quotes.sqlite"
         snapshot, permit, now = seed()
@@ -188,11 +203,11 @@ class QuoteRowsTests(TestCase):
             for q in screen["payload"]["quotes"]["items"]:
                 q.pop("observation_id")
                 q.pop("received_time")
-        common = dict(at="09:59:50", f18=10, f16=10, f17=10, f5=200_000, f6=200_000_000)
+        common = dict(at="09:59:50", f18=10, f16=10, f17=10, f5=200_000, f6=200_000_100)
         first = row(A, **common, f14="合成0", f15="10.5", f2="10.4", f3=4)
         second = row(B, **common, f14="合成1", f15=11, f2=11, f3=10)
         for i, change in enumerate(({}, {"f14": "*ST合成0"}, {"f5": 100, "f6": 100_000},
-                                    {"f6": 200_000_001}, {"f15": "10.6"})):
+                                    {"f6": 200_000_101}, {"f15": "10.6"})):
             with self.subTest(change=change):
                 db = folder / f"trial-{i}.sqlite"
                 copyfile(baseline, db)

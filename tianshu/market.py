@@ -163,6 +163,12 @@ def trade_detail(raw, price, stock):
             or (floor is not None and Fraction(floor)*(volume-odd) > amount+rounding)
             or (ceiling is not None and Fraction(ceiling)*(volume+odd) < amount-rounding)):
         return raw, "累计量额与可成交区间冲突"
+    if not odd and not rounding and low is not None and high is not None:
+        # A missing open adds no distinct price. Lots and rounded amounts keep their original tolerance.
+        try:
+            check_exact_amount((opening, high, low, price), volume, amount)
+        except ValueError as exc:
+            return raw, str(exc)
     return raw, None
 
 

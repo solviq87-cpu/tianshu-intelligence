@@ -15,7 +15,7 @@ from .collection_state import RequestPending
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, _text
 from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source, _priority,
-                      _analyze, _trial, market_phase, validate_screen)
+                      _analyze, _timeline, _trial, market_phase, validate_screen)
 from .session_proof import market_minutes
 from .session_receipt import _decode, _Resume, _refresh_state as _state, last_refresh
 from .session_store import _exists, _other_quotes, _persist, _tracked
@@ -172,6 +172,10 @@ class _Round:
             self.data, self.digest = _state(con, self.scope)
             self._check_clock(con, start)
             self.history = _other_quotes(con, self.snapshot, self.permit, start)
+            self.anchors = {}
+            if "signal_policy" in self.permit:
+                from .session_selection import _current, signal_anchors
+                self.anchors = signal_anchors(_current(con, self.scope[0]), self.scope[1], market_phase(start))
             self.tracked = _tracked(con, start, self.permit["master"]["securities"])
         self.routes = _routes(policy, self.permit)
         self.phase = self.permit["calendar"]["phase"]
@@ -234,7 +238,7 @@ class _Round:
         _check(latest == (expected,) and _state(con, self.scope)[1] == self.digest,
                "本机调度期间当前批次或记录已切换")
         from .session_selection import apply_signals
-        apply_signals(con, self.view, now)
+        apply_signals(con, self.view, now, anchors=self.anchors)
         self.stats.update(formal=self.view["formal"], checked_at=now.isoformat(), coverage=self.view["coverage"], circuits={
             k: dict(state=_circuit(v, self.policy, now), consecutive=v["consecutive"],
                     reason=v["reason"], source=self.routes[k]["source"]) for k, v in self.data["circuits"].items()})
@@ -377,6 +381,17 @@ class _Round:
             for item in (group or {}).get("items", []):
                 row = rows[item["entity_id"]]
                 quote = row["auction"]["matched"] if opening else row
+                if not opening and quote.get("received_time") and parse_timestamp(quote["received_time"]) > captured:
+                    # An intervening print cannot erase a prior hard veto.
+                    # Resolve only what was actually on the local tape then.
+                    # Ranking still binds to the *current* price in _rank.
+                    tape = self.resume.grouped.groups[item["entity_id"]]
+                    prices = _timeline((r for r in tape if r[1] <= captured), captured)[1]
+                    _check(prices, "筛选时尚未收到该报价")
+                    (stamp, _, kind, quality, end, quote), conflict = prices[-1]
+                    _check(not conflict and kind == "trade" and quality == "available" and captured < end
+                           and stamp == parse_timestamp(item["source_time"])
+                           and Decimal(quote["price"]) == item["price_cny"], "筛选时原成交未核齐")
                 _check(parse_timestamp(quote["received_time"]) <= captured, "筛选时尚未收到该报价")
                 _check(item.setdefault("observation_id", quote["observation_id"]) == quote["observation_id"],
                        "筛选与本机原件不符")
@@ -550,6 +565,7 @@ class _Round:
                 stamp = parse_timestamp(row["source_time"])
                 newest = max(stamp, newest) if newest else stamp
             candidates = []
+            before_corrections = len(corrections)
             for entry in arrivals[route, entity]:
                 _, at, reason, packet, key = entry
                 if not self._fresh(entry, now):
@@ -560,14 +576,16 @@ class _Round:
                     self.stats["discarded"] += 1
                     continue
                 if not reason and newest and parse_timestamp(packet["source_time"]) < newest:
-                    # An older price never fills a gap. Preserve genuinely new
-                    # detail at a recorded instant to recheck a pending signal.
-                    if (fetch is not None and "trade_detail" in packet["payload"]
-                            and _original(packet) not in self.originals and _original(packet) not in proposed
-                            and any(old["entity_id"] == entity and old["source_time"] and
-                                    parse_timestamp(old["source_time"]) == parse_timestamp(packet["source_time"])
-                                    for old in self.snapshot["observations"])):
-                        proposed.add(_original(packet))
+                    # Keep a late correction at an existing instant, or an
+                    # intervening print since a trigger/reset. Neither fills a
+                    # gap nor proves recovery, but either may revoke a signal.
+                    original = _original(packet)
+                    stamp = original[1]
+                    if (original not in self.originals and original not in proposed
+                            and (entity in self.anchors and stamp >= self.anchors[entity]
+                                 or any(r[0] == stamp and r[2] == original[2]
+                                        for r in self.resume.grouped.groups[entity]))):
+                        proposed.add(original)
                         corrections.add(id(packet))
                         packets.append(packet)
                         receipts.append(at)
@@ -577,7 +595,7 @@ class _Round:
                     continue
                 candidates.append(entry)
             if not candidates:
-                if fetch is not None:
+                if fetch is not None or len(corrections) > before_corrections:
                     touched.append(entity)
                     if basic is None or entity not in basic.rows:
                         errors[entity] = failure or "conflict"
@@ -688,21 +706,21 @@ class _Round:
                 received_time=max(receipts).isoformat() if receipts else None,
                 oldest_age_ms=_millis(now-min(receipts)) if receipts else None))
             self._commit_locked(con, packets, now)
+        self.originals.update(_original(p) for p in packets)
         if fetch is not None:
-            self.originals.update(_original(p) for p in packets)
             for screen in screens:
                 self._screen(screen)
 
     def run(self, inbox=None, *, fetch=None, events=(), inactive=()):
+        if self.resume.originals is None:
+            self.resume.originals = {_original(p) for p in self.snapshot["observations"]
+                                     if p["payload"] and p["quality"] == "available"}
+        self.originals = self.resume.originals.copy()
         if fetch is None:
             events, arrivals = self._inbox(inbox)
             self._events(events)
         else:
             self.stats.update(active=True, screens=0)
-            if self.resume.originals is None:
-                self.resume.originals = {_original(p) for p in self.snapshot["observations"]
-                                         if p["payload"] and p["quality"] == "available"}
-            self.originals = self.resume.originals.copy()
             arrivals, screens = self._incoming(events, "primary", self.now())
             for screen in screens:
                 self._screen(screen)

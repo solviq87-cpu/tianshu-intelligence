@@ -295,7 +295,7 @@ def signal_chain(con, day=None, *, verify=False):
         yield last[key]
 
 
-def signal_quote(con, prior, scans):
+def signal_scan(con, prior, scans):
     """Return the exact scan behind a live trigger, once per origin in this write."""
     origin = prior["origin"]
     digest = origin["capture"]
@@ -305,12 +305,24 @@ def signal_quote(con, prior, scans):
                              (prior["trade_date"], prior["batch_id"], origin["as_of"])).fetchone()
         _check(record and record[4] == digest, "盘中信号缺少同批筛选依据")
         snapshot, _ = _decode(record)
-        scans[digest] = {q["entity_id"]: q for q in snapshot["screen"]["payload"]["quotes"]["items"]}
+        payload = snapshot["screen"]["payload"]
+        if payload["kind"] == "opening":
+            matches = {_fingerprint(t): t for t in snapshot["observations"]
+                       if t["payload"] and t["payload"]["kind"] == "matched"}
+            quotes = {}
+            for q in payload["opening"]["items"]:
+                receipt = matches[q["observation_id"]]
+                _check(receipt["entity_id"] == q["entity_id"], "开盘筛选与实际撮合不符")
+                quotes[q["entity_id"]] = dict(q, source_time=receipt["source_time"],
+                    price_cny=receipt["payload"]["price_cny_unadjusted"])
+            scans[digest] = quotes
+        else:
+            scans[digest] = {q["entity_id"]: q for q in payload["quotes"]["items"]}
     quote = scans[digest][prior["entity_id"]]
     _check(quote["observation_id"] == prior["observation_id"]
            and parse_timestamp(quote["source_time"]) == parse_timestamp(prior["source_time"]),
            "盘中信号与原报价时刻不符")
-    return quote
+    return scans[digest]
 
 
 def _verify_origin(con, day, batch, entity, version, data, at, end):
