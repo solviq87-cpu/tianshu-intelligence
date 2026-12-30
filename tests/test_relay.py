@@ -76,10 +76,10 @@ def views(run, packet, tape, histories, model=None):
     return {v["name"]: v for v in result}
 
 
-def prepare(db, *, automatic=False):
+def prepare(db, *, automatic=False, history=24):
     days = []
     day = DAY
-    for _ in range(24):
+    for _ in range(history):
         day = _previous(day)
         days.insert(0, day)
     for day in days:
@@ -123,6 +123,33 @@ def prepare(db, *, automatic=False):
 
 
 class ClosingRelay(TestCase):
+    def test_quant_mainline_shares_verified_boards_but_not_unknown_or_conflicting_sectors(self):
+        db = Path(self.enterContext(TemporaryDirectory())) / "quant.sqlite"
+        inputs = prepare(db, history=59)
+        stock, = inputs[0]["evidence"]
+        stock["bar"]["payload"]["volume"] = 31_000_000
+        for case in ("original", "different_group", "conflict"):
+            with self.subTest(case=case):
+                variant = db.with_suffix("." + case)
+                backup(db, variant)
+                data, ref, grant = deepcopy(inputs)
+                if case == "different_group":
+                    data["market"]["relay"]["payload"]["boards"]["items"][0]["group"] = "其他题材"
+                if case == "conflict":
+                    bar = stock["bar"]
+                    base = {k: bar["payload"][k] for k in (
+                        "entity_id", "batch_id", "upstream", "trade_date", "known_at", "evidence_ref")}
+                    data["evidence"][0]["pattern_inputs"] = dict(bar, payload=dict(
+                        base, sector=stock["sector"], values={"sector_limit_count": 0}))
+                result = project(variant, (data, ref, grant))
+                rule = next(p for p in result["rows"][0]["patterns"] if p["name"] == "板块放量守六十日线")
+                self.assertIs(rule["hit"], True if case == "original" else None)
+                if case == "original":
+                    for pool in result["pools"][1:3]:
+                        self.assertIn(rule["name"], str(pool["members"]))
+                if case == "conflict":
+                    self.assertIn("冲突", rule["reasons"][-1])
+
     def test_automatic_daily_receipt_is_atomic_with_final_board_and_review(self):
         from unittest.mock import patch
         from tests.test_collection import feeds, inputs

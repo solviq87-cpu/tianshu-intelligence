@@ -9,11 +9,12 @@ from tools.verify_daily import _exchange_close, _quote_number
 from .archive import _checked_runs, _transaction, _utc
 from .pipeline import _bound_payload, _canonical, _check, _fingerprint, _scheduled_closure
 from .pool_filters import RELAY_FIELDS, scan_prefilter
+from .daily_patterns import QuantRanks
 from .pools import _member, analyze_patterns, project_pools
 from .frontier import FRONTIER_FIELDS, frontier_pools, frontier_row, prepare_frontier
 from .pool_receipt import MARKET_FIELDS, sequence, identities
 from .shortline import SHORTLINE_FIELDS
-from .relay import RELAY_SCAN_FIELDS
+from .relay import RELAY_SCAN_FIELDS, prepare_relay
 from .preseal import PRESEAL_FIELDS
 from .catchup import CATCHUP_FIELDS
 from .system_picks import SYSTEM_PICKS_FIELDS
@@ -360,6 +361,7 @@ def capture_pools(con, run_id, run, session):
                 if verified:
                     session = dict(session, frozen_momentum=verified)
         rows, receipts, details, bars = [], [], [], []
+        ranks = QuantRanks()
         for row in run["rows"]:
             entity = row["entity_id"]
             ev = evidence[entity]
@@ -382,7 +384,7 @@ def capture_pools(con, run_id, run, session):
                     actual = (Fraction(row["price"]) / Fraction(row["prior"]) - 1) * 100
                     _check(actual == item["value"], "研究涨幅与适用前收冲突")
             time = dict(as_of=run["as_of"], trade_date=run["trade_date"])
-            patterns = analyze_patterns(row, window, features, session_row=reading, **time)
+            patterns = analyze_patterns(row, window, features, session_row=reading, ranks=ranks, **time)
             rows.append(row | {"patterns": patterns})
             details.append(dict(signal_id=row["signal_id"], snapshot_id=row["snapshot_id"],
                                 history_count=len(window), first_date=window[0]["trade_date"] if window else None,
@@ -396,11 +398,13 @@ def capture_pools(con, run_id, run, session):
             if frontier:
                 details[-1]["frontier"] = frontier_row(frontier, row, window, details[-1]["scan"])
         scored = run | {"rows": rows}
+        relay = prepare_relay(scored, source["relay"], session=session, histories=histories) if "relay" in source else None
+        ranks.finish(scored, relay)
         wash, annotations, journal = wash_pool_projection(
             scored, source.get("wash_pool"), member=_member, samples=samples,
             previous=_wash_previous(con, run) if "wash_pool" in source else None)
         pools = project_pools(scored, session=session, relay_reviews=receipts, market=source,
-                              wash=(wash, annotations),
+                              wash=(wash, annotations), prepared_relay=relay,
                               frontier=frontier, histories=histories,
                               previous_day=_prior_day(con, run, source.get("shortline")))
         pools = frontier_pools(frontier, run, details, pools)
