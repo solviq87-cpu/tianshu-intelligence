@@ -49,6 +49,7 @@ def runtime(db, *, create=True):
 
 class RequestPending(ConnectionRefusedError):
     """A scheduled wait for the next permitted request, not a failed batch."""
-    def __init__(self, due):
+    def __init__(self, due, *, limited=False):
         super().__init__()
         self.due = due
+        self.limited = limited

@@ -165,6 +165,24 @@ class SessionWorkerTests(TestCase):
         self.assertAlmostEqual((polls[1]-polls[0]).total_seconds(), 5, places=2)
         self.assertNotIn("events", [k for k, _ in self.calls])
 
+    def test_primary_throttle_still_serves_missing_market_and_focus_from_backup(self):
+        self.values["primary"] = ("17", 429)
+        first = self.cycle()["session"]
+        self.assertEqual((first["state"], first["accepted"]), ("partial", 3))
+        self.assertEqual([(k, q.get("entity_id")) for k, q in self.calls],
+                         [("context", None), ("primary", [B]), ("fallback", [B]), ("fallback", [A, C])])
+        self.calls.clear()
+        self.clock.time += timedelta(seconds=9)
+        again = self.cycle()["session"]
+        self.assertEqual((again["state"], again["accepted"]), ("partial", 1))
+        self.assertEqual([(k, q["entity_id"]) for k, q in self.calls], [("fallback", [B])])
+        self.calls.clear()
+        self.values["primary"] = self.primary
+        self.clock.time += timedelta(seconds=9)
+        recovered = self.cycle()["session"]
+        self.assertEqual(recovered["accepted"], 1)
+        self.assertEqual([(k, q["entity_id"]) for k, q in self.calls], [("primary", [B])])
+
     def test_worker_distinguishes_backoff_from_normal_idle_after_recovery(self):
         del self.plan["routes"]["fallback"]
         self.plan["intraday"]["trip_after"] = 1

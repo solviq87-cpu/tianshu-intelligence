@@ -152,6 +152,19 @@ class _Limited(ConnectionRefusedError):
         return due
 
 
+def _response_body(res, limit, content_type, native):
+    _check((res.status == 200 or native and 400 <= res.status < 500)
+           and res.headers.get_content_type() == content_type
+           and not res.getheader("Content-Encoding"), "行情服务未返回可核对的原件")
+    lengths = res.headers.get_all("Content-Length", [])
+    _check((not lengths and res.chunked) or (len(lengths) == 1 and not res.chunked
+           and lengths[0].isdigit() and 0 < int(lengths[0]) <= limit), "响应大小或封装无效")
+    raw = res.read(limit + 1)
+    _check(0 < len(raw) <= limit and (not lengths or len(raw) == int(lengths[0])),
+           "采集响应超限或截断")
+    return raw
+
+
 def _download(url, query, timeout, limit, *, api_key=None, content_type="application/json"):
     if api_key is not None:
         from .ths_schedule import ENDPOINTS
@@ -182,21 +195,24 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
             headers["X-api-key"] = api_key
         client.request("GET", url.path + "?" + urlencode(query, doseq=True), headers=headers)
         with client.getresponse() as res:
+            delay = res.getheader("Retry-After")
+            if res.status == 503 and delay:
+                raise _Limited(delay)
+            if res.status == 429 and api_key is None:
+                raise _Limited(delay)
             if api_key is not None and (res.status in (401, 403) or res.status >= 500):
                 return res.status, b"{}"
-            if res.status == 429 and api_key is None:
-                raise _Limited(res.getheader("Retry-After"))
             if res.status in (502, 503, 504):
                 raise OSError("采集服务暂不可用")
-            _check((res.status == 200 or api_key is not None and 400 <= res.status < 500)
-                   and res.headers.get_content_type() == content_type
-                   and not res.getheader("Content-Encoding"), "行情服务未返回可核对的原件")
-            lengths = res.headers.get_all("Content-Length", [])
-            _check((not lengths and res.chunked) or (len(lengths) == 1 and not res.chunked
-                   and lengths[0].isdigit() and 0 < int(lengths[0]) <= limit), "响应大小或封装无效")
-            raw = res.read(limit + 1)
-            _check(0 < len(raw) <= limit and (not lengths or len(raw) == int(lengths[0])),
-                   "采集响应超限或截断")
+            try:
+                raw = _response_body(res, limit, content_type, api_key is not None)
+            except (ValueError, HTTPException, OSError) as exc:
+                if res.status == 429:
+                    raise _Limited(delay) from exc
+                raise
+            if res.status == 429:
+                # Native envelopes distinguish a short wait from a daily stop.
+                return res.status, raw, delay
             return raw if api_key is None else (res.status, raw)
     except HTTPException as exc:
         raise ValueError("采集协议不符") from exc
@@ -313,7 +329,7 @@ class Reader:
         if used.get("retry_at") and now < parse_timestamp(used["retry_at"]):
             if can_switch:
                 return self._read_route(backup, mode, filters)
-            raise RequestPending(parse_timestamp(used["retry_at"]))
+            raise RequestPending(parse_timestamp(used["retry_at"]), limited=True)
         if "last" in used:
             due = parse_timestamp(used["last"]) + timedelta(milliseconds=route["min_interval_ms"])
             if now < due:
@@ -346,7 +362,7 @@ class Reader:
         # journal failure, invalid document or conflicting price via another source.
         try:
             if native is not None:
-                status, raw = _download(url, query, timeout, plan["max_bytes"], api_key=secret)
+                status, raw, *delays = _download(url, query, timeout, plan["max_bytes"], api_key=secret)
                 _check(secret.encode("ascii") not in raw, "原件包含受保护信息")
             elif route.get("format") in _RAW:
                 raw = _download(url, query, timeout, plan["max_bytes"], content_type=_RAW[route["format"]])
@@ -367,7 +383,16 @@ class Reader:
         if (received - sent).total_seconds() >= timeout:
             raise TimeoutError()
         if native is not None:
-            body = decode(raw)
+            if status == 429:
+                delay = _Limited(delays[0] if delays else None)
+                used["retry_at"] = _utc(delay.until(received, plan["retry_seconds"]))
+                self.save()
+            try:
+                body = decode(raw)
+            except (ValueError, RecursionError):
+                if status == 429:
+                    raise ConnectionRefusedError() from None
+                raise
             _check(secret not in _canonical(body), "拒绝保存回显凭据的响应")
             return status, body, received, raw
         leg = kind.removesuffix("_fallback")

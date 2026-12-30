@@ -39,7 +39,7 @@ def feeds(values, calls):
                 mime, answer = answer
             if type(answer) is int:
                 self.send_response(answer)
-                if answer == 429 and mime.isdigit():
+                if answer in (429, 503) and mime.isdigit():
                     self.send_header("Retry-After", mime)
                 self.send_header("Location", "/daily")
                 self.end_headers()
@@ -301,6 +301,16 @@ class CollectionTests(TestCase):
         self.at += timedelta(milliseconds=1)
         self.assertEqual(self.cycle()["close"]["eligible"], 1)
         self.assertEqual([k for k, _ in self.calls], ["context", "daily", "reference"])
+
+    def test_temporary_outage_with_server_wait_must_also_pause_the_upstream(self):
+        self.values["context"] = ("43", 503)
+        self.assertEqual(self.cycle()["close"]["state"], "rate_limit")
+        self.at += timedelta(seconds=42)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        with self.assertRaises(RequestPending) as wait:
+            reader.request("context", "daily")
+        self.assertEqual(wait.exception.due, self.at + timedelta(seconds=1))
+        self.assertEqual(len(self.calls), 1)
 
     def test_retry_after_outlives_a_restart_without_spending_hidden_budget(self):
         routes = self.plan["routes"]

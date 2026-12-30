@@ -15,7 +15,7 @@ from tests.test_refresh import Clock, seed
 from tests.test_ths import fixture, A, B
 from tianshu import ths
 from tianshu.archive import list_runs
-from tianshu.collection import Reader
+from tianshu.collection import Reader, _download
 from tianshu.operations import verify_archive
 from tianshu.review import public_reviews
 from tianshu.scheduler import run
@@ -333,6 +333,36 @@ class NativeSchedule(TestCase):
         self.assertEqual(self.cycle(), "rejected")
         self.assertFalse(self.db.exists())
         self.assertNotIn("reference", self.calls)
+
+    def test_server_delay_outlasts_retry_and_restarts_on_every_host_alias(self):
+        from tianshu.collection import RequestPending
+
+        def limited(url, *args, **kwargs):
+            from http.client import HTTPMessage
+
+            if url.hostname == "example.invalid":
+                return self.download(url, *args, **kwargs)
+            self.calls.append("delayed")
+            raw = b'{"code":4001,"message":"rate_limited"}'
+            with patch("tianshu.collection.HTTPSConnection") as client:
+                response = client.return_value.getresponse.return_value.__enter__.return_value
+                response.status, response.chunked = 429, False
+                response.headers = HTTPMessage()
+                response.headers["Retry-After"] = "29"
+                response.headers["Content-Length"] = str(len(raw))
+                response.headers["Content-Type"] = "application/json"
+                response.getheader.side_effect = response.headers.get
+                response.read.return_value = raw
+                return _download(url, *args, **kwargs)
+
+        with patch("tianshu.collection._download", limited):
+            self.assertEqual(self.cycle(), "rate_limit")
+        self.at += timedelta(seconds=15)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        with self.assertRaises(RequestPending) as wait:
+            reader.request("daily", "daily")
+        self.assertEqual(wait.exception.due, self.at + timedelta(seconds=14))
+        self.assertEqual(self.calls.count("delayed"), 1)
 
     def test_daily_limited_and_permission_errors_survive_restart(self):
         for status, code, message in ((429, 4001, "daily_limited"), (403, 2004, "denied")):

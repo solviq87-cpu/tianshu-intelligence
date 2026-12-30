@@ -105,7 +105,10 @@ def _authorized(reader, route, url, query, parse, phase=None):
         if error.reason in ("daily_limited", "denied", "invalid"):
             usage["paused"] = error.reason
         elif error.reason == "rate_limited":
-            usage["retry_at"] = _utc(received + timedelta(seconds=reader.plan["retry_seconds"]))
+            due = received + timedelta(seconds=reader.plan["retry_seconds"])
+            if usage.get("retry_at"):
+                due = max(due, parse_timestamp(usage["retry_at"]))
+            usage["retry_at"] = _utc(due)
         reader.save()
         if error.reason in ("rate_limited", "daily_limited"):
             raise ConnectionRefusedError() from None

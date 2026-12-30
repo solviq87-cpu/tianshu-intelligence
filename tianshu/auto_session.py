@@ -148,7 +148,7 @@ def collect_session(reader, db, rights, validate_context, required_bytes, *, res
         stats = refresh_source(db, _controls(reader), fetch, clock=reader.checked_time, events=moves,
                                inactive=inactive, _resume=resume)
     reader.state.pop("moves_before_quotes", None)
-    degraded = (missed or stats["rejected"] or stats["cancelled"] or stats["backoff"]
+    degraded = (missed or stats.get("primary_retry_at") or stats["rejected"] or stats["cancelled"] or stats["backoff"]
                 or inactive and stats["waiting"]
                 or any(c["state"] != "正常" for c in stats["circuits"].values())
                 or any(b["status"] != "ok" for b in stats["batches"]))

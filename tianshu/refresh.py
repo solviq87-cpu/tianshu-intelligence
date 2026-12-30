@@ -458,7 +458,7 @@ class _Round:
                 current.append(screen)
         return arrivals, current, None
 
-    def _batch(self, lane, route, entities, arrivals, fetch=None):
+    def _batch(self, lane, route, entities, arrivals, fetch=None, *, limited=False):
         now = self.now()
         circuit = self.data["circuits"][route]
         phase = _circuit(circuit, self.policy, now)
@@ -467,7 +467,7 @@ class _Round:
         by_id = {r["entity_id"]: r for r in self.view["rows"]}
         focus_seconds = self.budget["focus_seconds"] if fetch is not None else None
         if route == "fallback":
-            primary_down = _circuit(self.data["circuits"]["primary"], self.policy, now) == "熔断"
+            primary_down = limited or _circuit(self.data["circuits"]["primary"], self.policy, now) == "熔断"
 
             def missing(entity):
                 row = by_id[entity]
@@ -648,9 +648,21 @@ class _Round:
         try:
             for batch in plan["batches"]:
                 entities = [e for e in batch["entities"] if e not in plan["cancelled"]]
+                limited = False
                 for route in self.routes:
-                    if route not in inactive:
-                        self._batch(batch["lane"], route, entities, arrivals, fetch)
+                    if route in inactive:
+                        continue
+                    try:
+                        self._batch(batch["lane"], route, entities, arrivals, fetch, limited=limited)
+                    except RequestPending as wait:
+                        # An explicit provider hold follows its upstream only.
+                        # Keep ordinary scheduling waits, and never record an
+                        # extra failure or spend quota for a skipped request.
+                        if (not wait.limited or route != "primary"
+                                or "fallback" not in self.routes or "fallback" in inactive):
+                            raise
+                        self.stats["primary_retry_at"] = _utc(wait.due)
+                        limited = True
         except RequestPending as wait:
             deferred = wait
         else:
