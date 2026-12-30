@@ -15,7 +15,7 @@ from urllib.parse import urlsplit, urlencode
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _source_id, feed_host
 from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _utc
-from .collection_state import (BASIC, HINTS, HINT_TIMEOUT_SECONDS, RequestPending, _replace, decode,
+from .collection_state import (BASIC, HINTS, HINT_TIMEOUT_SECONDS, HINT_DIRECT_MAX_SECONDS, RequestPending, _replace, decode,
                                private_read, runtime)
 
 
@@ -73,13 +73,14 @@ def _endpoint(route, sources):
            "已识别的直连提供方与申报上游不符")
     upstream = _source_id(route["upstream"])
     if hint:
-        # No external dispatch. Only a private loopback replay of approved
-        # original shapes is allowed while retention rights are unsettled.
+        # Same private permission as other routes; only the documented free
+        # endpoints or an explicitly configured local replay are allowed.
         path = "/v1/" + route["format"].split("-")[1]
-        _check(target.scheme == "http" and target.port != 17709 and target.path == path
-               and declared == upstream == "ashareapi" and route["daily_limit"] <= 66
-               and route["min_interval_ms"] >= 31000,
-               "低频观察仅限本机核验，同源每日最多 66 次、每次至多 30 条、间隔至少 31 秒")
+        direct = url == "https://api.ashareapi.com" + path
+        replay = target.scheme == "http" and target.port != 17709 and target.path == path
+        _check((direct or replay) and declared == upstream == "ashareapi"
+               and route["daily_limit"] <= 66 and route["min_interval_ms"] >= 31000,
+               "低频观察仅接受官方免费 HTTPS 或本机核验，同源每日最多 66 次、每次至多 30 条、间隔至少 31 秒")
     else:
         _check(not {"ashareapi", "multi"} & {upstream, _source_id(route["source"])},
                "聚合来源仅可进入隔离观察")
@@ -383,10 +384,10 @@ class Reader:
         self.state["at"] = at
         _replace(self.path, _canonical(dict(state=self.state, digest=_fingerprint(self.state))).encode())
 
-    def request(self, kind, mode, **filters):
-        return self._read_route(kind, mode, filters)[1:]
+    def request(self, kind, mode, *, _hint_deadline=None, **filters):
+        return self._read_route(kind, mode, filters, hint_deadline=_hint_deadline)[1:]
 
-    def _read_route(self, kind, mode, filters, *, native=None, switch=True, slot=None):
+    def _read_route(self, kind, mode, filters, *, native=None, switch=True, slot=None, hint_deadline=None):
         plan = self.plan
         backup = kind + "_fallback"
         can_switch = (switch and native is None and mode == "daily" and kind in ("daily", "reference")
@@ -405,9 +406,15 @@ class Reader:
         if native is not None:
             url, query = native
         hint = kind in HINTS
+        if hint_deadline is not None:
+            _check(hint and url.scheme == "https" and hint_deadline.utcoffset() is not None
+                   and now < hint_deadline,
+                   "仅官方低频观察可分配空闲请求预算")
+        if hint and url.scheme == "https":
+            _check(hint_deadline is not None, "官方低频观察须经调度空闲窗口")
         if hint:
             _check(native is None and mode == "intraday" and filters["phase"] in ("上午连续竞价", "下午连续竞价"),
-                   "附加观察限本机连续竞价核验")
+                   "附加观察限连续竞价期间的获准请求")
             query = {}
             symbol = "changedist"
             if kind == "quote_hint":
@@ -465,7 +472,13 @@ class Reader:
         _check(sent < end, "取数前授权已到期")
         timeout = min(plan["timeout_ms"]/1000, (end - sent).total_seconds())
         if hint:
-            timeout = min(HINT_TIMEOUT_SECONDS, timeout)
+            if hint_deadline is not None:
+                timeout = min(timeout, HINT_DIRECT_MAX_SECONDS, (hint_deadline - sent).total_seconds())
+                # The reservation may have taken the remaining idle window.
+                # Do not spend a network call after the original cutoff.
+                _check(timeout >= 1, "附加观察空闲预算不足")
+            else:
+                timeout = min(HINT_TIMEOUT_SECONDS, timeout)
         # Only switch when a whole leg is unavailable. Never retry a local
         # journal failure, invalid document or conflicting price via another source.
         failure = delay = None

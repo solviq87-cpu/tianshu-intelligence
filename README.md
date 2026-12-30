@@ -139,7 +139,7 @@ routes.study 按已登记来源取回 trade_date、batch_id、source、upstream�
 
 ### AShareAPI 的低频观察
 
-现有 `schedule` 支持[免费报价](https://ashareapi.com/docs/endpoints/quote/)及[涨跌分布](https://ashareapi.com/docs/endpoints/changedist/)的[本机隔离回放](tests/test_basic_quotes.py)。两路可选，默认关闭。只接受指定端口的 127.0.0.1 回环原件，不开放供应商直连。个人自动分析、持续取数、留档权限及同一 IP 其他用量仍须核实。无需密钥，不提供提额或转发服务。
+现有 `schedule` 支持[免费报价](https://ashareapi.com/docs/endpoints/quote/)及[涨跌分布](https://ashareapi.com/docs/endpoints/changedist/)的[自动取数与本机隔离回放](tests/test_basic_quotes.py)。两路可选，默认关闭。只允许官方 `https://api.ashareapi.com/v1/quote`、`https://api.ashareapi.com/v1/changedist` 或指定端口的 127.0.0.1 回环原件；须核实个人自动分析、持续取数、留档权限及同一 IP 其他用量后，才在本人 private 采集配置中显式添加路由并启用。无需密钥，不提供提额或转发服务。直连只在现有盘中调度的重点股及本轮刷新截止前有空闲预算时尝试，最长 5 秒；不足时跳过，不能保证每轮有观察结果。
 
 - `quote_hint` 采用 `ashareapi-quote`。只在已核名册内对仍缺价的重点股补观察，单次一个市场前缀代码。最新一条必须是当日，量为手、额为元、换手为百分数，以名册适用前收计算观察涨幅。不代替有时点报价，不给估值、独立核价、策略或风险提供价格。
 - `breadth_hint` 采用 `ashareapi-changedist`。只读顶层 `structured` 汇总，缺源日期明确标示。涨跌停家数含风险警示股，不等于封板池，也不作为市场分母。过期、降级、字段矛盾、错股、错日不展示。

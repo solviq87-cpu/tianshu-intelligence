@@ -105,8 +105,8 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes, resume
     return True
 
 
-def _hint(reader, rows, basic):
-    """One optional low-frequency replay, after the ordinary price lanes."""
+def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
+    """One optional low-frequency observation, never a priority price lane."""
     from .quote_rows import hint_code
     now = reader.checked_time()
     phase = market_phase(now)
@@ -135,12 +135,25 @@ def _hint(reader, rows, basic):
     if due and now < parse_timestamp(due):
         return None
     query = {"entity_id": [entity]} if entity else {}
+    if routes[name]["url"].startswith("https://"):
+        # Allow a longer public-network request only from measured spare time.
+        # An unavailable optional feed must never raise the normal tick budget.
+        bounds = [phase_end(now), parse_timestamp(reader.plan["valid_until"])]
+        bounds.extend(t for t in (deadline, tick_deadline) if t is not None)
+        if tick_deadline is None:
+            return None
+        cutoff = min(bounds) - timedelta(milliseconds=250)
+        if (cutoff - now).total_seconds() < 1:
+            return None
+        query["_hint_deadline"] = cutoff
     body, at, raw = reader.request(name, "intraday", phase=phase, **query)
     return (HINTS[name].split("-")[1], body, raw, at, entity)
 
 
 def collect_session(reader, db, rights, validate_context, required_bytes, *, resume=None):
-    phase = market_phase(reader.checked_time())
+    start = reader.checked_time()
+    phase = market_phase(start)
+    tick_deadline = start + timedelta(seconds=reader.plan["intraday"]["tick_seconds"])
     resume = resume or _Resume()
     if not _prepare(reader, db, rights, phase, validate_context, required_bytes, resume):
         return dict(state="closed")
@@ -190,7 +203,7 @@ def collect_session(reader, db, rights, validate_context, required_bytes, *, res
             missed = True
     inactive = {k for k in ("primary", "fallback") if "format" in reader.plan["routes"].get(k, {})
                 and phase not in ("上午连续竞价", "下午连续竞价")}
-    hint = partial(_hint, reader) if HINTS.keys() & reader.plan["routes"].keys() else None
+    hint = partial(_hint, reader, tick_deadline=tick_deadline) if HINTS.keys() & reader.plan["routes"].keys() else None
 
     with writer(db, required_bytes=required_bytes):
         stats = refresh_source(db, _controls(reader), fetch, clock=reader.checked_time, events=moves,

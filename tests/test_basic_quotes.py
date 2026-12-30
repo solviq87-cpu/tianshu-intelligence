@@ -465,9 +465,10 @@ class HintTests(TestCase):
             Reader(db, self.plan, self.clock).request("quote_hint", "intraday", phase="上午连续竞价", entity_id=[B])
             self.assertEqual([k for k, _ in self.calls].count("v1/quote"), i+1)
 
-    def test_gate_blocks_external_routes_over_budget_aggregation_and_multiple_codes(self):
+    def test_gate_blocks_other_external_routes_over_budget_aggregation_and_multiple_codes(self):
         from tianshu.collection import Reader
-        for invalid in (dict(url="https://api.ashareapi.com/v1/quote"), dict(url="http://127.0.0.1:17709/v1/quote"),
+        for invalid in (dict(url="https://api.ashareapi.com:444/v1/quote"), dict(url="https://api.ashareapi.com/v1/changedist"),
+                        dict(url="https://example.com/v1/quote"), dict(url="http://127.0.0.1:17709/v1/quote"),
                         dict(daily_limit=67), dict(min_interval_ms=30999), dict(upstream="multi"),
                         dict(format="ashareapi-changedist")):
             with self.subTest(invalid=invalid), patch.dict(self.routes["quote_hint"], invalid), self.assertRaises(ValueError):
@@ -483,6 +484,85 @@ class HintTests(TestCase):
             with self.assertRaises(ValueError):
                 reader.request("quote_hint", "intraday", phase="上午连续竞价", entity_id=keys)
         self.assertFalse(self.calls)
+
+    def test_official_direct_hint_runs_automatically_only_with_spare_tick_time(self):
+        from tianshu.collection import _download
+        self.routes["quote_hint"]["url"] = "https://api.ashareapi.com/v1/quote"
+        self.routes["breadth_hint"]["url"] = "https://api.ashareapi.com/v1/changedist"
+        self.plan["timeout_ms"] = 6000
+        self.plan["intraday"]["tick_seconds"] = 5
+        self.plan["intraday"]["refresh"]["focus_seconds"] = 5
+        direct = []
+
+        def download(url, query, timeout, limit, **kw):
+            if url.hostname != "api.ashareapi.com":
+                return _download(url, query, timeout, limit, **kw)
+            direct.append((url.geturl(), query, timeout))
+            self.assertGreater(timeout, 2.5)
+            self.assertLessEqual(timeout, 4.75)
+            self.clock.time += timedelta(seconds=2.5)
+            return json.dumps(breadth_hint() if url.path.endswith("changedist") else quote_hint()).encode()
+
+        with patch("tianshu.collection._download", download):
+            job, view = self.tick()
+            self.assertEqual(job["hint_received"], 1)
+            self.assertEqual(view["distribution_hint"]["up"], 14)
+            self.assertEqual(direct[0][:2], ("https://api.ashareapi.com/v1/changedist", {}))
+            job, view = self.tick(31)
+            self.assertEqual(job["hint_received"], 1)
+            self.assertEqual(direct[1][:2], ("https://api.ashareapi.com/v1/quote", {"code": "sz009997"}))
+            self.assertFalse(view["rows"][1]["timely"])
+            self.assertIsNone(view["rows"][1]["price"])
+            self.assertFalse(job["formal"])
+        self.assertEqual(len(direct), 2)
+
+    def test_slow_primary_leaves_no_direct_hint_budget_and_late_hint_is_discarded(self):
+        from tianshu.collection import _download
+        self.routes["breadth_hint"]["url"] = "https://api.ashareapi.com/v1/changedist"
+        self.routes["quote_hint"]["url"] = "https://api.ashareapi.com/v1/quote"
+        self.plan["timeout_ms"] = 6000
+        self.plan["intraday"]["tick_seconds"] = 5
+        self.plan["intraday"]["refresh"]["focus_seconds"] = 5
+        direct = []
+        advance = True
+
+        def download(url, query, timeout, limit, **kw):
+            if url.hostname == "api.ashareapi.com":
+                direct.append(url.path)
+                self.clock.time += timedelta(seconds=timeout + .01)
+                return json.dumps(breadth_hint()).encode()
+            raw = _download(url, query, timeout, limit, **kw)
+            if advance and url.path == "/primary":
+                self.clock.time += timedelta(seconds=4)
+            return raw
+
+        with patch("tianshu.collection._download", download):
+            job, view = self.tick()
+            self.assertEqual(job["hint_received"], 0)
+            self.assertEqual(direct, [])
+            self.assertNotIn("distribution_hint", view)
+            advance = False
+            job, view = self.tick(31)
+            self.assertEqual(direct, ["/v1/changedist"])
+            self.assertEqual(job["hint_received"], 0)
+            self.assertNotIn("distribution_hint", view)
+            self.assertEqual(job["state"], "partial")
+
+    def test_direct_hint_skips_short_window_and_requires_authorized_scheduler(self):
+        from tianshu.auto_session import _hint
+        from tianshu.collection import Reader
+        self.routes["breadth_hint"]["url"] = "https://api.ashareapi.com/v1/changedist"
+        self.routes["quote_hint"]["url"] = "https://api.ashareapi.com/v1/quote"
+        validate(self.plan)
+        with patch.dict(self.plan, local_analysis_and_archive=False), self.assertRaises(ValueError):
+            validate(self.plan)
+        reader = Reader(self.db, self.plan, self.clock)
+        with patch("tianshu.collection._download") as downloader:
+            self.assertIsNone(_hint(reader, [], {}, tick_deadline=self.clock()+timedelta(seconds=1)))
+            with self.assertRaises(ValueError):
+                reader.request("breadth_hint", "intraday", phase="上午连续竞价")
+            downloader.assert_not_called()
+        self.assertFalse(reader.state["budgets"]["ashareapi"]["count"])
 
     def test_an_aggregate_cannot_be_wrapped_as_a_timed_quote_or_reused_over_a_current_primary(self):
         from tianshu.session import analyze_session

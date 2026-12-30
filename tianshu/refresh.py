@@ -727,7 +727,7 @@ class _Round:
             for screen in screens:
                 self._screen(screen)
 
-    def _supplement(self, fetch):
+    def _supplement(self, fetch, deadline):
         from .quote_rows import read_hint
         stocks = self.permit["master"]["securities"]
         scope = _fingerprint([stocks, self.phase])
@@ -739,7 +739,7 @@ class _Round:
             if now >= parse_timestamp(hints[key]["display_until"]):
                 del hints[key]
         try:
-            reply = fetch(self.view["rows"], self.data.get("basic_rows", {}))
+            reply = fetch(self.view["rows"], self.data.get("basic_rows", {}), deadline=deadline)
             if reply:
                 endpoint, body, raw, received, entity = reply
                 _check(now <= received <= self.now(), "低频观察实收时点不符")
@@ -843,7 +843,7 @@ class _Round:
                             if e not in priority and parse_timestamp(v["display_until"]) > self.last}
         self.stats["waiting"] = sorted(outstanding)
         if hint and deferred is None and (not deadline or self.now() + HINT_WINDOW < deadline):
-            self._supplement(hint)
+            self._supplement(hint, deadline)
         self._commit([], self.now())
         if deferred is not None:
             raise deferred
