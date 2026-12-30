@@ -116,6 +116,43 @@ class ReferenceTests(TestCase):
             with self.assertRaises(ValueError):
                 parse("index-snapshot", q, payload | dict(item=[item | patch]), AT)
 
+    def test_index_labels_cannot_hide_a_conflicting_same_close(self):
+        from tianshu.market import context_evidence
+        data = snapshot()
+        index, = data["market"]["context"]["payload"]["indexes"]
+        for code, label in (("000001.SH", "上证指数"), ("000001.SH", "上证综指"),
+                            ("399001.SZ", "深证成指"), ("000300.SH", "沪深300"),
+                            ("399300.SZ", "沪深 300"), ("000001.SH", "000001.sh"),
+                            ("000001.SH", "上证 综指")):
+            with self.subTest(code=code, name=label):
+                index["name"] = label
+                item = dict(thscode=code, ticker=code[:6], last_price=1009)
+                payload = dict(timestamp=ms(clock="15:00:00"), item=[item], total=1)
+                result = parse("index-snapshot", dict(thscodes=code), payload, AT)
+                with self.assertRaisesRegex(ValueError, "同日指数"):
+                    reconcile("index-snapshot", result, data)
+                early = dict(payload, timestamp=ms(clock="14:59:59"))
+                reconcile("index-snapshot", parse("index-snapshot", dict(thscodes=code), early, AT), data)
+                index["name"] = "000001.SZ"
+                reconcile("index-snapshot", result, data)
+                duplicate = [dict(index, name=label), dict(index, name=code)]
+                with self.assertRaisesRegex(ValueError, "指数对照重复"):
+                    context_evidence(dict(sector_sizes={}, membership_at=AT.isoformat(), indexes=duplicate), {}, AT)
+
+    def test_daily_history_and_single_quote_use_the_same_index_check(self):
+        data = snapshot()
+        index, = data["market"]["context"]["payload"]["indexes"]
+        index["name"] = "上证指数"
+        kind = "index-historical"
+        query = dict(thscode="000001.SH", interval="1d", start=ms(PREVIOUS), end=ms())
+        series = dict(timestamp=ms(clock="15:00:00"), adjust=None,
+                      item=[dict(date_ms=ms(), close_price=index["close"])])
+        result = parse(kind, query, series, AT)
+        reconcile(kind, result, data)
+        index["close"] -= 1
+        with self.assertRaisesRegex(ValueError, "同日指数"):
+            reconcile(kind, result, data)
+
     def test_index_daily_groups_may_be_empty_or_missing(self):
         q = dict(interval="1d", start=ms(PREVIOUS), end=ms())
         bar = dict(date_ms=ms(), open_price=999, low_price=987, high_price=1020, close_price=1010,

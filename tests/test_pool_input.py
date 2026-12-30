@@ -236,6 +236,14 @@ class PoolInputTests(TestCase):
     def test_local_volume_uses_the_same_decisions_as_research_and_cannot_cross_archives(self):
         self.previous(60)
         data, ref, permit = research_record(DAY, last=True)
+        # A verified close may use the exchange code. An unsuffixed code
+        # or a Shenzhen security with the same number is never this index.
+        from tianshu.pool_archive import _research_observations
+        index, = data["market"]["context"]["payload"]["indexes"]
+        for label in ("000001", "000001.SZ", "399001.SZ", "上证 综指", "000001.sh"):
+            index["name"] = label
+            self.assertIsNone(_research_observations(data["market"], ref["as_of"])[0])
+        index["name"] = "000001.SH"
         baseline = analyze(data, ref, NOW, permit)["rows"][0]
         self.assertEqual(baseline["status"], "observe")
         current = analyze(data, ref, NOW, permit, db=self.db)

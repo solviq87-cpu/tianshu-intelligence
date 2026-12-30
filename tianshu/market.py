@@ -78,6 +78,20 @@ def limit_result(bar):
     return "触板未封" if Decimal(bar["high"]) == upper else "未触板"
 
 
+# Financial-API docs/api/index/a-share-index.md (revision in ths_market).
+# Keep the original spelling in the archive and explicitly assigned roles.
+SHANGHAI_COMPOSITE = ("000001.SH", "上证指数", "上证综指")
+_INDEX_KEYS = {normalized_id(name): group[0]
+               for group in (SHANGHAI_COMPOSITE, ("399001.SZ", "深证成指"),
+                             ("000300.SH", "399300.SZ", "沪深300")) for name in group}
+
+
+def index_identity(name):
+    """Strictly for rejecting conflicts. Positive evidence requires an exact name."""
+    key = normalized_id(name)
+    return _INDEX_KEYS.get(key, key)
+
+
 def context_evidence(payload, sector_counts, close_time):
     """Validate a frozen sector denominator and index comparison if provided."""
     sectors = payload["sector_sizes"]
@@ -93,7 +107,7 @@ def context_evidence(payload, sector_counts, close_time):
     for item in payload["indexes"]:
         if not isinstance(item, dict) or item.keys() != {"name", "close", "prior", "amount_cny"}:
             raise ValueError("指数对照字段不符")
-        key = normalized_id(item["name"])
+        key = index_identity(item["name"])
         if key in seen:
             raise ValueError("指数对照重复")
         seen.add(key)

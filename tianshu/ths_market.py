@@ -12,6 +12,7 @@ import re
 
 from tools.verify_daily import CHINA, _in_units, _price
 from .facts import _check, _scheduled_closure, _text
+from .market import index_identity
 from .ths import _date, _EPOCH, _MS, _number, _single_snapshot, _stamp
 
 
@@ -257,10 +258,11 @@ def reconcile(kind, result, snapshot):
                            and (record.get("last_trade_date") or day) >= day, "同日名册或成分与证券证据冲突")
     else:
         indexes = (market.get("context") or {}).get("payload", {}).get("indexes", [])
-        by_code = {item["name"]: item for item in indexes}
+        by_code = {index_identity(item["name"]): item for item in indexes}
+        _check(len(by_code) == len(indexes), "指数对照重复")
         for row in result["items"]:
             source = row["source_time"]
-            local = by_code.get(row["thscode"])
+            local = by_code.get(index_identity(row["thscode"]))
             if local is None or not source or source[:10] != day or datetime.fromisoformat(source).time() < time(15):
                 continue
             for key, value in (("close", row.get("last_points", row.get("close"))),

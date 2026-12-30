@@ -371,6 +371,39 @@ class NativeSchedule(TestCase):
         self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "daily_inputs", "reference"])
         self.assertFalse(self.db.exists())
 
+    def test_resuming_a_cached_daily_reconciles_index_code_and_label_without_refetch(self):
+        from tianshu import ths_market
+        self.plan["financial_api"]["supplements"] = [
+            dict(kind="index-snapshot", params=dict(thscodes="000001.SH"), evidence_ref="unit-index")]
+
+        def download(url, query, timeout, size, *, api_key=None):
+            if url.geturl() != ENDPOINTS["index-snapshot"]:
+                return self.download(url, query, timeout, size, api_key=api_key)
+            self.calls.append("index")
+            item = dict(thscode="000001.SH", ticker="000001", last_price=1009)
+            data = dict(item=[item], total=1, timestamp=int(self.at.timestamp())*1000)
+            return 200, json.dumps(dict(code=0, request_id="isolated", message="ok", data=data)).encode()
+
+        self.enterContext(patch("tianshu.collection._download", download))
+        snapshot = self.bodies["daily_inputs"]["snapshot"]
+        base = snapshot["market"]["next_session"]
+        proof = {k: v for k, v in base["payload"].items() if k not in ("calendar", "securities")}
+        snapshot["market"]["context"] = dict(base, payload=dict(
+            proof, membership_at=base["source_time"], sector_sizes={}, evidence_ref="synthetic-index",
+            indexes=[dict(name="上证综指", close=1010, prior=1000, amount_cny=None)]))
+        self.failures["reference"] = TimeoutError()
+        self.assertEqual(self.cycle(), "waiting")
+        with patch.object(ths_market, "reconcile"):
+            for state in ("waiting", "timeout"):
+                self.at += timedelta(milliseconds=500)
+                snapshot["evidence"][0]["known_at"] = self.at.isoformat()
+                self.assertEqual(self.cycle(), state)
+        self.failures.clear()
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "index", "daily_inputs", "reference"])
+        self.assertFalse(self.db.exists())
+
     def test_index_clock_replay_needs_the_original_total_and_does_not_refetch(self):
         from tianshu import ths_market
         from tianshu.facts import _utc

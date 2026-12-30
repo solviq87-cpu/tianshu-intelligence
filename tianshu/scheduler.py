@@ -94,7 +94,7 @@ def collect_close(reader, db, required_bytes):
     def quotes(data, at, route):
         if "financial_api" in plan and route is routes["daily"] and "daily" in reader.state["receipts"]:
             from .ths_schedule import check_cached_quote
-            check_cached_quote(reader, traded)
+            check_cached_quote(reader, traded, data["snapshot"])
         snapshot = data["snapshot"]
         origin = data["quote_origin"]
         suppliers("daily", origin)

@@ -365,7 +365,7 @@ def _collect_parts(reader, entities, use_dump):
         _closing_part(reader, "snapshot", [key])
 
 
-def check_cached_quote(reader, traded):
+def check_cached_quote(reader, traded, snapshot):
     """Recheck pre-upgrade first receipts, never fetch or spend a second slot."""
     if not native_route(reader.plan, "daily"):
         return
@@ -373,9 +373,10 @@ def check_cached_quote(reader, traded):
         _closing_part(reader, "snapshot", [entity], replay=True)
     proofs = _queries(reader.plan["financial_api"], reader.checked_time())
     for key, (kind, query) in proofs.items():
-        if kind == "index-snapshot":
-            _check(key in reader.state["receipts"], "缺少指数快照补证")
-            _supplement(reader, key, kind, query)
+        if kind in ("index-snapshot", "index-historical", "index-historical-batch"):
+            _check(key in reader.state["receipts"], "缺少指数补证")
+            module, _, result = _supplement(reader, key, kind, query)
+            module.reconcile(kind, result, snapshot)
 
 
 def daily_quote(reader, securities):

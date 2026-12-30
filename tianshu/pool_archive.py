@@ -16,7 +16,7 @@ from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous, 
 from .journal import _checked_runs, _transaction, _utc
 from .pool_filters import RELAY_FIELDS, _board, scan_prefilter
 from .daily_patterns import QuantRanks, _bars
-from .market import _change, limit_result
+from .market import SHANGHAI_COMPOSITE, _change, limit_result
 from .strategy import observed_volume_ratio
 from .movement import closing_move, merge_movements
 from .pools import _member, analyze_patterns, project_pools
@@ -334,7 +334,7 @@ def _research_observations(market, decision):
         return p
 
     benchmark = [item for item in observed("context").get("indexes", ())
-                 if item["name"] in ("上证指数", "上证综指")]
+                 if item["name"] in SHANGHAI_COMPOSITE]
     if len(benchmark) == 1:
         index = (benchmark[0]["close"], benchmark[0]["prior"])
     else:
