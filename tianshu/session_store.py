@@ -2,13 +2,16 @@
 
 from contextlib import nullcontext
 from decimal import Decimal
+from hashlib import sha256
+from threading import Lock
+import json
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA
+from tools.verify_daily import CHINA, _exchange_close, _independent_exchange
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, traded_scope
-from .session import _EVENTS, _reading, analyze_session
-from .session_receipt import _decode, last_refresh
+from .session import _EVENTS, _reading, analyze_session, _analyze, _priority, _refresh
+from .session_receipt import _decode, _freeze, _Resume, last_refresh
 
 
 def _exists(con):
@@ -85,10 +88,12 @@ def ingest_session(db, snapshot, permit, now, *, demo=False, on_commit=None, gua
     return _persist(db, snapshot, permit, view, now, on_commit)
 
 
-def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None):
+def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None, append_to=None, on_append=None):
     scope = view["mode"], view["trade_date"], view["batch_id"]
     cutoff = _utc(view["as_of"])
-    digest = _fingerprint([snapshot, permit])
+    frozen = (_freeze(snapshot, permit, append_to[2]) if append_to is not None
+              else _canonical([snapshot, permit]))
+    digest = sha256(frozen.encode()).hexdigest()
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (_transaction(db, now) if connection is None else nullcontext((connection, None))) as (con, _):
         con.execute("""CREATE TABLE IF NOT EXISTS captures(
@@ -99,7 +104,18 @@ def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None):
             _check(_clock_progress(con, _utc(now)), "本机时间发生回拨，暂不接收盘中续批")
         prev = con.execute("""SELECT * FROM captures WHERE mode=? AND trade_date=? AND batch_id=?
                               ORDER BY as_of DESC LIMIT 1""", scope).fetchone()
-        if prev:
+        if append_to is not None:
+            # A single refresh owns its decoded parent and appends only new
+            # receipts. Check both the DB bytes and the exact retained objects.
+            prior, anchor, _ = append_to
+            old, new = prior["observations"], snapshot["observations"]
+            _check(prev and prev[3] == _utc(prior["as_of"]) and cutoff > prev[3]
+                   and prev[4] == anchor == sha256(prev[5].encode()).hexdigest()
+                   and all(prior.get(k) is snapshot.get(k) for k in
+                           ("focus", "suspected", "clock_samples", "mode", "trade_date", "batch_id"))
+                   and len(new) >= len(old) and all(a is b for a, b in zip(old, new)),
+                   "续批原件已变更或回包链不完整")
+        elif prev:
             same = con.execute("""SELECT * FROM captures WHERE mode=? AND trade_date=?
                                   AND batch_id=? AND as_of=?""", (*scope, cutoff)).fetchone()
             if same:
@@ -140,7 +156,7 @@ def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None):
             if history:
                 view = analyze_session(snapshot, permit, now, history=history)
         con.execute("INSERT INTO captures VALUES(?,?,?,?,?,?)",
-                    (*scope, cutoff, digest, _canonical([snapshot, permit])))
+                    (*scope, cutoff, digest, frozen))
         screen = None
         if "screen" in snapshot:
             from .session_selection import capture_screen
@@ -152,7 +168,54 @@ def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None):
             capture_watch(con, view, now, digest)
         if on_commit is not None:
             on_commit(con)
-    return True
+        if on_append is not None:
+            on_append(con, digest)
+    return digest if append_to is not None else True
+
+
+def _closing_limits(row, stock, native=None):
+    bar = (native or {}).get("bar", {}) | row.get("bar", {})
+    return all(field not in bar or limit not in stock or Decimal(bar[field]) == stock[limit]
+               for field, limit in (("upper_limit", "limit_up_cny"), ("lower_limit", "limit_down_cny")))
+
+
+def _board_evidence(run, keys):
+    """Read verified components only for actual closing boards. Never infer post-close trades."""
+    if not keys or not run.get("frozen_inputs"):
+        return {}
+    reference, data = json.loads(run["frozen_inputs"], parse_float=Decimal)
+    result = {ev["entity_id"]: ev["amount_parts"] for ev in data["evidence"]
+              if ev["entity_id"] in keys and "amount_parts" in ev}
+    # Only original exchange components verified with this exact daily run
+    # can supply an independent auction amount. A quote time alone cannot.
+    checks = reference.get("benchmark", {}).get("exchange_rows", {})
+    for key in keys & checks.keys():
+        result[key] = _independent_exchange(reference, run["trade_date"], key)
+    for original in data["observations"]:
+        key = original["entity_id"]
+        if key in keys and "raw_close" in original:
+            result[key] = _exchange_close(original)[1]
+    return result
+
+
+def _board_amount(row, source_time, evidence):
+    if row["amount"] is None:
+        return None
+    at = parse_timestamp(source_time).astimezone(CHINA)
+    if (at.date().isoformat() < "2026-07-06" and not evidence
+            and row["entity_id"].startswith(("SH:stock:60", "SZ:stock:00"))):
+        return Decimal(row["amount"])
+    # Neither a local receipt time nor the close price establishes cash scope.
+    if at != at.replace(hour=15, minute=0, second=0, microsecond=0):
+        return None
+    if evidence:
+        return evidence.get("auction_cny")
+    # Only a contemporaneous bar and matching quote can establish the
+    # original 15:00 window. Never borrow its time for later full-day figures.
+    stamp = row.get("bar", {}).get("source_time")
+    if stamp and parse_timestamp(stamp) == parse_timestamp(row["source_time"]) == at:
+        return Decimal(row["amount"])
+    return None
 
 
 def capture_closing(con, db, run, now, *, packet, received, upstream, permit):
@@ -194,15 +257,13 @@ def capture_closing(con, db, run, now, *, packet, received, upstream, permit):
                     rights[key] = old[key]
             data.pop("screen", None)
     data["as_of"] = _utc(received)
+    evidence = _board_evidence(run, {item["entity_id"] for item in items if "board" in item["payload"]})
     for key, row in rows.items():
         stock = stocks[key]
         _check(stock["trade_status"] == "active" and stock["reference_close_cny"] == Decimal(row["prior"])
                and all(stock[k] == daily[key][k] for k in ("name", "sector", "is_st", "tradable")),
                "收盘证券身份、交易状态或适用前收冲突")
-        bar = row.get("bar", {})
-        for field, limit in (("upper_limit", "limit_up_cny"), ("lower_limit", "limit_down_cny")):
-            if field in bar and limit in stock:
-                _check(Decimal(bar[field]) == stock[limit], "收盘适用限价冲突")
+        _check(_closing_limits(row, stock, evidence.get(key)), "收盘适用限价冲突")
     seen = set()
     for item in items:
         key, p = item["entity_id"], item["payload"]
@@ -211,8 +272,8 @@ def capture_closing(con, db, run, now, *, packet, received, upstream, permit):
                and p["kind"] == "close" and p["price_cny_unadjusted"] == Decimal(rows[key]["price"])
                and parse_timestamp(p["valid_until"]) > cutoff, "收盘来源、价格、时效或封板记录冲突")
         if "board" in p:
-            _check(rows[key]["amount"] is not None and p["board"]["amount_cny"] == Decimal(rows[key]["amount"]),
-                   "封板成交额与日线不符")
+            amount = _board_amount(rows[key], item["source_time"], evidence.get(key))
+            _check(amount is None or p["board"]["amount_cny"] == amount, "封板同口径成交额不符")
         seen.add(key)
         data["observations"].append(dict(item, received_time=_utc(received)))
     view = analyze_session(data, rights, now, decision_time=cutoff)
@@ -237,6 +298,35 @@ def session_for_run(con, run):
         return None
     view = analyze_session(data, rights, cutoff, decision_time=cutoff,
                            history=_other_quotes(con, data, rights, cutoff))
+    # A close can also arrive on the ordinary tape, before the day bar is
+    # available. Quarantine only its projection, before every close consumer.
+    daily = {row["entity_id"]: row for row in run.get("rows", ())}
+    evidence = _board_evidence(run, {r["entity_id"] for r in view["rows"]
+                                     if r.get("kind") == "close" and "amount_cny" in r["relay"]})
+    for item in view["rows"]:
+        key = item["entity_id"]
+        if key not in daily or item.get("kind") != "close" or item["price"] is None:
+            continue
+        row, board = daily[key], item["relay"]
+        if (Decimal(item["price"]) != Decimal(row["price"])
+                or not _closing_limits(row, rights["master"]["securities"][key], evidence.get(key))):
+            view["coverage"]["available"] -= 1
+            view["coverage"]["fresh"] -= int(item["fresh"])
+            view["coverage"]["conflict"] += 1
+            item.update(status="冲突", price=None, pct=None, relay={}, fresh=False)
+            item["reasons"].append("收盘价格或适用限价与日线不符")
+        elif "amount_cny" in board:
+            amount = _board_amount(row, item["source_time"], evidence.get(key))
+            if amount is None:
+                item.update(status="成交额待核", relay={})
+                item["reasons"].append("缺少同口径封板成交额依据")
+            elif amount != Decimal(board["amount_cny"]):
+                item.update(status="冲突", relay={})
+                view["coverage"]["conflict"] += 1
+                item["reasons"].append("封板同口径成交额不符")
+            elif amount != Decimal(row["amount"]):
+                # Local projection only. Keep the original board and full-day amounts intact.
+                item["_auction_cny"] = str(amount)
     from .session_selection import apply_screens
     apply_screens(con, view, cutoff)
     view["mode"] = run["mode"]
@@ -263,34 +353,118 @@ def public_session(db, now, demo):
         return session_at(con, now, demo)
 
 
-def session_at(con, now, demo):
-    """Use the caller's transaction for a consistent current projection."""
+def _current(con, now, demo):
     instant = _utc(now)
     if not _exists(con):
         return None
-    record = con.execute("""SELECT * FROM captures WHERE (mode='synthetic')=? AND as_of<=?
+    return con.execute("""SELECT * FROM captures WHERE rowid=(
+                            SELECT rowid FROM captures WHERE (mode='synthetic')=? AND as_of<=?
                             ORDER BY (mode='intraday' AND trade_date=?) DESC, as_of DESC,
-                                     mode='intraday' DESC, rowid DESC LIMIT 1""",
+                                     mode='intraday' DESC, rowid DESC LIMIT 1)""",
                          (demo, instant, now.astimezone(CHINA).date().isoformat())).fetchone()
+
+
+def session_reader(db, demo, clock):
+    """Create one short-lived cache for the local service. Never cache a verdict."""
+    from .batch import _read
+    lock, cache = Lock(), _Resume()
+
+    def read():
+        with lock:
+            if not db.exists():
+                return None
+            now = clock()
+            # Parse large histories without holding the writer lock. The
+            # authoritative transaction below reselects the latest capture,
+            # checks its full digest and recomputes at the new decision clock.
+            if not demo:
+                with _read(db) as con:
+                    initial = _current(con, now, demo)
+                if initial and initial[0] == "intraday" and initial[:5] != cache.index:
+                    data, rights = cache.read(initial, viewer=True)
+                    if (now < parse_timestamp(rights["valid_until"])
+                            and data["trade_date"] == now.astimezone(CHINA).date().isoformat()):
+                        _analyze(data, rights, now, cache=cache)
+                del initial
+            checked = clock()
+            _check(checked >= now, "盘中回读时钟回拨")
+            with _transaction(db, checked) as (con, _):
+                locked = clock()
+                _check(locked >= checked, "盘中回读时钟回拨")
+                return session_at(con, locked, demo, cache=cache)
+    return read
+
+
+def _tracked(con, now, stocks):
+    """Read confirmed revisions only to prioritize an already authorized symbol."""
+    from .positions import _active, _declarations, _present, _state
+    if not _present(con):
+        return set()
+    changes = {}
+    for item, _ in _declarations(con, daily=True):
+        key = item["entity_id"]
+        if key in stocks:
+            changes.setdefault(key, []).append(item)
+    at = _utc(now)
+    return {key for key, history in changes.items() if _active(_state(history, at, stocks[key]["name"]))}
+
+
+def session_at(con, now, demo, *, cache=None):
+    """Use the caller's transaction for a consistent current projection."""
+    record = _current(con, now, demo)
     if record is None:
         return None
-    data, rights = _decode(record)
+    instant = _utc(now)
+    if record[0] != "intraday":
+        cache = None
+    data, rights = cache.read(record, viewer=True) if cache else _decode(record)
     if data["mode"] == "intraday":
         if not _clock_progress(con, instant):
             return {"unavailable": "本机时间发生回拨，请校准时钟再读取盘中观测。"}
         if data["trade_date"] != now.astimezone(CHINA).date().isoformat():
             return {"unavailable": "上一交易日盘中观测已过期，请导入当日原件。"}
-    last = last_refresh(con, record, rights, now)
+    basic, schedule, hints = {}, {}, {}
+    last = last_refresh(con, record, rights, now, basic=basic, schedule=schedule, hints=hints)
     if now >= parse_timestamp(rights["valid_until"]):
         return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
-    result = analyze_session(data, rights, now, history=_other_quotes(con, data, rights, now))
+    result = _analyze(data, rights, now, history=_other_quotes(con, data, rights, now), cache=cache)
     result["checked_at"] = now.isoformat() if data["mode"] == "intraday" else result["as_of"]
     result["last_refresh"] = last
     from .session_selection import apply_screens
     apply_screens(con, result, now if data["mode"] == "intraday" else parse_timestamp(result["as_of"]))
+    tracked = _tracked(con, now, rights["master"]["securities"]) if data["mode"] == "intraday" else ()
+    if tracked:
+        for row in result["rows"]:
+            if row["entity_id"] in tracked:
+                row["priority"] = True
+    if tracked or basic or schedule:
+        budget = data.get("refresh")
+        result["refresh"] = _refresh(result["rows"], budget | schedule if budget else budget,
+                                     now, basic=basic, timed=bool(last and last.get("timed_priority")))
+    # An aggregate display is never a market denominator or a risk clearance.
+    if "changedist" in hints:
+        result["distribution_hint"] = {k: v for k, v in hints.pop("changedist").items() if k != "origin"}
+    if basic or hints:
+        # Display hints have no source clock. Never place them into price,
+        # freshness, event evidence, screen evaluation, or a holding value.
+        from .evidence import _source
+        visible = 0
+        for row in result["rows"]:
+            hint = basic.get(row["entity_id"])
+            if not hint or now >= parse_timestamp(hint["display_until"]):
+                hint = hints.get(row["entity_id"]) if _priority(row) else None
+            if (hint and row["status"] == "缺失" and not row.get("previous_quote")
+                    and hint["name"] == row["name"] and Decimal(hint["reference"]) == Decimal(row["prior"])
+                    and parse_timestamp(hint["received_time"]) <= now < parse_timestamp(hint["display_until"])):
+                row["basic"] = {k: str(v) for k, v in hint.items()
+                                if k not in ("entity_id", "name", "origin", "source")}
+                row["basic"]["source"] = _source(hint["source"])
+                visible += 1
+        result["coverage"]["untimed"] = visible
     result["session_scope"] = session_scope(result)
     result.pop("batch_id")
     for row in result["rows"]:
+        row.pop("trade_detail", None)
         for detail in (row, *row["events"], row["auction"].get("indicative", {}), row["auction"].get("matched", {})):
             detail.pop("observation_id", None)
     return result

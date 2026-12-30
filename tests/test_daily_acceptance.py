@@ -68,8 +68,30 @@ class DailyAcceptanceTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "共用上游"):
             verify_daily(shared, rows, require_independent=True)
+        for opaque in ("AShareAPI", "api.ashareapi.com", "ashareapi-quote", "multi"):
+            with self.subTest(opaque=opaque), self.assertRaisesRegex(ValueError, "聚合观察"):
+                verify_daily(ref | {"benchmark": bench | {"upstream": opaque}}, rows, require_independent=True)
         # DNS aliases are not two independent prices, even in different files.
         for name, relay in (("SSE", "https://www。sse。com。cn/table"),
+                            ("北交所", "www.bse.cn"),
+                            ("push2.eastmoney.com", "https://push2his.eastmoney.com/history"),
+                            ("东方财富", "akshare-em"),
+                            ("efinance", "akshare-em-daily"),
+                            ("akshare.stock_individual_fund_flow()", "stock_fund_flow_individual_hist_em"),
+                            ("stock_fund_flow_individual", "stock_fund_flow_individual_ths"),
+                            ("stock_zh_a_tick_tx_js", "stock_zh_a_tick_tx"),
+                            ("stock_zh_kcb_spot", "stock_zh_kcb_spot_sina"),
+                            ("easyquotation-sina", "sina.com.cn"),
+                            ("akshare-tencent-daily", "qt.gtimg.cn"),
+                            ("qt.gtimg.cn", "web.ifzq.gtimg.cn"),
+                            ("腾讯财经", "stock.finance.qq.com"),
+                            ("hq.sinajs.cn", "finance.sina.com.cn"),
+                            ("mootdx", "pytdx"),
+                            ("通达信", "www.tdx.com.cn"),
+                            ("BaoStock", "www.baostock.com"),
+                            ("同花顺", "fuyao.aicubes.cn"),
+                            ("www.10jqka.com.cn", "同花顺扶摇"),
+                            ("cninfo", "www.cninfo.com.cn"),
                             ("SZSE", "www｡sse｡org｡cn.:443/quotes"),
                             ("深交所", "WWW．SZSE．CN。"),
                             ("行情.example", "https://" + "行情.example".encode("idna").decode("ascii")),

@@ -4,7 +4,9 @@ function marketWindow(m){
   if(!m.valid)return esc(m.scope)+" 独立名册已过期。";
   const count=esc(m.scope)+" · 独立名册 "+m.total+" 只 · 本批缺 "+m.absent+" 只，范围外 "+m.outside+" 只。";
   if(m.covered_10m==null)return count+"仅在校时有效的当日连续竞价阶段核对十分钟覆盖。";
-  return count+"近十分钟有效 "+m.received_10m+" 只，"+(m.covered_10m?"此窗口收齐，持续轮次待验。":"此窗口未覆盖完整范围。");
+  const cycle=m.market_minutes>10?"设定 "+m.market_minutes+" 分钟，窗口内有效 "+m.received_window+" 只，"+
+    (m.covered_window?"覆盖完整名册。":"未覆盖完整名册。"):"";
+  return count+cycle+"近十分钟有效 "+m.received_10m+" 只，"+(m.covered_10m?"此窗口收齐，持续轮次待验。":"此窗口未覆盖完整范围。");
 }
 function screenLabel(item){
   const scope=esc(item.phase)+" · "+esc(item.name)+" · "+esc(clock(item.captured_at));
@@ -31,6 +33,18 @@ function sessionHold(row){
 function sessionEvidence(row){
   const auction=row.auction, relay=row.relay;
   const fields=[];
+  if(row.basic){
+    const b=row.basic;
+    fields.push(["基础观察",esc(b.source)+" · "+esc(b.version)+" · 本机接收 "+esc(clock(b.received_time))],
+      ["时点待核",(b.trade_date?"原报日期 "+esc(b.trade_date)+"，缺逐股源时刻":"原表无逐股源端日期和时间")+"，仅供核对，不用于即时判定或估值。"],
+      ["原报成交量",esc(b.volume_lots)+" 手"]);
+    if(b.pct_basis)fields.push(["观察涨跌幅",esc(b.pct_basis)]);
+    for(const [key,label,unit] of [["amount_cny","原报成交额"," 元"],["speed_raw","涨速原值（单位待核）",""],
+      ["turnover_pct","换手率","%"],["volume_ratio","量比",""],["total_cap_cny","总市值"," 元"],
+      ["float_cap_cny","流通市值"," 元"]]){
+      if(b[key]!=null)fields.push([label,esc(b[key])+unit]);
+    }
+  }
   if(row.event_hold)fields.push(["同代码日线事件",sessionHold(row)+"，请核对证券身份及事件记录"]);
   if(row.source)fields.push(["行情证据",esc(row.source)+" · 源 "+esc(clock(row.source_time))+" · 接收 "+esc(clock(row.received_time))]);
   const earlier=row.previous_quote;
@@ -104,24 +118,94 @@ function wireSessionDaily(area,daily){
     if(link)b.onclick=()=>openStock(link.batch,link.row);
   }
 }
-function sessionRows(rows,open,daily){
+function sessionRows(rows,open,daily,lazy=false){
   return rows.map(r=>`<details data-entity="${esc(r.entity_id)}" ${open.has(r.entity_id)?"open":""}>
       <summary class="session-row"><span><b>${esc(r.name)}</b><small>${esc(code(r))}</small></span>
-      <span>${r.price===null?"—":price(r.price)}<small>前收 ${price(r.prior)}</small></span>
-      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":""}${r.formal?"信号有效":esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
-      ${icon("down")}</summary><dl>${sessionEvidence(r)}</dl>
+      <span>${r.basic?`基础观察 ${price(r.basic.value)} · ${esc(r.basic.pct)}%`:r.price===null?"—":price(r.price)}${r.pct==null?"":` <b class="${changeClass(r)}">${esc(r.pct)}%</b>`}
+        <small>前收 ${price(r.prior)}${r.basic?" · 源时刻缺失":r.price===null?"":r.kind==="indicative"?" · 指示价":r.timely?" · 已核时":" · 仅观察"}</small></span>
+      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":r.priority?"优先刷新 · ":""}${r.formal?"信号有效":r.basic?"仅供核对":esc(r.status)}<small>${r.age_ms==null?"无源时间":"核对时距源 "+(r.age_ms/1000)+" 秒"}</small></span>
+      ${icon("down")}</summary><dl>${!lazy||open.has(r.entity_id)?sessionEvidence(r):""}</dl>
       ${daily.has(r.entity_id)?`<button class="text-link" data-session-daily="${esc(r.entity_id)}">查看同批日线判定 →</button>`:""}</details>`).join("");
 }
-function renderSession(area,data){
+// A delayed reply cannot extend a signal. The display can remove an
+// approval, never grant one. The next server read remains authoritative.
+function sessionRequestClock(){
+  const wall=Date.now(), start=performance.now();
+  return ()=>Math.max(performance.now()-start,Date.now()-wall);
+}
+function watchSessionExpiry(data,elapsed,repaint){
+  if(!elapsed||data?.mode!=="intraday")return;
+  const checked=Date.parse(data.checked_at);
+  const pending=[];
+  function deadline(end){
+    const left=Date.parse(end)-checked;
+    return Number.isFinite(left)?Math.max(0,left-1):0;
+  }
+  if(data.distribution_hint)pending.push({distribution:true,due:deadline(data.distribution_hint.display_until)});
+  for(const row of data.rows){
+    if(row.basic)pending.push({row,due:deadline(row.basic.display_until)});
+    for(const signal of row.intraday_signals||[]){
+      if(!signal.formal)continue;
+      pending.push({row,signal,due:deadline(signal.expires_at)});
+    }
+  }
+  pending.sort((a,b)=>b.due-a.due);
+  function check(later){
+    const age=elapsed();
+    let changed=false;
+    while(pending.length&&pending.at(-1).due<=age){
+      const {row,signal,distribution}=pending.pop();
+      if(!signal){
+        if(distribution)delete data.distribution_hint;
+        else{
+          delete row.basic;
+          data.coverage.untimed=Math.max(0,data.coverage.untimed-1);
+        }
+        changed=true;
+        continue;
+      }
+      data.awaitingRefresh=true;
+      const state="已到复核时限";
+      signal.formal=false;
+      signal.state=state;
+      for(const entry of row.screens||[]){
+        if(entry.signal_id===signal.signal_id){entry.formal=false;entry.state=state;}
+      }
+      row.formal=row.intraday_signals.some(s=>s.formal);
+      changed=true;
+    }
+    if(changed){
+      data.formal=data.rows.some(r=>r.formal);
+      if(later)repaint();
+    }
+    if(pending.length)setTimeout(()=>check(true),Math.max(1,pending.at(-1).due-age));
+  }
+  check(false);
+}
+function distributionHint(d){
+  if(!d)return "";
+  return '<p><strong>涨跌分布 · 低频观察</strong>　上涨 '+esc(d.up)+' · 下跌 '+esc(d.down)+
+    ' · 平盘 '+esc(d.flat)+' · 停牌 '+esc(d.halted)+' · 涨停 '+esc(d.upper)+' · 跌停 '+esc(d.lower)+
+    '</p><p class="muted">AShareAPI · '+(d.trade_date?esc(d.trade_date)+' 缺源时刻':'源日期和时刻未核')+
+    ' · 本机接收 '+esc(clock(d.received_time))+'。含风险警示股，触及收盘限价不代表封板。仅供核对，不计入覆盖或风控。</p>';
+}
+function renderSession(area,data,elapsed){
   if(!data||data.unavailable){
     $("caption").textContent=data?.unavailable||"尚无盘中留档。等待获授权的盘中观测。";
     $("mode").textContent="";
     area.replaceChildren();
     return;
   }
+  let marker;
+  watchSessionExpiry(data,elapsed,()=>{
+    if(marker&&marker.parentNode===area){
+      renderSession(area,data);
+      marker=area.firstElementChild;
+    }
+  });
   const c=data.coverage, plan=data.refresh, live=data.mode==="intraday";
   $("mode").textContent=sessionMode(data);
-  $("caption").textContent=data.phase+" · 批次 "+stamp(data.as_of)+" · "+(live?"核对于 ":"按原时点核对 ")+clock(data.checked_at)+(data.formal?" · 有效信号已入本机待审":" · 暂无有效信号");
+  $("caption").textContent=data.phase+" · 批次 "+stamp(data.as_of)+" · "+(live?"核对于 ":"按原时点核对 ")+clock(data.checked_at)+(data.formal?" · 有效信号已入本机待审":data.awaitingRefresh?" · 已到复核时限，等待新结果":" · 暂无有效信号");
   const lanes={event:"事件优先",focus:"重点轮转",market:"基础覆盖"};
   const delays=c.delays_ms;
   const daily=sessionDaily(data);
@@ -137,16 +221,27 @@ function renderSession(area,data){
   area.innerHTML=`<div class="panel figures">${statistics.map(([k,v])=>`<div><small>${k}</small><strong>${v}</strong></div>`).join("")}</div>
     <div class="panel data-panel"><h2>时点与覆盖</h2>
       <p>${esc(data.time_proof.state)}${data.time_proof.measured_at?" · 测于 "+esc(clock(data.time_proof.measured_at))+"，偏差 "+data.time_proof.offsets_ms.at(-1)+" 毫秒":""}。${data.time_proof.valid?"核对时满足报价时效 "+c.timely+" 只。":"即时资格暂停。"}</p>
-      <p class="muted">${marketWindow(c.market)}</p></div>
+      <p class="muted">${marketWindow(c.market)}</p>
+      ${c.untimed?`<p>另有 ${c.untimed} 只基础观察缺少源时刻，未计入有效报价或即时信号。</p>`:""}
+      ${distributionHint(data.distribution_hint)}</div>
     ${screenPanel(data)}
-    <div class="panel data-panel"><div class="section-head"><h2>竞价、封板与异动</h2>
+    <div class="panel data-panel" data-session-rows><div class="section-head"><h2>竞价、封板与异动</h2>
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>
-    ${sessionRows(data.rows,open,daily)}</div>
+    ${sessionRows(data.rows,open,daily,true)}</div>
     <div class="panel data-panel"><div class="section-head"><h2>刷新安排</h2><small>按本批预算核算，页面本身不采集行情</small></div>
     ${plan.batches.map(s=>`<p class="check">${lanes[s.lane]}　${s.entities.map(ticker).join("、")}</p>`).join("")||'<p class="muted">当前没有可执行的刷新批次</p>'}
     ${plan.waiting.length?'<p>在途或等待　'+plan.waiting.map(ticker).join("、")+'</p>':""}
     ${plan.cancelled.length?'<p>已超时　'+plan.cancelled.map(ticker).join("、")+'</p>':""}
     ${plan.backoff.map(e=>`<p>${ticker(e.entity_id)} · ${why[e.reason]}，暂停重试</p>`).join("")}</div>`;
+  // Do not rebuild thousands of hidden evidence panels on every quote.
+  // An opened row always uses the same local response as its summary.
+  const tape=new Map(data.rows.map(r=>[r.entity_id,r]));
+  area.querySelector("[data-session-rows]").addEventListener("toggle",event=>{
+    const item=event.target, row=tape.get(item.dataset.entity);
+    if(!row||!item.open)return;
+    const details=item.querySelector("dl");
+    if(details&&!details.hasChildNodes())details.innerHTML=sessionEvidence(row);
+  },true);
   wireSessionDaily(area,daily);
   for(const button of area.querySelectorAll("[data-screen-stock]")){
     button.onclick=()=>{
@@ -165,16 +260,17 @@ function renderSession(area,data){
     const route={primary:"主要来源",fallback:"独立补缺"};
     const title=latest.active?"最近一次主动采集":"最近一次本机到件";
     summary.innerHTML='<div class="section-head"><h2>'+title+'</h2><small>'+esc(stamp(latest.checked_at))+'</small></div>'+
-      '<p>已留存 '+latest.accepted+' 条 · 取消 '+latest.cancelled+' · 忽略 '+latest.discarded+' · 拒收 '+latest.rejected+'</p>'+
+      '<p>已留存 '+latest.accepted+' 条'+(latest.basic_received?' · 另收基础观察 '+latest.basic_received+' 条':'')+' · 取消 '+latest.cancelled+' · 忽略 '+latest.discarded+' · 拒收 '+latest.rejected+'</p>'+
       Object.entries(latest.circuits).map(([k,c])=>'<p class="check">'+route[k]+' · '+esc(c.source)+'　'+esc(c.state)+
         (c.reason?' · '+why[c.reason]+' · 连续 '+c.consecutive+' 次':'')+'</p>').join("")+
       latest.batches.map(s=>'<p class="check">'+lanes[s.lane]+' · '+route[s.route]+(s.probe?' · 小批试探':'')+
         ' · '+(why[s.status]||'已核对')+(s.received_time?' · 接收 '+esc(clock(s.received_time)):' · 未核到实收时刻')+
-        ' · '+s.accepted+' 条<br><small>'+
+        ' · '+(s.basic_received!=null?'基础观察 '+s.basic_received:s.accepted)+' 条<br><small>'+
         s.entities.map(ticker).join("、")+'</small></p>').join("")+
       (latest.waiting.length?'<p>等待中的证券　'+latest.waiting.map(ticker).join("、")+'</p>':'');
     area.append(summary);
   }
   // Refresh only the active local projection. Freshness is computed by the server.
+  marker=area.firstElementChild;
   if(live)return 5000;
 }

@@ -278,7 +278,7 @@ def _ladders(p, rows, live, histories, capture, rotation):
             raise _Missing("缺当日确认封板，不能推定板块角色")
         row = rows[key]
         _check(tape["sector"] == row["sector"] and _positive(tape["price"]) == _positive(row["price"])
-               and _positive(relay["amount_cny"]) == _positive(row["amount"])
+               and _positive(relay["amount_cny"]) == _positive(tape.get("_auction_cny", row["amount"]))
                and relay["streak"] == (prior_roles[key][1] + 1 if key in prior_roles else 1),
                "收盘封板与量价、相邻连板证据不符")
         after.append((key, row["sector"], relay["streak"], _positive(row["amount"])))

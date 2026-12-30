@@ -87,6 +87,7 @@ class SessionWorkerTests(TestCase):
                           ("primary", [B]), ("primary", [C]), ("fallback", [C])])
         view = public_session(self.db, self.clock(), False)
         self.assertEqual([r["price"] for r in view["rows"]], ["105", "105", "102"])
+        self.assertEqual([r["pct"] for r in view["rows"]], ["+5.00", "+5.00", "+2.00"])
         self.assertFalse(any(r["timely"] for r in view["rows"]))
         self.assertGreater(parse_timestamp(view["rows"][0]["received_time"]), datetime.fromisoformat(ts("10:00:02")))
         self.calls.clear()
@@ -94,7 +95,9 @@ class SessionWorkerTests(TestCase):
         self.assertEqual([k for k,_ in self.calls], ["moves"])
         self.clock.time += timedelta(seconds=8)
         self.cycle()
-        self.assertEqual([q["entity_id"] for k,q in self.calls if k=="primary"], [[B]])
+        self.assertEqual([q["entity_id"] for k,q in self.calls if k=="primary"], [[A, B]])
+        # Active moves retain priority without manufacturing a focus_in event.
+        self.assertFalse(public_session(self.db, self.clock(), False)["rows"][0]["focus"])
         self.calls.clear()
         self.clock = Clock("12:01:00")
         self.assertEqual(self.cycle(), {"state":"pause"})
@@ -103,6 +106,24 @@ class SessionWorkerTests(TestCase):
         self.values["moves"] = []
         self.assertEqual(self.cycle()["session"]["accepted"], 3)
         self.assertEqual(self.calls[0][1]["phase"], ["下午连续竞价"])
+
+    def test_shared_event_budget_resumes_with_quotes_instead_of_consuming_every_slot(self):
+        routes = self.plan["routes"]
+        routes["primary"].update(min_interval_ms=500)
+        routes["moves"] = dict(routes["primary"], url=self.url+"moves")
+        self.values["moves"] = []
+        self.plan["intraday"]["focus"] = []
+        self.plan["intraday"]["refresh"].update(batch_size=3)
+        job = self.cycle()["session"]
+        self.assertEqual(job["state"], "waiting")
+        self.assertEqual([k for k, _ in self.calls], ["context", "moves"])
+        self.clock.time = parse_timestamp(job["next"]).astimezone(self.clock.time.tzinfo)
+        self.assertEqual(self.cycle()["session"]["accepted"], 3)
+        self.assertEqual([k for k, _ in self.calls], ["context", "moves", "primary", "fallback"])
+        self.assertEqual(self.calls[-1][1]["entity_id"], [C])
+        self.clock.time += timedelta(seconds=1)
+        self.cycle()
+        self.assertEqual([k for k, _ in self.calls[4:]], ["moves"])
 
     def test_opening_match_collected_then_separately_published_screen(self):
         data, self.permit, self.clock, _, screen = opening_source(self.db)
@@ -145,6 +166,24 @@ class SessionWorkerTests(TestCase):
         self.assertEqual(len(polls), 2)
         self.assertAlmostEqual((polls[1]-polls[0]).total_seconds(), 5, places=2)
         self.assertNotIn("events", [k for k, _ in self.calls])
+
+    def test_primary_throttle_still_serves_missing_market_and_focus_from_backup(self):
+        self.values["primary"] = ("17", 429)
+        first = self.cycle()["session"]
+        self.assertEqual((first["state"], first["accepted"]), ("partial", 3))
+        self.assertEqual([(k, q.get("entity_id")) for k, q in self.calls],
+                         [("context", None), ("primary", [B]), ("fallback", [B]), ("fallback", [A, C])])
+        self.calls.clear()
+        self.clock.time += timedelta(seconds=9)
+        again = self.cycle()["session"]
+        self.assertEqual((again["state"], again["accepted"]), ("partial", 1))
+        self.assertEqual([(k, q["entity_id"]) for k, q in self.calls], [("fallback", [B])])
+        self.calls.clear()
+        self.values["primary"] = self.primary
+        self.clock.time += timedelta(seconds=9)
+        recovered = self.cycle()["session"]
+        self.assertEqual(recovered["accepted"], 1)
+        self.assertEqual([(k, q["entity_id"]) for k, q in self.calls], [("primary", [B])])
 
     def test_worker_distinguishes_backoff_from_normal_idle_after_recovery(self):
         del self.plan["routes"]["fallback"]
@@ -220,7 +259,7 @@ class SessionWorkerTests(TestCase):
         quotes = {A: first, B: other}
         self.values["primary"] = lambda q: _canonical([quotes[k] for k in q["entity_id"]]).encode()
         self.values["moves"] = [move]
-        self.clock = Clock("09:59:53")
+        self.clock = Clock("09:59:57")
         self.assertFalse(self.cycle()["session"]["formal"])
         self.assertEqual(pending(self.db, self.clock()), [])
         screens = [wire(x["screen"]) for x in (data, other_screen)]
@@ -244,3 +283,52 @@ class SessionWorkerTests(TestCase):
         self.assertEqual(only["state"], "待审核")
         received = [k for name, query in self.calls if name == "primary" for k in query["entity_id"]]
         self.assertCountEqual(received, [A, B])
+
+    def test_continuous_worker_checks_bytes_on_every_resume_and_keeps_old_archive_format(self):
+        from contextlib import closing
+        from decimal import Decimal
+        from hashlib import sha256
+        import json
+        import sqlite3
+        from tianshu.session_receipt import _decode
+
+        results, counts, stop = [], [], Event()
+        self.plan["intraday"]["focus"] = [B]
+        self.plan["intraday"]["refresh"]["focus_seconds"] = 5
+
+        def advance(seconds):
+            self.clock.time += timedelta(seconds=max(6, seconds))
+            counts.append(len(self.calls))
+            if len(counts) == 2:
+                with closing(sqlite3.connect(self.db)) as con:
+                    rows = con.execute("SELECT digest,frozen FROM captures ORDER BY rowid").fetchall()
+                    for digest, frozen in rows:
+                        self.assertEqual(sha256(frozen.encode()).hexdigest(), digest)
+                        self.assertEqual(_canonical(json.loads(frozen, parse_float=Decimal)), frozen)
+                    self.assertGreater(len(rows), 2)
+                    con.execute("UPDATE captures SET frozen=frozen||' ' WHERE rowid=(SELECT max(rowid) FROM captures)")
+                    con.commit()
+            if len(counts) == 3:
+                stop.set()
+
+        with patch.object(stop, "wait", advance), patch("tianshu.session_receipt._decode", wraps=_decode) as decode:
+            run(self.db, self.plan, clock=self.clock, stop=stop, report=results.append)
+        self.assertEqual(decode.call_count, 1)
+        self.assertEqual(results[-1]["session"]["state"], "rejected")
+        self.assertGreater(counts[1], counts[0])
+        self.assertEqual(counts[2], counts[1])
+
+    def test_backup_rate_limit_must_not_freeze_the_primary_or_other_market_groups(self):
+        self.plan["intraday"].update(trip_after=8, base_seconds=1)
+        self.values["primary"] = lambda q: 502 if B in q["entity_id"] else [
+            self.quote(k, 102) for k in q["entity_id"]]
+        self.values["fallback"] = ("120", 429)
+        self.assertEqual(self.cycle()["session"]["accepted"], 2)
+        self.clock.time += timedelta(seconds=5)
+        self.assertEqual(self.cycle()["session"]["state"], "partial")
+        self.clock.time += timedelta(seconds=8)
+        self.values["primary"] = self.primary
+        self.assertEqual(self.cycle()["session"]["accepted"], 1)
+        self.assertEqual([q["entity_id"] for k, q in self.calls if k == "fallback"], [[B]])
+        view = public_session(self.db, self.clock(), False)
+        self.assertEqual([r["price"] for r in view["rows"]], ["102", "105", "102"])

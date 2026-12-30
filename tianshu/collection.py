@@ -1,23 +1,60 @@
 """One private, opt-in JSON reader. No discovery, redirects or ambient credentials."""
 from contextlib import suppress
 from datetime import timedelta
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 from itertools import combinations
 from posixpath import normpath
+import re
 import socket
 from threading import Timer
 from time import monotonic
 from urllib.parse import urlsplit, urlencode
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, _source_id
+from tools.verify_daily import CHINA, _source_id, feed_host
 from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _utc
-from .collection_state import RequestPending, _replace, decode, private_read, runtime
+from .collection_state import (BASIC, HINTS, HINT_TIMEOUT_SECONDS, RequestPending, _replace, decode,
+                               private_read, runtime)
+
+
+_TQ_URL = "http://127.0.0.1:17709/"
+_SPOT = {"eastmoney-clist": "eastmoney", "tencent-quote": "tencent", "sina-quote": "sina", **BASIC}
+_DAY = {"tdx-tq-day": "tdx", "akshare-day-em": "eastmoney"}
+_TQ = {"tdx-tq-pricevol", "tdx-tq-day"}
+_CLOSE = {"sse-close": "sse", "szse-close": "szse", "baostock-day": "baostock", **_DAY}
+_RAW = {"tencent-quote": "text/plain", "sina-quote": "text/plain", "baostock-day": "text/csv",
+        "eastmoney-clist": "application/json", "akshare-day-em": "application/json", "tdx-tq-day": "application/json"}
 
 
 def _endpoint(route, sources):
-    _check(route.keys() == {"url", "source", "upstream", "daily_limit", "min_interval_ms"}
+    fields = {"url", "source", "upstream", "daily_limit", "min_interval_ms"}
+    hint = route.get("format") in HINTS.values()
+    if hint:
+        fields.add("format")
+    elif "format" in route:
+        wire = route["format"]
+        expected = (_SPOT | _CLOSE).get(wire)
+        _check(expected and _source_id(route["upstream"]) == expected
+               and feed_host(route["source"]) in (None, expected), "原始格式与获准来源或上游不符")
+        if wire in _DAY or wire in BASIC:
+            fields.add("version")
+            _check(isinstance(route.get("version"), str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", route["version"]),
+                   "采集须登记实际软件版本")
+        if wire in _TQ:
+            _check(route["url"] == _TQ_URL, "通达信仅接受本人已核准的本机客户端地址")
+        if wire in _SPOT:
+            fields.update({"format", "valid_seconds"})
+            _check(type(route["valid_seconds"]) is int and 0 < route["valid_seconds"] <= 86400,
+                   "盘中原件须有获准有效期")
+        else:
+            fields.update({"format", "batch_size"})
+            _check(type(route["batch_size"]) is int and route["batch_size"] > 0
+                   and (wire == "baostock-day" or wire in _DAY or route["source"] == expected.upper())
+                   and (wire != "tdx-tq-day" or route["batch_size"] <= 100),
+                   "收盘原件来源或请求批量不符")
+    _check(route.keys() == fields
            and type(route["daily_limit"]) is int and route["daily_limit"] > 0
            and type(route["min_interval_ms"]) is int and route["min_interval_ms"] >= 0
            and {route["source"], route["upstream"]} <= sources, "采集源或请求预算未获核准")
@@ -29,6 +66,23 @@ def _endpoint(route, sources):
            target.scheme == "http" and target.hostname == "127.0.0.1" and target.port)
            and target.port != 0 and target.path.startswith("/") and not target.path.startswith("//"),
            "仅允许明确的 HTTPS 来源或指定端口的本机回环服务")
+    declared = feed_host(route["source"])
+    _check(not declared or declared == _source_id(route["upstream"]), "已识别的来源与申报上游不符")
+    provider = feed_host(target.hostname)
+    _check(not provider or provider == _source_id(route["upstream"]),
+           "已识别的直连提供方与申报上游不符")
+    upstream = _source_id(route["upstream"])
+    if hint:
+        # No external dispatch. Only a private loopback replay of approved
+        # original shapes is allowed while retention rights are unsettled.
+        path = "/v1/" + route["format"].split("-")[1]
+        _check(target.scheme == "http" and target.port != 17709 and target.path == path
+               and declared == upstream == "ashareapi" and route["daily_limit"] <= 66
+               and route["min_interval_ms"] >= 31000,
+               "低频观察仅限本机核验，同源每日最多 66 次、每次至多 30 条、间隔至少 31 秒")
+    else:
+        _check(not {"ashareapi", "multi"} & {upstream, _source_id(route["source"])},
+               "聚合来源仅可进入隔离观察")
     return target
 
 
@@ -55,6 +109,22 @@ def validate(plan):
     if "daily_at" in keys:
         required.update({"daily", "reference"})
     optional = {"daily_fallback", "reference_fallback"} if "daily" in required else set()
+    for name, route in routes.items():
+        if name in HINTS:
+            _check("intraday" in plan and route.get("format") == HINTS[name], "低频观察须核对接口与原件类型")
+            optional.add(name)
+            continue
+        if "format" in route:
+            wire = route["format"]
+            _check(wire not in HINTS.values(), "低频观察不得进入主备、校时或独立核价")
+            if wire in _SPOT:
+                _check(name == "primary" or name == "fallback" and wire not in BASIC,
+                       "基础观察只能作主路，独立补采须有逐股时刻")
+            elif name in ("daily", "daily_fallback"):
+                required.add("daily_inputs")
+            else:
+                _check(wire in ("sse-close", "szse-close") and name in ("reference", "reference_fallback"),
+                       "核价须有同股源端时刻")
     if "financial_api" in plan:
         from .ths_schedule import validate_routes
         if validate_routes(plan):
@@ -101,7 +171,68 @@ def _independent(left, right):
            "两路不可共用来源、上游或同一请求入口")
 
 
-def _download(url, query, timeout, limit, *, api_key=None):
+class _Limited(ConnectionRefusedError):
+    """HTTP throttling applies to the upstream, including other route names."""
+    def __init__(self, value, *, retry=0):
+        super().__init__()
+        self.value = value
+        self.retry = retry
+
+    def until(self, now, minimum):
+        due = now + timedelta(seconds=max(minimum, self.retry or 0))
+        if self.value:
+            with suppress(TypeError, ValueError, OverflowError):
+                retry = (now + timedelta(seconds=int(self.value)) if self.value.isdigit()
+                         else parsedate_to_datetime(self.value))
+                return max(due, retry)
+        return due
+
+
+def _response_body(res, limit, content_type, native):
+    _check((res.status == 200 or native and 400 <= res.status < 500)
+           and res.headers.get_content_type() == content_type
+           and not res.getheader("Content-Encoding"), "行情服务未返回可核对的原件")
+    lengths = res.headers.get_all("Content-Length", [])
+    _check((not lengths and res.chunked) or (len(lengths) == 1 and not res.chunked
+           and lengths[0].isdigit() and 0 < int(lengths[0]) <= limit), "响应大小或封装无效")
+    raw = res.read(limit + 1)
+    _check(0 < len(raw) <= limit and (not lengths or len(raw) == int(lengths[0])),
+           "采集响应超限或截断")
+    return raw
+
+
+def _tq_request(wire, entities, request_id, day):
+    # Only enumerated local read operations. No free-form client commands.
+    _check(isinstance(entities, list) and entities and len(entities) == len(set(entities))
+           and all(re.fullmatch(r"(?:SH:stock:(?:60[0-9]|688)|SZ:stock:(?:00|30)[0-9])[0-9]{3}", e)
+                   for e in entities), "通达信请求须为已核实的沪深 A 股")
+    codes = [e[-6:]+"."+e[:2] for e in entities]
+    if wire == "tdx-tq-day":
+        _check(len(codes) <= 100, "日线单批超过本机可核验范围")
+        return dict(id=request_id, method="get_market_data", params=dict(
+            stock_list=codes, count=1, period="1d", end_time=day.replace("-", ""),
+            dividend_type="none", fill_data=False))
+    _check(wire == "tdx-tq-pricevol", "未核准的通达信本机取数类型")
+    return dict(id=request_id, method="get_pricevol", params=dict(stock_list=codes))
+
+
+def _tq_result(data, expected):
+    _check(isinstance(data, dict) and data.get("id") == expected and type(data["id"]) is int
+           and not data.get("error") and isinstance(data.get("result"), dict), "通达信本机请求与返回不匹配")
+    result = data["result"]
+    _check(result.get("ErrorId", "0") == "0" and result.get("has_more", False) is False,
+           "通达信本机返回失败或仍有分页")
+    return result.get("Value", result)
+
+
+def _hint_retry(value):
+    if not isinstance(value, dict) or "retry_after_s" not in value:
+        return 0
+    seconds = value["retry_after_s"]
+    return seconds if type(seconds) is int and 0 < seconds <= 86400 else None
+
+
+def _download(url, query, timeout, limit, *, api_key=None, content_type="application/json", tq=None, hint=False):
     if api_key is not None:
         from .ths_schedule import ENDPOINTS
         _check(url.geturl() in ENDPOINTS.values(), "同花顺请求地址未核准")
@@ -126,26 +257,40 @@ def _download(url, query, timeout, limit, *, api_key=None):
         # A per-read socket timeout alone would allow a trickle response forever.
         timer = Timer(remaining, cancel)
         timer.start()
-        headers = {"Accept": "application/json", "Cache-Control": "no-cache", "Connection": "close"}
+        headers = {"Accept": content_type, "Cache-Control": "no-cache", "Connection": "close"}
         if api_key is not None:
             headers["X-api-key"] = api_key
-        client.request("GET", url.path + "?" + urlencode(query, doseq=True), headers=headers)
+        if tq is not None:
+            _check(url.geturl() == _TQ_URL and api_key is None, "通达信只读调用不允许转发")
+            headers["Content-Type"] = "application/json"
+            body = _tq_request(*tq)
+            client.request("POST", "/", body=_canonical(body).encode(), headers=headers)
+        else:
+            client.request("GET", url.path + "?" + urlencode(query, doseq=True), headers=headers)
         with client.getresponse() as res:
+            delay = res.getheader("Retry-After")
+            if res.status == 503 and delay:
+                raise _Limited(delay)
+            if res.status == 429 and api_key is None and not hint:
+                raise _Limited(delay)
             if api_key is not None and (res.status in (401, 403) or res.status >= 500):
                 return res.status, b"{}"
-            if res.status == 429 and api_key is None:
-                raise ConnectionRefusedError()
             if res.status in (502, 503, 504):
                 raise OSError("采集服务暂不可用")
-            _check((res.status == 200 or api_key is not None and 400 <= res.status < 500)
-                   and res.headers.get_content_type() == "application/json"
-                   and not res.getheader("Content-Encoding"), "行情服务未返回可核对的原件")
-            lengths = res.headers.get_all("Content-Length", [])
-            _check((not lengths and res.chunked) or (len(lengths) == 1 and not res.chunked
-                   and lengths[0].isdigit() and 0 < int(lengths[0]) <= limit), "响应大小或封装无效")
-            raw = res.read(limit + 1)
-            _check(0 < len(raw) <= limit and (not lengths or len(raw) == int(lengths[0])),
-                   "采集响应超限或截断")
+            try:
+                raw = _response_body(res, limit, content_type, api_key is not None or hint and res.status == 429)
+            except (ValueError, HTTPException, OSError) as exc:
+                if res.status == 429:
+                    raise _Limited(delay) from exc
+                raise
+            if res.status == 429:
+                if hint:
+                    retry = 0
+                    with suppress(ValueError, RecursionError):
+                        retry = _hint_retry(decode(raw))
+                    raise _Limited(delay, retry=retry)
+                # Native envelopes distinguish a short wait from a daily stop.
+                return res.status, raw, delay
             return raw if api_key is None else (res.status, raw)
     except HTTPException as exc:
         raise ValueError("采集协议不符") from exc
@@ -155,6 +300,24 @@ def _download(url, query, timeout, limit, *, api_key=None):
         client.close()
         if monotonic() - start >= timeout:
             raise TimeoutError()
+
+
+def _shared_budgets(saved):
+    """A renamed provider must not regain quota or lose its last request time."""
+    result = {}
+    for name, prior in saved.items():
+        key = _source_id(name)
+        usage = result.setdefault(key, dict(count=0))
+        usage["count"] += prior["count"]
+        for field in ("last", "retry_at"):
+            if field in prior and (field not in usage or
+                    parse_timestamp(prior[field]) > parse_timestamp(usage[field])):
+                usage[field] = prior[field]
+        if prior.get("paused"):
+            usage["paused"] = prior["paused"]
+        if prior.get("reserved"):
+            usage["reserved"] = True
+    return result
 
 
 class Reader:
@@ -178,15 +341,20 @@ class Reader:
                    and _utc(now) >= saved["at"], "采集记录损坏或时间回拨")
             if saved["day"] == self.day:
                 _check(saved["config"] == self.state["config"], "同日配置或许可已变更，暂停自动采集")
-                self.state = saved
+                self.state = dict(saved, budgets=_shared_budgets(saved["budgets"]))
             else:
                 # Preserve the source cutoffs, per-leg first receipt and quota
                 # audit alongside that day's immutable response bodies.
                 if "event_cursor" in saved:
                     self.state["event_cursor"] = saved["event_cursor"]
                 # Midnight resets the daily quota, never a minimum request interval.
-                self.state["budgets"] = {key: dict(count=0, last=usage["last"])
-                                         for key, usage in saved["budgets"].items() if "last" in usage}
+                for key, usage in _shared_budgets(saved["budgets"]).items():
+                    if "last" in usage:
+                        kept = self.state["budgets"][key] = dict(count=0, last=usage["last"])
+                        if usage.get("reserved"):
+                            kept["reserved"] = True
+                        if "retry_at" in usage and parse_timestamp(usage["retry_at"]) > now:
+                            kept["retry_at"] = usage["retry_at"]
                 events = saved["jobs"].get("events", {})
                 if (saved["config"] == self.state["config"] and "next" in events
                         and parse_timestamp(events["next"]) > now):
@@ -218,10 +386,16 @@ class Reader:
     def request(self, kind, mode, **filters):
         return self._read_route(kind, mode, filters)[1:]
 
-    def _read_route(self, kind, mode, filters, *, native=None):
+    def _read_route(self, kind, mode, filters, *, native=None, switch=True, slot=None):
         plan = self.plan
         backup = kind + "_fallback"
-        can_switch = native is None and mode == "daily" and kind in ("daily", "reference") and backup in plan["routes"]
+        can_switch = (switch and native is None and mode == "daily" and kind in ("daily", "reference")
+                      and backup in plan["routes"])
+        if can_switch and (pinned := self.state.get("pinned_legs", {}).get(kind)):
+            _check(pinned in (kind, backup), "已到件的来源路径不符")
+            if pinned == backup:
+                return self._read_route(pinned, mode, filters)
+            can_switch = False
         route = plan["routes"][kind]
         url = _endpoint(route, set(plan["sources"]))
         now = self.clock()
@@ -230,23 +404,50 @@ class Reader:
         used = self.state["budgets"].setdefault(key, dict(count=0))
         if native is not None:
             url, query = native
-            if used.get("paused"):
-                raise ConnectionRefusedError()
-            if used.get("retry_at") and now < parse_timestamp(used["retry_at"]):
-                raise RequestPending(parse_timestamp(used["retry_at"]))
-        if (used["count"] >= route["daily_limit"] or "last" in used and
-                now - parse_timestamp(used["last"]) < timedelta(milliseconds=route["min_interval_ms"])):
+        hint = kind in HINTS
+        if hint:
+            _check(native is None and mode == "intraday" and filters["phase"] in ("上午连续竞价", "下午连续竞价"),
+                   "附加观察限本机连续竞价核验")
+            query = {}
+            symbol = "changedist"
+            if kind == "quote_hint":
+                from .quote_rows import hint_code
+                symbol = hint_code(filters.get("entity_id"))
+                query["code"] = symbol
+            else:
+                _check("entity_id" not in filters, "涨跌分布无证券参数")
+            after = self.state.setdefault("hint_after", {})
+            if symbol in after and now < parse_timestamp(after[symbol]):
+                raise RequestPending(parse_timestamp(after[symbol]))
+        if used.get("paused") or used["count"] >= route["daily_limit"]:
             if can_switch:
                 return self._read_route(backup, mode, filters)
-            if native is not None and used["count"] < route["daily_limit"]:
-                raise RequestPending(parse_timestamp(used["last"]) + timedelta(milliseconds=route["min_interval_ms"]))
             raise ConnectionRefusedError()
+        if used.get("retry_at") and now < parse_timestamp(used["retry_at"]):
+            if can_switch:
+                return self._read_route(backup, mode, filters)
+            raise RequestPending(parse_timestamp(used["retry_at"]), limited=True)
+        if used.pop("reserved", False):
+            # Interrupted between reservation and reply. The reservation
+            # cannot tell us when the request actually went out.
+            used["last"] = _utc(now)
+            self.save()
+        if "last" in used:
+            due = parse_timestamp(used["last"]) + timedelta(milliseconds=route["min_interval_ms"])
+            if now < due:
+                # An ordinary scheduling interval is neither upstream failure
+                # nor permission to spend a backup request.
+                raise RequestPending(due)
         if native is not None:
             from .ths_schedule import credential
             secret = credential(plan)
         used.update(count=used["count"] + 1, last=_utc(now))
+        if route["min_interval_ms"]:
+            used["reserved"] = True
+        if hint:
+            after[symbol] = _utc(now + timedelta(minutes=5))
         self.save()
-        if native is None:
+        if native is None and not hint:
             query = dict(trade_date=self.day, batch_id=plan["batch_id"], mode=mode, **filters)
         sent = self.clock()
         self._valid(sent)
@@ -263,32 +464,85 @@ class Reader:
             end = min(end, parse_timestamp(plan["study"]["grant"]["valid_until"]))
         _check(sent < end, "取数前授权已到期")
         timeout = min(plan["timeout_ms"]/1000, (end - sent).total_seconds())
+        if hint:
+            timeout = min(HINT_TIMEOUT_SECONDS, timeout)
         # Only switch when a whole leg is unavailable. Never retry a local
         # journal failure, invalid document or conflicting price via another source.
+        failure = delay = None
         try:
             if native is not None:
-                status, raw = _download(url, query, timeout, plan["max_bytes"], api_key=secret)
+                status, raw, *delays = _download(url, query, timeout, plan["max_bytes"], api_key=secret)
+                if status == 429:
+                    delay = _Limited(delays[0] if delays else None)
                 _check(secret.encode("ascii") not in raw, "原件包含受保护信息")
+            elif hint:
+                raw = _download(url, query, timeout, plan["max_bytes"], hint=True)
+                value = decode(raw)
+                retry = _hint_retry(value)
+                if retry != 0:
+                    raise _Limited(None, retry=retry)
+            elif route.get("format") in _TQ:
+                request_id = used["count"]
+                tq = (route["format"], filters["entity_id"], request_id, self.day)
+                raw = _download(url, {}, timeout, plan["max_bytes"], tq=tq)
+            elif route.get("format") in _RAW:
+                raw = _download(url, query, timeout, plan["max_bytes"], content_type=_RAW[route["format"]])
             else:
                 raw = _download(url, query, timeout, plan["max_bytes"])
         except OSError as exc:
+            failure = exc
+            if isinstance(exc, _Limited):
+                delay = exc
+        finally:
+            received = self.clock()
+            # Reservation I/O is never part of the provider's minimum gap.
+            # Conservatively wait from the end of the actual network attempt.
+            reserved = used.pop("reserved", False)
+            if reserved:
+                used["last"] = _utc(received)
+            if hint:
+                after[symbol] = _utc(received + timedelta(minutes=5))
+            if delay:
+                used["retry_at"] = _utc(delay.until(received, plan["retry_seconds"]))
+                if delay.retry is None:
+                    used["paused"] = True
+            if reserved or delay:
+                self.save()
+        if failure is not None:
             if can_switch:
                 return self._read_route(backup, mode, filters)
-            if native is not None and not isinstance(exc, (ConnectionError, TimeoutError)):
-                raise ConnectionError("行情服务暂不可达") from exc
-            raise
-        received = self.clock()
+            if not isinstance(failure, (ConnectionError, TimeoutError)):
+                raise ConnectionError("行情服务暂不可达") from failure
+            raise failure
         self._valid(received)
         _check(received >= sent, "行情回应时本机时间回拨")
         if (received - sent).total_seconds() >= timeout:
             raise TimeoutError()
         if native is not None:
-            body = decode(raw)
+            try:
+                body = decode(raw)
+            except (ValueError, RecursionError):
+                if status == 429:
+                    raise ConnectionRefusedError() from None
+                raise
             _check(secret not in _canonical(body), "拒绝保存回显凭据的响应")
             return status, body, received, raw
-        return kind, decode(raw), received, raw
+        if hint:
+            return kind, value, received, raw
+        if route.get("format") == "tdx-tq-pricevol":
+            return kind, _tq_result(decode(raw), request_id), received, raw
+        leg = kind.removesuffix("_fallback")
+        if mode == "daily" and leg in ("daily", "reference") and leg + "_fallback" in plan["routes"]:
+            # A delivered but invalid document must never become a usable
+            # alternate just because the primary quota expires on retry.
+            pins = self.state.setdefault("pinned_legs", {})
+            _check(pins.setdefault(slot or leg, kind) == kind, "已到件的来源不允许切换")
+            self.save()
+        if route.get("format") == "tdx-tq-day":
+            _tq_result(decode(raw), request_id)
+        return kind, raw if route.get("format") in _RAW else decode(raw), received, raw
 
-    def once(self, kind, verify, *, with_route=False, load=None):
+    def once(self, kind, verify, *, with_route=False, load=None, binary=False):
         """Keep an accepted leg across retries, including the first local receipt."""
         def check(value, received, selected):
             if with_route:
@@ -298,18 +552,35 @@ class Reader:
 
         path = self.path.with_name(self.path.name + "." + self.day + "." + kind)
         records = self.state["receipts"]
+        def parts():
+            # A normalized leg cannot outlive the raw receipts it depends on.
+            prefixes = (kind + "-part-", kind + "_fallback-part-")
+            if kind == "daily":
+                prefixes += ("ths-", "proof-", "daily_inputs")
+            return {key: entry for key, entry in records.items() if key.startswith(prefixes)}
+
         if kind in records:
             raw = private_read(path)
             _check(sha256(raw).hexdigest() == records[kind]["digest"], "采集原件摘要不符")
             received = parse_timestamp(records[kind]["at"])
             self._valid(received)
             _check(received <= self.clock(), "原件尚未收到")
-            return check(decode(raw), received, records[kind].get("route", kind))
+            if with_route and load:
+                original = parts()
+                if "parts_digest" in records[kind]:
+                    _check(_fingerprint(original) == records[kind]["parts_digest"], "原件分组索引不符")
+                for key, part in original.items():
+                    _check("/" not in key and parse_timestamp(part["at"]) <= received, "分组首收时刻或标识不符")
+                    part_path = self.path.with_name(self.path.name + "." + self.day + "." + key)
+                    _check(sha256(private_read(part_path)).hexdigest() == part["digest"], "分组原件摘要不符")
+            return check(raw if binary else decode(raw), received, records[kind].get("route", kind))
         query = {"closing": 1} if kind == "context" and "closing_at" in self.plan else {}
         selected, value, received, raw = load() if load else self._read_route(kind, "daily", query)
         result = check(value, received, selected)
         _replace(path, raw)
         records[kind] = dict(at=_utc(received), digest=sha256(raw).hexdigest())
+        if with_route and load:
+            records[kind]["parts_digest"] = _fingerprint(parts())
         if selected != kind:
             records[kind]["route"] = selected
         self.save()

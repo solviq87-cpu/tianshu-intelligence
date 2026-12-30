@@ -8,11 +8,11 @@ from hashlib import sha256
 
 from contracts.daily_eligibility import DailyFacts, RiskReview, SnapshotKey, assess_daily, valid_score
 from contracts.observation import parse_timestamp, validate_observation
-from tools.verify_daily import CHINA, daily_measures, normalized_id, verify_daily
+from tools.verify_daily import CHINA, daily_measures, normalized_id, verified_close
 from .facts import (_LOW_COVERAGE, _announcements, _risk, _bound_payload, _canonical, _check, _fingerprint,
                     _scheduled_closure, _simulated_source, _text, traded_scope)
 from .strategy import evaluate, observed_breadth
-from .market import context_evidence, daily_bar
+from .market import check_exact_amount, context_evidence, daily_bar
 from .charts import validate_minutes
 from .chart_evidence import validate_chart_evidence
 from .rotation import ROTATION_FIELDS, rotation_evidence
@@ -102,6 +102,9 @@ def _authorize(data, reference, permit, day, now, cutoff):
         return
     sources.update((reference["quote_origin"]["upstream"], reference["benchmark"]["source"],
                     reference["benchmark"]["upstream"]))
+    for proof in (reference["quote_origin"], reference["benchmark"]):
+        for origin in proof.get("origins", {}).values():
+            sources.update((origin["source"], origin["upstream"]))
     _check(not any(map(_simulated_source, sources)), "禁止将合成或模拟输入改标为真实或历史数据")
     # The operator must verify the underlying agreement outside the program.
     _check(isinstance(permit, dict) and normalized_id(permit.get("evidence_ref"))
@@ -175,6 +178,47 @@ def _measurements(ev, turnover, close, verified, known, replay):
     return values["turnover_pct"], values["volume_ratio"], evidence
 
 
+def _check_market_totals(ev, native, bar, amount, turnover, independent):
+    """Compare like-for-like fields. Benchmark values never fill missing factors."""
+    total, reported = daily_measures({"name": ev["name"]}, independent)
+    if amount is not None:
+        _check(type(amount) in (int, Decimal) and amount == total
+               and (native or ev.get("amount_unit") == "CNY"), "独立原表与日线成交总额不一致")
+    parts = native or ev.get("amount_parts", {})
+    for field in ("auction_cny", "after_hours_cny"):
+        if parts.get(field) is not None:
+            _check(parts[field] == independent[field], "独立原表与竞价或盘后成交额不一致")
+    if reported is not None and turnover is not None:
+        _check(type(turnover) in (int, Decimal) and abs(Fraction(turnover)-Fraction(reported)) <= Fraction(1, 200),
+               "原表披露换手率与日线不一致")
+    prices = independent["bar"]
+    for k in ("open", "close", "high", "low", "upper_limit", "lower_limit"):
+        if k in prices and k in bar:
+            _check(Decimal(prices[k]) == Decimal(bar[k]), "独立原表与日线四价或限价不一致")
+    if bar.get("volume") is not None:
+        if prices["volume"] is not None:
+            _check(Decimal(prices["volume"]) == Decimal(bar["volume"]), "独立原表与日线成交股数不一致")
+        else:
+            # The SZSE display gives a whole-lot bound, never exact shares.
+            after = Fraction(independent["after_hours_cny"]) / Fraction(Decimal(prices["close"]))
+            maximum = independent["auction_volume_upper_shares"] + after
+            _check(maximum - 198 <= Decimal(bar["volume"]) <= maximum, "深市原表整手区间与日线股数冲突")
+
+
+def _auction_limit(venue, bar, ev, price):
+    """An exact split can tighten a ceiling, never create a reported volume."""
+    parts = venue or ev.get("amount_parts", {})
+    limit = venue.get("auction_volume_upper_shares")
+    if parts.get("after_hours_cny") is not None and parts.get("auction_cny") is not None:
+        after = Fraction(parts["after_hours_cny"]) / Fraction(price)
+        _check(after.denominator == 1 and parts["auction_cny"] > 0, "盘后固定价格金额或竞价金额冲突")
+        if bar.get("volume") is not None:
+            auction = int(bar["volume"]) - after.numerator
+            check_exact_amount((bar[k] for k in ("open", "high", "low", "close")), auction, parts["auction_cny"])
+            limit = min(limit, auction) if limit is not None else auction
+    return limit
+
+
 def snapshotter(market):
     """Retain the canonical bytes of [observation, evidence, market] in every reader."""
     market_suffix = ("," + _canonical(market) + "]").encode()
@@ -191,7 +235,7 @@ def _run(data, ref, now, permit):
     _check(now.utcoffset() is not None, "当前时刻缺少时区")
     _check(data.keys() <= {"observations", "mode", "decision_at", "expires_at", "calendar_source",
                            "master_source", "evidence", "market"}, "快照含未核验字段")
-    quotes = verify_daily(ref, data["observations"], require_independent=data.get("mode") != "synthetic")
+    quotes, checks = verified_close(ref, data["observations"], require_independent=data.get("mode") != "synthetic")
     verified = parse_timestamp(ref["as_of"])
     _check("decision_at" not in data or data["mode"] == "historical",
            "仅历史回放可另列原判定时刻")
@@ -299,19 +343,33 @@ def _run(data, ref, now, permit):
         if "bar" in ev:
             bar = _bar(ev, price, valid_amount, bar, close_time, verified, known, "decision_at" in data)
             chart["bar"] = bar
-        # Both native and supplemental limits must bracket the day's exchange
-        # reference, even when no percentage rule accompanies the bar.
-        _check(("upper_limit" not in bar or Decimal(bar["upper_limit"]) >= prior)
-               and ("lower_limit" not in bar or Decimal(bar["lower_limit"]) <= prior),
-               "日线限价与当日适用前收冲突")
+        independent = checks.get(entity)
+        if independent:
+            _check_market_totals(ev, native, bar, amount, turnover, independent)
+        venue = native or independent or {}
+        auction_cap = _auction_limit(venue, bar, ev, price)
+        # Each disclosed limit must bracket the day's applicable reference.
+        for bounds in (bar, independent["bar"] if independent else {}):
+            _check(("upper_limit" not in bounds or Decimal(bounds["upper_limit"]) >= prior)
+                   and ("lower_limit" not in bounds or Decimal(bounds["lower_limit"]) <= prior),
+                   "日线限价与当日适用前收冲突")
         chart.update(validate_chart_evidence(ev, close_time, verified, known, "decision_at" in data,
                                              prior=prior, bar=bar))
         if any(k in ev for k in ("pattern_inputs", "research", "relay_review", "wash")):
             from .pool_archive import validate_inputs
             validate_inputs(ev, close_time, verified, known, "decision_at" in data)
         if "minutes" in ev:
+            # A 15:00 minute cannot contain later fixed-price trades. Keep the
+            # verified full-day figures intact for daily rules and archives.
+            minute_amount = (venue or ev.get("amount_parts", {})).get("auction_cny", valid_amount)
+            limits = bar
+            if auction_cap is not None:
+                cap = auction_cap
+                if bar.get("volume") is not None:
+                    cap = min(cap, Decimal(bar["volume"]))
+                limits = venue.get("bar", {}) | bar | {"volume": cap}
             chart["minutes"] = validate_minutes(ev["minutes"], ev, verified, known, "decision_at" in data,
-                                                price=price, amount=valid_amount, bar=bar or None)
+                                                price=price, amount=minute_amount, bar=limits or None)
         sector, sector_reason = _risk(ev.get("sector_risk"))
         announcements, ann_reason = _announcements(ev.get("announcements"), entity, known)
         review = RiskReview(key, market_state, sector, announcements)
@@ -329,6 +387,7 @@ def _run(data, ref, now, permit):
             "entity_id": entity, "name": ev["name"], "sector": ev["sector"],
             "signal_id": _fingerprint([data["mode"], entity, day.isoformat(), "close"]),
             "snapshot_id": key.snapshot_id, "source_time": obs["source_time"],
+            **({"quote_source": obs["source"]} if "origins" in ref.get("quote_origin", {}) else {}),
             "received_time": obs["received_time"], "status": result.status,
             **chart,
             **({"measurements": measurements} if measurements else {}),

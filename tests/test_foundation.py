@@ -44,6 +44,15 @@ class ObservationContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_observation(dict(self.item, **changes))
 
+    def test_frozen_bytes_preserve_decimal_scale_types_controls_and_unicode(self):
+        from decimal import Decimal
+        from tianshu.facts import _canonical
+        payload = {"中文": "a\\b\n\t\"😀", "a": [None, False, True, -3, Decimal("1.2300"), Decimal("1E+3")]}
+        self.assertEqual(_canonical(payload), r'{"a":[null,false,true,-3,1.2300,1E+3],"中文":"a\\b\n\t\"😀"}')
+        for value in (Decimal("NaN"), Decimal("Infinity"), float("nan")):
+            with self.assertRaises(ValueError):
+                _canonical({"a": value})
+
     def test_valid(self):
         validate_observation(self.item)
 

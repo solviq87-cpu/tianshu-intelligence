@@ -65,6 +65,12 @@ def collect_close(reader, db, required_bytes):
         return dict(state="closed")
     now = reader.checked_time().astimezone(CHINA)
     due = datetime.combine(now.date(), time.fromisoformat(plan["daily_at"]), CHINA)
+    # The closing print remains at 15:00. Wait for the actual final volume
+    # window before freezing a raw day bar or independent exchange table.
+    raw_close = any("format" in routes.get(k, {}) for k in
+                    ("daily", "daily_fallback", "reference", "reference_fallback"))
+    if reader.day >= "2026-07-06" and (raw_close or "daily_inputs" in routes and "financial_api" in plan):
+        due = max(due, datetime.combine(now.date(), time(15, 30), CHINA))
     if now < due:
         return dict(state="waiting", next=_utc(due))
     permit = _rights(reader, "daily") | metadata
@@ -75,9 +81,20 @@ def collect_close(reader, db, required_bytes):
         closing["permit"] = permit
     quote = {}
 
+    def suppliers(kind, proof):
+        if "origins" not in proof:
+            return
+        approved = {(routes[k]["source"], routes[k]["upstream"])
+                    for k in (kind, kind+"_fallback") if "format" in routes.get(k, {})}
+        origins = proof["origins"]
+        _check(isinstance(origins, dict) and origins.keys() == traded.keys() and len(approved) == 2
+               and {(v["source"], v["upstream"]) for v in origins.values()} == approved,
+               "逐股收盘来路必须逐一绑定获准的原表路由")
+
     def quotes(data, at, route):
         snapshot = data["snapshot"]
         origin = data["quote_origin"]
+        suppliers("daily", origin)
         _check(data.keys() == {"snapshot", "quote_origin"}
                and origin["upstream"] == route["upstream"]
                and snapshot["mode"] == "daily" and at < parse_timestamp(snapshot["expires_at"])
@@ -88,7 +105,7 @@ def collect_close(reader, db, required_bytes):
                and len(snapshot["evidence"]) == len(snapshot["observations"]) == len(traded)
                and {s["entity_id"] for s in snapshot["evidence"]} == traded.keys()
                and {s["entity_id"] for s in snapshot["observations"]} == traded.keys()
-               and all(p["source"] == route["source"]
+               and all(p["source"] == origin.get("origins", {}).get(p["entity_id"], route)["source"]
                    and parse_timestamp(p["received_time"]) <= at for p in snapshot["observations"]),
                "日线原件与本次请求不符")
         quote.update(source=route["source"], quote_origin=origin)
@@ -96,8 +113,10 @@ def collect_close(reader, db, required_bytes):
 
     def benchmark(data, at, route):
         proof = data["benchmark"]
+        suppliers("reference", proof)
         _check(data.keys() == {"benchmark", "closes", "reference_closes", "as_of", "session_close"}
                and all(proof[k] == route[k] for k in ("source", "upstream"))
+               and ("format" not in route or "exchange_rows" in proof)
                and data["closes"].keys() == data["reference_closes"].keys() == traded.keys()
                and proof["trade_date"] == reader.day and parse_timestamp(data["as_of"]) <= at
                and parse_timestamp(proof["received_time"]) <= parse_timestamp(data["as_of"])
@@ -107,6 +126,9 @@ def collect_close(reader, db, required_bytes):
 
     def fetch(kind):
         load = None
+        if any("format" in routes.get(k, {}) for k in (kind, kind + "_fallback")):
+            from .closing_rows import closing_leg
+            load = lambda: closing_leg(reader, kind, traded, permit["calendar"]["session_close"])
         if kind == "daily" and "financial_api" in plan:
             from .ths_schedule import native_route, daily_quote
             if native_route(plan, kind):
@@ -207,9 +229,12 @@ def _market(db, reader, required_bytes, finished):
         if (prior and local < parse_timestamp(prior["next"])
                 and (prior["phase"] == phase or prior["state"] == "closed")):
             return {"session": prior}
+        from .session_receipt import _Resume
+        if "resume" not in finished:
+            finished["resume"] = _Resume()
         name = "session-" + phase
         job = _execute(reader, name, lambda: collect_session(reader, db, _rights(reader, "intraday"),
-                                                            _context, required_bytes))
+                                                            _context, required_bytes, resume=finished["resume"]))
         current = dict(job, phase=phase)
         current["next"] = _utc(next_tick(plan["intraday"], local, current))
         finished["session"] = current

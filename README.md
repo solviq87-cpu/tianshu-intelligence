@@ -62,13 +62,25 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 
 程序沿用已有盘中原件，将核准的收盘观测、选股与复盘一起提交。价格、适用前收、证券身份、封板成交额或限价冲突时整批拒绝。没有提供收盘原件时沿用原路径，缺封板证据的股票不会仅凭盘中触及涨停计入梯队。
 
+### 使用已获准的原格式交付
+
+同一 `schedule` 也能直接解析下列回包。只有供方允许机读和本地留档，且获准的交付地址接受上述 GET 参数（通达信本机按文档 POST）时才填写 `format`。未配置时仍使用原 v0 合同。程序不代登录、不内置抓取地址。来源名或封装库不同不能证明数据独立，额度、最短间隔和限流等待按实际供应方共同执行。收到 429 或带 `Retry-After` 的 503 后，重启也会保留上游等待期，日额度用尽则当日停止。盘中等待期内仅由获准的独立备用补缺，正常请求间隔不会触发切换。
+
+- 收盘路由在原字段上加 `batch_size` 和 `format`，按 `entity_id` 分组。沪深主板盘后原表分别用 `sse-close`、`szse-close`，对应来源 `SSE`、`SZSE`，原表可单条或数组。支持日线或独立核价，保留各股原时刻。原件少股时保留已验条目，重启只补缺口。同一侧的主备均为上述原表时，沪深各只拉所覆盖的证券，两地额度独立。若同一证券有两种获准格式（如沪市原表与下述日线 CSV），仅在网络不可达或服务限额时转交未到件分组。已收件的矛盾不会换源洗掉。混合批次的 `quote_origin.origins` 或 `benchmark.origins` 以证券标识记录来源、上游和原件索引，独立核价的 `clocks` 保留逐股的源端时刻和首次接收时刻。隔离用例见 [收盘入口](tests/test_closing_rows.py)。
+- `baostock-day` 用于已获准的未复权日线 CSV，实际上游为 `BaoStock`。保留日期、证券代码、开高低收、适用前收、股数、元、交易状态和复权标志，换手为空仍缺失。CSV 日期不能当源时间，不能代替独立核价。
+- 另有两种只可作日线主源或补缺的日期表。均须登记实际 `version`，逐股发布原件的 payload 另含相同 `version`、`price_basis=unadjusted`、适用的 `reference_close_cny`、全日实际股数 `volume_shares` 和原表范围 `bar_scope`。只有日期、没有下述逐股证据时不能选股。批次、原表摘要及金额单位均需对应，见[接线与拒绝示例](tests/test_closing_rows.py)。
+  - `akshare-day-em` 对应东财上游 `stock_zh_a_hist_em` 的已获准原列 JSON 数组。GET 增加 `period=daily`、空 `adjust`、同日 `start_date` 和 `end_date`，保留六位代码。需确认 `bar_scope=full_day` 和成交额单位为元，手数只与实际股数交叉检查，不把整手换算成精确成交。
+  - `tdx-tq-day` 在同机 TQ 固定地址调用 [get_market_data](https://help.tdx.com.cn/quant/docs/markdown/mindoc-1ctuhthaq5qmg/mindoc-1h10g60jt68sc.html)。单批至多 100 股，按日取 1 根不复权 K 线，禁止补空。原表 `bar_scope=auction`，股数和万元金额均不含盘后固定价格成交。另核 `after_hours_shares` 和原合同的 `amount_parts`，`auction_amount_basis` 仅接收有依据的 `exact_wan` 或 `half_up_0.01_wan`。不从显示万元推造精确金额。
+- 原格式日线须配 `daily_inputs`，返回去掉 observations 的 `snapshot`，保留市场与个股原始依据。上述日期表和 CSV 还须带逐股 `publications`，每份 v0 发布证据绑定同股、同日、同批、实际来源和上游、原件 `raw_sha256` 和 `evidence_ref`。自 2026-07-06 起还需确认 `trading_scope` 为 `full_day` 及 15:30 起的实际发布时间。禁止用下载时刻或预计收盘时间代填。
+- 日线使用明确的当天最终口径。15:00 的收盘价格与盘后成交合计分开核对。交易所原表用于独立核价时，本机用同一份逐股原件复核明确披露的分项和限价，分钟图与封板共用竞价口径。盘后日总数没有分项时不倒推竞价成交额，收盘价时间也不能代替量额时间。
+
 ### 同花顺 Financial-API（可选）
 
 适配依据为[官方接口说明](https://github.com/Hithink-Tech-Org/Financial-API/tree/cb8ea21d0a66863ab5824921a38a34d9c58e534f/docs/api)。[合成联调用例](tests/test_ths_schedule.py)只验证程序，实际许可、额度、字段质量和到件时效须另核。先核实允许自动读取、分析、留档和零新增费用，再在上述私有配置中启用。
 
 - 加入 `financial_api`，必填 `key_file`（本人私有目录下 0600 普通文件绝对路径，单行密钥）、`valid_seconds`（按获准时效取 1 至 86400 的整数秒，原 15 秒及时性标准不变）、`auction`（只有获准竞价及盘中主路才设为 true）。密钥仅经白名单 HTTPS 请求头传送，不写入配置正文或命令行。更换密钥后重新核准启动。
 - 将 `fuyao.aicubes.cn` 列入 `sources`，相应路由的 `source` 和 `upstream` 均填该域名。日线 `daily.url` 用 `https://fuyao.aicubes.cn/api/a-share/prices/historical-batch`。盘中 `primary.url` 用 `https://fuyao.aicubes.cn/api/a-share/prices/snapshot`，`intraday.refresh.batch_size` 设为 1。平台按自身协议传参。同库日线、快照与竞价共用相同的 `daily_limit` 和正数 `min_interval_ms`，请求发出前记账。请预留其他客户端用量，本库不能核算全账户余额。触发日限额或鉴权拒绝后当日停止向该平台请求。
-- 收盘按同日不复权日线每批至多十只，另需逐股快照，核实北京时间 15 点起的源时刻、适用前收、开高低收、股数与人民币成交额。日线另配已授权的 `routes.daily_inputs`，按通用日线路由返回仅含 `snapshot` 的对象，保留市场、风险及逐股依据等原字段，省略 `observations`。程序用核对后的原件填入报价和缺省的量价数据。仍需 `context` 及独立 `reference`，不可将同平台重复用作核价或备用。等候间隔或重启时复用已收原件。
+- 收盘按同日不复权日线每批至多十只，另需逐股快照，核实北京时间 15 点起的源时刻、适用前收、开高低收、股数与人民币成交额。日线另配已授权的 `routes.daily_inputs`，返回 `snapshot`，保留市场、风险及逐股依据等原字段，省略 `observations`。自 2026-07-06 起一并提供 `trading_scope`，绑定 `trade_date`、`batch_id`、`upstream`、口径原件 `evidence_ref`。要求 `daily` 为 `full_day`，`snapshot` 为 `full_day` 或 `auction`。若快照只含竞价，须另有逐股实际盘后股数 `after_hours_shares`、个股 `amount_parts` 及带最终源时刻的日线。程序用核对后的原件填入报价和缺省的量价数据。仍需 `context` 及独立 `reference`，不可将同平台重复用作核价或备用。等候间隔或重启时复用已收原件。
 - 连续竞价逐股核时。开盘竞价启用后使用同域 `/api/a-share/auction/snapshot` 的 live 与 final，保留原始回包。响应组装时刻不能证明交易所撮合时刻，缺证不出正式信号。
 
 **可选收盘补证**　仅在逐项取得自动采集、使用及留档许可后，给上述日线路由的 `financial_api` 增加 `supplements` 数组。每项由 `kind`、`params`、`evidence_ref` 组成。后一项填写本机的许可索引，严禁填密钥。只取明列的页和窗口，不自动翻页。比如交易日历使用 `{"kind":"trading-days","params":{},"evidence_ref":"本人留存的许可索引"}`。日期参数可用 `$day`（上海日期 YYYY-MM-DD）、`$compact_day`（YYYYMMDD）、`$midnight_ms`（当日上海零点毫秒）。相同查询仅登记一次，额度须涵盖当天报价、补证和重试。
@@ -104,13 +116,34 @@ routes.study 按已登记来源取回 trade_date、batch_id、source、upstream�
 
 日线原始名册保留全部证券。只有明确的 `suspended` 且不可交易，或收盘后有原件证明 `no_trade`、成交股数及金额均为零、明确不可交易时，才从待取价范围剔除，工作台保留原因。ST 仍须取价并受风控。校验独立分母时不以有成交的股票数代替全体。缺股、取数失败或未收到报价均不能充当停牌。
 
+## 通达信本机行情检测（Windows）
+
+仅在你已有通达信本机 TQ 权限且允许此项只读检测时，登录后双击 [TS-TQ-Check.cmd](tools/TS-TQ-Check.cmd)。无需安装 Python，无需输入密码。只在本机显示结果，不生成报告、不启动监听、不改变网络设置。遇到系统限制请停止，不降低安全设置。
+
+检测用 Windows 自带 PowerShell 查询本机接口回报的 TQ 模块版本，再按约 7 秒间隔取三次上海 600000、深圳 000001 的公开报价。默认 `get_market_snapshot_batch`，不支持时仅尝试本机 `get_pricevol`。显示每只股票现价、前收、可用源时刻及两次本机接收间隔。缺源日期不计算源龄，缺时间只作观察。版本若未回报则保留待核。此文件只检测本机接口，不连接天枢服务，不授予采集、留档、跨机传送或信号资格。正式调度仍须在满足私有运行要求的环境另验。
+
 ## 盘中主动采集和候选
 
 使用同一个 schedule 进程。没有盘中许可就不配置 intraday。仅获准盘中时省略 daily_at、routes.daily 与 routes.reference，收盘后不发日线请求。无需先运行 session 或 refresh，原有命令仍可作离线核对。
 
-- 在 `intraday` 填写盘前北京时间 prepare_at、定时检查 tick_seconds、名册复核 context_seconds、异常退避基数 base_seconds、熔断次数 trip_after、探测上限 probe_size、起始重点证券数组 focus 和原 refresh 分组预算（limits、batch_size、focus_seconds）。重点间隔 5 至 10 秒，检查间隔不得更长。按实际授权填各路额度和统一超时，可另提供获准的独立 clock_policy。
-- routes 的 primary 为主源，fallback 为可选独立补缺源，moves 为可选同主源异动与市场筛选订阅。context 按 mode=intraday、phase 返回适用交易阶段的 calendar 和 master，可附 market_roster、clock_samples。无独立证据时不确认全市场覆盖或即时资格。程序在阶段切换时重新确认日历名册，午休停止取价。
+- 在 `intraday` 填写盘前北京时间 prepare_at、定时检查 tick_seconds、名册复核 context_seconds、异常退避基数 base_seconds、熔断次数 trip_after、探测上限 probe_size、起始重点证券数组 focus 和原 refresh 分组预算（limits、batch_size、focus_seconds）。重点间隔 5 至 10 秒，检查间隔不得更长。基础市场轮转沿用 10 分钟，可按获准额度在 `intraday.refresh.market_minutes` 明确选 10、20、30 或 60，首次小规模试用可选 30。长周期只改变普通轮转。时效按每股原件独立核对，过期立即退出有效覆盖，工作台同时列出设定周期和近 10 分钟的收齐情况。按实际授权填各路额度和统一超时，可另提供获准的独立 clock_policy。
+- routes 的 primary 为主源，fallback 为可选独立补缺源，moves 为可单独核准来源与上游的异动与市场筛选订阅。context 按 mode=intraday、phase 返回适用交易阶段的 calendar 和 master，可附 market_roster、clock_samples。无独立证据时不确认全市场覆盖或即时资格。程序在阶段切换时重新确认日历名册，午休停止取价。
 - 报价 GET 按证券重复传 entity_id 参数。响应为 v0 数组，去掉 received_time 由本机在完整接收后填入，保留原 source_time。先接异动，按原队列分批，重点和市场重叠时合并。订阅只接异动、重点变化或独立筛选原件，不能代收普通报价。筛选只能关联发布前已实收的同股报价，不能补造缺失价格、时间、全量分母或正式信号。例见 [闭环测试](tests/test_auto_session.py)。真实许可、规模与逐笔时效须另验。
+
+- 连续竞价的 primary、fallback 如获准接收原格式，可增设 `format` 与正整数 `valid_seconds`。支持 `eastmoney-clist` 的 JSON、`tencent-quote` 和 `sina-quote` 的纯文本，分别绑定 eastmoney、tencent、sina 上游。仅使用逐股时标，逐项核对市场代码、前收、报价与量额。字段位置及单位见[隔离样例](tests/test_quote_rows.py)。不把这些格式的普通成交当竞价原件。超过 15 秒的基础报价不能支持即时信号。盘中待审仍须实际筛选、风险、校时、名册和规则证据。
+
+- 对没有逐股源端时间的快照，仅在已获准自动取数、个人分析、留档和零费用时，在 `routes.primary` 显式登记 `format`、实际三段式 `version`、`valid_seconds` 和原有地址、上游与配额。有效期仅限制本机显示，交易阶段结束即隐藏。工作台显示“基础观察”和本机接收时刻，不进入统一成交价、估值、盘中触发、核价或已核时覆盖。示例都是[合成回包](tests/test_basic_quotes.py)。
+  - `tdx-tq-pricevol` 对应 [通达信本机 TQ](https://help.tdx.com.cn/quant/docs/markdown/mindoc-1hdhbmi50d038.html)，上游 `tdx`。要求已具备支持 TQ 的本人客户端和同机私有运行条件，只在固定 `http://127.0.0.1:17709/` 按沪深代码分组请求 [get_pricevol](https://help.tdx.com.cn/quant/docs/markdown/mindoc-1ctuhthaq5qmg/mindoc-1hce2o96aktmk.html)，现价和前收为元，总量为手。未配置不会尝试连接，不购买云端订阅。
+  - `akshare-spot-em` 对应 [AKShare 1.21.3](https://pypi.org/project/akshare/1.21.3/) 的 `stock_zh_a_spot_em`，上游 `eastmoney`。只接已授权的整表导出件，GET 沿用日期、批次、模式和阶段，不传单股参数。返回原列名 JSON 对象数组，代码保留六位，成交量为手、成交额为元。原表无市场号，仅核对名册中能唯一定位的沪深标的。每个基础周期一次成功取件，逐页请求和上游额度需另核，不能同步等待全表临时抓取。研究用途或源码许可无法证明数据授权。
+- 有独立带时标的 `fallback` 时，优先用其确认异动、重点及当前名册中同代码同名的本人关注和未关闭持仓，其他标的按基础结果缺口补。仅向行情路由提交代码，不附送个人申报。取消关注且持仓关闭后退出该优先队列，已有独立重点或有效异动仍按原规则参与。未配置核时来源时，基础原表不能将优先标的升级为即时信号。
+
+### AShareAPI 的低频观察
+
+现有 `schedule` 支持[免费报价](https://ashareapi.com/docs/endpoints/quote/)及[涨跌分布](https://ashareapi.com/docs/endpoints/changedist/)的[本机隔离回放](tests/test_basic_quotes.py)。两路可选，默认关闭。只接受指定端口的 127.0.0.1 回环原件，不开放供应商直连。个人自动分析、持续取数、留档权限及同一 IP 其他用量仍须核实。无需密钥，不提供提额或转发服务。
+
+- `quote_hint` 采用 `ashareapi-quote`。只在已核名册内对仍缺价的重点股补观察，单次一个市场前缀代码。最新一条必须是当日，量为手、额为元、换手为百分数，以名册适用前收计算观察涨幅。不代替有时点报价，不给估值、独立核价、策略或风险提供价格。
+- `breadth_hint` 采用 `ashareapi-changedist`。只读顶层 `structured` 汇总，缺源日期明确标示。涨跌停家数含风险警示股，不等于封板池，也不作为市场分母。过期、降级、字段矛盾、错股、错日不展示。
+- 两者沿用原 Reader 的同上游预算及冷却。依[指南](https://ashareapi.com/docs/guides/free-a-share-data/)及端点问答对脚本采用更严格的限制。合计间隔至少 31 秒、每次按最多 30 条预留、每日最多 66 次，同一证券或汇总至少隔 5 分钟，重启不重置。此上限仅约束同一私有库，不代表获得 2,000 条独占额度。
 
 ## 使用获准的私有快照
 

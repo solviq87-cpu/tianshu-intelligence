@@ -140,6 +140,40 @@ class ChartTests(unittest.TestCase):
         self.assertEqual([p["time"][11:16] for p in result["points"]], ["10:30", "15:00"])
         self.assertTrue(result["points"][1]["break_before"])
 
+    def test_minutes_cannot_consume_post_close_amount_or_shares(self):
+        from tests.test_workbench import exchange_fixture
+        from tianshu.pipeline import analyze
+        from tools.verify_daily import verify_daily
+
+        for source, cap in (("SSE", 500_000), ("SZSE", 500_099), ("parts", None)):
+            with self.subTest(source=source):
+                data, ref, permit = exchange_fixture("SSE" if source == "parts" else source)
+                stock, = data["evidence"]
+                entity, end = stock["entity_id"], ref["session_close"]
+                if source == "parts":
+                    quote, _ = verify_daily(ref, data["observations"])[entity]
+                    data["observations"] = [quote]
+                    stock.update(amount_unit="CNY", amount_parts=dict(
+                        auction_cny=4_998_900, after_hours_cny=1_100, total_wan_cny=500))
+                point = dict(end=end, open=10, high=11, low=9, close=11,
+                             volume=cap or 500_000, amount=4_998_900)
+                stock["minutes"] = dict(schema_version=0, entity_id=entity, quality="available", source="unit-local",
+                    source_time=end, received_time=end, payload=dict(
+                        entity_id=entity, batch_id=ref["batch_id"], trade_date=stock["trade_date"], known_at=end,
+                        currency="CNY", price_basis="unadjusted", volume_unit="share", trade_status="traded",
+                        upstream="unit-primary", evidence_ref="private-index", bars=[point]))
+                now = datetime.fromisoformat(ref["as_of"])
+                row, = analyze(data, ref, now, permit)["rows"]
+                self.assertEqual(Decimal(row["amount"]), 5_000_000)
+                self.assertEqual(row["minutes"]["bars"][0]["amount"], "4998900")
+                point["amount"] += 1
+                with self.assertRaisesRegex(ValueError, "分钟"):
+                    analyze(data, ref, now, permit)
+                if cap:
+                    point.update(amount=4_998_900, volume=cap + 1)
+                    with self.assertRaisesRegex(ValueError, "分钟"):
+                        analyze(data, ref, now, permit)
+
     def test_minute_identity_units_receipt_and_close_conflicts(self):
         run, packet = run_for(), minutes()
         for patch in ({"batch_id": "other"}, {"entity_id": "SZ:stock:990009"},

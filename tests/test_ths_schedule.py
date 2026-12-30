@@ -1,5 +1,6 @@
 """Exercise the ordinary scheduler. Only synthetic receipts, fail on all socket I/O."""
 from datetime import datetime, timedelta
+from decimal import Decimal
 import json
 from pathlib import Path
 import secrets
@@ -11,9 +12,10 @@ from unittest.mock import patch
 from tests.test_auto_session import live_profile
 from tests.test_collection import inputs, endpoint
 from tests.test_refresh import Clock, seed
-from tests.test_ths import fixture, A
+from tests.test_ths import fixture, A, B
+from tianshu import ths
 from tianshu.archive import list_runs
-from tianshu.collection import Reader
+from tianshu.collection import Reader, _download
 from tianshu.operations import verify_archive
 from tianshu.review import public_reviews
 from tianshu.scheduler import run
@@ -30,7 +32,10 @@ class NativeSchedule(TestCase):
         self.placeholder = secrets.token_hex(24)
         self.key.write_text(self.placeholder)
         self.plan, self.bodies, self.at = inputs("https://example.invalid/")
-        self.bodies["daily_inputs"] = dict(snapshot=self.bodies.pop("daily")["snapshot"])
+        self.at = self.at.replace(minute=35)
+        self.bodies["daily_inputs"] = dict(snapshot=self.bodies.pop("daily")["snapshot"],
+            trading_scope=dict(trade_date=self.at.date().isoformat(), batch_id=self.plan["batch_id"],
+                               upstream=HOST, evidence_ref="isolated-scope", daily="full_day", snapshot="full_day"))
         evidence = self.bodies["daily_inputs"]["snapshot"]
         del evidence["observations"]
         del evidence["evidence"][0]["amount"]
@@ -116,6 +121,152 @@ class NativeSchedule(TestCase):
             if p.is_file() and p != self.key:
                 self.assertNotIn(self.placeholder.encode(), p.read_bytes())
 
+    def test_prior_price_window_stays_distinct_from_final_day_totals(self):
+        self.at = self.at.replace(minute=8)
+        self.assertEqual(self.cycle(), "waiting")
+        self.assertEqual(self.calls, ["context"])
+        self.at = self.at.replace(minute=35)
+        self.failures["daily"] = 200, fixture("daily", [A], self.at, volume=110000, amount=11220000, batch=True)
+        self.failures["snapshot"] = 200, fixture("snapshot", [A], self.at.replace(minute=0))
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(seconds=1)
+        inputs = self.bodies["daily_inputs"]
+        ev = inputs["snapshot"]["evidence"][0]
+        ev.update(known_at=self.at.isoformat(),
+                  amount_parts=dict(auction_cny=10200000, after_hours_cny=1020000, total_wan_cny=1122))
+        scope = inputs.pop("trading_scope")
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertFalse(self.db.exists())
+        inputs["trading_scope"] = dict(scope, snapshot="auction", after_hours_shares={A: 10000})
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle(), "new")
+        decision, = list_runs(self.db, self.at)
+        row, = decision["rows"]
+        self.assertEqual((row["price"], row["bar"]["volume"]), ("102", "110000"))
+        self.assertEqual(Decimal(row["amount"]), 11220000)
+        self.assertEqual(datetime.fromisoformat(row["source_time"]).minute, 0)
+        _, frozen = json.loads(decision["frozen_inputs"])
+        self.assertEqual(datetime.fromisoformat(frozen["evidence"][0]["bar"]["source_time"]).minute, 35)
+
+    def test_total_amount_or_time_does_not_override_a_contrary_full_day_print(self):
+        self.failures["daily"] = 200, fixture("daily", [A], self.at, volume=110000, amount=11220000, batch=True)
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(seconds=1)
+        self.bodies["daily_inputs"]["snapshot"]["evidence"][0]["known_at"] = self.at.isoformat()
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertNotIn("reference", self.calls)
+        self.assertFalse(self.db.exists())
+
+    def _add_stock(self, key, name, *, st=False):
+        stocks = self.bodies["context"]["master"]["securities"]
+        stocks[key] = dict(stocks[A], name=name, is_st=st)
+        rows = self.bodies["daily_inputs"]["snapshot"]["evidence"]
+        rows.append(dict(rows[0], entity_id=key, name=name, is_st=st))
+        self.bodies["reference"]["closes"][key] = 102
+        self.bodies["reference"]["reference_closes"][key] = 100
+
+    def test_waiting_does_not_reparse_every_snapshot_but_final_assembly_replays_each(self):
+        for i in range(99):
+            self._add_stock(f"SH:stock:{991000+i}", f"合成乙{i}")
+        self.plan["routes"]["daily"]["daily_limit"] = 110
+        with patch("tianshu.ths.parse", wraps=ths.parse) as parse:
+            for _ in range(109):
+                self.assertEqual(self.cycle(), "waiting")
+                self.at += timedelta(milliseconds=500)
+            self.assertLessEqual(parse.call_count, 120)
+            self.assertNotIn("daily_inputs", self.calls)
+            for row in self.bodies["daily_inputs"]["snapshot"]["evidence"]:
+                row["known_at"] = self.at.isoformat()
+            self.assertEqual(self.cycle(), "new")
+            ticks = [(c.args[1], c.args[5]) for c in parse.call_args_list if c.args[0] == "snapshot"]
+            self.assertEqual(len(ticks), 200)
+            self.assertEqual(ticks[:100], ticks[100:])
+            self.assertEqual(self.calls.count("historical-batch"), 10)
+            self.assertEqual(self.calls.count("snapshot"), 100)
+            self.assertEqual(self.calls.count("reference"), 1)
+        review, = public_reviews(self.db, self.at, False)
+        self.assertEqual(review["coverage"]["total"], 100)
+
+    def test_replay_catches_changed_snapshot_after_quota_wait_before_reference(self):
+        self._add_stock(B, "合成乙")
+        self.assertEqual(self.cycle(), "waiting")
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        previous = set(reader.state["receipts"])
+        self.at += timedelta(milliseconds=500)
+        self.assertEqual(self.cycle(), "waiting")
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        key, = reader.state["receipts"].keys() - previous
+        path = reader.path.with_name(reader.path.name + "." + reader.day + "." + key)
+        path.write_bytes(path.read_bytes() + b" ")
+        self.at += timedelta(milliseconds=500)
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertNotIn("daily_inputs", self.calls)
+        self.assertNotIn("reference", self.calls)
+        self.assertFalse(self.db.exists())
+
+    def _partial_daily(self, *, empty=False):
+        self._add_stock(B, "ST合成乙", st=True)
+        first = fixture("daily", [A], self.at, batch=True)
+        if empty:
+            first["data"]["item"].append(dict(thscode="990098.SH", timestamp=None, item=[]))
+        self.failures["daily"] = 200, first
+        requests = []
+
+        def download(url, query, *args, **kwargs):
+            if url.geturl() == ENDPOINTS["daily"]:
+                requests.append(query["thscodes"])
+            return self.download(url, query, *args, **kwargs)
+
+        self.enterContext(patch("tianshu.collection._download", download))
+        self.assertEqual(self.cycle(), "waiting")
+        return requests, first
+
+    def test_partial_daily_restarts_with_only_gaps_and_empty_retry_waits(self):
+        requests, first = self._partial_daily(empty=True)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        key, = (k for k in reader.state["receipts"] if k.startswith("ths-"))
+        receipt = reader.state["receipts"][key]
+        self.assertEqual(datetime.fromisoformat(receipt["at"]), self.at)
+        path = reader.path.with_name(reader.path.name + "." + reader.day + "." + key)
+        self.assertEqual(path.read_bytes(), json.dumps(first).encode())
+
+        self.at += timedelta(milliseconds=500)
+        self.failures["daily"] = 200, fixture("daily", [], self.at, batch=True)
+        self.assertEqual(self.cycle(), "rejected")
+        del self.failures["daily"]
+        self.at += timedelta(seconds=2)
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertEqual(requests, ["990098.SH,990099.SZ", "990098.SH"])
+        self.assertFalse(self.db.exists())
+        self.at += timedelta(seconds=1)
+        for state in ("waiting", "waiting", "new"):
+            for row in self.bodies["daily_inputs"]["snapshot"]["evidence"]:
+                row["known_at"] = self.at.isoformat()
+            self.assertEqual(self.cycle(), state)
+            self.at += timedelta(milliseconds=500)
+        self.assertEqual(self.cycle(), "complete")
+        self.assertEqual(requests, ["990098.SH,990099.SZ", "990098.SH", "990098.SH"])
+        state = Reader(self.db, self.plan, lambda: self.at).state
+        self.assertEqual(state["receipts"][key], receipt)
+        self.assertEqual(state["budgets"][HOST]["count"], 5)
+        self.assertEqual(self.calls.count("reference"), 1)
+        decision, = list_runs(self.db, self.at)
+        self.assertEqual({r["entity_id"]: r["status"] for r in decision["rows"]},
+                         {A: "eligible", B: "blocked"})
+        review, = public_reviews(self.db, self.at, False)
+        self.assertEqual(review["coverage"]["total"], 2)
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_gap_reply_cannot_overwrite_an_already_accepted_security(self):
+        requests, _ = self._partial_daily()
+        self.at += timedelta(milliseconds=500)
+        self.failures["daily"] = 200, fixture("daily", [B, A], self.at, price=103,
+                                              amount=10300000, batch=True)
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertEqual(requests, ["990098.SH,990099.SZ", "990098.SH"])
+        self.assertNotIn("reference", self.calls)
+        self.assertFalse(self.db.exists())
+
     def _calendar(self, *, agrees=True, limit=False):
         day = self.at.date()
         self.plan["financial_api"]["supplements"] = [
@@ -183,6 +334,36 @@ class NativeSchedule(TestCase):
         self.assertFalse(self.db.exists())
         self.assertNotIn("reference", self.calls)
 
+    def test_server_delay_outlasts_retry_and_restarts_on_every_host_alias(self):
+        from tianshu.collection import RequestPending
+
+        def limited(url, *args, **kwargs):
+            from http.client import HTTPMessage
+
+            if url.hostname == "example.invalid":
+                return self.download(url, *args, **kwargs)
+            self.calls.append("delayed")
+            raw = b'{"code":4001,"message":"rate_limited"}'
+            with patch("tianshu.collection.HTTPSConnection") as client:
+                response = client.return_value.getresponse.return_value.__enter__.return_value
+                response.status, response.chunked = 429, False
+                response.headers = HTTPMessage()
+                response.headers["Retry-After"] = "29"
+                response.headers["Content-Length"] = str(len(raw))
+                response.headers["Content-Type"] = "application/json"
+                response.getheader.side_effect = response.headers.get
+                response.read.return_value = raw
+                return _download(url, *args, **kwargs)
+
+        with patch("tianshu.collection._download", limited):
+            self.assertEqual(self.cycle(), "rate_limit")
+        self.at += timedelta(seconds=15)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        with self.assertRaises(RequestPending) as wait:
+            reader.request("daily", "daily")
+        self.assertEqual(wait.exception.due, self.at + timedelta(seconds=14))
+        self.assertEqual(self.calls.count("delayed"), 1)
+
     def test_daily_limited_and_permission_errors_survive_restart(self):
         for status, code, message in ((429, 4001, "daily_limited"), (403, 2004, "denied")):
             with self.subTest(code=code):
@@ -208,3 +389,22 @@ class NativeSchedule(TestCase):
             self.assertEqual(session_prices(reader, [A], market_phase(self.at)), [])
             self.assertEqual(reader.state["auction"][A]["stage"], stage)
         self.assertEqual(len(self.calls), 2)
+
+    def test_single_timed_snapshot_uses_the_shared_trade_totals_and_phase_end(self):
+        from tianshu.ths_schedule import session_prices
+        from contracts.observation import parse_timestamp
+        data, rights, _ = seed()
+        data["refresh"]["batch_size"] = 1
+        self.plan = live_profile("https://example.invalid/", data, rights)
+        self.enable("primary")
+        self.at = Clock("14:56:58").time
+        body = fixture("snapshot", [A], self.at)
+        body["data"]["item"][0].update(name="合成样本", open_price=None)
+        self.failures["snapshot"] = 200, body
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        packet, = session_prices(reader, [A], "下午连续竞价")
+        details = packet["payload"]["trade_detail"]
+        self.assertEqual(details, dict(name="合成样本", volume=100000, volume_unit="share",
+                                      amount=10200000, amount_unit="CNY", high_cny=102, low_cny=102))
+        self.assertEqual(parse_timestamp(packet["payload"]["valid_until"]), Clock("14:57:00").time)
+        self.assertEqual(self.calls, ["snapshot"])

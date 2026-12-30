@@ -43,7 +43,7 @@ def fixture(n=2):
         quotes.append(dict(proof, entity_id=key, name=name, sector=row["sector"], price_cny=Decimal("10.4"),
                            reference_close_cny=10, open_cny=10, high_cny=Decimal("10.5"), low_cny=10,
                            volume_shares=20_000_000, seal_shares=0, pct=4, speed_pct=0, turnover_pct=3,
-                           amount_cny=200_000_000, float_cap_cny=3_500_000_000, main_net_cny=0,
+                           amount_cny=200_000_100, float_cap_cny=3_500_000_000, main_net_cny=0,
                            main_pct=0, limit_pct=10, upper_limit_cny=11, prior=prior))
         stages.append(dict(entity_id=key, stage="excluded", known_at=at("09:55:00"), evidence_ref=f"stage{i}"))
         history = []
@@ -222,7 +222,7 @@ class Momentum(TestCase):
             elif bad == "funds":
                 a["funds"][-1]["main_net_cny"] = 1
             elif bad == "amount":
-                a["funds"][-1]["super_net_cny"] = -200000001
+                a["funds"][-1]["super_net_cny"] = -p["quotes"]["items"][0]["amount_cny"] - 1
             else:
                 a["entity_id"] = b["entity_id"]
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -277,7 +277,7 @@ class Momentum(TestCase):
     def test_caps_boards_and_measured_inputs(self):
         run, packet, h = fixture(1)
         q = packet["payload"]["quotes"]["items"][0]
-        self.assertTrue(momentum_prefilter(q | dict(pct=2, turnover_pct=15), "main", 35)["hit"])
+        self.assertTrue(momentum_prefilter(q | dict(pct=2, turnover_pct=15, amount_cny=200_000_000), "main", 35)["hit"])
         self.assertTrue(momentum_prefilter(q | dict(entity_id="SZ:stock:309999"), "gem", 35)["hit"])
         for patch in (dict(pct=8), dict(speed_pct=-1), dict(turnover_pct=1), dict(turnover_pct=16),
                       dict(amount_cny=199999999), dict(name="*ST样本"), dict(name="XR *ＳＴ 样本"),

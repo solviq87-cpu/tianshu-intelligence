@@ -146,6 +146,7 @@ class SessionTests(unittest.TestCase):
         view = analyze_session(data, permit, now)
         a, b, c = view["rows"]
         self.assertEqual((a["price"], b["price"], c["price"]), ("109", "102", None))
+        self.assertEqual([r["pct"] for r in view["rows"]], ["+9.00", "+2.00", None])
         self.assertEqual((a["fresh"], b["fresh"], c["suspected"]), (True, False, True))
         self.assertEqual(view["coverage"]["available"], 2)
         self.assertNotIn("intervals_ms", a)
@@ -156,6 +157,17 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(view["formal"] or view["refresh"]["enabled"])
         for token in ("private-", "synthetic-origin", "evidence_ref"):
             self.assertNotIn(token, json.dumps(view))
+
+    def test_focus_frequency_obeys_last_receipt_without_retiming_a_delayed_source(self):
+        data, permit, now = live_batch("arrival", "10:00:00",
+            packet(B, "09:59:44", "trade", 102, receipt="10:00:00"))
+        data["refresh"]["focus_seconds"] = 5
+        for seconds, due in ((0, False), (4, False), (5, True)):
+            view = analyze_session(data, permit, now + timedelta(seconds=seconds))
+            row = view["rows"][1]
+            self.assertEqual(row["age_ms"], (16+seconds)*1000)
+            self.assertFalse(row["fresh"])
+            self.assertEqual(any(B in b["entities"] for b in view["refresh"]["batches"]), due)
 
     def test_late_older_duplicate_conflict_and_expiry(self):
         data, permit, now = session_fixture()
@@ -168,6 +180,7 @@ class SessionTests(unittest.TestCase):
         data["observations"].append(packet(A, "09:59:50", "trade", 108))
         a = analyze_session(data, permit, now)["rows"][0]
         self.assertEqual((a["status"], a["price"]), ("冲突", None))
+        self.assertIsNone(a["pct"])
         data["observations"].append(packet(A, "09:59:59", "trade", 104, end="10:00:00"))
         self.assertEqual(analyze_session(data, permit, now)["rows"][0]["status"], "过期")
 
@@ -179,6 +192,7 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(view["phase"], phase)
             a = view["rows"][0]
             if clock < "09:25:00":
+                self.assertIsNone(a["pct"])
                 self.assertFalse(a["fresh"])
                 self.assertNotIn("matched", a["auction"])
             else:

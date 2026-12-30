@@ -103,6 +103,8 @@ def _plan(row, facts, future, timely, hold):
         return False, "原判定已失效或缺冻结依据"
     if hold:
         return False, "原判时关联事件风险未解除" if hold == "block" else "原判时关联事件仍待核实"
+    if facts["session_status"] == "成交额待核":
+        return False, "缺少同口径封板成交额依据，须复核"
     if facts["session_status"] in ("风险拦截", "暂停", "冲突"):
         return False, "盘中风险或证据冲突，须复核"
     if not future:

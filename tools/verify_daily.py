@@ -148,6 +148,34 @@ def normalized_id(value):
     return key
 
 
+# These are conservative exclusions, never a grant or proof of independence.
+# Keep the established Financial-API quota key across in-day upgrades.
+_FEEDS = (
+    ("sse", ("sse.com.cn",), ("上交所", "上海证券交易所", "shanghaistockexchange", "xshg", "sse-close")),
+    # SZSE also publishes through sse.org.cn.
+    ("szse", ("szse.cn", "sse.org.cn"), ("深交所", "深圳证券交易所", "shenzhenstockexchange", "xshe", "szse-close")),
+    ("bse", ("bse.cn",), ("北交所", "北京证券交易所", "beijingstockexchange", "xbse")),
+    ("eastmoney", ("eastmoney.com", "eastmoney.com.cn"),
+     ("东财", "东方财富", "东方财富网", "akshare-em", "akshare-东财", "efinance-em", "efinance",
+      "akshare-em-daily", "akshare-em-minute", "cnequity-em", "eastmoney-public-history",
+      "stock-data-hub-efinance", "efinance-fund", "eastmoney-clist", "akshare-spot-em", "akshare-day-em")),
+    ("tencent", ("gtimg.cn", "gtimg.com", "qq.com"),
+     ("腾讯", "腾讯财经", "腾讯证券", "腾讯自选股", "akshare-tencent-daily", "easyquotation-tencent",
+      "ashare-tencent-route", "tencent-quote")),
+    ("sina", ("sina.com.cn", "sinajs.cn", "sina.cn"),
+     ("新浪", "新浪财经", "akshare-sina-minute", "akshare-sina-daily", "easyquotation-sina", "sina-quote")),
+    ("tdx", ("tdx.com.cn",), ("通达信", "mootdx", "pytdx", "pytdx-quote-route", "stock-data-hub-pytdx",
+      "tdx-tq", "tdx_tq", "tqcenter", "tq", "tdx-tq-day", "通达信tq", "tdxquant", "tdx-tq-pricevol", "tdx-tq-snapshot")),
+    ("xueqiu", ("xueqiu.com",), ("雪球", "akshare-xq")),
+    ("baostock", ("baostock.com",), ("baostock-day",)),
+    ("ashareapi", ("ashareapi.com",), ("ashare-api", "ashareapi-quote", "ashareapi-changedist")),
+    ("fuyao.aicubes.cn", ("fuyao.aicubes.cn", "10jqka.com.cn"),
+     ("ths", "同花顺", "同花顺金融", "扶摇", "同花顺扶摇", "hithink", "hithink-financial-api")),
+    ("cninfo", ("cninfo.com.cn",), ("巨潮", "巨潮资讯", "巨潮资讯网")),
+)
+_IDENTITIES = {v: key for key, domains, names in _FEEDS for v in (key, *domains, *names)}
+
+
 def _source_id(value):
     key = normalized_id(value)
     parsed = urlsplit(key if "://" in key or key.startswith("//") else "//" + key)
@@ -165,29 +193,101 @@ def _source_id(value):
             raise ValueError("来源域名格式不符") from exc
         if host.endswith("."):
             raise ValueError("来源域名格式不符")
-    if (host in {"上交所", "上海证券交易所", "shanghaistockexchange", "xshg"}
-            or host == "sse.com.cn" or host.endswith(".sse.com.cn")):
-        return "sse"
-    # SZSE lists sse.org.cn as its backup domain in szsePath.js.
-    if (host in {"深交所", "深圳证券交易所", "shenzhenstockexchange", "xshe"}
-            or host in {"szse.cn", "sse.org.cn"} or host.endswith((".szse.cn", ".sse.org.cn"))):
-        return "szse"
+    # AKShare names the upstream in many exported functions. Its APIs
+    # are not independent checks of their own provider. Preserve the
+    # known pre-rename spellings without treating every AKShare feed alike.
+    function = host.removesuffix("()")
+    api = function.rsplit(".", 1)[-1] if function.startswith(("akshare.", "ak.")) else function
+    # In the 1.20.45 rename table the two word orders refer to different
+    # providers. Persisted budgets and raw evidence may still use either.
+    if api in {"stock_zh_a_hist", "index_zh_a_hist", "stock_profit_forecast",
+               "stock_individual_fund_flow", "stock_individual_fund_flow_rank",
+               "stock_concept_fund_flow_hist", "stock_main_fund_flow", "stock_market_fund_flow",
+               "stock_sector_fund_flow_hist", "stock_sector_fund_flow_rank", "stock_sector_fund_flow_summary"}:
+        return "eastmoney"
+    if api in {"stock_fund_flow_individual", "stock_fund_flow_concept",
+               "stock_fund_flow_industry", "stock_fund_flow_big_deal"}:
+        return "fuyao.aicubes.cn"
+    if api in {"stock_zh_a_spot", "stock_zh_a_minute", "stock_zh_a_daily", "stock_zh_a_cdr_daily",
+               "stock_zh_kcb_spot", "stock_zh_kcb_daily", "stock_zh_index_daily", "stock_zh_index_spot",
+               "stock_restricted_shares"}:
+        return "sina"
+    if api in {"stock_zh_a_tick_tx_js", "stock_zh_ah_daily", "stock_zh_ah_name", "stock_zh_ah_spot"}:
+        return "tencent"
+    match = (re.fullmatch(r"(?:stock|index)_[a-z0-9_]+_(em|sina|tx|xq|ths|sse|szse|cninfo)", api)
+             or re.fullmatch(r"stock_(em|sina|sse|szse)_[a-z0-9_]+", api))
+    if match:
+        tag = match.group(1)
+        return {"em": "eastmoney", "tx": "tencent", "xq": "xueqiu", "ths": "fuyao.aicubes.cn"}.get(tag, tag)
+    if re.fullmatch(r"(?:tqcenter(?:\.tq)?|tq)\.(?:get_[a-z0-9_]+|subscribe_hq|refresh_cache)", function):
+        return "tdx"
+    if host in _IDENTITIES:
+        return _IDENTITIES[host]
+    for key, domains, _ in _FEEDS:
+        if any(host.endswith("." + d) for d in domains):
+            return key
     return host
+
+
+def feed_host(host):
+    """Identify a known direct provider even when two routes use different names."""
+    if ":" in host:  # A literal IPv6 address is not a provider name.
+        return None
+    key = _source_id(host)
+    return key if key in _IDENTITIES.values() else None
+
+
+def _attribution(source, origin, entities):
+    """A mixed batch must name the actual provider and receipt of every security."""
+    lead = source, origin["upstream"]
+    for value in lead:
+        normalized_id(value)
+    labels = {lead}
+    receipts = {normalized_id(origin["evidence_ref"])}
+    if "origins" in origin:
+        table = origin["origins"]
+        if (not isinstance(table, dict) or not isinstance(entities, dict) or table.keys() != entities.keys()):
+            raise ValueError("分组来路未逐股覆盖原证券范围")
+        labels.clear()
+        for key, item in table.items():
+            if (not isinstance(key, str) or not isinstance(item, dict)
+                    or item.keys() != {"source", "upstream", "evidence_ref"}):
+                raise ValueError("逐股来源、上游或原件索引缺失")
+            pair = item["source"], item["upstream"]
+            if not all(isinstance(v, str) for v in pair):
+                raise ValueError("逐股来源或上游格式错误")
+            venue = {"sse": "SH:stock:60", "szse": "SZ:stock:00"}.get(_source_id(pair[1]))
+            if venue and not key.startswith(venue):
+                raise ValueError("原表与证券交易所不符")
+            labels.add(pair)
+            receipts.add(normalized_id(item["evidence_ref"]))
+        if len(labels) != 2 or lead not in labels:
+            raise ValueError("分组摘要和实际来源不符")
+    partners = set()
+    for pair in labels:
+        names = set(map(_source_id, pair))
+        if names & {"ashareapi", "multi"}:
+            raise ValueError("聚合观察缺可核上游与逐股时点，不得参与独立核价")
+        if names & partners:
+            raise ValueError("备用来源与主来源共用上游")
+        partners.update(names)
+    return partners, receipts
 
 
 def _verify_origins(reference, day, end, cutoff):
     primary, other = reference["quote_origin"], reference["benchmark"]
     common = {"upstream", "evidence_ref"}
-    if (not isinstance(primary, dict) or primary.keys() != common
-            or not isinstance(other, dict) or other.keys() != common | {
+    if (not isinstance(primary, dict) or primary.keys() - {"origins"} != common
+            or not isinstance(other, dict) or other.keys() - {"clocks", "origins", "exchange_rows"} != common | {
                 "source", "batch_id", "trade_date", "source_time", "received_time", "known_at"}):
         raise ValueError("行情或独立核价来源字段缺失或多余")
-    primary_ids = {_source_id(reference["source"]), _source_id(primary["upstream"])}
-    other_ids = {_source_id(other["source"]), _source_id(other["upstream"])}
+    if "origins" in other and "clocks" not in other:
+        raise ValueError("分组核价必须保留逐股源端和接收时刻")
+    primary_ids, quote_refs = _attribution(reference["source"], primary, reference["closes"])
+    other_ids, other_refs = _attribution(other["source"], other, reference["closes"])
     if primary_ids & other_ids:
         raise ValueError("行情与核价基准为同源或共用上游")
-    if (normalized_id(primary["evidence_ref"]) == normalized_id(other["evidence_ref"])
-            or normalized_id(reference["batch_id"]) == normalized_id(other["batch_id"])):
+    if quote_refs & other_refs or normalized_id(reference["batch_id"]) == normalized_id(other["batch_id"]):
         raise ValueError("核价不能复用待验批次或同一份原始证据")
     try:
         source = parse_timestamp(other["source_time"])
@@ -199,6 +299,25 @@ def _verify_origins(reference, day, end, cutoff):
             or known.astimezone(CHINA).date().isoformat() != day
             or not end <= source <= received <= cutoff or not source <= known <= cutoff):
         raise ValueError("独立核价交易日或时点不符")
+    if "clocks" in other:
+        clocks = other["clocks"]
+        if (not isinstance(clocks, dict) or not clocks or not isinstance(reference["closes"], dict)
+                or clocks.keys() != reference["closes"].keys()):
+            raise ValueError("逐股核价时刻未覆盖同一证券范围")
+        stamps, arrivals = [], []
+        for clock in clocks.values():
+            if not isinstance(clock, dict) or clock.keys() != {"source_time", "received_time"}:
+                raise ValueError("逐股核价时刻字段不符")
+            t, at = parse_timestamp(clock["source_time"]), parse_timestamp(clock["received_time"])
+            # A historical file may arrive later. No constituent may have
+            # originated after the instant this evidence was declared knowable.
+            if (not end <= t <= at <= received or t > known
+                    or t.astimezone(CHINA).date().isoformat() != day):
+                raise ValueError("逐股核价交易日或时刻冲突")
+            stamps.append(t)
+            arrivals.append(at)
+        if min(stamps) != source or max(arrivals) != received:
+            raise ValueError("核价汇总时刻与原件不符")
 
 
 def _reported_number(value):
@@ -304,7 +423,8 @@ def _exchange_close(record):
     if Fraction(last) * shares * 1000 != _in_units(post_amount, 1000):
         raise ValueError("盘后固定价格成交量额不符")
     normalized_id(q["name"])
-    measures.update(name=q["name"], auction_cny=q["amount"], after_hours_cny=post_amount)
+    measures.update(name=q["name"], auction_cny=q["amount"], after_hours_cny=post_amount,
+                    auction_volume_upper_shares=maximum)
     # SZSE's whole-lot display does not establish an exact share count.
     bar = dict(open=str(opening), high=str(high), low=str(low), close=str(last),
                volume=str(volume + shares) if source == "SSE" else None)
@@ -321,8 +441,35 @@ def _exchange_close(record):
     return row, measures
 
 
+def _independent_exchange(reference, day, entity):
+    """Recheck the local exchange original even when it is only a benchmark."""
+    proof = reference["benchmark"]
+    origin = proof.get("origins", {}).get(entity, proof)
+    try:
+        original = proof["exchange_rows"][entity]
+        clock = proof["clocks"][entity]
+        row, measures = _exchange_close(original)
+        validate_observation(row)
+        quote = row["payload"]
+        if (row["source"] != origin["source"] or _source_id(row["source"]) != _source_id(origin["upstream"])
+                or entity != row["entity_id"] or entity != quote["entity_id"]
+                or quote["batch_id"] != reference["batch_id"] or quote["trade_date"] != day
+                or any(parse_timestamp(clock[k]) != parse_timestamp(row[k]) for k in ("source_time", "received_time"))
+                or _price(quote["close_cny_unadjusted"]) != _price(reference["closes"][entity])
+                or _price(quote["reference_close_cny"]) != _price(reference["reference_closes"][entity])):
+            raise ValueError("逐股核价原表与来源、证券、时点或价格冲突")
+        return measures
+    except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
+        raise ValueError("独立收盘原表字段缺失或类型不符") from exc
+
+
 def verify_daily(reference, observations, *, require_independent=False):
     """Return verified v0 observations and associated native measurements by identity."""
+    return verified_close(reference, observations, require_independent=require_independent)[0]
+
+
+def verified_close(reference, observations, *, require_independent):
+    """Keep independent checks separate. Never synthesize missing main-source facts."""
     basic = {"session_close", "as_of", "source", "batch_id", "closes", "reference_closes"}
     origins = {"quote_origin", "benchmark"}
     if not isinstance(reference, dict) or set(reference) not in (basic, basic | origins):
@@ -349,22 +496,37 @@ def verify_daily(reference, observations, *, require_independent=False):
         raise ValueError("基准收盘价和参考前收须覆盖相同的非空证券集合")
     if not isinstance(observations, list):
         raise ValueError("待核对行情必须是数组")
+    proofs = reference.get("benchmark", {})
+    checks = {}
+    if "exchange_rows" in proofs:
+        if ("clocks" not in proofs or not isinstance(proofs["exchange_rows"], dict)
+                or proofs["exchange_rows"].keys() != expected.keys()):
+            raise ValueError("独立原表须覆盖同一批证券与核价时刻")
+        checks = {k: _independent_exchange(reference, day, k) for k in expected}
     verified = {}
+    primary = reference.get("quote_origin", {})
     for record in observations:
         row, measures = record, {}
+        origin = primary
+        if "origins" in primary:
+            if not isinstance(record, dict) or not isinstance(record.get("entity_id"), str):
+                raise ValueError("分组原件缺少证券身份")
+            origin = primary["origins"].get(record["entity_id"])
+            if origin is None:
+                raise ValueError("分组原件证券不在本批范围")
         if isinstance(record, dict) and "raw_close" in record:
             try:
                 row, measures = _exchange_close(record)
             except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
                 raise ValueError("收盘原表字段缺失或类型不符") from exc
             if ("quote_origin" in reference and
-                    _source_id(reference["quote_origin"]["upstream"]) != _source_id(row["source"])):
+                    _source_id(origin["upstream"]) != _source_id(row["source"])):
                 raise ValueError("收盘原表上游不符")
         try:
             validate_observation(row)
         except ValueError as exc:
             raise ValueError("行情数据包字段、状态或时间有误") from exc
-        if row["quality"] != "available" or row["source"] != reference["source"]:
+        if row["quality"] != "available" or row["source"] != origin.get("source", reference["source"]):
             raise ValueError("行情不可用或来源不符")
         key = row["entity_id"]
         quote = row["payload"]
@@ -388,7 +550,7 @@ def verify_daily(reference, observations, *, require_independent=False):
         verified[key] = row, measures
     if verified.keys() != expected.keys():
         raise ValueError("缺少应返回的证券")
-    return verified
+    return verified, checks
 
 
 def main():

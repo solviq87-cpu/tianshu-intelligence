@@ -23,6 +23,7 @@ from .facts import _check, _previous, _text
 from .auction import _Missing, _adjust, _need, _ordered, _points, smooth_score
 from .candidate_scan import MissingScan, intraday_scan, observed_bar
 from .daily_patterns import _count, _number, _positive
+from .market import check_exact_amount
 from .pool_receipt import identities, market_receipt, missing, projection, reviewed_members, sequence
 from .reserve import _reported_pct
 from .session import MOMENTUM_FIELDS, market_phase
@@ -68,6 +69,8 @@ def _quote(item, row, capture, live):
            and ref == _positive(row["prior"]), "盘中名册、行业或前收冲突")
     _check(low <= min(op, price) <= max(op, price) <= high <= upper and low*shares <= amount <= high*shares
            and (not queue or price == upper), "盘中不复权价、成交额、股数或封单冲突")
+    # A scan declares actual shares and yuan. Never reconstruct these numbers from display lots.
+    check_exact_amount((item[k] for k in ("open_cny", "high_cny", "low_cny", "price_cny")), shares, amount)
     limit = _positive(item["limit_pct"])
     _check(abs(upper - ref * (1 + limit/100)) <= Fraction(1, 200)
            and _reported_pct(_number(item["pct"]), (price/ref - 1)*100), "盘中涨幅或限价不符")

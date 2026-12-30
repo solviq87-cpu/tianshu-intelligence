@@ -49,7 +49,10 @@ class ParquetChain(unittest.TestCase):
         self.plan["routes"]["daily"] = endpoint(ENDPOINTS["daily"], HOST, HOST) | dict(min_interval_ms=1)
         snapshot = self.data.pop("daily")["snapshot"]
         del snapshot["observations"], snapshot["evidence"][0]["amount"]
-        self.data["daily_inputs"] = dict(snapshot=snapshot)
+        self.now = self.now.replace(minute=35)
+        self.data["daily_inputs"] = dict(snapshot=snapshot,
+            trading_scope=dict(trade_date=self.now.date().isoformat(), batch_id=self.plan["batch_id"],
+                               upstream=HOST, evidence_ref="isolated-scope", daily="full_day", snapshot="full_day"))
         self.plan["routes"]["daily_inputs"] = endpoint("https://example.invalid/daily_inputs",
                                                         snapshot["market"]["source"], "unit-local")
         grant = dict(kinds=["daily-k", "daily-k-10d", "adjustment-factors"], evidence_ref="test-directory",

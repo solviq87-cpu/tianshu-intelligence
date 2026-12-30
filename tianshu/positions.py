@@ -20,6 +20,29 @@ def _present(con):
     return bool(names)
 
 
+def _state(changes, at, name=None):
+    """Independent revisions allow unwatching without discarding a holding."""
+    state = {}
+    for data in changes:
+        if data["recorded_at"] <= at:
+            for part in _PARTS.intersection(data):
+                state[part] = data
+    # Select the latest revision of each part before checking the name.
+    # Filtering the history first could revive an old price alert after removal.
+    if name is not None:
+        return {part: data for part, data in state.items() if data["name"] == name}
+    return state
+
+
+def _active(state):
+    if state.get("watch", {}).get("watch", {}).get("active"):
+        return state["watch"]
+    pos = state.get("position")
+    if pos and pos["position"]["status"] != "closed":
+        return pos
+    return None
+
+
 def _money(value):
     if value is None:
         return

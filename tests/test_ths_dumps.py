@@ -39,7 +39,10 @@ class DumpBoundaries(TestCase):
         source = self.data.pop("daily")["snapshot"]
         del source["observations"]
         del source["evidence"][0]["amount"]
-        self.data["daily_inputs"] = dict(snapshot=source)
+        self.now = self.now.replace(minute=35)
+        self.data["daily_inputs"] = dict(snapshot=source,
+            trading_scope=dict(trade_date=self.now.date().isoformat(), batch_id=self.plan["batch_id"],
+                               upstream=HOST, evidence_ref="isolated-scope", daily="full_day", snapshot="full_day"))
         self.plan["routes"]["daily_inputs"] = endpoint("https://example.invalid/daily_inputs",
                                                         source["market"]["source"], "unit-local")
         self.reader = Reader(self.db, self.plan, lambda: self.now)

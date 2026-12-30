@@ -1,6 +1,7 @@
 """Minimum observation envelope validation; not a market data provider."""
 
 import re
+from functools import lru_cache
 from datetime import datetime
 from typing import Any
 
@@ -17,7 +18,14 @@ _TIMESTAMP = re.compile(
 
 
 def parse_timestamp(value: Any) -> datetime:
-    if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
+    if not isinstance(value, str):
+        raise ValueError("expected an ISO 8601 timestamp")
+    return _timestamp(value)
+
+
+@lru_cache(maxsize=1024)
+def _timestamp(value: str) -> datetime:
+    if not _TIMESTAMP.fullmatch(value):
         raise ValueError("expected an ISO 8601 timestamp")
     try:
         result = datetime.fromisoformat(value.replace("Z", "+00:00"))

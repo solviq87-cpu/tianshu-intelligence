@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from tests.test_review import with_next
 from tianshu.archive import list_runs
-from tianshu.collection import Reader
+from tianshu.collection import Reader, RequestPending, validate
 from tianshu.operations import verify_archive
 from tianshu.outbox import public_outbox
 from tianshu.review import public_reviews
@@ -34,14 +34,23 @@ def feeds(values, calls):
             answer = values[key]
             if callable(answer):
                 answer = answer(query)
+            mime, status, retry = "application/json", 200, None
+            if isinstance(answer, tuple) and len(answer) == 3:
+                status, retry, answer = answer
+            elif isinstance(answer, tuple):
+                mime, answer = answer
             if type(answer) is int:
                 self.send_response(answer)
+                if answer in (429, 503) and mime.isdigit():
+                    self.send_header("Retry-After", mime)
                 self.send_header("Location", "/daily")
                 self.end_headers()
                 return
             payload = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_response(status)
+            if retry is not None:
+                self.send_header("Retry-After", retry)
+            self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -259,3 +268,188 @@ class CollectionTests(TestCase):
         with self.assertRaises(ValueError):
             self.cycle()
         self.assertEqual(len(self.calls), 3)
+
+    def test_provider_aliases_share_the_existing_journal_and_cannot_price_themselves(self):
+        routes = self.plan["routes"]
+        names = ("push2.eastmoney.com", "push2his.eastmoney.com")
+        self.plan["sources"].extend(names)
+        routes["daily"].update(upstream=names[0])
+        with patch.dict(routes["reference"], upstream=names[1]), self.assertRaisesRegex(ValueError, "共用"):
+            validate(self.plan)
+        with patch.dict(routes["reference"], url="https://push2his.eastmoney.com/x"), self.assertRaisesRegex(
+                ValueError, "上游"):
+            validate(self.plan)
+        routes["context"].update(upstream=names[1])
+        with patch.dict(routes["context"], daily_limit=1), self.assertRaisesRegex(ValueError, "额度"):
+            validate(self.plan)
+        old = Reader(self.db, self.plan, lambda: self.at)
+        old.state["budgets"] = {n: dict(count=6, last=self.at.isoformat()) for n in names}
+        old.save()
+        current = Reader(self.db, self.plan, lambda: self.at)
+        self.assertEqual(current.state["budgets"]["eastmoney"]["count"], 12)
+        with self.assertRaises(ConnectionRefusedError):
+            current.request("daily", "daily")
+        self.assertFalse(self.calls)
+
+    def test_provider_function_renames_cannot_confirm_their_own_quotes(self):
+        from tools.verify_daily import _source_id
+
+        groups = {"eastmoney": ("stock_zh_a_hist", "stock_zh_a_hist_em", "akshare.stock_zh_a_spot_em",
+                                "stock_individual_fund_flow", "ak.stock_individual_fund_flow_rank()",
+                                "stock_concept_fund_flow_hist", "stock_main_fund_flow", "stock_market_fund_flow",
+                                "stock_sector_fund_flow_hist", "stock_sector_fund_flow_rank",
+                                "stock_sector_fund_flow_summary", "index_zh_daily_em", "stock_em_ggcg",
+                                "ak.index_zh_a_hist()", "index_zh_hist_em", "stock_profit_forecast",
+                                "ak.stock_zh_a_hist_min_em", "stock_changes_em", "stock_zt_pool_em",
+                                "stock_board_industry_name_em", "akshare.stock_zh_a_spot_em()",
+                                "akshare.stock.quote.stock_hist_em.stock_zh_a_hist_em",
+                                "stock_zh_a_hist_em()", "akshare-spot-em", "akshare-day-em", "eastmoney-clist"),
+                  "sina": ("stock_zh_a_spot_sina", "stock_zh_a_spot", "stock_zh_a_minute",
+                           "stock_zh_kcb_spot", "stock_zh_kcb_daily", "stock_zh_index_daily", "index_zh_spot_sina",
+                           "stock_restricted_shares"),
+                  "sse": ("stock_sse_deal_daily", "stock_deal_daily_sse"),
+                  "szse": ("stock_szse_summary", "stock_summary_szse"),
+                  "cninfo": ("stock_hold_change_cninfo", "stock_share_change_all_cninfo"),
+                  "tdx": ("tdx-tq", "tqcenter", "tq.get_pricevol", "tqcenter.tq.get_market_snapshot",
+                          "TQ", "tqcenter.get_market_data", "tq.get_market_data()", "tq.get_pricevol()", "tdx-tq-day"),
+                  "fuyao.aicubes.cn": ("stock_fund_flow_individual", "stock_fund_flow_big_deal",
+                                       "stock_fund_flow_concept", "stock_fund_flow_industry",
+                                       "stock_fund_flow_individual_ths", "stock_fund_flow_concept_ths",
+                                       "stock_fund_flow_big_deal_ths", "akshare.stock_fund_flow_industry_ths()"),
+                  "tencent": ("stock_zh_a_spot_tx", "stock_zh_a_tick_tx_js", "stock_zh_ah_daily",
+                              "stock_zh_ah_name", "stock_zh_ah_spot"),
+                  "xueqiu": ("stock_individual_spot_xq",)}
+        routes = self.plan["routes"]
+        for provider, aliases in groups.items():
+            self.plan["sources"].extend((provider, *aliases))
+            for name in aliases:
+                with self.subTest(name=name):
+                    self.assertEqual(_source_id(name), provider)
+                    with patch.dict(routes["daily"], upstream=name), patch.dict(
+                            routes["reference"], upstream=provider), self.assertRaisesRegex(ValueError, "共用"):
+                        validate(self.plan)
+        with patch.dict(routes["daily"], upstream="stock_zh_a_hist_em"), patch.dict(
+                routes["reference"], upstream="stock_zh_a_spot_sina"):
+            validate(self.plan)
+
+    def test_pre_rename_fund_budgets_keep_the_two_providers_separate_after_restart(self):
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        reader.state["budgets"] = {
+            "stock_individual_fund_flow": dict(count=5, last=self.at.isoformat()),
+            "ak.stock_fund_flow_individual_hist_em": dict(count=2, last=self.at.isoformat()),
+            "stock_fund_flow_individual": dict(count=3, paused=True),
+            "data.10jqka.com.cn": dict(count=6),
+        }
+        reader.save()
+        saved = Reader(self.db, self.plan, lambda: self.at).state["budgets"]
+        self.assertEqual(saved, {"eastmoney": dict(count=7, last=self.at.isoformat()),
+                                 "fuyao.aicubes.cn": dict(count=9, paused=True)})
+
+    def test_pre_rename_index_pause_cannot_be_evaded_by_switching_to_the_new_label(self):
+        self.plan["sources"].extend(["index_zh_hist_em", "index_zh_a_hist"])
+        routes = self.plan["routes"]
+        routes["daily"]["upstream"] = "index_zh_hist_em"
+        with patch.dict(routes["reference"], upstream="index_zh_a_hist"), self.assertRaisesRegex(ValueError, "共用"):
+            validate(self.plan)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        reader.state["budgets"] = {"index_zh_a_hist": dict(count=12, paused=True),
+                                  "index_zh_hist_em": dict(count=1)}
+        reader.save()
+        recovered = Reader(self.db, self.plan, lambda: self.at)
+        self.assertEqual(recovered.state["budgets"], {"eastmoney": dict(count=13, paused=True)})
+        with self.assertRaises(ConnectionRefusedError):
+            recovered.request("daily", "daily")
+        self.assertFalse(self.calls)
+
+    def test_same_upstream_interval_waits_without_spending_backup(self):
+        self.enable_backup("daily")
+        routes = self.plan["routes"]
+        routes["context"].update(upstream=routes["daily"]["upstream"], min_interval_ms=1000)
+        routes["daily"].update(min_interval_ms=1000)
+        first = self.cycle()["close"]
+        self.assertEqual(first["state"], "waiting")
+        self.assertEqual(datetime.fromisoformat(first["next"]), self.at+timedelta(seconds=1))
+        self.at += timedelta(milliseconds=999)
+        self.assertEqual(self.cycle()["close"], first)
+        self.assertEqual([k for k, _ in self.calls], ["context"])
+        self.at += timedelta(milliseconds=1)
+        self.assertEqual(self.cycle()["close"]["eligible"], 1)
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily", "reference"])
+
+    def test_temporary_outage_with_server_wait_must_also_pause_the_upstream(self):
+        self.values["context"] = ("43", 503)
+        self.assertEqual(self.cycle()["close"]["state"], "rate_limit")
+        self.at += timedelta(seconds=42)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        with self.assertRaises(RequestPending) as wait:
+            reader.request("context", "daily")
+        self.assertEqual(wait.exception.due, self.at + timedelta(seconds=1))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_retry_after_outlives_a_restart_without_spending_hidden_budget(self):
+        routes = self.plan["routes"]
+        routes["context"].update(upstream=routes["daily"]["upstream"])
+        self.values["context"] = ("17", 429)
+        first = self.cycle()["close"]
+        self.assertEqual(first["state"], "rate_limit")
+        self.at += timedelta(seconds=16)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        with self.assertRaises(RequestPending) as waiting:
+            reader.request("daily", "daily")
+        self.assertEqual(waiting.exception.due, self.at + timedelta(seconds=1))
+        self.assertEqual(len(self.calls), 1)
+        self.at += timedelta(seconds=1)
+        reader.request("daily", "daily")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily"])
+
+    def test_upstream_throttle_is_persistent_and_shared_by_other_routes(self):
+        routes = self.plan["routes"]
+        routes["context"].update(upstream=routes["daily"]["upstream"])
+        self.values["context"] = 429
+        current = Reader(self.db, self.plan, lambda: self.at)
+        with self.assertRaises(ConnectionRefusedError):
+            current.request("context", "daily")
+        second = Reader(self.db, self.plan, lambda: self.at)
+        with self.assertRaises(RequestPending) as wait:
+            second.request("daily", "daily")
+        self.assertEqual(wait.exception.due, self.at + timedelta(seconds=3))
+        self.assertEqual([k for k, _ in self.calls], ["context"])
+
+    def test_slow_reservation_cannot_shorten_the_shared_interval_after_restart(self):
+        from tianshu.collection_state import _replace
+
+        routes = self.plan["routes"]
+        routes["context"].update(upstream=routes["daily"]["upstream"], min_interval_ms=1000)
+        routes["daily"].update(min_interval_ms=1000)
+        start = self.at
+
+        def delay(path, data):
+            _replace(path, data)
+            if self.at == start:
+                self.at += timedelta(milliseconds=400)
+
+        with patch("tianshu.collection._replace", delay):
+            Reader(self.db, self.plan, lambda: self.at).request("context", "daily")
+        self.at = start + timedelta(milliseconds=1001)
+        with self.assertRaises(RequestPending) as waiting:
+            Reader(self.db, self.plan, lambda: self.at).request("daily", "daily")
+        self.assertEqual(waiting.exception.due, start + timedelta(milliseconds=1400))
+        self.at = waiting.exception.due
+        Reader(self.db, self.plan, lambda: self.at).request("daily", "daily")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily"])
+
+    def test_unconfirmed_send_keeps_count_and_waits_one_interval_on_first_recovery(self):
+        route = self.plan["routes"]["context"]
+        route.update(min_interval_ms=1000)
+        current = Reader(self.db, self.plan, lambda: self.at)
+        current.state["budgets"][route["upstream"]] = dict(count=1, last=self.at.isoformat(), reserved=True)
+        current.save()
+        self.at += timedelta(seconds=4)
+        with self.assertRaises(RequestPending) as wait:
+            Reader(self.db, self.plan, lambda: self.at).request("context", "daily")
+        self.assertEqual(wait.exception.due, self.at+timedelta(seconds=1))
+        self.at = wait.exception.due
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        reader.request("context", "daily")
+        self.assertEqual(reader.state["budgets"][route["upstream"]]["count"], 2)
+        self.assertEqual(len(self.calls), 1)

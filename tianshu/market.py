@@ -17,6 +17,16 @@ def _positive(value, *, zero=False):
     return value
 
 
+def check_exact_amount(prices, shares, amount):
+    """Each distinct open, high, low and close needs at least one traded share."""
+    ticks = {Fraction(Decimal(p)) for p in prices}
+    remaining = shares - len(ticks)
+    minimum = sum(ticks) + remaining * min(ticks)
+    maximum = sum(ticks) + remaining * max(ticks)
+    if remaining < 0 or not minimum <= amount <= maximum:
+        raise ValueError("成交金额与精确股数和当日四价矛盾")
+
+
 def daily_bar(payload, price, amount, native):
     """Verify the unadjusted bar against the already validated close."""
     if (payload["price_basis"], payload["currency"], payload["volume_unit"]) != ("unadjusted", "CNY", "share"):
@@ -125,3 +135,82 @@ def overview(run):
         groups.append(group)
     groups.sort(key=lambda g: (-Decimal(g["mean_pct"]), g["name"]))
     return dict(summary, sectors=groups)
+
+
+def trade_detail(raw, price, stock):
+    """Keep disclosed lot and money precision for cross-checks, never for scoring."""
+    base = {"name", "volume", "volume_unit", "amount", "amount_unit"}
+    optional = {"open_cny", "high_cny", "low_cny", "turnover_pct"}
+    if (not isinstance(raw, dict) or not base <= raw.keys() <= base | optional
+            or (raw["name"] is not None and (not isinstance(raw["name"], str) or not raw["name"].isprintable()))
+            or raw["volume_unit"] not in ("share", "lot") or raw["amount_unit"] not in ("CNY", "wan_cny")
+            or type(raw["volume"]) is not int or not 0 < raw["volume"] < 2**53):
+        raise ValueError("实报名称、股数或金额单位与名册或行情合同不符")
+    _positive(raw["amount"])
+    for key in optional & raw.keys():
+        _positive(raw[key], zero=key == "turnover_pct")
+    opening = raw.get("open_cny", price)
+    low, high = raw.get("low_cny"), raw.get("high_cny")
+    if ((low is not None and low > min(opening, price))
+            or (high is not None and high < max(opening, price))):
+        return raw, "实报价格不在当天高低价之间"
+    if not price_range(raw, stock):
+        return raw, "实报高低价或开盘价超出当日涨跌停范围"
+    volume, odd, amount, rounding = _units(raw)
+    floor = low if low is not None else stock.get("limit_down_cny")
+    ceiling = high if high is not None else stock.get("limit_up_cny")
+    if (amount+rounding < price or (volume == 1 and not odd and abs(amount-Fraction(price)) > rounding)
+            or (floor is not None and Fraction(floor)*(volume-odd) > amount+rounding)
+            or (ceiling is not None and Fraction(ceiling)*(volume+odd) < amount-rounding)):
+        return raw, "累计量额与可成交区间冲突"
+    if not odd and not rounding and low is not None and high is not None:
+        # A missing open adds no distinct price. Lots and rounded amounts keep their original tolerance.
+        try:
+            check_exact_amount((opening, high, low, price), volume, amount)
+        except ValueError as exc:
+            return raw, str(exc)
+    return raw, None
+
+
+def price_range(item, stock):
+    upper, lower = stock.get("limit_up_cny"), stock.get("limit_down_cny")
+    return all((lower is None or lower <= item[key]) and (upper is None or item[key] <= upper)
+               for key in ("open_cny", "high_cny", "low_cny") if item.get(key) is not None)
+
+
+def _units(row):
+    if "volume_unit" not in row:
+        return row["volume_shares"], 0, Fraction(row["amount_cny"]), 0
+    lot = 100 if row["volume_unit"] == "lot" else 1
+    scale = 10000 if row["amount_unit"] == "wan_cny" else 1
+    return row["volume"] * lot, lot-1, Fraction(row["amount"]) * scale, scale if scale > 1 else 0
+
+
+def comparable(a, b, *, later=False):
+    """Same tick must agree. Cumulative volume, cash and range cannot shrink."""
+    if a is None or b is None:
+        return True
+    if ("volume_unit" in a and a["volume_unit"] == b.get("volume_unit")
+            and a["amount_unit"] == b.get("amount_unit")):
+        # No conversion or display tolerance for values reported in like units.
+        if any(a[k] > b[k] if later else a[k] != b[k] for k in ("volume", "amount")):
+            return False
+    else:
+        x, v, cash, allowance = _units(a)
+        y, w, total, margin = _units(b)
+        if v == w:
+            v = w = 0
+        if allowance == margin:
+            allowance = margin = 0
+        if (x-y if later else abs(x-y)) > v+w or (cash-total if later else abs(cash-total)) > allowance+margin:
+            return False
+    for k in ("open_cny", "high_cny", "low_cny", "turnover_pct"):
+        left, right = a.get(k), b.get(k)
+        if left is None or right is None or left == right:
+            continue
+        if k == "turnover_pct":
+            if abs(Fraction(right)-Fraction(left)) <= Fraction(1, 200):
+                continue
+        if not later or k == "open_cny" or (right > left) == (k == "low_cny"):
+            return False
+    return True

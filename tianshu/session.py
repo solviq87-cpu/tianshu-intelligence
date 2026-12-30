@@ -1,15 +1,19 @@
 """Pure projection of one frozen intraday evidence set. No network or orders."""
 
+from functools import lru_cache
+from typing import NamedTuple
 from datetime import datetime, time, timedelta
 from decimal import Context, Decimal, localcontext
+from hashlib import sha256
 from itertools import groupby
 import re
 
 from contracts.daily_eligibility import warning_name
 from contracts.observation import parse_timestamp, validate_observation
-from tools.verify_daily import CHINA, _price
-from .facts import _check, _fingerprint, _scheduled_closure, _simulated_source, _text
-from .session_proof import corroborate, validate_policy
+from tools.verify_daily import CHINA, _price, _source_id
+from .facts import _canonical, _check, _fingerprint, _scheduled_closure, _simulated_source, _text
+from .market import _change, _percent, trade_detail, comparable
+from .session_proof import corroborate, market_minutes, validate_policy
 
 # Ordinary Shanghai / Shenzhen A shares only. The dated calendar must
 # independently confirm an ordinary session and the phase at the cutoff.
@@ -32,6 +36,7 @@ _SCREEN_FIELDS = {"opening": {"opening", "prior_seals"}, "momentum": set(MOMENTU
                   "preseal": {"start", "quotes"}}
 
 
+@lru_cache(maxsize=512)
 def market_phase(at):
     _check(at.utcoffset() is not None, "交易时钟须有时区")
     clock = at.astimezone(CHINA).time()
@@ -43,18 +48,28 @@ def phase_end(at):
     return next(datetime.combine(local.date(), start, CHINA) for start, _ in _PHASES if local.time() < start)
 
 
+_MILLISECOND = timedelta(milliseconds=1)
+
+
 def _millis(delta):
-    return delta // timedelta(milliseconds=1)
+    return delta // _MILLISECOND
 
 
 def _natural(n):
     return type(n) is int and 0 <= n < 2**53
 
 
+@lru_cache(maxsize=128)
+def _valid_label(name, mode):
+    return (_text(name) and all(c.isalnum() or c in " ._-()（）·" for c in name)
+            and _simulated_source(name) == (mode == "synthetic")
+            and (mode != "intraday" or _source_id(name) not in ("ashareapi", "multi")))
+
+
 def _source(name, sources, mode):
-    _check(_text(name) and name in sources and all(c.isalnum() or c in " ._-()（）·" for c in name),
+    _check(isinstance(name, str) and name in sources,
            "来源不在授权内或含请求信息")
-    _check(_simulated_source(name) == (mode == "synthetic"), "行情来源与演示用途不符")
+    _check(_valid_label(name, mode), "行情来源与演示用途不符")
 
 
 def validate_screen(snapshot, sources, cutoff):
@@ -85,7 +100,7 @@ def validate_screen(snapshot, sources, cutoff):
                "动量筛选时段、板块或名次数量不符")
 
 
-def _scope(snapshot, permit, now):
+def _scope(snapshot, permit, now, cache=None):
     mode, day, batch = (snapshot[k] for k in ("mode", "trade_date", "batch_id"))
     cutoff = parse_timestamp(snapshot["as_of"])
     local = cutoff.astimezone(CHINA)
@@ -119,6 +134,16 @@ def _scope(snapshot, permit, now):
         _source(master["upstream"], sources, mode)
     stocks = master["securities"]
     _check(isinstance(stocks, dict) and stocks, "缺少当日证券范围")
+    if cache is None or cache.stocks is not stocks:
+        _validate_stocks(stocks, mode)
+        if cache is not None:
+            cache.stocks = stocks
+    if "signal_policy" in permit:
+        validate_policy(permit, cutoff, _source)
+    return mode, day, batch, cutoff, sources, stocks
+
+
+def _validate_stocks(stocks, mode):
     for entity, stock in stocks.items():
         _check(re.fullmatch(r"(?:SH:stock:(?:60|68)|SZ:stock:(?:00|30))[0-9]{4}", entity)
                and set(stock) <= {"name", "sector", "trade_status", "is_st", "tradable", "reference_close_cny",
@@ -133,9 +158,6 @@ def _scope(snapshot, permit, now):
             _check(_price(stock["limit_up_cny"]) >= prior, "涨停价与当日前收冲突")
         if "limit_down_cny" in stock:
             _check(_price(stock["limit_down_cny"]) <= prior, "跌停价与当日前收冲突")
-    if "signal_policy" in permit:
-        validate_policy(permit, cutoff, _source)
-    return mode, day, batch, cutoff, sources, stocks
 
 
 def _board(board, at, price, limit, kind):
@@ -163,7 +185,7 @@ def _board(board, at, price, limit, kind):
     return result
 
 
-def _reading(packet, stock, day, batch, mode, sources, cutoff):
+def _reading(packet, stock, day, batch, mode, sources, cutoff, *, digest=None):
     validate_observation(packet)
     _source(packet["source"], sources, mode)
     receipt = parse_timestamp(packet["received_time"])
@@ -184,13 +206,13 @@ def _reading(packet, stock, day, batch, mode, sources, cutoff):
               "valid_until", "phase", "kind"}
     info = {k: packet[k] for k in ("source", "source_time", "received_time")}
     info["valid_until"] = p["valid_until"]
-    info["observation_id"] = _fingerprint(packet)
+    info["observation_id"] = digest or _fingerprint(packet)
     if kind in _EVENTS:
         _check(set(p) == common | {"reason"} and _text(p["reason"]), "异动或重点变更缺少原始依据")
         info.update(reason=p["reason"], kind=kind)
     else:
         _check(kind in _ALLOWED and p["phase"] in _ALLOWED[kind]
-               and set(p) <= common | {"reference_close_cny", "price_cny_unadjusted", "board"},
+               and set(p) <= common | {"reference_close_cny", "price_cny_unadjusted", "board", "trade_detail"},
                "价格类型与所处交易阶段不符")
         prior = _price(p["reference_close_cny"])
         price = _price(p["price_cny_unadjusted"])
@@ -198,6 +220,10 @@ def _reading(packet, stock, day, batch, mode, sources, cutoff):
         _check(prior == stock["reference_close_cny"] and (limit is None or price <= limit)
                and price >= stock.get("limit_down_cny", 0), "行情与当日适用前收或限价冲突")
         info["price"] = str(price)
+        if "trade_detail" in p:
+            _check(kind == "trade", "累计成交只适用于连续竞价")
+            info["trade_detail"], info["detail_conflict"] = trade_detail(p["trade_detail"], price, stock)
+            info["identity_conflict"] = info["trade_detail"]["name"] not in (None, "", stock["name"])
         if "board" in p:
             info["relay"] = _board(p["board"], at, price, limit, kind)
         elif limit is not None and price == limit and kind != "indicative":
@@ -206,13 +232,17 @@ def _reading(packet, stock, day, batch, mode, sources, cutoff):
 
 
 def _different(left, right):
-    return (left[2] != right[2] or Decimal(left[5]["price"]) != Decimal(right[5]["price"])
-            or left[5].get("relay") != right[5].get("relay"))
+    return (left[5].get("identity_conflict") or right[5].get("identity_conflict")
+            or left[5].get("detail_conflict") or right[5].get("detail_conflict")
+            or left[2] != right[2] or Decimal(left[5]["price"]) != Decimal(right[5]["price"])
+            or left[5].get("relay") != right[5].get("relay")
+            or not comparable(left[5].get("trade_detail"), right[5].get("trade_detail")))
 
 
 def _timeline(readings, current):
     """Order by source time, never by arrival; quarantine same-time contradictions."""
     events, prices = [], []
+    previous = {}
     for moment, group in groupby(sorted(readings, key=lambda r: (r[0], r[1], r[5]["source"], r[5]["observation_id"])),
                                  key=lambda r: r[0]):
         values, changes = [], {}
@@ -228,9 +258,25 @@ def _timeline(readings, current):
         events.extend(changes.values())
         if values:
             first = values[0]
-            conflict = any(_different(v, first) for v in values[1:])
+            conflict = (any(v[5].get("identity_conflict") or v[5].get("detail_conflict") for v in values)
+                        or any(_different(v, first) for v in values[1:]))
             # Identical retransmission does not restart the freshness clock.
             preferred = next((v for v in values if v[3] == "available"), first)
+            if preferred[2] == "trade":
+                details = tuple(v[5]["trade_detail"] for v in values if "trade_detail" in v[5])
+                # A bare retransmission may be first. All disclosed facts at
+                # that instant still constrain both each other and the scan.
+                earlier = tuple({id(v): v for v in previous.values()}.values())
+                if details or earlier:
+                    conflict = conflict or any(
+                        not comparable(old, item) for i, item in enumerate(details) for old in details[:i]
+                    ) or any(not comparable(old, item, later=True) for old in earlier for item in details)
+                    preferred = (*preferred[:5], dict(preferred[5], checks=(details, earlier)))
+                    if not conflict:
+                        for detail in details:
+                            for key in ("volume", "open_cny", "low_cny", "high_cny", "turnover_pct"):
+                                if key in detail:
+                                    previous[key] = detail
             prices.append((preferred, conflict))
     return events, prices
 
@@ -247,7 +293,7 @@ def _auction(prices, prior):
         if kind == "matched":
             _check(kind not in auction or Decimal(info["price"]) == Decimal(auction[kind]["price"]),
                    "同日实际开盘撮合价冲突")
-        auction[kind] = info
+        auction[kind] = dict(info)
     if "matched" in auction:
         opening = Decimal(auction["matched"]["price"])
         with localcontext(Context(prec=34)):
@@ -272,6 +318,8 @@ def _position(stock):
 
 def _focus_history(prices, events, focus):
     """Measure only receipts within a continuous, evidenced focus interval."""
+    if not focus and not events:
+        return []
     changes = iter(e for e in sorted(events, key=lambda e: parse_timestamp(e["received_time"]))
                    if e["kind"] in ("focus_in", "focus_out"))
     change = next(changes, None)
@@ -324,13 +372,21 @@ def _guard_prices(row, prices, history, current):
     else:
         current_tick = prices[-1][0]
         tick = min((item[0] for item in peers), key=lambda item: (item[1], item[5]["observation_id"]))
-        if any(_different(old, tick) or not comparable for old, _, comparable in peers) or (
-                newest == current_tick[0] and _different(current_tick, tick)):
+        details, earlier = row.get("trade_detail", ((), ()))
+        disclosed = tuple(v[5]["trade_detail"] for v, _, _ in peers if "trade_detail" in v[5])
+        if (any(_different(old, tick) or not aligned for old, _, aligned in peers)
+                or any(not comparable(a, b) for i, a in enumerate(disclosed) for b in disclosed[:i])
+                or newest == current_tick[0] and (_different(current_tick, tick)
+                   or any(not comparable(a, b) for a in disclosed for b in details))):
             reasons.append("跨批同一源时刻的报价、口径或封板证据冲突")
         elif any(current >= old[4] or old[3] != "available" for old, _, _ in peers):
             status = "过期"
             reasons.append("已有同刻或更新的回包，不能用旧价或重传延长有效期")
         elif current_tick[0] == newest:
+            if disclosed:
+                # These are vetoes only. Never copy another batch's price,
+                # source time or identity into the active batch.
+                row["trade_detail"] = details + disclosed, earlier
             return
         else:
             status = "过期"
@@ -340,11 +396,28 @@ def _guard_prices(row, prices, history, current):
     if row["status"] not in ("暂停", "风险拦截"):
         row["status"] = status
     row.update(price=None, fresh=False, relay={})
+    row.pop("trade_detail", None)
 
 
-def _row(entity, stock, readings, current, focus, suspected, history):
+@lru_cache(maxsize=8192)
+def _trade_percent(price, prior):
+    return _percent(_change(price, prior))
+
+
+def _row(entity, stock, readings, current, focus, suspected, history, timelines=None):
     prior = stock["reference_close_cny"]
-    events, prices = _timeline(readings, current)
+    # Sorting and reconciling an unchanged sequence is independent of wall time.
+    # Event activation, quote validity and the live risk decision are not.
+    if timelines is not None and readings:
+        previous = timelines.get(entity)
+        if previous and readings is previous[0]:
+            events, prices = [], previous[1]
+        else:
+            events, prices = _timeline(readings, current)
+            if not events:
+                timelines[entity] = readings, prices
+    else:
+        events, prices = _timeline(readings, current)
     intervals = _focus_history(prices, events, focus)
     for event in events:
         if event["kind"] in ("focus_in", "focus_out"):
@@ -372,7 +445,8 @@ def _row(entity, stock, readings, current, focus, suspected, history):
                    received_time=info["received_time"], age_ms=_millis(age), valid_until=info["valid_until"])
         if conflict:
             row["status"] = "冲突"
-            reasons.append("同一源时刻价格或封板证据冲突")
+            reasons.append("原报名称与当日名册冲突" if info.get("identity_conflict")
+                           else info.get("detail_conflict") or "实收量价或封板证据冲突")
         elif quality != "available" or current >= end:
             row["status"] = "过期"
             reasons.append("报价已过期")
@@ -380,7 +454,9 @@ def _row(entity, stock, readings, current, focus, suspected, history):
             row["status"] = "阶段不符"
             reasons.append("当前交易阶段没有有效报价")
         elif not paused:
-            row.update(price=info["price"], status="观察", relay=info.get("relay", {}))
+            row.update(price=info["price"], status="观察", relay=dict(info.get("relay", {})))
+            if "checks" in info:
+                row["trade_detail"] = info["checks"]
             row["fresh"] = age <= timedelta(seconds=15) and kind != "indicative"
             if kind == "indicative":
                 reasons.append("指示价仅供观察，未证明实际撮合")
@@ -398,6 +474,10 @@ def _row(entity, stock, readings, current, focus, suspected, history):
         row["status"] = "风险拦截"
         row["fresh"] = False
     _guard_prices(row, prices, history, current)
+    # Use the same unadjusted reference and rounding as the daily workbench.
+    # Indicative auction prices are not executed changes.
+    row["pct"] = (_trade_percent(row["price"], prior) if row["price"] is not None
+                  and row["kind"] != "indicative" else None)
     if row["auction"].get("low_open"):
         reasons.append("实际撮合低于当日适用前收")
     if row["suspected"]:
@@ -407,12 +487,19 @@ def _row(entity, stock, readings, current, focus, suspected, history):
     return row
 
 
-def _refresh(rows, policy, current):
+def _priority(row):
+    # Scheduling only. Never turn a position or an event into a new pool hit.
+    return row["focus"] or row.get("priority") or any(
+        e["kind"] == "move" and e["active"] for e in row["events"])
+
+
+def _refresh(rows, policy, current, *, basic=None, timed=False):
     """Plan only. No default request capacity, backoff or focus interval."""
     plan = dict(enabled=False, batches=[], waiting=[], backoff=[], cancelled=[], after={})
     if policy is None or market_phase(current) in ("盘前", "午休", "收盘及盘后"):
         return plan
-    _check(set(policy) <= {"limits", "batch_size", "focus_seconds", "after", "failures", "in_flight"}
+    minutes = market_minutes(policy)
+    _check(set(policy) <= {"limits", "batch_size", "focus_seconds", "market_minutes", "after", "failures", "in_flight"}
            and set(policy["limits"]) == set(_LANES)
            and all(_natural(n) for n in policy["limits"].values())
            and _natural(policy["batch_size"]) and policy["batch_size"]
@@ -448,13 +535,29 @@ def _refresh(rows, policy, current):
         if row["status"] == "暂停" or entity in waiting:
             continue
         age = row["age_ms"]
+        local = (basic or {}).get(entity)
+        received = parse_timestamp(local["received_time"]) if local else None
         if any(e["kind"] == "move" and e["active"] and
+               (timed or not received or parse_timestamp(e["received_time"]) > received) and
                (not row["source_time"] or parse_timestamp(e["source_time"]) > parse_timestamp(row["source_time"]))
                for e in row["events"]):
             queues["event"].append(entity)
-        if row["focus"] and (row["price"] is None or age >= 1000 * policy["focus_seconds"]):
+        cooling = not timed and received and current - received < timedelta(seconds=policy["focus_seconds"])
+        if _priority(row) and not cooling and (row["price"] is None or (
+                age >= 1000 * policy["focus_seconds"]
+                and current - parse_timestamp(row["received_time"]) >= timedelta(seconds=5))):
+            # An old source clock cannot spend the next focus slot twice.
+            # A genuinely new event still has its own priority above.
             queues["focus"].append(entity)
-        if row["price"] is None or age >= 600_000:
+            if timed and policy["limits"]["focus"]:
+                # An untimed market hint cannot fulfil a queued focus slot.
+                continue
+        # With an explicitly slower sweep, an expired base print stays
+        # unavailable until its slot. Events and focus keep their own budget.
+        if received and current - received < timedelta(minutes=minutes):
+            continue
+        if (age is None or age >= minutes * 60_000 or
+                row["price"] is None and (minutes == 10 or row["status"] != "过期")):
             queues["market"].append(entity)
     chosen = set()
     plan["after"].update(after)
@@ -474,7 +577,97 @@ def _refresh(rows, policy, current):
     return plan
 
 
+class _Readings(NamedTuple):
+    packets: list
+    cutoff: datetime
+    groups: dict
+    seen: set
+    delays: list
+    failed: int
+    providers: set
+
+
+def _group(packets, stocks, day, batch, mode, sources, cutoff, cache):
+    """Re-use only a privately held prefix of the identical, verified capture.
+
+    Lists in a published index are immutable. A trial copies the individual
+    groups that it affects, without changing the view of committed evidence.
+    """
+    _check(isinstance(packets, list), "盘中观测须为数组")
+    base = cache.grouped if cache is not None else None
+    if (base and base.cutoff <= cutoff and len(base.packets) <= len(packets)
+            and (base.packets is packets or all(a is b for a, b in zip(base.packets, packets)))):
+        if len(packets) == len(base.packets):
+            if base.packets is not packets:
+                cache.grouped = base._replace(packets=packets)
+            return cache.grouped
+        start, groups, seen = len(base.packets), base.groups.copy(), base.seen.copy()
+        failed, delays, providers = base.failed, base.delays.copy(), base.providers.copy()
+    else:
+        base = None
+        start, groups, seen = 0, {entity: [] for entity in stocks}, set()
+        failed, delays, providers = 0, [], set()
+    for i in range(start, len(packets)):
+        packet = packets[i]
+        entity = packet["entity_id"]
+        _check(entity in stocks, "盘中证券不在名册")
+        saved = cache.receipts.get(id(packet)) if cache is not None else None
+        if saved is not None and saved[0] is packet:
+            _, digest, reading, _ = saved
+            _check(parse_timestamp(packet["received_time"]) <= cutoff, "禁止引用尚未到达的原件")
+        else:
+            raw = _canonical(packet)
+            digest = sha256(raw.encode()).hexdigest()
+            reading = _reading(packet, stocks[entity], day, batch, mode, sources, cutoff, digest=digest)
+            if cache is not None:
+                cache.receipts[id(packet)] = packet, digest, reading, raw
+        if digest in seen:
+            continue
+        seen.add(digest)
+        providers.add(packet["source"])
+        if reading is None:
+            failed += 1
+        else:
+            providers.add(packet["payload"]["upstream"])
+            if base and groups[entity] is base.groups[entity]:
+                groups[entity] = groups[entity].copy()
+            groups[entity].append(reading)
+            delays.append(_millis(reading[1] - reading[0]))
+    delays.sort()
+    index = _Readings(packets, cutoff, groups, seen, delays, failed, providers)
+    if cache is not None:
+        cache.grouped = index
+    return index
+
+
+def _trial(snapshot, permit, packets, current, history, cache):
+    """Check changed securities before a batch commit. Never return a verdict.
+
+    The caller has validated the current snapshot. The complete new snapshot
+    still goes through _analyze, including all cross-source and clock checks.
+    """
+    stocks = permit["master"]["securities"]
+    index = _group(snapshot["observations"] + packets, stocks, snapshot["trade_date"],
+                   snapshot["batch_id"], snapshot["mode"], set(permit["sources"]), current, cache)
+    focus, suspected = (set(snapshot.get(k, [])) for k in ("focus", "suspected"))
+    invalid, conflict = set(), set()
+    for e in {p["entity_id"] for p in packets}:
+        try:
+            row = _row(e, stocks[e], index.groups[e], current, e in focus, e in suspected,
+                       history.get(e), cache.timelines)
+        except ValueError:
+            invalid.add(e)
+        else:
+            if row["status"] == "冲突":
+                conflict.add(e)
+    return invalid, conflict
+
+
 def analyze_session(snapshot, permit, now, *, decision_time=None, history=None):
+    return _analyze(snapshot, permit, now, decision_time=decision_time, history=history)
+
+
+def _analyze(snapshot, permit, now, *, decision_time=None, history=None, cache=None):
     """Evaluate one complete, immutable local capture at its stated decision time.
 
     The caller supplies the authenticated clock, permission file and snapshot.
@@ -484,7 +677,7 @@ def analyze_session(snapshot, permit, now, *, decision_time=None, history=None):
     try:
         _check(set(snapshot) <= {"mode", "trade_date", "batch_id", "as_of", "observations",
                                  "focus", "suspected", "refresh", "clock_samples", "screen"}, "盘中批次含未核验字段")
-        mode, day, batch, cutoff, sources, stocks = _scope(snapshot, permit, now)
+        mode, day, batch, cutoff, sources, stocks = _scope(snapshot, permit, now, cache)
         if "screen" in snapshot:
             validate_screen(snapshot, sources, cutoff)
         current = now if mode == "intraday" else cutoff
@@ -495,29 +688,13 @@ def analyze_session(snapshot, permit, now, *, decision_time=None, history=None):
         focus, suspected = (snapshot.get(k, []) for k in ("focus", "suspected"))
         _check(isinstance(focus, list) and isinstance(suspected, list)
                and (set(focus) | set(suspected)) <= stocks.keys(), "重点或疑似异动证券不在当日名册")
-        groups = {entity: [] for entity in stocks}
-        delays = []
-        failed = 0
-        _check(isinstance(snapshot["observations"], list), "盘中观测须为数组")
-        seen = set()
-        for packet in snapshot["observations"]:
-            entity = packet["entity_id"]
-            _check(entity in stocks, "盘中证券不在名册")
-            digest = _fingerprint(packet)
-            if digest in seen:
-                continue
-            seen.add(digest)
-            reading = _reading(packet, stocks[entity], day, batch, mode, sources, cutoff)
-            if reading is None:
-                failed += 1
-            else:
-                groups[entity].append(reading)
-                delays.append(_millis(reading[1] - reading[0]))
+        index = _group(snapshot["observations"], stocks, day, batch, mode, sources, cutoff, cache)
         focus, suspected = set(focus), set(suspected)
         history = history or {}
-        rows = [_row(e, stocks[e], groups[e], current, e in focus, e in suspected, history.get(e))
+        timelines = cache.timelines if cache is not None else None
+        rows = [_row(e, stocks[e], index.groups[e], current, e in focus, e in suspected, history.get(e), timelines)
                 for e in sorted(stocks)]
-        proof, market = corroborate(snapshot, permit, cutoff, current, rows, market_phase, _source)
+        proof, market = corroborate(snapshot, permit, cutoff, current, rows, market_phase, _source, index.providers)
         coverage = dict(total=len(rows), market=market,
                         timely=sum(r["timely"] for r in rows) if proof["valid"] else None, available=sum(r["price"] is not None for r in rows),
                         missing=sum(r["status"] == "缺失" for r in rows),
@@ -526,7 +703,7 @@ def analyze_session(snapshot, permit, now, *, decision_time=None, history=None):
                         phase_mismatch=sum(r["status"] == "阶段不符" for r in rows),
                         conflict=sum(r["status"] == "冲突" for r in rows),
                         focus=sum(r["focus"] for r in rows), fresh=sum(r["fresh"] for r in rows),
-                        delays_ms=sorted(delays), failed=failed)
+                        delays_ms=index.delays.copy(), failed=index.failed)
         return dict(mode=mode, trade_date=day, batch_id=batch, as_of=snapshot["as_of"],
                     phase=market_phase(current), rows=rows, coverage=coverage, formal=False, time_proof=proof,
                     rules_version=permit["calendar"]["rules_version"],

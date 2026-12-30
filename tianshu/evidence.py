@@ -51,8 +51,15 @@ def _project(run, subset):
             raise ValueError("核价证据与留档记录不符")
         run["benchmark_received"] = check["received_time"]
         run["benchmark_known"] = check["known_at"]
+    sources = ref.get("quote_origin", {}).get("origins", {})
+    if sources:
+        run["quote_sources"] = sorted({_source(v["source"]) for v in sources.values()})
     for row in run["rows"]:
         entity = row["entity_id"]
+        if "benchmark_source" in run and "clocks" in check:
+            row["benchmark_clock"] = {k: check["clocks"][entity][k] for k in ("source_time", "received_time")}
+            if "origins" in check:
+                row["benchmark_clock"]["source"] = _source(check["origins"][entity]["source"])
         stock = stocks[entity]
         if snapshot(quotes[entity], stock) != row["snapshot_id"]:
             raise ValueError("证券证据与冻结快照不符")
@@ -64,12 +71,15 @@ def _project(run, subset):
         close, prior = _price(price["close_cny_unadjusted"]), _price(price["reference_close_cny"])
         if ((price["entity_id"], price["trade_date"], price["batch_id"]) !=
                 (entity, run["trade_date"], run["batch_id"])
-                or packet["source"] != run["source"]
+                or packet["source"] != sources.get(entity, run)["source"]
+                or packet["source"] != row.get("quote_source", run["source"])
                 or packet["source_time"] != row["source_time"] or packet["received_time"] != row["received_time"]
                 or close != _price(ref["closes"][entity]) or prior != _price(ref["reference_closes"][entity])
                 or not isinstance(row["price"], str) or not isinstance(row["prior"], str)
                 or close != Decimal(row["price"]) or prior != Decimal(row["prior"])):
             raise ValueError("留档收盘、参考前收或行情时间与冻结证据不符")
+        if "quote_source" in row:
+            row["quote_source"] = _source(row["quote_source"])
         row["stock_evidence"] = {"source": _source(stock["source"]), "known_at": stock["known_at"]}
         notices = stock.get("announcements") or {}
         state, reason = {name: (status, text) for name, status, text in row["risk"]}["公告"]

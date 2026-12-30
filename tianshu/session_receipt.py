@@ -1,21 +1,119 @@
 """Read and verify frozen intraday receipts without invoking any writer or scheduler."""
 
 from decimal import Decimal
+from hashlib import sha256
 import json
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA
-from .facts import _check, _fingerprint, _utc
+from tools.verify_daily import CHINA, _reject_constant, _unique_object
+from .facts import _canonical, _check, _fingerprint, _utc
 from .session import _SCREEN_FIELDS, market_phase
 
 
+def _verify_bytes(record):
+    digest, frozen = record[4:]
+    # Every writer hashes the exact canonical text it stores. Verify all
+    # original bytes (including number spelling) before decoding anything.
+    _check(isinstance(frozen, str) and sha256(frozen.encode()).hexdigest() == digest,
+           "盘中留档索引或原件摘要不符")
+
+
 def _decode(record):
-    mode, day, batch, cutoff, digest, frozen = record
-    data, permit = json.loads(frozen, parse_float=Decimal)
-    _check(_fingerprint([data, permit]) == digest and
-           (data["mode"], data["trade_date"], data["batch_id"], _utc(data["as_of"])) ==
-           (mode, day, batch, cutoff), "盘中留档索引或原件摘要不符")
+    _verify_bytes(record)
+    return _parse_capture(record[:4], record[5])
+
+
+def _parse_capture(index, frozen):
+    data, permit = json.loads(frozen, parse_float=Decimal, parse_constant=_reject_constant,
+                              object_pairs_hook=_unique_object)
+    _check((data["mode"], data["trade_date"], data["batch_id"], _utc(data["as_of"])) ==
+           index, "盘中留档索引或原件摘要不符")
     return data, permit
+
+
+def _encode(snapshot, permit, rows):
+    def field(key):
+        return "[" + rows + "]" if key == "observations" else _canonical(snapshot[key])
+
+    body = ",".join(_canonical(k) + ":" + field(k) for k in sorted(snapshot))
+    return "[{" + body + "}," + _canonical(permit) + "]"
+
+
+def _encoded(packet, receipts):
+    saved, _, _, raw = receipts[id(packet)]
+    _check(saved is packet, "行情原件与已核验内容不符")
+    return raw
+
+
+def _freeze(snapshot, permit, receipts):
+    """Reuse the exact canonical strings just verified for this live append."""
+    return _encode(snapshot, permit, ",".join(_encoded(p, receipts) for p in snapshot["observations"]))
+
+
+class _Resume:
+    """Keep one private, verified capture for one scheduler or local viewer.
+
+    It never holds a decision. The SQLite record, clock, permit, current roster,
+    signal and risk state are checked on every cycle, including a cache hit.
+    """
+    def __init__(self):
+        self.index = self.stocks = self.grouped = self.originals = None
+        self.receipts, self.timelines = {}, {}
+
+    def read(self, record, *, viewer=False):
+        if record[:5] == self.index:
+            _verify_bytes(record)
+        elif not (viewer and self._extend(record)):
+            self.snapshot, self.permit = _decode(record)
+            self.index = record[:5]
+            self.stocks = self.grouped = self.originals = None
+            self.receipts.clear()
+            self.timelines.clear()
+        return self.snapshot, self.permit
+
+    def _extend(self, record):
+        """An independent viewer may reuse only an exact canonical prefix.
+
+        Verify the entire new database value first. The shorter JSON is a
+        parsing shortcut only. Rebuild the full record with the *previous*
+        permit and packets and compare every byte before accepting the join.
+        """
+        if (not self.index or record[:3] != self.index[:3] or record[3] <= self.index[3]
+                or not self.grouped or self.grouped.packets is not self.snapshot["observations"]):
+            return False
+        _verify_bytes(record)
+        raw = record[5]
+        marker = ',"observations":['
+        offset = raw.find(marker)
+        if offset < 0 or not self.grouped.packets:
+            return False
+        prefix = ",".join(_encoded(p, self.receipts) for p in self.grouped.packets)
+        begin = offset + len(marker)
+        end = begin + len(prefix)
+        if not raw.startswith(prefix, begin) or raw[end:end+1] not in (",", "]"):
+            return False
+        if raw[end] == ",":
+            end += 1
+        data, _ = _parse_capture(record[:4], raw[:begin] + raw[end:])
+        new = data["observations"]
+        if not isinstance(new, list):
+            return False
+        joined = prefix + ("," + ",".join(map(_canonical, new)) if new else "")
+        if _encode(data, self.permit, joined) != raw:
+            return False
+        data["observations"] = self.grouped.packets + new
+        self.snapshot, self.index = data, record[:5]
+        return True
+
+    def appended(self, snapshot, digest):
+        self.snapshot = snapshot
+        self.index = (*self.index[:3], _utc(snapshot["as_of"]), digest)
+
+    def discard_trials(self):
+        # A rejected or timed-out trial must not keep growing this cache.
+        packets = self.snapshot["observations"]
+        if len(self.receipts) > len(packets):
+            self.receipts = {id(p): self.receipts[id(p)] for p in packets if id(p) in self.receipts}
 
 
 def _screens_exist(con):
@@ -133,7 +231,7 @@ def _refresh_state(con, scope):
     return json.loads(frozen), digest
 
 
-def last_refresh(con, record, permit, now):
+def last_refresh(con, record, permit, now, *, basic=None, schedule=None, hints=None):
     """Join the scheduler only to this exact live capture, within the same read."""
     if record[0] != "intraday":
         return None
@@ -142,6 +240,16 @@ def last_refresh(con, record, permit, now):
             and now < parse_timestamp(permit["valid_until"])
             and permit["calendar"]["phase"] == market_phase(now)
             and record[1] == now.astimezone(CHINA).date().isoformat()):
+        if schedule is not None:
+            # Failures and cursors can advance without a new price capture.
+            schedule.update(after=data["after"], failures=data["failures"])
+        if basic is not None and data.get("basic_rows") and data.get("basic_scope") == _fingerprint(
+                [permit["master"]["securities"], permit["calendar"]["phase"]]):
+            basic.update(data["basic_rows"])
+        if hints is not None and data.get("hints") and data.get("hint_scope") == _fingerprint(
+                [permit["master"]["securities"], permit["calendar"]["phase"]]):
+            hints.update({k: v for k, v in data["hints"].items()
+                          if parse_timestamp(v["received_time"]) <= now < parse_timestamp(v["display_until"])})
         return data["summary"]
     return None
 
@@ -189,6 +297,36 @@ def signal_chain(con, day=None, *, verify=False):
         last[key] = dict(data, event=event, signal_id=key, version=version, trade_date=trade, batch_id=batch,
                          entity_id=entity, expires_at=cap, expired=bool(expired), kind=kind, known_at=at, digest=digest)
         yield last[key]
+
+
+def signal_scan(con, prior, scans):
+    """Return the exact scan behind a live trigger, once per origin in this write."""
+    origin = prior["origin"]
+    digest = origin["capture"]
+    if digest not in scans:
+        record = con.execute("""SELECT * FROM captures WHERE mode='intraday' AND trade_date=?
+                               AND batch_id=? AND as_of=?""",
+                             (prior["trade_date"], prior["batch_id"], origin["as_of"])).fetchone()
+        _check(record and record[4] == digest, "盘中信号缺少同批筛选依据")
+        snapshot, _ = _decode(record)
+        payload = snapshot["screen"]["payload"]
+        if payload["kind"] == "opening":
+            matches = {_fingerprint(t): t for t in snapshot["observations"]
+                       if t["payload"] and t["payload"]["kind"] == "matched"}
+            quotes = {}
+            for q in payload["opening"]["items"]:
+                receipt = matches[q["observation_id"]]
+                _check(receipt["entity_id"] == q["entity_id"], "开盘筛选与实际撮合不符")
+                quotes[q["entity_id"]] = dict(q, source_time=receipt["source_time"],
+                    price_cny=receipt["payload"]["price_cny_unadjusted"])
+            scans[digest] = quotes
+        else:
+            scans[digest] = {q["entity_id"]: q for q in payload["quotes"]["items"]}
+    quote = scans[digest][prior["entity_id"]]
+    _check(quote["observation_id"] == prior["observation_id"]
+           and parse_timestamp(quote["source_time"]) == parse_timestamp(prior["source_time"]),
+           "盘中信号与原报价时刻不符")
+    return scans[digest]
 
 
 def _verify_origin(con, day, batch, entity, version, data, at, end):
