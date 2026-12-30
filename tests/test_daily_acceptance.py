@@ -68,6 +68,9 @@ class DailyAcceptanceTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "共用上游"):
             verify_daily(shared, rows, require_independent=True)
+        for opaque in ("AShareAPI", "api.ashareapi.com", "ashareapi-quote", "multi"):
+            with self.subTest(opaque=opaque), self.assertRaisesRegex(ValueError, "聚合观察"):
+                verify_daily(ref | {"benchmark": bench | {"upstream": opaque}}, rows, require_independent=True)
         # DNS aliases are not two independent prices, even in different files.
         for name, relay in (("SSE", "https://www。sse。com。cn/table"),
                             ("北交所", "www.bse.cn"),

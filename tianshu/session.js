@@ -36,7 +36,7 @@ function sessionEvidence(row){
   if(row.basic){
     const b=row.basic;
     fields.push(["基础观察",esc(b.source)+" · "+esc(b.version)+" · 本机接收 "+esc(clock(b.received_time))],
-      ["时点待核","原表无逐股源端日期和时间，仅供核对，不用于即时判定或估值。"],
+      ["时点待核",(b.trade_date?"原报日期 "+esc(b.trade_date)+"，缺逐股源时刻":"原表无逐股源端日期和时间")+"，仅供核对，不用于即时判定或估值。"],
       ["原报成交量",esc(b.volume_lots)+" 手"]);
     if(b.pct_basis)fields.push(["观察涨跌幅",esc(b.pct_basis)]);
     for(const [key,label,unit] of [["amount_cny","原报成交额"," 元"],["speed_raw","涨速原值（单位待核）",""],
@@ -134,14 +134,19 @@ function sessionRequestClock(){
   return ()=>Math.max(performance.now()-start,Date.now()-wall);
 }
 function watchSessionExpiry(data,elapsed,repaint){
-  if(!elapsed||data?.mode!=="intraday"||!data.formal)return;
+  if(!elapsed||data?.mode!=="intraday")return;
   const checked=Date.parse(data.checked_at);
   const pending=[];
+  function deadline(end){
+    const left=Date.parse(end)-checked;
+    return Number.isFinite(left)?Math.max(0,left-1):0;
+  }
+  if(data.distribution_hint)pending.push({distribution:true,due:deadline(data.distribution_hint.display_until)});
   for(const row of data.rows){
+    if(row.basic)pending.push({row,due:deadline(row.basic.display_until)});
     for(const signal of row.intraday_signals||[]){
       if(!signal.formal)continue;
-      const left=Date.parse(signal.expires_at)-checked;
-      pending.push({row,signal,due:Number.isFinite(left)?Math.max(0,left-1):0});
+      pending.push({row,signal,due:deadline(signal.expires_at)});
     }
   }
   pending.sort((a,b)=>b.due-a.due);
@@ -149,7 +154,17 @@ function watchSessionExpiry(data,elapsed,repaint){
     const age=elapsed();
     let changed=false;
     while(pending.length&&pending.at(-1).due<=age){
-      const {row,signal}=pending.pop();
+      const {row,signal,distribution}=pending.pop();
+      if(!signal){
+        if(distribution)delete data.distribution_hint;
+        else{
+          delete row.basic;
+          data.coverage.untimed=Math.max(0,data.coverage.untimed-1);
+        }
+        changed=true;
+        continue;
+      }
+      data.awaitingRefresh=true;
       const state="已到复核时限";
       signal.formal=false;
       signal.state=state;
@@ -161,12 +176,18 @@ function watchSessionExpiry(data,elapsed,repaint){
     }
     if(changed){
       data.formal=data.rows.some(r=>r.formal);
-      data.awaitingRefresh=true;
       if(later)repaint();
     }
     if(pending.length)setTimeout(()=>check(true),Math.max(1,pending.at(-1).due-age));
   }
   check(false);
+}
+function distributionHint(d){
+  if(!d)return "";
+  return '<p><strong>涨跌分布 · 低频观察</strong>　上涨 '+esc(d.up)+' · 下跌 '+esc(d.down)+
+    ' · 平盘 '+esc(d.flat)+' · 停牌 '+esc(d.halted)+' · 涨停 '+esc(d.upper)+' · 跌停 '+esc(d.lower)+
+    '</p><p class="muted">AShareAPI · '+(d.trade_date?esc(d.trade_date)+' 缺源时刻':'源日期和时刻未核')+
+    ' · 本机接收 '+esc(clock(d.received_time))+'。含风险警示股，触及收盘限价不代表封板。仅供核对，不计入覆盖或风控。</p>';
 }
 function renderSession(area,data,elapsed){
   if(!data||data.unavailable){
@@ -201,7 +222,8 @@ function renderSession(area,data,elapsed){
     <div class="panel data-panel"><h2>时点与覆盖</h2>
       <p>${esc(data.time_proof.state)}${data.time_proof.measured_at?" · 测于 "+esc(clock(data.time_proof.measured_at))+"，偏差 "+data.time_proof.offsets_ms.at(-1)+" 毫秒":""}。${data.time_proof.valid?"核对时满足报价时效 "+c.timely+" 只。":"即时资格暂停。"}</p>
       <p class="muted">${marketWindow(c.market)}</p>
-      ${c.untimed?`<p>另有 ${c.untimed} 只基础观察缺少源时刻，未计入有效报价或即时信号。</p>`:""}</div>
+      ${c.untimed?`<p>另有 ${c.untimed} 只基础观察缺少源时刻，未计入有效报价或即时信号。</p>`:""}
+      ${distributionHint(data.distribution_hint)}</div>
     ${screenPanel(data)}
     <div class="panel data-panel" data-session-rows><div class="section-head"><h2>竞价、封板与异动</h2>
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>

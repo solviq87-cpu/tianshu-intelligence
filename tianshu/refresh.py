@@ -727,7 +727,33 @@ class _Round:
             for screen in screens:
                 self._screen(screen)
 
-    def run(self, inbox=None, *, fetch=None, events=(), inactive=()):
+    def _supplement(self, fetch):
+        from .quote_rows import read_hint
+        stocks = self.permit["master"]["securities"]
+        scope = _fingerprint([stocks, self.phase])
+        if self.data.get("hint_scope") != scope:
+            self.data.update(hint_scope=scope, hints={})
+        now = self.now()
+        hints = self.data["hints"]
+        for key in list(hints):
+            if now >= parse_timestamp(hints[key]["display_until"]):
+                del hints[key]
+        try:
+            reply = fetch(self.view["rows"], self.data.get("basic_rows", {}))
+            if reply:
+                endpoint, body, raw, received, entity = reply
+                _check(now <= received <= self.now(), "低频观察实收时点不符")
+                item = read_hint(endpoint, body, raw, received, self.scope[0],
+                                 entity=entity, stock=stocks.get(entity))
+                hints[entity or "changedist"] = item
+                self.stats["hint_received"] = 1
+        except RequestPending as wait:
+            if wait.limited:
+                self.stats["hint_unavailable"] = True
+        except (OSError, *_MALFORMED):
+            self.stats["hint_unavailable"] = True
+
+    def run(self, inbox=None, *, fetch=None, events=(), inactive=(), hint=None):
         if self.resume.originals is None:
             self.resume.originals = {_original(p) for p in self.snapshot["observations"]
                                      if p["payload"] and p["quality"] == "available"}
@@ -816,6 +842,8 @@ class _Round:
             outstanding -= {e for e, v in self.data["basic_rows"].items()
                             if e not in priority and parse_timestamp(v["display_until"]) > self.last}
         self.stats["waiting"] = sorted(outstanding)
+        if hint and deferred is None and (not deadline or self.now() < deadline):
+            self._supplement(hint)
         self._commit([], self.now())
         if deferred is not None:
             raise deferred
@@ -830,7 +858,7 @@ def _original(packet):
             _fingerprint(p["trade_detail"]) if "trade_detail" in p else None)
 
 
-def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=(), _resume=None):
+def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=(), _resume=None, _hint=None):
     """Run once under the caller's writer lock. The adapter owns I/O and hard timeouts.
 
     fetch(route, entities) returns actual v0 receipts. A primary event subscription
@@ -845,7 +873,7 @@ def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=(), _re
         _check(not any(_source_id(v) in independent for pair in origins for v in pair.values()),
                "行情来源不得复用独立校时或核对名册的上游")
         try:
-            return cycle.run(fetch=fetch, events=events, inactive=inactive)
+            return cycle.run(fetch=fetch, events=events, inactive=inactive, hint=_hint)
         finally:
             cycle.resume.discard_trials()
     except RequestPending:

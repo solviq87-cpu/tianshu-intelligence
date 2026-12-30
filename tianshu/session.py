@@ -10,7 +10,7 @@ import re
 
 from contracts.daily_eligibility import warning_name
 from contracts.observation import parse_timestamp, validate_observation
-from tools.verify_daily import CHINA, _price
+from tools.verify_daily import CHINA, _price, _source_id
 from .facts import _canonical, _check, _fingerprint, _scheduled_closure, _simulated_source, _text
 from .market import _change, _percent, trade_detail, comparable
 from .session_proof import corroborate, market_minutes, validate_policy
@@ -62,7 +62,8 @@ def _natural(n):
 @lru_cache(maxsize=128)
 def _valid_label(name, mode):
     return (_text(name) and all(c.isalnum() or c in " ._-()（）·" for c in name)
-            and _simulated_source(name) == (mode == "synthetic"))
+            and _simulated_source(name) == (mode == "synthetic")
+            and (mode != "intraday" or _source_id(name) not in ("ashareapi", "multi")))
 
 
 def _source(name, sources, mode):

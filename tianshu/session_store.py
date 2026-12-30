@@ -10,7 +10,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close, _independent_exchange
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, traded_scope
-from .session import _EVENTS, _reading, analyze_session, _analyze, _refresh
+from .session import _EVENTS, _reading, analyze_session, _analyze, _priority, _refresh
 from .session_receipt import _decode, _freeze, _Resume, last_refresh
 
 
@@ -424,8 +424,8 @@ def session_at(con, now, demo, *, cache=None):
             return {"unavailable": "本机时间发生回拨，请校准时钟再读取盘中观测。"}
         if data["trade_date"] != now.astimezone(CHINA).date().isoformat():
             return {"unavailable": "上一交易日盘中观测已过期，请导入当日原件。"}
-    basic, schedule = {}, {}
-    last = last_refresh(con, record, rights, now, basic=basic, schedule=schedule)
+    basic, schedule, hints = {}, {}, {}
+    last = last_refresh(con, record, rights, now, basic=basic, schedule=schedule, hints=hints)
     if now >= parse_timestamp(rights["valid_until"]):
         return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
     result = _analyze(data, rights, now, history=_other_quotes(con, data, rights, now), cache=cache)
@@ -442,18 +442,23 @@ def session_at(con, now, demo, *, cache=None):
         budget = data.get("refresh")
         result["refresh"] = _refresh(result["rows"], budget | schedule if budget else budget,
                                      now, basic=basic, timed=bool(last and last.get("timed_priority")))
-    if basic:
+    # An aggregate display is never a market denominator or a risk clearance.
+    if "changedist" in hints:
+        result["distribution_hint"] = {k: v for k, v in hints.pop("changedist").items() if k != "origin"}
+    if basic or hints:
         # Display hints have no source clock. Never place them into price,
         # freshness, event evidence, screen evaluation, or a holding value.
         from .evidence import _source
         visible = 0
         for row in result["rows"]:
             hint = basic.get(row["entity_id"])
+            if not hint or now >= parse_timestamp(hint["display_until"]):
+                hint = hints.get(row["entity_id"]) if _priority(row) else None
             if (hint and row["status"] == "缺失" and not row.get("previous_quote")
                     and hint["name"] == row["name"] and Decimal(hint["reference"]) == Decimal(row["prior"])
                     and parse_timestamp(hint["received_time"]) <= now < parse_timestamp(hint["display_until"])):
                 row["basic"] = {k: str(v) for k, v in hint.items()
-                                if k not in ("entity_id", "name", "origin", "display_until", "source")}
+                                if k not in ("entity_id", "name", "origin", "source")}
                 row["basic"]["source"] = _source(hint["source"])
                 visible += 1
         result["coverage"]["untimed"] = visible

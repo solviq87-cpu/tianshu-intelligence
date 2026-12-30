@@ -1,14 +1,15 @@
 """Drive the existing intraday queues directly from approved source receipts."""
 from datetime import datetime, time, timedelta
+from functools import partial
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from .collection import BASIC
+from .collection import BASIC, HINTS
 from .facts import _check, _fingerprint, _utc
 from .operations import _read, writer
 from .refresh import _latest, refresh_source
 from .session_receipt import _Resume
-from .session import market_phase, _PHASES
+from .session import market_phase, _PHASES, _priority
 from .session_proof import market_minutes
 from .session_store import ingest_session
 
@@ -104,6 +105,35 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes, resume
     return True
 
 
+def _hint(reader, rows, basic):
+    """One optional low-frequency replay, after the ordinary price lanes."""
+    from .quote_rows import hint_code
+    now = reader.checked_time()
+    phase = market_phase(now)
+    if phase not in ("上午连续竞价", "下午连续竞价"):
+        return None
+    routes = reader.plan["routes"]
+    after = reader.state.get("hint_after", {})
+    choices = []
+    if "breadth_hint" in routes:
+        choices.append((after.get("changedist", ""), "breadth_hint", None))
+    if "quote_hint" in routes:
+        for row in rows:
+            key = row["entity_id"]
+            if (row["status"] != "缺失" or row.get("previous_quote") or not _priority(row)
+                    or key in basic and now < parse_timestamp(basic[key]["display_until"])):
+                continue
+            choices.append((after.get(hint_code([key]), ""), "quote_hint", key))
+    if not choices:
+        return None
+    due, name, entity = min(choices)
+    if due and now < parse_timestamp(due):
+        return None
+    query = {"entity_id": [entity]} if entity else {}
+    body, at, raw = reader.request(name, "intraday", phase=phase, **query)
+    return (HINTS[name].split("-")[1], body, raw, at, entity)
+
+
 def collect_session(reader, db, rights, validate_context, required_bytes, *, resume=None):
     phase = market_phase(reader.checked_time())
     resume = resume or _Resume()
@@ -155,18 +185,21 @@ def collect_session(reader, db, rights, validate_context, required_bytes, *, res
             missed = True
     inactive = {k for k in ("primary", "fallback") if "format" in reader.plan["routes"].get(k, {})
                 and phase not in ("上午连续竞价", "下午连续竞价")}
+    hint = partial(_hint, reader) if HINTS.keys() & reader.plan["routes"].keys() else None
+
     with writer(db, required_bytes=required_bytes):
         stats = refresh_source(db, _controls(reader), fetch, clock=reader.checked_time, events=moves,
-                               inactive=inactive, _resume=resume)
+                               inactive=inactive, _resume=resume, _hint=hint)
     reader.state.pop("moves_before_quotes", None)
     degraded = (missed or stats.get("primary_retry_at") or stats.get("fallback_retry_at") or stats.get("bulk_backoff")
-                or stats["rejected"] or stats["cancelled"] or stats["backoff"]
+                or stats.get("hint_unavailable") or stats["rejected"] or stats["cancelled"] or stats["backoff"]
                 or inactive and stats["waiting"]
                 or any(c["state"] != "正常" for c in stats["circuits"].values())
                 or any(b["status"] != "ok" for b in stats["batches"]))
     return dict(state="partial" if degraded else "observed",
                 phase=phase, accepted=stats["accepted"], rejected=stats["rejected"],
                 screens=stats["screens"], waiting=len(stats["waiting"]), formal=stats["formal"],
+                **({"hint_received": stats.get("hint_received", 0)} if hint else {}),
                 **({"basic_received": stats.get("basic_received", 0)}
                    if reader.plan["routes"]["primary"].get("format") in BASIC else {}))
 

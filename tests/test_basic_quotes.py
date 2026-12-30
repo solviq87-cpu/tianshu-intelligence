@@ -322,3 +322,184 @@ class BasicTests(TestCase):
         self.assertEqual(self.cycle()["accepted"], 1)
         self.assertEqual(self.view()["rows"][1]["price"], "102")
         self.assertEqual([q["entity_id"] for k, q in self.calls if k == "fallback"], [[B], [B]])
+
+
+def quote_hint():
+    return dict(ok=True, endpoint="quote", tier="free", source="multi", elapsed_ms=4100,
+                data=[dict(date="2026-07-07", open="100.00", last="101.00", high="102.00", low="99",
+                           volume="10", amount="101000", turnover="1.25"),
+                      dict(date="2026-07-06", last="98")])
+
+
+def breadth_hint():
+    row = dict(上涨="14", 下跌="3", 平盘="2", 停牌="1", 涨停="4", 跌停="0", 上涨占比="70%")
+    return dict(ok=True, endpoint="changedist", tier="free", source="multi",
+                data="discard this formatting", structured=[row], tables=[[dict(row)]])
+
+
+class HintTests(TestCase):
+    def setUp(self):
+        self.clock = Clock("10:00:01")
+        self.db = Path(self.enterContext(TemporaryDirectory())) / "test.sqlite"
+        self.replies, self.calls = {}, []
+        url = self.enterContext(feeds(self.replies, self.calls))
+        snap, permit, _ = proof_fixture()
+        snap.update(focus=[B])
+        snap["refresh"].update(limits=dict(event=1, focus=1, market=2), batch_size=2)
+        self.plan = live_profile(url, snap, permit)
+        self.plan["sources"].extend(["AShareAPI", "ashare-api", "api.ashareapi.com", "multi"])
+        routes = self.routes = self.plan["routes"]
+        del routes["fallback"]
+        routes["quote_hint"] = dict(url=url+"v1/quote", source="AShareAPI", upstream="ashare-api",
+                                    format="ashareapi-quote", daily_limit=66, min_interval_ms=31000)
+        routes["breadth_hint"] = dict(routes["quote_hint"], url=url+"v1/changedist",
+                                      format="ashareapi-changedist", upstream="api.ashareapi.com")
+        self.replies["v1/quote"] = quote_hint()
+        self.replies["v1/changedist"] = breadth_hint()
+        self.replies["context"] = {k: permit[k] for k in ("calendar", "master", "market_roster")}
+        self.replies["context"]["clock_samples"] = snap["clock_samples"]
+        self.replies["primary"] = self.primary
+
+    def primary(self, query):
+        at = (self.clock.time - timedelta(seconds=1)).strftime("%H:%M:%S")
+        ticks = []
+        for e in query["entity_id"]:
+            if e == B:
+                continue
+            tick = wire(packet(e, at, "trade", 102))
+            tick["source"], tick["payload"]["upstream"] = "unit-quote", "unit-origin"
+            ticks.append(tick)
+        return ticks
+
+    def tick(self, seconds=0):
+        self.clock.time += timedelta(seconds=seconds)
+        job = run(self.db, self.plan, clock=self.clock, once=True)["session"]
+        return job, public_session(self.db, self.clock(), False)
+
+    def test_isolated_replays_share_quota_but_never_set_quote_clocks_or_market_counts(self):
+        job, view = self.tick()
+        self.assertEqual(job["hint_received"], 1)
+        self.assertEqual(self.calls[-1], ("v1/changedist", {}))
+        market = view["distribution_hint"]
+        self.assertEqual((market["up"], market["lower"], market["trade_date"]), (14, 0, None))
+        self.assertNotIn("discard this formatting", json.dumps(view))
+        self.assertEqual(self.tick(30)[0]["hint_received"], 0)
+        job, view = self.tick(1)
+        self.assertEqual(self.calls[-1], ("v1/quote", {"code": ["sz009997"]}))
+        self.assertEqual((job["hint_received"], job["formal"]), (1, False))
+        b = view["rows"][1]
+        self.assertEqual((b["price"], b["source_time"], b["timely"], b["status"]), (None, None, False, "缺失"))
+        basic = b["basic"]
+        self.assertEqual((basic["volume_lots"], basic["amount_cny"], basic["turnover_pct"],
+                          basic["reference"], basic["pct"]), ("10", "101000", "1.25", "100", "+1.00"))
+        self.assertNotIn("origin", basic)
+        self.assertEqual(view["coverage"]["market"]["received_10m"], 2)
+        self.tick(35)
+        self.assertEqual([k for k, _ in self.calls if k.startswith("v1/")], ["v1/changedist", "v1/quote"])
+        self.clock.time += timedelta(seconds=266)
+        expired = public_session(self.db, self.clock(), False)
+        self.assertNotIn("distribution_hint", expired)
+        self.assertNotIn("basic", expired["rows"][1])
+        self.assertEqual(verify_archive(self.db)["runs"], 0)
+
+    def test_quota_and_retry_after_apply_across_names_without_stalling_price_requests(self):
+        from tianshu.collection import Reader, RequestPending
+        self.replies["v1/changedist"].update(degraded=True, retry_after_s=150)
+        self.assertEqual(self.tick()[0]["state"], "partial")
+        self.tick(31)
+        self.assertEqual([k for k, _ in self.calls if k.startswith("v1/")], ["v1/changedist"])
+        self.assertGreater([k for k, _ in self.calls].count("primary"), 2)
+        reader = Reader(self.db, self.plan, self.clock)
+        self.assertEqual(reader.state["budgets"]["ashareapi"]["count"], 1)
+        with self.assertRaises(RequestPending):
+            reader.request("quote_hint", "intraday", phase="上午连续竞价", entity_id=[A])
+        self.tick(120)
+        self.assertEqual(self.calls[-1], ("v1/quote", {"code": ["sz009997"]}))
+        reader = Reader(self.db, self.plan, self.clock)
+        reader.state["budgets"]["ashareapi"]["count"] = 66
+        reader.save()
+        self.clock.time += timedelta(seconds=310)
+        with self.assertRaises(ConnectionRefusedError):
+            Reader(self.db, self.plan, self.clock).request("breadth_hint", "intraday", phase="上午连续竞价")
+        self.assertEqual([k for k, _ in self.calls].count("v1/changedist"), 1)
+
+    def test_gate_blocks_external_routes_over_budget_aggregation_and_multiple_codes(self):
+        from tianshu.collection import Reader
+        for invalid in (dict(url="https://api.ashareapi.com/v1/quote"), dict(url="http://127.0.0.1:17709/v1/quote"),
+                        dict(daily_limit=67), dict(min_interval_ms=30999), dict(upstream="multi"),
+                        dict(format="ashareapi-changedist")):
+            with self.subTest(invalid=invalid), patch.dict(self.routes["quote_hint"], invalid), self.assertRaises(ValueError):
+                validate(self.plan)
+        for name in ("daily", "reference", "primary", "context"):
+            for label in ("api.ashareapi.com", "AShareAPI", "multi"):
+                with patch.dict(self.routes[name], upstream=label), self.assertRaises(ValueError):
+                    validate(self.plan)
+        with patch.dict(self.routes["daily"], self.routes["quote_hint"], clear=True), self.assertRaises(ValueError):
+            validate(self.plan)
+        reader = Reader(self.db, self.plan, self.clock)
+        for keys in ([A, B], ["SH:stock:000001"], [], [A]*6):
+            with self.assertRaises(ValueError):
+                reader.request("quote_hint", "intraday", phase="上午连续竞价", entity_id=keys)
+        self.assertFalse(self.calls)
+
+    def test_an_aggregate_cannot_be_wrapped_as_a_timed_quote_or_reused_over_a_current_primary(self):
+        from tianshu.session import analyze_session
+        snapshot, permit, now = proof_fixture()
+        for alias in ("ashareapi", "api.ashareapi.com", "multi"):
+            permit["sources"].append(alias)
+            snapshot["observations"][-1]["payload"]["upstream"] = alias
+            with self.subTest(alias=alias), self.assertRaises(ValueError):
+                analyze_session(snapshot, permit, now)
+        del self.routes["breadth_hint"]
+        self.assertEqual(self.tick()[1]["rows"][1]["basic"]["value"], "101.00")
+        def recover(q):
+            ticks = self.primary(q)
+            if B in q["entity_id"]:
+                tick, = self.primary({"entity_id": [A]})
+                tick["entity_id"] = tick["payload"]["entity_id"] = B
+                ticks.append(tick)
+            return ticks
+        self.replies["primary"] = recover
+        current = self.tick(8)[1]["rows"][1]
+        self.assertEqual((current["price"], current["timely"]), ("102", True))
+        self.assertNotIn("basic", current)
+        self.assertEqual([k for k, _ in self.calls].count("v1/quote"), 1)
+
+    def test_corrupt_or_stale_originals_and_ambiguous_counts_do_not_create_observations(self):
+        from tianshu.quote_rows import read_hint
+        stock = proof_fixture()[1]["master"]["securities"][B]
+
+        def read(body):
+            return read_hint(body["endpoint"], body, json.dumps(body).encode(), self.clock(), "2026-07-07",
+                             entity=B, stock=stock)
+
+        for invalid in (dict(date="2026-07-06"), dict(code="sh009997"), dict(volume="1000"), dict(last="0"),
+                        dict(amount="0"), dict(low="101"), dict(turnover="-1"), dict(last=None),
+                        dict(exchange="1"), dict(open="103")):
+            body = quote_hint()
+            body["data"][0].update(invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                read(body)
+        for flags in (dict(stale=True), dict(stale_age_s=1), dict(degraded=True), dict(ok=1),
+                      dict(tier="pro"), dict(date="2026-07-06"), dict(trade_date="2026-07-06"),
+                      dict(retry_after_s=80)):
+            for orig in (quote_hint(), breadth_hint()):
+                with self.assertRaises(ValueError):
+                    read(orig | flags)
+        for change in (dict(上涨="--"), dict(跌停="4"), dict(涨停="15"), dict(平盘=0), dict(停牌="1.1"),
+                       dict(日期="2026-07-06")):
+            body = breadth_hint()
+            body["structured"][0].update(change)
+            body.pop("tables")
+            with self.assertRaises(ValueError):
+                read(body)
+        body = quote_hint()
+        body["data"][0]["turnover"] = "-"
+        self.assertNotIn("turnover_pct", read(body))
+        with self.assertRaises(ValueError):
+            read(dict(body, data=body["data"]*16))
+        for mismatch in (dict(上涨="11"), dict(交易日="2026-07-06")):
+            dist = breadth_hint()
+            dist["tables"][0][0].update(mismatch)
+            with self.assertRaises(ValueError):
+                read(dist)

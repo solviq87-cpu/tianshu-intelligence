@@ -202,6 +202,14 @@ _AK_SPOT = frozenset(("序号", "代码", "名称", "最新价", "涨跌幅", "�
                       "流通市值", "涨速", "5分钟涨跌", "60日涨跌幅", "年初至今涨跌幅"))
 
 
+def _basic_range(low_value, high_value, open_value, price, stock, lots, amount):
+    low, high, opening = map(_yuan, (low_value, high_value, open_value))
+    _check(low <= min(price, opening) <= max(price, opening) <= high
+           and stock.get("limit_down_cny", low) <= low and stock.get("limit_up_cny", high) >= high
+           and Fraction(low)*(lots*100-99) <= amount <= Fraction(high)*(lots*100+99),
+           "基础观察高低价与量额冲突")
+
+
 def _ak_summary(raw, stock, entity):
     _check(raw.keys() <= _AK_SPOT, "基础观察存在未绑定字段")
     _check(raw["名称"] == stock["name"], "名称与名册不符")
@@ -214,11 +222,7 @@ def _ak_summary(raw, stock, entity):
     lots = _in_units(_reported_number(raw["成交量"]), 1)
     result = _summary(stock, entity, price, prior, lots)
     amount = _price(_reported_number(raw["成交额"]))
-    low, high, opening = (_yuan(raw[k]) for k in ("最低", "最高", "今开"))
-    _check(low <= min(price, opening) <= max(price, opening) <= high
-           and stock.get("limit_down_cny", low) <= low and stock.get("limit_up_cny", high) >= high
-           and Fraction(low)*(lots*100-99) <= amount <= Fraction(high)*(lots*100+99),
-           "基础观察高低价与量额冲突")
+    _basic_range(raw["最低"], raw["最高"], raw["今开"], price, stock, lots, amount)
     _check((Fraction(pct)*100).denominator == 1, "原报涨幅精度不符")
     result.update(pct=f"{pct:+.2f}", amount_cny=str(amount))
     for key, label in (("turnover_pct", "换手率"), ("volume_ratio", "量比"), ("speed_raw", "涨速"),
@@ -288,3 +292,91 @@ def basic_rows(route, data, raw, stocks, requested, received):
         else:
             output[entity] = result
     return BasicRows(received, output, rejected)
+
+
+def hint_code(entities):
+    # The free reply need not echo a code. Never assign an array of days
+    # to a batch of symbols by position.
+    _check(isinstance(entities, list) and len(entities) == 1 and isinstance(entities[0], str)
+           and _STOCK.fullmatch(entities[0]), "低频观察仅接受一只沪深证券")
+    key = entities[0]
+    return key[:2].lower() + key[-6:]
+
+
+def _low_frequency_quote(body, key, stock, day):
+    code = hint_code([key])
+    rows = body["data"]
+    _check(body.get("code", code) == code and isinstance(rows, list) and 1 <= len(rows) <= 30,
+           "低频报价市场代码、数量或记录格式不符")
+    previous = None
+    for row in rows:
+        date = _local_stamp(row["date"], "%Y-%m-%d").date()
+        _check(row.get("code", code) == code and (not previous or date < previous),
+               "低频报价证券不一致、日期乱序或重复")
+        previous = date
+    row = rows[0]
+    _check(row["date"] == day and row.keys() <= {"date", "code", "open", "last", "high", "low",
+                                                 "volume", "amount", "turnover"},
+           "低频报价缺当日原报或字段有歧义")
+    # This feed has no reference close. Only the dated master knows the
+    # applicable reference, which may differ from yesterday's last print.
+    price, prior = _basic_price(row["last"], stock["reference_close_cny"], stock)
+    result = _summary(stock, key, price, prior, _in_units(_reported_number(row["volume"]), 1))
+    amount = _price(_reported_number(row["amount"]))
+    _basic_range(row["low"], row["high"], row["open"], price, stock, result["volume_lots"], amount)
+    if row.get("turnover") not in (None, "", "-"):
+        pct = _reported_number(row["turnover"])
+        _check(pct >= 0, "低频换手率不可为负")
+        result["turnover_pct"] = str(pct)
+    return dict(result, trade_date=day, amount_cny=str(amount), pct_basis="按当日名册适用前收与观察价计算")
+
+
+def _distribution(body, day):
+    items = body["structured"]
+    _check(isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict),
+           "涨跌分布缺少唯一的结构化汇总")
+    row = items[0]
+    tables = body.get("tables", [])
+    _check(isinstance(tables, list) and all(isinstance(t, list) for t in tables)
+           and sum(map(len, tables)) <= 30, "涨跌分布超出免费单次范围")
+    names = (("up", "上涨"), ("down", "下跌"), ("flat", "平盘"), ("halted", "停牌"),
+             ("upper", "涨停"), ("lower", "跌停"))
+    counts = {}
+    for field, name in names:
+        value = row[name]
+        _check(isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,5}", value), "涨跌分布家数不符")
+        counts[field] = int(value)
+    _check(counts["up"] + counts["flat"] + counts["down"] > 0
+           and counts["upper"] <= counts["up"] and counts["lower"] <= counts["down"],
+           "涨跌分布与涨跌停家数不符")
+    date_keys = ("date", "日期", "交易日")
+    _check(row.keys() <= {*(name for _, name in names), "上涨占比", *date_keys}, "涨跌分布字段有歧义")
+    dates = [item[k] for item in (body, row) for k in date_keys if k in item]
+    for table in tables:
+        for other in table:
+            _check(isinstance(other, dict) and all(name not in other or other[name] == row[name]
+                                                   for _, name in names)
+                   and all(other[k] == day for k in (*date_keys, "trade_date") if k in other),
+                   "涨跌分布汇总互相矛盾")
+    _check(all(d == day for d in dates), "涨跌分布原报日期不符")
+    return dict(counts, trade_date=day if dates else None)
+
+
+def read_hint(endpoint, body, raw, received, day, *, entity=None, stock=None):
+    """A local replay only. Do not emit timed quotes or market-risk evidence."""
+    fields = {"ok", "endpoint", "tier", "elapsed_ms", "source", "data", "stale", "degraded", "date"}
+    fields.update({"code"} if endpoint == "quote" else {"structured", "tables", "日期", "交易日"})
+    _check(endpoint in ("quote", "changedist") and isinstance(body, dict) and body.keys() <= fields
+           and body.get("ok") is True
+           and body.get("endpoint") == endpoint and body.get("tier") == "free"
+           and body.get("stale", False) is False and body.get("degraded", False) is False
+           and body.get("date", day) == day and received.astimezone(CHINA).date().isoformat() == day
+           and not _scheduled_closure(received.astimezone(CHINA).date())
+           and market_phase(received) in ("上午连续竞价", "下午连续竞价"), "低频观察已降级、过期或无效")
+    if endpoint == "quote":
+        result = _low_frequency_quote(body, entity, stock, day)
+    else:
+        result = _distribution(body, day)
+    return dict(result, source="AShareAPI", version="v1", received_time=_utc(received),
+                origin=sha256(raw).hexdigest(), display_until=_utc(min(phase_end(received),
+                    received + timedelta(minutes=5))))

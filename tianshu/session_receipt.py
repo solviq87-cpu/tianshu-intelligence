@@ -231,7 +231,7 @@ def _refresh_state(con, scope):
     return json.loads(frozen), digest
 
 
-def last_refresh(con, record, permit, now, *, basic=None, schedule=None):
+def last_refresh(con, record, permit, now, *, basic=None, schedule=None, hints=None):
     """Join the scheduler only to this exact live capture, within the same read."""
     if record[0] != "intraday":
         return None
@@ -246,6 +246,10 @@ def last_refresh(con, record, permit, now, *, basic=None, schedule=None):
         if basic is not None and data.get("basic_rows") and data.get("basic_scope") == _fingerprint(
                 [permit["master"]["securities"], permit["calendar"]["phase"]]):
             basic.update(data["basic_rows"])
+        if hints is not None and data.get("hints") and data.get("hint_scope") == _fingerprint(
+                [permit["master"]["securities"], permit["calendar"]["phase"]]):
+            hints.update({k: v for k, v in data["hints"].items()
+                          if parse_timestamp(v["received_time"]) <= now < parse_timestamp(v["display_until"])})
         return data["summary"]
     return None
 
