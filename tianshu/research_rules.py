@@ -11,6 +11,7 @@ from fractions import Fraction
 from math import isfinite
 
 from contracts.observation import parse_timestamp, validate_observation
+from tools.verify_daily import CHINA
 from .market import _percent
 from .strategy import observed_volume_ratio
 
@@ -115,8 +116,18 @@ def _explain(rule):
     return f"{label}在 {op}–{bound}{unit} 之间（含边界）"
 
 
+_OPENING = ("一进二", "弱转强", "竞价确认")
+_AUCTION_FIELDS = frozenset(r.split()[0] for name, *rules in _RULES if name in _OPENING for r in rules)
+
+
+def research_start(field, close):
+    if isinstance(field, str) and field in _AUCTION_FIELDS:
+        return close.astimezone(CHINA).replace(hour=9, minute=25)
+    return close
+
+
 def _maximum_age(name, field):
-    if name in ("一进二", "弱转强", "竞价确认", "尾盘确认"):
+    if name in _OPENING or name == "尾盘确认":
         return timedelta(seconds=15)
     if name in ("ROE质量", "现金流质量", "估值成长", "红利低波", "盈利加速", "景气龙头", "业绩公告", "回购进展"):
         return timedelta(days=550 if field == "roe_prior_year_pct" else 120)
@@ -347,10 +358,46 @@ def _check(rule, value):
     return Decimal(op) <= value <= n
 
 
+def _timed_fields(row, bars, proofs, day, frames):
+    """Replay only receipts frozen at the appropriate point. Never borrow closing indicators."""
+    if not frames:
+        return {}, {}
+    opening, late = {}, {}
+    close = parse_timestamp(day + "T15:00:00+08:00")
+    prior = Fraction(row["prior"])
+    if frame := frames.get("matched"):
+        source, at = frame["source"], frame["at"]
+        price = Fraction(frame["price"])
+        if not bars or price == bars[-1]["open"]:
+            opening = dict(auction_return_pct=(100 * (price / prior - 1), source), auction_final=(True, source))
+            for packet in proofs:
+                p = packet["payload"]
+                field = p["field"]
+                observed = parse_timestamp(p["observed_at"])
+                if (field not in _AUCTION_FIELDS or observed < source or parse_timestamp(p["recorded_at"]) > at
+                        or parse_timestamp(packet["received_time"]) > at):
+                    continue
+                if field in opening:
+                    if opening[field][0] != p["value"]:
+                        opening = {}
+                        break
+                else:
+                    opening[field] = p["value"], observed
+    if frame := frames.get("trade"):
+        source = frame["source"]
+        price, high, low = (Fraction(frame[k]) for k in ("price", "high", "low"))
+        if low <= price <= high and low < high and (not bars or bars[-1]["low"] <= low < high <= bars[-1]["high"]):
+            minutes = Fraction((close - source) // timedelta(microseconds=1), 60_000_000)
+            late = dict(minutes_to_close=(minutes, source), close_location=((price - low) / (high - low), source),
+                        daily_return_pct=(100 * (price / prior - 1), source))
+    return opening, late
+
+
 def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_closes=None, raw_ratio=None,
-             industry_counts=None, closing_board=None):
+             industry_counts=None, closing_board=None, frames=None):
     """Return experimental checks only. Missing evidence supersedes a partial score."""
     data = research_evidence(proofs, row["entity_id"], day, cutoff)
+    opening, late = _timed_fields(row, bars, proofs, day, frames)
     observed = parse_timestamp(row["source_time"])
     if observed > cutoff:
         raise ValueError("日线时刻晚于研究判定")
@@ -397,14 +444,24 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
     results = []
     for name, *rules in _RULES:
         reasons, outcomes = [], []
+        inputs, at = data, cutoff
+        if name in _OPENING or name == "尾盘确认":
+            inputs = opening if name in _OPENING else late
+            if inputs:
+                frame = frames["matched" if name in _OPENING else "trade"]
+                at = frame["at"]
+                reasons.append(f"仅按当时收件回看，行情 {frame['source'].astimezone(CHINA).time()}，"
+                               f"核对 {at.astimezone(CHINA).time()}")
+            else:
+                reasons.append("缺当时有效的开盘撮合" if name in _OPENING else "缺尾盘连续成交及其当时区间")
         for rule in rules:
             field = rule.split()[0]
-            if field not in data:
+            if field not in inputs:
                 passed, detail = None, "缺少证据"
-            elif cutoff - data[field][1] > _maximum_age(name, field):
+            elif at - inputs[field][1] > _maximum_age(name, field):
                 passed, detail = None, "证据已过期"
             else:
-                value = data[field][0]
+                value = inputs[field][0]
                 passed = _check(rule, value)
                 with localcontext(Context(prec=9)):
                     shown = Decimal(value.numerator) / value.denominator if isinstance(value, Fraction) else value

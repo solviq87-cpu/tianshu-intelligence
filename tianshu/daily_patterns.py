@@ -564,6 +564,7 @@ def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=N
                 shape(61, "倍量过左峰", lambda _: _result("倍量过左峰", *left)), strong]
     trends = _trends(row, bars, f, strong)
     assessments = research(row, bars, f.get("research", []), trade_date, cutoff,
+                           frames=(session_row or {}).get("_research_frames"),
                            closing_board=f.get("closing_board"),
                            raw_ratio=f.get("observed_volume_ratio"), industry_counts=industry_counts,
                            main_inflows=main_inflows, shanghai_closes=shanghai_closes)

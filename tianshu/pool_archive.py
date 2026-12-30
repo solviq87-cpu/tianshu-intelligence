@@ -34,7 +34,7 @@ from .session import MOMENTUM_FIELDS
 from .session_receipt import _decode, reconcile_preseal, reconcile_screen
 from .wash_pool import WASH_POOL_FIELDS, wash_pool_projection
 from .wash import WASH_FIELDS, wash_evidence
-from .research_rules import research_evidence
+from .research_rules import research_evidence, research_start
 
 
 _FIELDS = {
@@ -244,7 +244,8 @@ def validate_inputs(evidence, close, verified, known, replay):
         validate(evidence["relay_review"], RELAY_FIELDS)
     if "research" in evidence:
         for packet in evidence["research"]:
-            validate(packet, _RESEARCH)
+            start = research_start(packet["payload"].get("field"), close)
+            _bound_payload(packet, evidence, entity, _RESEARCH, start, verified, known, replay)
         research_evidence(evidence["research"], entity, evidence["trade_date"], known)
 
 

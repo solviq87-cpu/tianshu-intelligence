@@ -285,6 +285,67 @@ def capture_closing(con, db, run, now, *, packet, received, upstream, permit):
     _persist(db, data, rights, view, now, None, connection=con)
 
 
+def _research_frames(con, run, view):
+    """Bind original intraday snapshots for closing research, never for a live order.
+
+    Use one fixed observation point per phase (the last capture in the
+    window), not the day's best result. Recheck identity, clock and other
+    batches at that point. A later receipt cannot complete the old frame.
+    """
+    day, batch, mode = view["trade_date"], view["batch_id"], view["mode"]
+    through = parse_timestamp(run["as_of"])
+    current = {r["entity_id"]: r for r in view["rows"]}
+    for kind, first, end in (("matched", "09:25:00", "09:26:15"), ("trade", "14:45:00", "14:57:00")):
+        start = parse_timestamp(day + "T" + first + "+08:00")
+        stop = parse_timestamp(day + "T" + end + "+08:00")
+        record = con.execute("""SELECT * FROM captures WHERE mode=? AND trade_date=? AND batch_id=?
+                                AND as_of>=? AND as_of<? AND as_of<=? ORDER BY as_of DESC LIMIT 1""",
+                             (mode, day, batch, _utc(start), _utc(stop), _utc(through))).fetchone()
+        if not record:
+            continue
+        snapshot, permit = _decode(record)
+        at = parse_timestamp(snapshot["as_of"])
+        if (parse_timestamp(permit["valid_until"]) <= through
+                or permit["calendar"]["rules_version"] != view["rules_version"]):
+            continue
+        frame = analyze_session(snapshot, permit, at, history=_other_quotes(con, snapshot, permit, at))
+        eligible = {}
+        for row in frame["rows"]:
+            closed = current.get(row["entity_id"])
+            if (not closed or row["status"] != "观察" or row.get("kind") != kind or not row["fresh"]
+                    or mode == "intraday" and not row["timely"]
+                    or (row["name"], row["sector"]) != (closed["name"], closed["sector"])
+                    or Decimal(row["prior"]) != Decimal(closed["prior"])):
+                continue
+            source = parse_timestamp(row["source_time"])
+            if source < start or (kind == "matched" and source.astimezone(CHINA).minute != 25):
+                continue
+            if kind == "matched":
+                original = closed["auction"].get("matched")
+                if not original or Decimal(original["price"]) != Decimal(row["price"]):
+                    continue
+            eligible[row["entity_id"]] = row
+        if not eligible:
+            continue
+        # Only the selected receipt can supply a positive price range. Other
+        # batches may veto it but cannot supply any missing field.
+        for packet in reversed(snapshot["observations"]):
+            key = packet["entity_id"]
+            row = eligible.get(key)
+            if not row or packet["source_time"] != row["source_time"] or _fingerprint(packet) != row["observation_id"]:
+                continue
+            del eligible[key]
+            observation = dict(at=at, source=parse_timestamp(row["source_time"]), price=Decimal(row["price"]))
+            if kind == "trade":
+                detail = packet["payload"].get("trade_detail") or {}
+                if not detail.get("high_cny") or not detail.get("low_cny"):
+                    continue
+                observation.update(high=detail["high_cny"], low=detail["low_cny"])
+            current[key].setdefault("_research_frames", {})[kind] = observation
+            if not eligible:
+                break
+
+
 def session_for_run(con, run):
     """The most recent matching decision-time capture, never a later correction."""
     if not _exists(con):
@@ -332,6 +393,8 @@ def session_for_run(con, run):
                 item["_auction_cny"] = str(amount)
     from .session_selection import apply_screens
     apply_screens(con, view, cutoff)
+    if run.get("frozen_inputs"):
+        _research_frames(con, run, view)
     view["mode"] = run["mode"]
     return view
 
