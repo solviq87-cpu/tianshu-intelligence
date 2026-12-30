@@ -231,7 +231,7 @@ def _market(db, reader, required_bytes, finished):
         if (prior and local < parse_timestamp(prior["next"])
                 and (prior["phase"] == phase or prior["state"] == "closed")):
             return {"session": prior}
-        from .refresh import _Resume
+        from .session_receipt import _Resume
         if "resume" not in finished:
             finished["resume"] = _Resume()
         name = "session-" + phase

@@ -22,7 +22,7 @@ from .chart_evidence import BASES
 from .market import overview
 from .facts import _fingerprint
 from .evidence import project_evidence
-from .session_store import public_session, session_scope
+from .session_store import session_scope, session_reader
 from .pool_archive import public_pools
 from .maintenance import status
 from .operations import service, capacity, _read, _exists
@@ -180,6 +180,7 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
 
 def handler(db, demo, required_bytes=None):
     demonstration = demo
+    read_session = session_reader(db, demo, lambda: datetime.now(timezone.utc))
 
     class Workbench(Access, BaseHTTPRequestHandler):
         demo = demonstration
@@ -281,7 +282,7 @@ def handler(db, demo, required_bytes=None):
                 if path == "/api/session":
                     fields = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     if not fields:
-                        return self.send_json(public_session(db, datetime.now(timezone.utc), demo))
+                        return self.send_json(read_session())
                     if fields.keys() != {"signal", "snapshot"} or any(len(v) != 1 for v in fields.values()):
                         return self.reply(400, "text/plain", b"Invalid price reference")
                     from .price_progress import read_progress

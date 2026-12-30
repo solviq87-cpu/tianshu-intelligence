@@ -270,7 +270,7 @@ class SessionWorkerTests(TestCase):
         from hashlib import sha256
         import json
         import sqlite3
-        from tianshu.refresh import _decode
+        from tianshu.session_receipt import _decode
 
         results, counts, stop = [], [], Event()
         self.plan["intraday"]["focus"] = [B]
@@ -291,7 +291,7 @@ class SessionWorkerTests(TestCase):
             if len(counts) == 3:
                 stop.set()
 
-        with patch.object(stop, "wait", advance), patch("tianshu.refresh._decode", wraps=_decode) as decode:
+        with patch.object(stop, "wait", advance), patch("tianshu.session_receipt._decode", wraps=_decode) as decode:
             run(self.db, self.plan, clock=self.clock, stop=stop, report=results.append)
         self.assertEqual(decode.call_count, 1)
         self.assertEqual(results[-1]["session"]["state"], "rejected")

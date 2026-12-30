@@ -409,3 +409,210 @@ class ActiveRefreshTests(TestCase):
         rows = public_session(self.db, self.clock(), False)["rows"]
         self.assertEqual([r["price"] for r in rows], ["104"] * 3)
         self.assertEqual([r["fresh"] for r in rows], [False, True, False])
+
+    def test_local_viewer_reselects_after_read_and_rechecks_roster_expiry_and_archive(self):
+        from tianshu.session_receipt import _decode
+        from tianshu.session_store import session_reader
+        data, permit, now = seed()
+        ingest_session(self.db, data, permit, now)
+        start = self.clock.time
+        calls = []
+
+        def during_read():
+            calls.append(1)
+            if len(calls) == 2:
+                # This write must be possible between the initial read and
+                # the final projection, even from a separate connection.
+                self.process(lambda route, keys: [self.quote(e, 105, route=route) for e in keys])
+            return self.clock()
+
+        viewer = session_reader(self.db, False, during_read)
+        with patch("tianshu.session_receipt._decode", wraps=_decode) as decode:
+            new = viewer()
+            self.assertEqual([r["price"] for r in new["rows"]], ["105"] * 3)
+            new["rows"][0]["auction"]["matched"]["price"] = "108"
+            self.clock.time = start + timedelta(seconds=16)
+            refreshed = viewer()
+            self.assertEqual(refreshed["rows"][0]["auction"]["matched"]["price"], "99")
+            self.assertFalse(any(row["fresh"] for row in refreshed["rows"]))
+            # One cold read in the viewer and one in the independent writer.
+            self.assertEqual(decode.call_count, 2)
+        with closing(sqlite3.connect(self.db)) as con:
+            latest = con.execute("SELECT * FROM captures ORDER BY rowid DESC LIMIT 1").fetchone()
+        previous, original = _decode(latest)
+        original["master"]["securities"][A].update(trade_status="suspended", tradable=False)
+        original["master"]["known_at"] = previous["as_of"]
+        previous["as_of"] = self.clock().isoformat()
+        ingest_session(self.db, previous, original, self.clock())
+        row = viewer()["rows"][0]
+        self.assertEqual((row["price"], row["status"]), (None, "暂停"))
+        self.clock.time = parse_timestamp(permit["valid_until"])
+        self.assertIn("授权已到期", viewer()["unavailable"])
+        with closing(sqlite3.connect(self.db)) as con:
+            con.execute("UPDATE captures SET frozen=frozen||' ' WHERE rowid=(SELECT max(rowid) FROM captures)")
+            con.commit()
+        with self.assertRaisesRegex(ValueError, "摘要"):
+            viewer()
+
+    def delayed_projection(self, fetch):
+        from tianshu.refresh import _trial
+
+        def slow(*args):
+            result = _trial(*args)
+            self.clock.time = max(self.clock.time, parse_timestamp(ts("10:00:03")))
+            return result
+
+        with patch("tianshu.refresh._trial", side_effect=slow):
+            return self.process(fetch)
+
+    def test_expiry_during_projection_only_cancels_that_security(self):
+        self.clock = Clock("10:00:02")
+        data, permit, now = seed()
+        data.update(observations=[], focus=[], suspected=[])
+        permit["master"]["securities"].pop(C)
+        data["refresh"].update(batch_size=2, limits=dict(market=2, focus=0, event=0))
+        ingest_session(self.db, data, permit, now)
+
+        def fetch(route, entities):
+            values = []
+            for e in entities:
+                early = route == "primary" and e == A
+                value = self.quote(e, 101 if e == A else 103, route=route,
+                                   stamp="09:59:48" if early else "10:00:02")
+                value["payload"]["valid_until"] = ts("10:00:03" if early else "10:00:17")
+                values.append(value)
+            return values
+
+        stats = self.delayed_projection(fetch)
+        self.assertEqual(self.calls, [("primary", [A, B]), ("fallback", [A])])
+        self.assertEqual((stats["cancelled"], stats["accepted"]), (1, 2))
+        rows = public_session(self.db, self.clock(), False)["rows"]
+        self.assertEqual([(r["price"], r["source"]) for r in rows],
+                         [("101", "unit-fill"), ("103", "unit-quote")])
+
+    def test_one_late_print_cannot_suppress_a_distinct_newer_tick(self):
+        data, permit, now = seed()
+        data.update(observations=[], focus=[], suspected=[])
+        permit["master"]["securities"].pop(B)
+        permit["master"]["securities"].pop(C)
+        ingest_session(self.db, data, permit, now)
+
+        def fetch(route, entities):
+            early = self.quote(A, 103, stamp="09:59:48")
+            early["payload"]["valid_until"] = ts("10:00:03")
+            current = self.quote(A, 101, stamp="10:00:02")
+            current["payload"]["valid_until"] = ts("10:00:17")
+            return [current, early]
+
+        stats = self.delayed_projection(fetch)
+        self.assertEqual(self.calls, [("primary", [A])])
+        self.assertEqual((stats["cancelled"], stats["accepted"]), (1, 1))
+        row, = public_session(self.db, self.clock(), False)["rows"]
+        self.assertEqual((row["price"], row["source_time"]), ("101", ts("10:00:02")))
+
+    def test_earlier_validity_never_picks_a_winner_from_a_same_time_conflict(self):
+        data, permit, now = seed()
+        data.update(observations=[], focus=[], suspected=[])
+        permit["master"]["securities"].pop(B)
+        permit["master"]["securities"].pop(C)
+        ingest_session(self.db, data, permit, now)
+        del self.policy["fallback"]
+
+        def fetch(route, entities):
+            short = self.quote(A, 103)
+            short["payload"]["valid_until"] = ts("10:00:03")
+            other = self.quote(A, 101)
+            other["payload"]["valid_until"] = ts("10:00:15")
+            return [other, short]
+
+        stats = self.delayed_projection(fetch)
+        self.assertEqual((stats["cancelled"], stats["accepted"]), (2, 0))
+        row, = public_session(self.db, self.clock(), False)["rows"]
+        self.assertIsNone(row["price"])
+
+    def test_conflicting_focus_events_do_not_hide_an_unrelated_move(self):
+        data, rights, now = seed()
+        data.update(observations=[], focus=[], suspected=[])
+        data["refresh"].update(batch_size=2, limits=dict(market=0, focus=0, event=2))
+        ingest_session(self.db, data, rights, now)
+        incoming = [self.quote(B, "合成异动", kind="move")]
+        incoming.extend(self.quote(A, "合成变更", kind=k) for k in ("focus_in", "focus_out"))
+        stats = self.process(lambda route, keys: [self.quote(e) for e in keys], incoming)
+        self.assertEqual((stats["rejected"], self.calls), (2, [("primary", [B])]))
+        left, right, _ = public_session(self.db, self.clock(), False)["rows"]
+        self.assertFalse(left["events"])
+        self.assertEqual((right["price"], right["events"][0]["reason"]), ("101", "合成异动"))
+
+    def test_sibling_expiry_never_discards_evidence_that_pauses_an_existing_signal(self):
+        from tests.test_session_signals import confirmed, pending
+
+        del self.policy["fallback"]
+        for expiry, cancelled, falling in (("10:00:04", 0, False), ("10:00:03", 1, False),
+                                            ("10:00:03", 1, True)):
+            with self.subTest(expiry=expiry, falling=falling):
+                self.db = self.db.with_name(f"signal-{cancelled}-{falling}.sqlite")
+                self.clock = Clock("10:00:02")
+                history(self.db)
+                data, rights, now = confirmed()
+                data.update(focus=[A, B])
+                data["refresh"].update(batch_size=2, limits=dict(market=0, focus=2, event=0))
+                ingest_session(self.db, data, rights, now)
+                self.assertEqual(pending(self.db, now)[0]["state"], "待审核")
+
+                def contradictory(route, ids):
+                    self.assertEqual(ids, [A, B])
+                    a, b = deepcopy(data["observations"][:2])
+                    a["received_time"] = self.clock().isoformat()
+                    if falling:
+                        a["source_time"] = ts("10:00:02")
+                        a["payload"].update(price_cny_unadjusted=10, valid_until=ts("10:00:12"))
+                    else:
+                        a["payload"]["trade_detail"] = dict(name="合成0", volume=10_000, volume_unit="share",
+                                                            amount=100_000, amount_unit="CNY")
+                    b.update(source_time=ts("09:59:53"), received_time=self.clock().isoformat())
+                    b["payload"]["valid_until"] = ts(expiry)
+                    return [a, b]
+
+                stats = self.delayed_projection(contradictory)
+                self.assertEqual(stats["cancelled"], cancelled)
+                view = public_session(self.db, self.clock(), False)
+                self.assertFalse(view["formal"])
+                queue = pending(self.db, self.clock())
+                if falling:
+                    self.assertEqual(view["rows"][0]["price"], "10")
+                    self.assertCountEqual([(s["state"], s["change"]) for s in queue],
+                                          [("待审核", "已撤回"), ("已撤回", "有效")])
+                else:
+                    self.assertCountEqual([s["state"] for s in queue], ["暂停待核", "已被更新"])
+
+    def test_a_concurrent_read_can_advance_the_clock_but_a_real_rollback_still_stops(self):
+        from contextlib import contextmanager
+        from tianshu.journal import _transaction, _utc
+        from tianshu.session_store import _clock_progress
+        data, rights, now = seed()
+        data.update(observations=[], focus=[], suspected=[])
+        data["refresh"].update(batch_size=3, limits=dict(market=3, focus=0, event=0))
+        ingest_session(self.db, data, rights, now)
+        overlap = []
+
+        @contextmanager
+        def before_write(db, instant):
+            if self.calls and not overlap:
+                # Another connection read the tape while the quote writer
+                # was preparing its commit, before it acquired the DB lock.
+                current = self.clock()
+                overlap.append(current)
+                with _transaction(db, current) as (con, _):
+                    self.assertTrue(_clock_progress(con, _utc(current)))
+            with _transaction(db, instant) as locked:
+                yield locked
+
+        with (patch("tianshu.refresh._transaction", before_write),
+              patch("tianshu.session_store._transaction", before_write)):
+            stats = self.process(lambda route, keys: [self.quote(e, route=route) for e in keys])
+        self.assertEqual(stats["accepted"], 3)
+        self.assertGreaterEqual(parse_timestamp(stats["checked_at"]), overlap[0])
+        self.assertEqual(public_session(self.db, self.clock(), False)["coverage"]["available"], 3)
+        self.clock.time -= timedelta(seconds=1)
+        with self.assertRaisesRegex(ValueError, "回拨"):
+            self.process(None)

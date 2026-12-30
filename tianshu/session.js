@@ -104,13 +104,13 @@ function wireSessionDaily(area,daily){
     if(link)b.onclick=()=>openStock(link.batch,link.row);
   }
 }
-function sessionRows(rows,open,daily){
+function sessionRows(rows,open,daily,lazy=false){
   return rows.map(r=>`<details data-entity="${esc(r.entity_id)}" ${open.has(r.entity_id)?"open":""}>
       <summary class="session-row"><span><b>${esc(r.name)}</b><small>${esc(code(r))}</small></span>
       <span>${r.price===null?"—":price(r.price)}${r.pct==null?"":` <b class="${changeClass(r)}">${esc(r.pct)}%</b>`}
         <small>前收 ${price(r.prior)}${r.price===null?"":r.kind==="indicative"?" · 指示价":r.timely?" · 已核时":" · 仅观察"}</small></span>
       <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":""}${r.formal?"信号有效":esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
-      ${icon("down")}</summary><dl>${sessionEvidence(r)}</dl>
+      ${icon("down")}</summary><dl>${!lazy||open.has(r.entity_id)?sessionEvidence(r):""}</dl>
       ${daily.has(r.entity_id)?`<button class="text-link" data-session-daily="${esc(r.entity_id)}">查看同批日线判定 →</button>`:""}</details>`).join("");
 }
 function renderSession(area,data){
@@ -140,14 +140,23 @@ function renderSession(area,data){
       <p>${esc(data.time_proof.state)}${data.time_proof.measured_at?" · 测于 "+esc(clock(data.time_proof.measured_at))+"，偏差 "+data.time_proof.offsets_ms.at(-1)+" 毫秒":""}。${data.time_proof.valid?"核对时满足报价时效 "+c.timely+" 只。":"即时资格暂停。"}</p>
       <p class="muted">${marketWindow(c.market)}</p></div>
     ${screenPanel(data)}
-    <div class="panel data-panel"><div class="section-head"><h2>竞价、封板与异动</h2>
+    <div class="panel data-panel" data-session-rows><div class="section-head"><h2>竞价、封板与异动</h2>
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>
-    ${sessionRows(data.rows,open,daily)}</div>
+    ${sessionRows(data.rows,open,daily,true)}</div>
     <div class="panel data-panel"><div class="section-head"><h2>刷新安排</h2><small>按本批预算核算，页面本身不采集行情</small></div>
     ${plan.batches.map(s=>`<p class="check">${lanes[s.lane]}　${s.entities.map(ticker).join("、")}</p>`).join("")||'<p class="muted">当前没有可执行的刷新批次</p>'}
     ${plan.waiting.length?'<p>在途或等待　'+plan.waiting.map(ticker).join("、")+'</p>':""}
     ${plan.cancelled.length?'<p>已超时　'+plan.cancelled.map(ticker).join("、")+'</p>':""}
     ${plan.backoff.map(e=>`<p>${ticker(e.entity_id)} · ${why[e.reason]}，暂停重试</p>`).join("")}</div>`;
+  // Do not rebuild thousands of hidden evidence panels on every quote.
+  // An opened row always uses the same local response as its summary.
+  const tape=new Map(data.rows.map(r=>[r.entity_id,r]));
+  area.querySelector("[data-session-rows]").addEventListener("toggle",event=>{
+    const item=event.target, row=tape.get(item.dataset.entity);
+    if(!row||!item.open)return;
+    const details=item.querySelector("dl");
+    if(details&&!details.hasChildNodes())details.innerHTML=sessionEvidence(row);
+  },true);
   wireSessionDaily(area,daily);
   for(const button of area.querySelectorAll("[data-screen-stock]")){
     button.onclick=()=>{

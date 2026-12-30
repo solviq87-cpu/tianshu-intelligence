@@ -3,14 +3,15 @@
 from contextlib import nullcontext
 from decimal import Decimal
 from hashlib import sha256
+from threading import Lock
 import json
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, traded_scope
-from .session import _EVENTS, _reading, analyze_session
-from .session_receipt import _decode, last_refresh
+from .session import _EVENTS, _reading, analyze_session, _analyze
+from .session_receipt import _decode, _freeze, _Resume, last_refresh
 
 
 def _exists(con):
@@ -85,22 +86,6 @@ def ingest_session(db, snapshot, permit, now, *, demo=False, on_commit=None, gua
         with batch_guard(db, "session", snapshot, now, permit=permit, required_bytes=required_bytes):
             return _persist(db, snapshot, permit, view, now, on_commit)
     return _persist(db, snapshot, permit, view, now, on_commit)
-
-
-def _freeze(snapshot, permit, receipts):
-    """Reuse the exact canonical strings just verified for this live append."""
-    def encoded(packet):
-        saved, _, _, raw = receipts[id(packet)]
-        _check(saved is packet, "行情原件与已核验内容不符")
-        return raw
-
-    def field(key):
-        if key == "observations":
-            return "[" + ",".join(map(encoded, snapshot[key])) + "]"
-        return _canonical(snapshot[key])
-
-    body = ",".join(_canonical(k) + ":" + field(k) for k in sorted(snapshot))
-    return "[{" + body + "}," + _canonical(permit) + "]"
 
 
 def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None, append_to=None, on_append=None):
@@ -358,19 +343,57 @@ def public_session(db, now, demo):
         return session_at(con, now, demo)
 
 
-def session_at(con, now, demo):
-    """Use the caller's transaction for a consistent current projection."""
+def _current(con, now, demo):
     instant = _utc(now)
     if not _exists(con):
         return None
-    record = con.execute("""SELECT * FROM captures WHERE rowid=(
+    return con.execute("""SELECT * FROM captures WHERE rowid=(
                             SELECT rowid FROM captures WHERE (mode='synthetic')=? AND as_of<=?
                             ORDER BY (mode='intraday' AND trade_date=?) DESC, as_of DESC,
                                      mode='intraday' DESC, rowid DESC LIMIT 1)""",
                          (demo, instant, now.astimezone(CHINA).date().isoformat())).fetchone()
+
+
+def session_reader(db, demo, clock):
+    """Create one short-lived cache for the local service. Never cache a verdict."""
+    from .batch import _read
+    lock, cache = Lock(), _Resume()
+
+    def read():
+        with lock:
+            if not db.exists():
+                return None
+            now = clock()
+            # Parse large histories without holding the writer lock. The
+            # authoritative transaction below reselects the latest capture,
+            # checks its full digest and recomputes at the new decision clock.
+            if not demo:
+                with _read(db) as con:
+                    initial = _current(con, now, demo)
+                if initial and initial[0] == "intraday" and initial[:5] != cache.index:
+                    data, rights = cache.read(initial, viewer=True)
+                    if (now < parse_timestamp(rights["valid_until"])
+                            and data["trade_date"] == now.astimezone(CHINA).date().isoformat()):
+                        _analyze(data, rights, now, cache=cache)
+                del initial
+            checked = clock()
+            _check(checked >= now, "盘中回读时钟回拨")
+            with _transaction(db, checked) as (con, _):
+                locked = clock()
+                _check(locked >= checked, "盘中回读时钟回拨")
+                return session_at(con, locked, demo, cache=cache)
+    return read
+
+
+def session_at(con, now, demo, *, cache=None):
+    """Use the caller's transaction for a consistent current projection."""
+    record = _current(con, now, demo)
     if record is None:
         return None
-    data, rights = _decode(record)
+    instant = _utc(now)
+    if record[0] != "intraday":
+        cache = None
+    data, rights = cache.read(record, viewer=True) if cache else _decode(record)
     if data["mode"] == "intraday":
         if not _clock_progress(con, instant):
             return {"unavailable": "本机时间发生回拨，请校准时钟再读取盘中观测。"}
@@ -379,7 +402,7 @@ def session_at(con, now, demo):
     last = last_refresh(con, record, rights, now)
     if now >= parse_timestamp(rights["valid_until"]):
         return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
-    result = analyze_session(data, rights, now, history=_other_quotes(con, data, rights, now))
+    result = _analyze(data, rights, now, history=_other_quotes(con, data, rights, now), cache=cache)
     result["checked_at"] = now.isoformat() if data["mode"] == "intraday" else result["as_of"]
     result["last_refresh"] = last
     from .session_selection import apply_screens

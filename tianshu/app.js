@@ -1,7 +1,8 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"}[c]));
-const clock = (s) => new Date(s).toLocaleTimeString("zh-CN", {timeZone:"Asia/Shanghai",hour12:false});
+const chinaTime = new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hour12:false,hour:"2-digit",minute:"2-digit",second:"2-digit"});
+const clock = s => chinaTime.format(new Date(s));
 const stamp = s => new Date(s).toLocaleDateString("sv-SE", {timeZone:"Asia/Shanghai"})+" "+clock(s)+(s.match(/\.\d+/)?.[0]||"");
 const labels = {all:"全部证券",eligible:"入选",observe:"观察",blocked:"风险拦截",no_match:"未入选"};
 const icons = {
@@ -15,7 +16,8 @@ const icons = {
 };
 const icon = key => '<svg viewBox="0 0 24 24" aria-hidden="true">'+icons[key]+'</svg>';
 const badge = status => '<span class="badge '+status+'">'+labels[status]+'</span>';
-const price = n => Number(n).toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:6});
+const priceDisplay = new Intl.NumberFormat("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:6});
+const price = n => priceDisplay.format(Number(n));
 const readable = s => s.replace(/-?\d+\.\d{5,}(?= 分|%)/g, n => "约"+Number(n).toFixed(4));
 function yuan(value){
   if(value===null)return "缺失";

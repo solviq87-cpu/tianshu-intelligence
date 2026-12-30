@@ -1,6 +1,7 @@
 """One intraday scheduler for local arrivals and authorised live adapters."""
 
 from collections import defaultdict
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -14,8 +15,8 @@ from .collection_state import RequestPending
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, _text
 from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source,
-                      _analyze, market_phase, validate_screen)
-from .session_receipt import _decode, _verify_bytes, _refresh_state as _state, last_refresh
+                      _analyze, _trial, market_phase, validate_screen)
+from .session_receipt import _decode, _Resume, _refresh_state as _state, last_refresh
 from .session_store import _exists, _other_quotes, _persist
 
 _FAILURES = {"timeout", "rate_limit", "zero_fields", "conflict"}
@@ -146,43 +147,14 @@ def _unpack(item, routes, permit, now):
     return route, entries
 
 
-class _Resume:
-    """Keep one private, verified capture only while its scheduler is alive.
-
-    It never holds a decision. The SQLite record, clock, permit, current roster,
-    signal and risk state are checked on every cycle, including a cache hit.
-    """
-    def __init__(self):
-        self.index = self.stocks = self.grouped = self.originals = None
-        self.receipts, self.timelines = {}, {}
-
-    def read(self, record):
-        if record[:5] == self.index:
-            _verify_bytes(record)
-        else:
-            self.snapshot, self.permit = _decode(record)
-            self.index = record[:5]
-            self.stocks = self.grouped = self.originals = None
-            self.receipts.clear()
-            self.timelines.clear()
-        return self.snapshot, self.permit
-
-    def appended(self, snapshot, digest):
-        self.snapshot = snapshot
-        self.index = (*self.index[:3], _utc(snapshot["as_of"]), digest)
-
-    def discard_trials(self):
-        # A rejected or timed-out trial must not keep growing this cache.
-        packets = self.snapshot["observations"]
-        if len(self.receipts) > len(packets):
-            self.receipts = {id(p): self.receipts[id(p)] for p in packets if id(p) in self.receipts}
-
-
 class _Round:
     def __init__(self, db, policy, clock, resume=None):
         self.db, self.policy, self.clock = db, policy, clock
         start = clock()
         with _transaction(db, start) as (con, _):
+            locked = clock()
+            _check(locked >= start, "本机时间发生回拨")
+            start = locked
             record = _latest(con)
             _check(record, "请先导入获准当日盘中批次")
             self.resume = resume or _Resume()
@@ -250,10 +222,25 @@ class _Round:
                        digest TEXT NOT NULL, frozen TEXT NOT NULL, PRIMARY KEY(trade_date,batch_id))""")
         con.execute("INSERT OR REPLACE INTO local_refresh VALUES(?,?,?,?)", (*self.scope, self.digest, frozen))
 
+    @contextmanager
+    def _locked(self, now):
+        # UI reads also move the persistent clock forward. Sample again
+        # after the writer lock and re-evaluate the entire live decision at
+        # that point. No caller-supplied timestamp or future DB watermark is
+        # allowed to move this clock forward.
+        with _transaction(self.db, now) as (con, _):
+            now = self.now()
+            self._check_clock(con, now)
+            yield con, now
+
     def _commit(self, packets, now, *, screen=None):
+        with self._locked(now) as (con, now):
+            self._commit_locked(con, packets, now, screen=screen)
+
+    def _commit_locked(self, con, packets, now, *, screen=None):
         if not packets and screen is None:
-            with _transaction(self.db, now) as (con, _):
-                self._write(con, self.capture, now)
+            self.view = self._project(self.snapshot, now)
+            self._write(con, self.capture, now)
             return
         _check(now > parse_timestamp(self.snapshot["as_of"]), "本机批次时刻未前进，不改写原件")
         snapshot = self.snapshot | dict(as_of=now.isoformat(), observations=self.snapshot["observations"] + packets,
@@ -261,11 +248,12 @@ class _Round:
         # A price refresh is never another ranking publication.
         snapshot.pop("screen", None)
         if screen is not None:
+            _check(now < parse_timestamp(screen["payload"]["valid_until"])
+                   and _millis(now-parse_timestamp(screen["received_time"])) < self.policy["timeout_ms"],
+                   "筛选窗口已过期")
             snapshot["screen"] = screen
         self.view = self._project(snapshot, now)
-        # Commit the same verified view, with its digest computed from the
-        # exact stored bytes. The transaction rechecks its immutable parent.
-        digest = _persist(self.db, snapshot, self.permit, self.view, now, None,
+        digest = _persist(self.db, snapshot, self.permit, self.view, now, None, connection=con,
                           append_to=(self.snapshot, self.capture, self.resume.receipts),
                           on_append=lambda con, key: self._write(con, key, now))
         _check(digest, "本批已经处理")
@@ -329,16 +317,23 @@ class _Round:
         if not packets:
             return
         # Quarantine contradictory focus changes instead of blocking other lanes.
-        trial = self.snapshot | dict(as_of=now.isoformat(), observations=self.snapshot["observations"] + packets)
-        try:
-            self._project(trial, now)
-        except ValueError:
-            self.stats["rejected"] += len(packets)
-            return
-        for _, at, _, _, key in events:
-            self.data["seen"][key] = at.isoformat()
-        self.stats["accepted"] += len(packets)
-        self._commit(packets, now)
+        committed = self.resume.grouped
+        invalid, _ = _trial(self.snapshot, self.permit, packets, now, self.history, self.resume)
+        if invalid:
+            events = [e for e in events if e[0] not in invalid]
+            self.stats["rejected"] += len(packets) - len(events)
+        with self._locked(now) as (con, now):
+            events = [e for e in events if self._fresh(e, now)]
+            if len(events) != len(packets):
+                self.resume.grouped = committed
+            if not events:
+                return
+            packets = [e[3] for e in events]
+            self.data["seen"].update((key, at.isoformat()) for _, at, _, _, key in events)
+            self.stats["accepted"] += len(packets)
+            self._commit_locked(con, packets, now)
+        if self.resume.originals is not None:
+            self.originals.update(_original(p) for p in packets)
 
     def _screen(self, packet):
         """Bind the original market scan to already received quotes, never future ones."""
@@ -382,6 +377,7 @@ class _Round:
         if since is None and route == "primary":
             pair = self.policy.get("subscription", pair)
         requested = set(requested)
+        staged_events = set()
         for packet in packets:
             try:
                 # Never let a later callback mutate an already validated packet.
@@ -404,11 +400,11 @@ class _Round:
                 if not reason and payload["kind"] in _EVENTS:
                     _check(route == "primary", "异动须来自主来源")
                     identity = _original(packet)
-                    if identity in self.originals:
+                    if identity in self.originals or identity in staged_events:
                         self.stats["discarded"] += 1
                     elif self._fresh(entry, now):
                         events.append(entry)
-                        self.originals.add(identity)
+                        staged_events.add(identity)
                 else:
                     _check(entity in requested, "回包包含未请求的证券")
                     arrivals[route, entity].append(entry)
@@ -492,7 +488,8 @@ class _Round:
         if fetch is not None:
             arrivals, screens, failure = self._pull(fetch, route, entities)
             now = self.now()
-        touched, errors, packets, receipts, corrections = [], {}, [], [], []
+        touched, errors, packets, receipts = [], {}, [], []
+        proposed, corrections, staged = set(), set(), {}
         for entity in entities:
             row = by_id[entity]
             newest = self.history.get(entity, {}).get("latest")
@@ -513,14 +510,15 @@ class _Round:
                     # An older price never fills a gap. Preserve genuinely new
                     # detail at a recorded instant to recheck a pending signal.
                     if (fetch is not None and "trade_detail" in packet["payload"]
-                            and _original(packet) not in self.originals
+                            and _original(packet) not in self.originals and _original(packet) not in proposed
                             and any(old["entity_id"] == entity and old["source_time"] and
                                     parse_timestamp(old["source_time"]) == parse_timestamp(packet["source_time"])
                                     for old in self.snapshot["observations"])):
-                        self.originals.add(_original(packet))
-                        corrections.append(packet)
+                        proposed.add(_original(packet))
+                        corrections.add(id(packet))
+                        packets.append(packet)
                         receipts.append(at)
-                        self.data["seen"][key] = at.isoformat()
+                        staged[id(packet)] = key, at.isoformat()
                     else:
                         self.stats["discarded"] += 1
                     continue
@@ -534,17 +532,18 @@ class _Round:
             before = len(packets)
             for _, at, reason, packet, key in candidates:
                 receipts.append(at)
-                self.data["seen"][key] = at.isoformat()
                 if reason:
+                    self.data["seen"][key] = at.isoformat()
                     errors[entity] = reason
                 else:
                     if fetch is not None:
                         original = _original(packet)
-                        if original in self.originals:
+                        if original in self.originals or original in proposed:
                             self.stats["discarded"] += 1
                             continue
-                        self.originals.add(original)
+                        proposed.add(original)
                     packets.append(packet)
+                    staged[id(packet)] = key, at.isoformat()
             # A replay with a new receipt cannot fill a gap or prove recovery.
             if fetch is not None and len(packets) == before and (phase == "试探" or _gap(row, now, focus_seconds)):
                 errors.setdefault(entity, "conflict")
@@ -556,46 +555,58 @@ class _Round:
             # A subsequent wait must resume after the last attempted group,
             # never after the planned end of the queue.
             self.data["after"] = self.data["after"] | {lane: touched[-1]}
-        if corrections:
-            self.stats["corrections"] = self.stats.get("corrections", 0) + len(corrections)
-            packets.extend(corrections)
+        committed = self.resume.grouped
+        initial_count = len(packets)
         if packets:
-            trial = self.snapshot | dict(as_of=now.isoformat(), observations=self.snapshot["observations"] + packets)
-            try:
-                view = self._project(trial, now)
-                for row in view["rows"]:
-                    if row["entity_id"] in touched and row["status"] == "冲突":
-                        errors[row["entity_id"]] = "conflict"
-            except ValueError:
-                errors = dict.fromkeys(touched, "conflict")
-                packets = []
-        now = self.now()
-        if ((receipts and _millis(now - min(receipts)) >= self.policy["timeout_ms"])
-                or any(parse_timestamp(p["payload"]["valid_until"]) <= now for p in packets)):
-            self.stats["cancelled"] += len(receipts)
-            errors, packets = dict.fromkeys(touched, "timeout"), []
-        reason = next(iter(errors.values()), None)
-        if phase == "试探" and not reason:
-            circuit["resumed_at"] = now.isoformat()
-        circuit.update(reason=reason, consecutive=circuit["consecutive"] + 1 if reason else 0,
-                       at=now.isoformat() if reason else None)
-        failures = self.data["failures"]
-        for entity in touched:
-            if entity in errors:
-                self.data["failed_by"][entity] = route
-                failures[entity] = dict(reason=errors[entity], at=now.isoformat(),
-                    consecutive=failures.get(entity, {}).get("consecutive", 0)+1,
-                    base_seconds=self.policy["base_seconds"])
-            else:
-                failures.pop(entity, None)
-                self.data["failed_by"].pop(entity, None)
-        self.stats["accepted"] += len(packets)
-        self.stats["batches"].append(dict(lane=lane, route=route, source=self.routes[route]["source"],
-            entities=touched, status=reason or "ok", accepted=len(packets), probe=phase == "试探",
-            received_time=max(receipts).isoformat() if receipts else None,
-            oldest_age_ms=_millis(now-min(receipts)) if receipts else None))
-        self._commit(packets, now)
+            invalid, conflict = _trial(self.snapshot, self.permit, packets, now, self.history, self.resume)
+            errors.update(dict.fromkeys(invalid | conflict, "conflict"))
+            if invalid:
+                self.stats["rejected"] += sum(p["entity_id"] in invalid for p in packets)
+                packets = [p for p in packets if p["entity_id"] not in invalid]
+        with self._locked(now) as (con, now):
+            # Recheck after waiting for the writer lock. Do not let an
+            # expired tick reveal an older price or one side of a conflict.
+            expired = {}
+            for p in packets:
+                if (_millis(now - parse_timestamp(p["received_time"])) >= self.policy["timeout_ms"]
+                        or parse_timestamp(p["payload"]["valid_until"]) <= now):
+                    entity, at = p["entity_id"], parse_timestamp(p["source_time"])
+                    expired[entity] = max(at, expired.get(entity, at))
+            if expired:
+                kept = [p for p in packets if p["entity_id"] not in expired
+                        or parse_timestamp(p["source_time"]) > expired[p["entity_id"]]]
+                self.stats["cancelled"] += len(packets) - len(kept)
+                errors.update(dict.fromkeys(expired.keys() - {p["entity_id"] for p in kept}, "timeout"))
+                packets = kept
+            if len(packets) != initial_count:
+                self.resume.grouped = committed
+            self.data["seen"].update(staged[id(p)] for p in packets)
+            amended = sum(id(p) in corrections for p in packets)
+            if amended:
+                self.stats["corrections"] = self.stats.get("corrections", 0) + amended
+            reason = next(iter(errors.values()), None)
+            if phase == "试探" and not reason:
+                circuit["resumed_at"] = now.isoformat()
+            circuit.update(reason=reason, consecutive=circuit["consecutive"] + 1 if reason else 0,
+                           at=now.isoformat() if reason else None)
+            failures = self.data["failures"]
+            for entity in touched:
+                if entity in errors:
+                    self.data["failed_by"][entity] = route
+                    failures[entity] = dict(reason=errors[entity], at=now.isoformat(),
+                        consecutive=failures.get(entity, {}).get("consecutive", 0)+1,
+                        base_seconds=self.policy["base_seconds"])
+                else:
+                    failures.pop(entity, None)
+                    self.data["failed_by"].pop(entity, None)
+            self.stats["accepted"] += len(packets)
+            self.stats["batches"].append(dict(lane=lane, route=route, source=self.routes[route]["source"],
+                entities=touched, status=reason or "ok", accepted=len(packets), probe=phase == "试探",
+                received_time=max(receipts).isoformat() if receipts else None,
+                oldest_age_ms=_millis(now-min(receipts)) if receipts else None))
+            self._commit_locked(con, packets, now)
         if fetch is not None:
+            self.originals.update(_original(p) for p in packets)
             for screen in screens:
                 self._screen(screen)
 
@@ -646,9 +657,7 @@ class _Round:
             self.data["after"] = plan["after"]
         covered = {entity for batch in self.stats["batches"] for entity in batch["entities"]}
         self.stats["waiting"] = sorted(set(plan["waiting"]) | (selected - covered))
-        final = self.now()
-        self.view = self._project(self.snapshot, final)
-        self._commit([], final)
+        self._commit([], self.now())
         if deferred is not None:
             raise deferred
         return self.stats

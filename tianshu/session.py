@@ -292,7 +292,7 @@ def _auction(prices, prior):
         if kind == "matched":
             _check(kind not in auction or Decimal(info["price"]) == Decimal(auction[kind]["price"]),
                    "同日实际开盘撮合价冲突")
-        auction[kind] = info
+        auction[kind] = dict(info)
     if "matched" in auction:
         opening = Decimal(auction["matched"]["price"])
         with localcontext(Context(prec=34)):
@@ -453,7 +453,7 @@ def _row(entity, stock, readings, current, focus, suspected, history, timelines=
             row["status"] = "阶段不符"
             reasons.append("当前交易阶段没有有效报价")
         elif not paused:
-            row.update(price=info["price"], status="观察", relay=info.get("relay", {}))
+            row.update(price=info["price"], status="观察", relay=dict(info.get("relay", {})))
             if "checks" in info:
                 row["trade_detail"] = info["checks"]
             row["fresh"] = age <= timedelta(seconds=15) and kind != "indicative"
@@ -578,7 +578,9 @@ def _group(packets, stocks, day, batch, mode, sources, cutoff, cache):
     if (base and base.cutoff <= cutoff and len(base.packets) <= len(packets)
             and (base.packets is packets or all(a is b for a, b in zip(base.packets, packets)))):
         if len(packets) == len(base.packets):
-            return base
+            if base.packets is not packets:
+                cache.grouped = base._replace(packets=packets)
+            return cache.grouped
         start, groups, seen = len(base.packets), base.groups.copy(), base.seen.copy()
         failed, delays, providers = base.failed, base.delays.copy(), base.providers.copy()
     else:
@@ -616,6 +618,29 @@ def _group(packets, stocks, day, batch, mode, sources, cutoff, cache):
     if cache is not None:
         cache.grouped = index
     return index
+
+
+def _trial(snapshot, permit, packets, current, history, cache):
+    """Check changed securities before a batch commit. Never return a verdict.
+
+    The caller has validated the current snapshot. The complete new snapshot
+    still goes through _analyze, including all cross-source and clock checks.
+    """
+    stocks = permit["master"]["securities"]
+    index = _group(snapshot["observations"] + packets, stocks, snapshot["trade_date"],
+                   snapshot["batch_id"], snapshot["mode"], set(permit["sources"]), current, cache)
+    focus, suspected = (set(snapshot.get(k, [])) for k in ("focus", "suspected"))
+    invalid, conflict = set(), set()
+    for e in {p["entity_id"] for p in packets}:
+        try:
+            row = _row(e, stocks[e], index.groups[e], current, e in focus, e in suspected,
+                       history.get(e), cache.timelines)
+        except ValueError:
+            invalid.add(e)
+        else:
+            if row["status"] == "冲突":
+                conflict.add(e)
+    return invalid, conflict
 
 
 def analyze_session(snapshot, permit, now, *, decision_time=None, history=None):

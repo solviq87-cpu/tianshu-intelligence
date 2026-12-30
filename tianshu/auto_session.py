@@ -5,7 +5,8 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
 from .facts import _check, _fingerprint, _utc
 from .operations import _read, writer
-from .refresh import _latest, refresh_source, _Resume
+from .refresh import _latest, refresh_source
+from .session_receipt import _Resume
 from .session import market_phase, _PHASES
 from .session_store import ingest_session
 
