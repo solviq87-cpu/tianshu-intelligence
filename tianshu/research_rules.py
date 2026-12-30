@@ -11,6 +11,7 @@ from fractions import Fraction
 from math import isfinite
 
 from contracts.observation import parse_timestamp, validate_observation
+from .market import _percent
 from .strategy import observed_volume_ratio
 
 
@@ -186,18 +187,30 @@ def _indicator(x):
 
 
 def _technical(bars):
-    # Daily change and the last six share counts do not depend on MACD warm-up.
-    # Bind them even in a young archive, before accepting external observations.
+    # Range, prior highs and volume do not depend on the MACD warm-up.
+    if not bars:
+        return {}
     result = {}
-    if bars and bars[-1].get("pct") is not None:
-        result["daily_return_pct"] = bars[-1]["pct"]
+    now = bars[-1]
+    price = Fraction(now["close"])
+    if now.get("pct") is not None:
+        result["daily_return_pct"] = now["pct"]
+    if now["high"] > now["low"]:
+        result["close_location"] = (price - now["low"]) / (now["high"] - now["low"])
+    if len(bars) >= 2:
+        before = bars[-2]
+        result.setdefault("daily_return_pct", 100 * (price / before["close"] - 1))
+        result["close_over_prior_high"] = price / before["high"]
+        if len(bars) >= 3:
+            result["prior_daily_return_pct"] = 100 * (Fraction(before["close"]) / bars[-3]["close"] - 1)
+    for n in (5, 20, 60):
+        if len(bars) > n:
+            result[f"close_over_prior_{n}_high"] = price / max(b["high"] for b in bars[-n-1:-1])
     if len(bars) >= 6 and all(b["volume"] and b.get("action", "none") == "none" for b in bars[-6:]):
         result["volume_ratio"] = _indicator(observed_volume_ratio(bars, research=True))
     if len(bars) < 27 or len(bars) > 5000 or not all(b["volume"] is not None for b in bars):
         return result
     data = [float(b["close"]) for b in bars]
-    now, before = bars[-1], bars[-2]
-    price = now["close"]
     ma = {n: _indicator(sum(data[-n:]) / n) for n in (5, 10, 20)}
     if min(ma.values()) <= 0:
         return result
@@ -218,19 +231,11 @@ def _technical(bars):
         "ma5_over_10": Fraction(ma[5]) / Fraction(ma[10]),
         "ma10_over_20": Fraction(ma[10]) / Fraction(ma[20]),
         "close_over_20": price / Fraction(ma[20]), "close_over_10": price / Fraction(ma[10]),
-        "close_over_prior_high": price / before["high"],
         "macd_hist": _indicator(hist), "prior_macd_hist": _indicator(previous),
         "close_over_upper_band": price / Fraction(band),
         "rsi14": _indicator(rsi),
         "drawdown_20_pct": 100 * (price / max(b["close"] for b in bars[-20:]) - 1),
-        "prior_daily_return_pct": 100 * (before["close"] / bars[-3]["close"] - 1),
     })
-    result.setdefault("daily_return_pct", 100 * (price / before["close"] - 1))
-    if now["high"] > now["low"]:
-        result["close_location"] = (price - now["low"]) / (now["high"] - now["low"])
-    for n in (5, 20, 60):
-        if len(bars) > n:
-            result[f"close_over_prior_{n}_high"] = price / max(b["high"] for b in bars[-n-1:-1])
     return result
 
 
@@ -320,7 +325,8 @@ def _check(rule, value):
     return Decimal(op) <= value <= n
 
 
-def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_closes=None, raw_ratio=None):
+def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_closes=None, raw_ratio=None,
+             industry_counts=None):
     """Return experimental checks only. Missing evidence supersedes a partial score."""
     data = research_evidence(proofs, row["entity_id"], day, cutoff)
     observed = parse_timestamp(row["source_time"])
@@ -329,6 +335,11 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
     if ("limit_streak" in data and "sealed_at_close" in data
             and (data["limit_streak"][0] > 0) != data["sealed_at_close"][0]):
         raise ValueError("研究连板与封板证据冲突")
+    # An action starts a new unadjusted price basis. Today's own range remains usable.
+    for i in range(len(bars) - 1, 0, -1):
+        if bars[i].get("action", "none") != "none":
+            bars = bars[i:]
+            break
     computed = _technical(bars)
     if raw_ratio is not None:
         if ("volume_ratio" in computed and observed_volume_ratio(bars) != raw_ratio
@@ -339,11 +350,17 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
     computed.update(_prior_setup(bars))
     comparisons = _market_comparisons(bars, main_inflows, shanghai_closes)
     computed.update(comparisons)
+    if industry_counts is not None:
+        up, size = industry_counts
+        if type(up) is not int or type(size) is not int or not 0 <= up <= size or not size:
+            raise ValueError("行业宽度须有完整的上涨家数和成分分母")
+        computed["sector_breadth_pct"] = Fraction(100 * up, size)
     if row.get("turnover") is not None:
         computed["turnover_pct"] = Decimal(row["turnover"])
     for field, value in computed.items():
         if (field in data and value != data[field][0]
-                and not (field == "volume_ratio" and observed_volume_ratio(bars) == data[field][0])):
+                and not (field == "volume_ratio" and observed_volume_ratio(bars) == data[field][0])
+                and not (field == "sector_breadth_pct" and Decimal(_percent(value / 100)) == data[field][0])):
             raise ValueError("研究分项与冻结行情计算值冲突")
         data[field] = (value, observed)
     results = []
@@ -363,6 +380,8 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
                     detail = ("是" if value else "否") if type(value) is bool else str(shown)
                 if field in comparisons:
                     detail += "，相对上证综指" if field.startswith("relative_return_") else "，按订单大小估算"
+                if field == "sector_breadth_pct" and industry_counts is not None:
+                    detail += f"%，当日行业上涨 {up}/{size} 只"
                 detail += "，" + ("满足" if passed else "未满足")
             outcomes.append(passed)
             reasons.append(f"{_explain(rule)}（{detail}）")

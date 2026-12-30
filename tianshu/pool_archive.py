@@ -1,5 +1,6 @@
 """Freeze the original rule evidence once, alongside the unchanged formal signals."""
 
+from collections import Counter
 from contextlib import contextmanager
 from datetime import date
 from decimal import Context, Decimal, localcontext
@@ -9,12 +10,13 @@ from pathlib import Path
 import re
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import _exchange_close, _quote_number
+from tools.verify_daily import CHINA, _exchange_close, _quote_number, normalized_id
 from .batch import _read as read_archive
 from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous, snapshotter
 from .journal import _checked_runs, _transaction, _utc
 from .pool_filters import RELAY_FIELDS, scan_prefilter
 from .daily_patterns import QuantRanks, _bars
+from .market import _change
 from .strategy import observed_volume_ratio
 from .movement import closing_move, merge_movements
 from .pools import _member, analyze_patterns, project_pools
@@ -268,6 +270,46 @@ def _bar(run, row, bar):
                 snapshot_id=row["snapshot_id"])
 
 
+def _industry_counts(run):
+    """Count once from the original industry roster. Never borrow a concept's size."""
+    context = run.get("context") or {}
+    groups = (run.get("rotation_evidence") or {}).get("memberships", ())
+    if not context.get("sector_sizes") and not groups:
+        return {}
+    close = parse_timestamp(run["trade_date"] + "T15:00:00+08:00")
+
+    def applies(value):
+        stamp = parse_timestamp(value).astimezone(CHINA)
+        return stamp.date() == close.date() and stamp <= close
+
+    # The importer has matched the industry's exact members to the same day's
+    # master. A context may instead give the denominator by industry name.
+    sizes = dict(context["sector_sizes"]) if context and applies(context["membership_at"]) else {}
+    sizes.update({g["name"]: g["size"] for g in groups if g["kind"] == "industry" and applies(g["effective_at"])})
+    if not sizes:
+        return {}
+    counts, rising = Counter(), Counter()
+    for row in run["rows"]:
+        name = row["sector"]
+        counts[name] += 1
+        if name in sizes and _change(row["price"], row["prior"]) > 0:
+            rising[name] += 1
+    # Non-trading constituents have no daily direction. Counting one as flat
+    # or dropping it from the denominator would both change the measure.
+    excluded = set()
+    if run.get("excluded"):
+        _, master = json.loads(run["session_evidence"])
+        for item in run["excluded"]:
+            sector = master["securities"][item["entity_id"]].get("sector")
+            if not sector or sector == "未知":
+                return {}
+            excluded.add(normalized_id(sector))
+    names = Counter(normalized_id(name) for name in counts)
+    return {name: (rising[name], n) for name, n in sizes.items()
+            if n == counts[name] and name != "未知" and names[normalized_id(name)] == 1
+            and normalized_id(name) not in excluded}
+
+
 def _research_observations(market, decision):
     """Use only the documented close samples, never a net inferred from turnover."""
     day = market["trade_date"]
@@ -477,6 +519,7 @@ def capture_pools(con, run_id, run, session, instant):
         readings = {r["entity_id"]: r for r in session["rows"]} if session else {}
         source = data["market"]
         study = _research_observations(source, run["as_of"])
+        industries = _industry_counts(run)
         frontier = prepare_frontier(source.get("frontier"), run)
         histories, samples, sources, movements = {}, {}, {}, {}
         raw_scan = "raw_scan" in source.get("system_picks", {}).get("payload", {})
@@ -544,7 +587,8 @@ def capture_pools(con, run_id, run, session, instant):
                     _check(actual == item["value"], "研究涨幅与适用前收冲突")
             time = dict(as_of=run["as_of"], trade_date=run["trade_date"])
             comparison = _research_window(window, comparisons, entity) if comparisons else {}
-            patterns = analyze_patterns(row, window, features, session_row=reading, ranks=ranks, **comparison, **time)
+            patterns = analyze_patterns(row, window, features, session_row=reading, ranks=ranks,
+                                        industry_counts=industries.get(row["sector"]), **comparison, **time)
             rows.append(row | {"patterns": patterns})
             details.append(dict(signal_id=row["signal_id"], snapshot_id=row["snapshot_id"],
                                 history_count=len(window), first_date=window[0]["trade_date"] if window else None,

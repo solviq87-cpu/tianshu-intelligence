@@ -92,6 +92,11 @@ def stock_packet(stock, **fields):
     return dict(bar, payload=dict(proof, **fields))
 
 
+def research_packet(stock, field, value, unit):
+    return stock_packet(stock, field=field, value=value, unit=unit,
+                        observed_at=stock["bar"]["source_time"], recorded_at=stock["known_at"])
+
+
 def published():
     data, ref, permit = record()
     first = data["evidence"][0]["entity_id"]
@@ -280,13 +285,9 @@ class PoolInputTests(TestCase):
         stock["amount"] = 10_000_000
         stock["bar"]["payload"]["volume"] = 1_000_000
 
-        def packet(field, value, unit):
-            return stock_packet(stock, field=field, value=value, unit=unit,
-                                observed_at=ref["session_close"], recorded_at=ref["as_of"])
-
         for ratio, change in ((2, 6), (1, 5)):
-            stock["research"] = [packet("volume_ratio", ratio, "ratio"),
-                                 packet("daily_return_pct", change, "percent")]
+            stock["research"] = [research_packet(stock, "volume_ratio", ratio, "ratio"),
+                                 research_packet(stock, "daily_return_pct", change, "percent")]
             run = analyze(data, ref, NOW, permit, db=self.db)
             self.assertEqual(run["rows"][0]["derived"]["volume_ratio"]["value"], "1")
             with self.subTest(ratio=ratio, change=change), self.assertRaisesRegex(ValueError, "冲突"):
@@ -300,6 +301,122 @@ class PoolInputTests(TestCase):
         self.assertIs(result["hit"], False)
         self.assertIn("（6，满足）", result["reasons"][0])
         self.assertIn("（1.0000，未满足）", result["reasons"][1])
+
+    def test_price_rules_use_their_own_window_and_reject_contradictory_supplements(self):
+        days = [DAY]
+        for _ in range(20):
+            days.append(_previous(days[-1]))
+        for day in reversed(days[1:]):
+            data, ref, permit = research_record(day)
+            data["evidence"][0]["bar"]["payload"]["high"] = Decimal("10.5")
+            save(self.db, analyze(data, ref, NOW, permit, db=self.db), NOW)
+
+        data, ref, permit = research_record(DAY, last=True)
+        stock, = data["evidence"]
+        price = Decimal("10.4")
+        data["observations"][0]["payload"]["close_cny_unadjusted"] = ref["closes"][stock["entity_id"]] = price
+        stock["bar"]["payload"].update(close=price, low=10)
+        stock["amount"] = 21_000_000
+        for field, claim in (("close_location", "0.9"), ("close_over_prior_20_high", "1.05")):
+            stock["research"] = [research_packet(stock, field, Decimal(claim), "ratio")]
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "冲突"):
+                save(self.db, analyze(data, ref, NOW, permit, db=self.db), NOW)
+
+        data, ref, permit = research_record(DAY, last=True)
+        stock, = data["evidence"]
+        for split in (True, False):
+            with self.subTest(split=split):
+                db = self.db
+                if split:
+                    db = self.db.with_suffix(".split")
+                    backup(self.db, db)
+                    stock["adjustment"] = stock_packet(
+                        stock, method="cumulative_ratio", factor=1, base_date=DAY, previous_trade_date=days[1],
+                        covered_through=DAY, reference_close_cny=10, action="dividend")
+                else:
+                    del stock["adjustment"]
+                run = analyze(data, ref, NOW, permit, db=db)
+                save(db, run, NOW)
+                row, = run["rows"]
+                pool = public_pools(db, NOW, False, row["signal_id"], row["snapshot_id"])
+                rules = {p["name"]: p for p in pool["rows"][0]["patterns"]}
+                self.assertTrue(rules["换手承接"]["hit"])
+                self.assertIsNone(rules["MACD转强"]["hit"])
+                self.assertIs(rules["平台突破"]["hit"], None if split else True)
+                self.assertEqual("缺少证据" in rules["平台突破"]["reasons"][0], split)
+
+    def test_industry_width_is_complete_dated_and_independent_of_the_concept(self):
+        from tests.test_rotation import D, E, analyzed_linkage, linkage_fixture
+        raw, _ = linkage_fixture(fading=True)
+        # Only D and E advanced. They form a complete concept but only 2/6 of their industry.
+        raw["rotation_evidence"]["memberships"][0].update(members=[D, E], size=2)
+        raw["rotation_evidence"]["flows"] = []
+        original = analyzed_linkage(raw)
+        ref, data = json.loads(original["frozen_inputs"], parse_float=Decimal)
+        now = datetime.fromisoformat(ref["as_of"])
+        d = next(e for e in data["evidence"] if e["entity_id"] == D)
+        d["research"] = [research_packet(d, "sector_relative_return_20_pct", 5, "percent"),
+                         research_packet(d, "sector_strength_change", 10, "score")]
+        for claim in (100, Decimal("33.34")):
+            d["research"].append(research_packet(d, "sector_breadth_pct", claim, "percent"))
+            with self.subTest(claim=claim), self.assertRaisesRegex(ValueError, "冲突"):
+                save(self.db, analyze(data, ref, now), now)
+            d["research"].pop()
+        for case in ("partial", "stale", "concept", "complete", "industry", "published"):
+            db = self.db.with_suffix("." + case)
+            current = deepcopy(data)
+            packet = current["market"]["context"]["payload"]
+            if case == "partial":
+                packet["sector_sizes"]["甲组"] = 7
+            elif case == "stale":
+                packet["membership_at"] = "2026-07-07T15:00:00+08:00"
+            elif case in ("concept", "industry"):
+                del current["market"]["context"]
+                if case == "industry":
+                    groups = current["market"]["rotation"]["payload"]["memberships"]
+                    members = [s["entity_id"] for s in current["evidence"] if s["sector"] == "甲组"]
+                    groups.append(dict(groups[0], kind="industry", name="甲组", members=members, size=len(members)))
+            elif case == "published":
+                entry = next(e for e in current["evidence"] if e["entity_id"] == D)
+                entry["research"].append(research_packet(d, "sector_breadth_pct", Decimal("33.33"), "percent"))
+            run = analyze(current, ref, now)
+            save(db, run, now)
+            row = next(r for r in run["rows"] if r["entity_id"] == D)
+            pool = public_pools(db, now, True, row["signal_id"], row["snapshot_id"])
+            item = next(r for r in pool["rows"] if r["signal_id"] == row["signal_id"])
+            rule = next(r for r in item["patterns"] if r["name"] == "行业轮动")
+            with self.subTest(case=case):
+                if case in ("complete", "industry", "published"):
+                    self.assertIs(rule["hit"], False)
+                    self.assertIn("2/6", rule["reasons"][2])
+                else:
+                    self.assertIsNone(rule["hit"])
+
+    def test_industry_width_uses_integer_counts_before_display_rounding(self):
+        from tianshu.research_rules import research
+        data, ref, permit = research_record(DAY)
+        stock, = data["evidence"]
+        row, = analyze(data, ref, NOW, permit)["rows"]
+        proofs = [research_packet(stock, "sector_relative_return_20_pct", 1, "percent"),
+                  research_packet(stock, "sector_strength_change", 1, "score"),
+                  research_packet(stock, "sector_breadth_pct", 60, "percent")]
+        # Both widths display 60.00%. Only the exact 3/5 reaches the threshold.
+        for counts, expected in (((2401, 4002), False), ((3, 5), True)):
+            rules = research(row, [], proofs, DAY, NOW, industry_counts=counts)
+            self.assertIs(next(r for r in rules if r["name"] == "行业轮动")["hit"], expected)
+
+    def test_nontrading_names_do_not_disappear_or_count_as_flat_in_industry_width(self):
+        for size in (1, 2):
+            data, ref, permit = research_record(DAY, last=True)
+            stock, = data["evidence"]
+            roster = permit["master"]["securities"]
+            roster["SZ:stock:990098"] = dict(roster[stock["entity_id"]], name="合成停牌股",
+                                              trade_status="suspended", tradable=False)
+            data["market"]["breadth"]["payload"]["universe_size"] = 2
+            data["market"]["context"]["payload"]["sector_sizes"][stock["sector"]] = size
+            pool = project(self.db.with_suffix(f".scope{size}"), (data, ref, permit))
+            rule = next(r for r in pool["rows"][0]["patterns"] if r["name"] == "行业轮动")
+            self.assertIn("缺少证据", rule["reasons"][2])
 
     def test_reported_ratio_and_measurement_cannot_disagree_with_research_without_history(self):
         for key in ("volume_ratio", "measurements"):
