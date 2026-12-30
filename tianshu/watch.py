@@ -1,9 +1,11 @@
 """Local crossings between consecutive published observations of one watch."""
+from decimal import Decimal
 import json
 
+from contracts.observation import parse_timestamp
 from .journal import _checked_runs, _utc
 from .facts import _canonical, _check, _fingerprint
-from .positions import _declarations, _present, crossings
+from .positions import _declarations, _present, crossings, reentry_ready
 
 
 def _create(con):
@@ -31,13 +33,55 @@ def _compare(watch, scope, sample, previous):
     if sample is None:
         return "gap", None
     if previous:
-        day, batch, cutoff, _, raw, _ = previous
-        old = json.loads(raw)
+        day, batch, cutoff, _, old, _ = previous
         if (old and scope[:2] == (day, batch) and old["phase"] == sample["phase"]
                 and _utc(old["source_time"]) < _utc(sample["source_time"]) < _utc(old["valid_until"])
                 and _utc(sample["received_time"]) > cutoff):
             return next(crossings(watch, old, sample), ("follow", None))
     return "start", None
+
+
+def _unpack(raw):
+    data = json.loads(raw)
+    if isinstance(data, dict) and "reentry_v1" in data:
+        _check(data.keys() == {"sample", "reentry_v1"} and isinstance(data["reentry_v1"], dict),
+               "盘中提醒版本或状态不符")
+        return data["sample"], data["reentry_v1"]
+    return data, None  # Existing, unfiltered history must remain verifiable as written.
+
+
+def _admit(watch, state, kind, reason, sample, instant):
+    """Advance only this declaration's same-day state, including suppressed crossings."""
+    if kind in ("gap", "start"):
+        # No reset price survives an interruption or a switch of batch/phase.
+        for trigger in state.values():
+            if trigger:
+                trigger["reset"] = sample["price"] if sample else None
+        return kind, None
+    policy = watch.get("reentry")
+    if not policy:
+        # Without measurements only a separately declared opposite crossing
+        # ends the current episode. A move back inside the band does not.
+        if reason:
+            if kind in state:
+                return "suppressed_" + kind, None
+            state.clear()
+            state[kind] = {}
+        return kind, reason
+    for side, last in state.items():
+        if side != kind:
+            choose = min if side == "above" else max
+            last["reset"] = choose(sample["price"], last["reset"] or sample["price"], key=Decimal)
+    if reason:
+        if last := state.get(kind):
+            reset, last["reset"] = last["reset"], None
+            # Both source time and local decision time must have advanced.
+            if not all(reentry_ready(policy, kind, watch[kind], parse_timestamp(last[field]),
+                                     reset, parse_timestamp(at))
+                       for field, at in (("source_time", sample["source_time"]), ("at", instant))):
+                return "suppressed_" + kind, None
+        state[kind] = dict(source_time=sample["source_time"], at=instant, reset=None)
+    return kind, reason
 
 
 def _proof(entry, previous, declaration, capture):
@@ -90,13 +134,25 @@ def capture_watch(con, view, now, capture_digest):
                                 WHERE mode='daily' AND change_id=? ORDER BY rowid DESC LIMIT 1""",
                                (key,)).fetchone()
         sample = _sample(view, rows.get(entity), change) if names.get(entity) == change["name"] else None
-        raw = _canonical(sample)
         if not previous and sample is None:
             continue
-        if previous and (scope[2] <= previous[2] or raw == previous[4] and
-                         (sample is None or scope[:2] == previous[:2])):
-            continue
-        kind, _ = _compare(watch, scope, sample, previous)
+        state = {}
+        if previous:
+            old, prior = _unpack(previous[4])
+            previous = (*previous[:4], old, previous[5])
+            if scope[2] <= previous[2] or old == sample and (sample is None or scope[:2] == previous[:2]):
+                continue
+            if previous[0] == scope[0]:
+                if prior is None:
+                    # First capture after upgrade: carry forward the last old crossing.
+                    last = con.execute("""SELECT kind FROM watch_ticks WHERE mode='daily' AND change_id=?
+                        AND trade_date=? AND kind IN ('above','below') ORDER BY rowid DESC LIMIT 1""",
+                        (key, scope[0])).fetchone()
+                    prior = {last[0]: {}} if last else {}
+                state = prior
+        kind, reason = _compare(watch, scope, sample, previous)
+        kind, _ = _admit(watch, state, kind, reason, sample, instant)
+        raw = _canonical(dict(sample=sample, reentry_v1=state))
         entry = ("daily", key, "intraday", *scope, instant, kind, raw)
         con.execute("INSERT INTO watch_ticks VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (*entry, _proof(entry, previous, digest, capture_digest)))
@@ -108,7 +164,7 @@ def intraday_alerts(con, history, quotes):
         return
     changes = {c["change_id"]: c for (mode, _), revisions in history.items()
                if mode == "daily" for c in revisions if "watch" in c}
-    previous = {}
+    previous, states = {}, {}
     for record in con.execute("""SELECT t.*,d.digest,c.digest FROM watch_ticks t
             LEFT JOIN tracking_changes d ON d.mode=t.mode AND d.change_id=t.change_id
             LEFT JOIN captures c ON c.mode=t.capture_mode AND c.trade_date=t.trade_date
@@ -119,13 +175,21 @@ def intraday_alerts(con, history, quotes):
         _check(mode == "daily" and purpose == "intraday" and declaration and capture and key in changes
                and _proof(entry, prior, declaration, capture) == digest,
                "盘中提醒与当时的申报或行情原件不符")
-        change, sample = changes[key], json.loads(raw)
+        change = changes[key]
+        sample, frozen = _unpack(raw)
         _check(change["watch"]["active"] and change["recorded_at"] <= cutoff <= instant
                and (not prior or prior[2] < cutoff and prior[3] <= instant),
                "盘中提醒时点与关注记录不符")
         expected, reason = _compare(change["watch"], (day, batch, cutoff), sample, prior)
+        if not prior or prior[0] != day:
+            states[key] = {}
+        if frozen is not None:
+            expected, reason = _admit(change["watch"], states[key], expected, reason, sample, instant)
+            _check(frozen == states[key], "盘中提醒重入状态与原报价不符")
+        elif reason:
+            states[key] = {expected: {}}
         _check(kind == expected, "盘中穿越与原始价格不符")
-        previous[key] = day, batch, cutoff, instant, raw, digest
+        previous[key] = day, batch, cutoff, instant, sample, digest
         if reason:
             # Verify old samples as written, then suppress an alert if its
             # contemporary close disagreed with the declaration.
@@ -134,6 +198,7 @@ def intraday_alerts(con, history, quotes):
                          and _utc(run["as_of"]) <= cutoff), None)
             if name != change["name"]:
                 continue
-            yield dict(mode=mode, entity_id=change["entity_id"], name=change["name"],
+            alert_id = _fingerprint([change["signal_id"], key, day, kind, declaration, sample["observation_id"]])
+            yield dict(mode=mode, entity_id=change["entity_id"], name=change["name"], alert_id=alert_id,
                        signal_id=change["signal_id"], kind=kind, title="盘中价" + reason,
                        intraday=True, price=sample["price"], known_at=instant, source_time=sample["source_time"])
