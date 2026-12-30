@@ -143,15 +143,16 @@ def _totals(group, rows, complete):
                 down_limit=group["down_limit"] if complete and group["lower_count"] == len(rows) else None)
 
 
-def _ladder(market, rows, evidence, prior, sealed):
+def _ladder(day, evidence, prior, sealed):
+    market, rows = day["market"], day["names"]
     market.update(height=None, ladder=[], promotion_pct=None)
     if sealed is None:
         return {}
     counts = evidence.get("previous_streaks", {})
-    previous = prior.get("streaks", {})
+    previous = {e: level for e, level in prior.get("streaks", {}).items() if e in day["linked"]}
     old_boards = prior.get("sealed_ids")
     conflicting = old_boards is not None and any(
-        (e in old_boards) != (counts[e] > 0) for e in counts.keys() & prior["ids"])
+        (e in old_boards) != (counts[e] > 0) for e in counts.keys() & day["linked"])
     if conflicting or any(previous[key] != counts[key] for key in previous.keys() & counts.keys()):
         market["facts"].append("前日连板与已核历史冲突，梯队待核")
         return {}
@@ -161,7 +162,7 @@ def _ladder(market, rows, evidence, prior, sealed):
     if len(current) == len(rows):
         market["height"] = max(current.values())
     # Require both full daily rosters. A disappearance is not a failed promotion.
-    if old_boards is None or prior["ids"] != rows.keys() or not rows.keys() <= start.keys():
+    if old_boards is None or not day["comparable"] or not rows.keys() <= start.keys():
         return current
     cohorts = defaultdict(list)
     for entity in rows:
@@ -194,7 +195,14 @@ def _market(run, view, rows, evidence, prior):
                   trend_name=roles.get("trend"), large_name=roles.get("large"), small_name=roles.get("small"),
                   trend_pct=_percent(trend) if trend is not None else None, large_small_pp=split,
                   facts=[], **_totals(view, rows.values(), complete))
-    previous = prior.get("market", {}) if prior.get("ids") == rows.keys() else {}
+    names = {e: r.get("name") for e, r in rows.items()}
+    old_names = prior.get("names", {})
+    shared = names.keys() & old_names.keys()
+    linked = {e for e in shared if names[e] and names[e] == old_names[e]}
+    if linked != shared:
+        market["facts"].append("同码证券名称变化或缺失，身份延续待核，暂停跨期比较")
+    comparable = linked == names.keys() == old_names.keys()
+    previous = prior["market"] if comparable else {}
     for key, field in (("volume", "volume_change_pct"), ("amount_cny", "amount_change_pct")):
         market[field] = _ratio(market[key], previous.get(key))
     if not complete:
@@ -212,9 +220,10 @@ def _market(run, view, rows, evidence, prior):
     sealed_ids = None
     if market["sealed"] is not None:
         sealed_ids = {e for e, r in rows.items() if Decimal(r["price"]) == Decimal(r["bar"]["upper_limit"])}
-    streaks = _ladder(market, rows, evidence, prior, sealed_ids)
-    return dict(market=market, width=width, mean=_mean(rows.values()) if complete else None, sealed_ids=sealed_ids,
-                ids=set(rows), streaks=streaks, trend=trend, trend_name=roles.get("trend"))
+    day = dict(market=market, width=width, mean=_mean(rows.values()) if complete else None, sealed_ids=sealed_ids,
+               names=names, linked=linked, comparable=comparable, trend=trend, trend_name=roles.get("trend"))
+    day["streaks"] = _ladder(day, evidence, prior, sealed_ids)
+    return day
 
 
 def _roles(claims, members, complete):
@@ -249,7 +258,7 @@ def _sectors(run, view, rows, evidence, day, prior):
         strength = _mean(members) - day["mean"] if complete and day["mean"] is not None else None
         old = prior.get("groups", {}).get(key, {})
         ids = set(definition["members"])
-        comparable = old.get("ids") == ids and prior.get("ids") == day["ids"]
+        comparable = old.get("ids") == ids and day["comparable"]
         sector = dict(kind=kind, name=name, members=definition["members"], count=len(members), size=definition["size"], complete=complete,
                       effective_at=at, mean_pct=group["mean_pct"] if complete else None,
                       relative_pct=_percent(strength) if strength is not None else None,
@@ -259,6 +268,8 @@ def _sectors(run, view, rows, evidence, day, prior):
                       mainline=definition["mainline"] if complete else None,
                       roles=_roles(claims[key], members, complete), **totals)
         sector["members_changed"] = old["ids"] != ids if old else None
+        if old.get("ids") == ids and not ids <= day["linked"]:
+            sector["members_changed"] = None
         for measure, change in (("amount_cny", "amount_change_pct"), ("volume", "volume_change_pct")):
             baseline = old["sector"][measure] if comparable else None
             sector[change] = _ratio(sector[measure], baseline)

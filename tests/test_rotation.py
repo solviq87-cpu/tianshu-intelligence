@@ -19,7 +19,7 @@ def snapshot(today=True):
     rows = []
     for entity, (prior, close, volume) in zip((A, B, C), values):
         upper = str(Decimal(prior) * Decimal("1.1"))
-        rows.append(dict(entity_id=entity, sector="甲组" if entity in (A, B) else "乙组",
+        rows.append(dict(entity_id=entity, name="合成" + entity[-6:], sector="甲组" if entity in (A, B) else "乙组",
                          prior=prior, price=close, amount=str(Decimal(close) * volume), status="observe",
                          risk=[["市场", "clear", "原市场审查"]], bar=dict(
                              volume=str(volume), high=upper if entity in (A, B) else close, close=close,
@@ -149,6 +149,24 @@ class RotationTests(TestCase):
         result = rotation(run)
         self.assertEqual(result["market"]["up_pct"], "+50.00")
         self.assertIsNone(result["market"]["volume"])
+
+    def test_renamed_stock_cannot_inherit_streak_or_confirm_comparable_rosters(self):
+        current, previous = reviewed(), reviewed(False)
+        previous["rows"][0]["name"] = "合成旧名"
+        current["rotation_evidence"]["previous_streaks"].pop(A)
+        result = rotation(current, [previous])
+        market, group = result["market"], concept(result)
+        self.assertEqual((market["sealed"], group["sealed"], len(group["track"])), (1, 1, 2))
+        self.assertIn("身份延续待核", " ".join(market["facts"]))
+        for field in ("height", "promotion_pct", "volume_change_pct", "amount_change_pct"):
+            self.assertIsNone(market[field])
+        for field in ("members_changed", "relative_change_pp", "volume_change_pct", "amount_change_pct"):
+            self.assertIsNone(group[field])
+        # The current dated evidence remains usable independently of the old name.
+        current["rotation_evidence"]["previous_streaks"][A] = 0
+        market = rotation(current, [previous])["market"]
+        self.assertEqual(market["height"], 1)
+        self.assertIsNone(market["promotion_pct"])
 
     def test_ties_missing_proof_and_composition_changes_are_not_role_or_rotation_evidence(self):
         run = reviewed()
