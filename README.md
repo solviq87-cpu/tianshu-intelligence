@@ -93,6 +93,8 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 
 调度用同一个 Reader、许可、额度和首收记录。补证与日线重合的同日、同股、同口径事实冲突则暂停。缺交易时刻、外部风险覆盖、独立分母、原始策略字段等仍需对应证据。补证不能替代日线核价或直接产生预警。测试中的证券、回包和许可均为合成样例。
 
+同一批次同时取得公告清单和解读时，按序号核对标题、原文标识和收件顺序。仅有解读时不推断所属证券或风险。若同一来源的财报、指标与已独立标时的研究分项重合，还会核对证券、披露日、唯一报告期、百分数和获知时间。中断续批重新读取首收原件，不为核对再发请求。
+
 **Market Dumps 可选读取**　仅 [导出文件](tianshu/ths_dumps.py) 需要 [PyArrow 27.0.0](https://pypi.org/project/pyarrow/27.0.0/)（Apache-2.0）。工程包不附二进制库，不自动安装。隔离验证采用官方 CPython 3.12 manylinux_2_28 x86_64 wheel，SHA-256 为 `b7c4215d1230d7af4f53c88010bd94a30d91c5b6fc75b4e2dbc49dd366e9fd69`。其他平台需另核匹配的官方文件和摘要。缺库或版本不符，签出前即停止。[合成 Parquet 联调](tests/test_parquet_chain.py)未使用供应商文件。
 
 在本人核准的采集配置中，`financial_api.market_dumps` 限填 kinds（逐种批准的 daily-k、daily-k-10d、adjustment-factors）、evidence_ref、download_host（独立核准的对象存储域名，仅本地文件可为 null）、max_file_bytes、max_rows、max_bytes（行组未压缩总量、解码批累计及规范化容量均不能超过此值）、布尔 use_daily 和可选布尔 auto_increment。仅允许近十日预检时 kinds 只列 daily-k-10d，use_daily 为 false，省略 auto_increment。保持统一许可、本人身份、私有目录与调度锁。离线操作不读取密钥，普通调度须有私有密钥文件。

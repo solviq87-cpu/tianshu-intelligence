@@ -306,6 +306,88 @@ class NativeSchedule(TestCase):
         self.assertFalse(self.db.exists())
         self.assertNotIn("reference", self.calls)
 
+    def _news_supplements(self, requested):
+        self.plan["financial_api"]["supplements"] = [
+            dict(kind=k, params=q, evidence_ref="unit-scope") for k, q, _ in requested]
+        replies = {ENDPOINTS[k]: (k, data) for k, _, data in requested}
+
+        def download(url, query, timeout, size, *, api_key=None):
+            if url.geturl() not in replies:
+                return self.download(url, query, timeout, size, api_key=api_key)
+            kind, data = replies[url.geturl()]
+            self.calls.append(kind)
+            return 200, json.dumps(dict(code=0, request_id="isolated", message="ok", data=data)).encode()
+
+        self.enterContext(patch("tianshu.collection._download", download))
+        for _ in range(len(requested)+1):
+            self.assertEqual(self.cycle(), "waiting")
+            self.at += timedelta(milliseconds=500)
+            self.bodies["daily_inputs"]["snapshot"]["evidence"][0]["known_at"] = self.at.isoformat()
+        return self.cycle()
+
+    def _notice(self, guid):
+        base = dict(seq="007+=", guid="unit", title="虚构公告")
+        listing = dict(items=[dict(base, date=self.at.date().isoformat(), time="t1",
+                                   pc_url="https://unit.example.invalid/n/1")], next_ctime="t1")
+        detail = dict(base, guid=guid, summary=dict(items=[dict(title="解读", content="不保留正文")]))
+        return self._news_supplements([("notice-list", dict(thscode="990099.SZ"), listing),
+                                       ("notice-detail", dict(seq=base["seq"]), detail)])
+
+    def test_notice_and_detail_cannot_disagree_before_the_close(self):
+        self.assertEqual(self._notice("another"), "rejected")
+        self.assertNotIn("reference", self.calls)
+        self.assertFalse(self.db.exists())
+
+    def test_notice_group_is_rechecked_on_resume_without_external_requests(self):
+        self.failures["reference"] = TimeoutError()
+        with patch("tianshu.ths_news.reconcile_batch"):
+            self.assertEqual(self._notice("another"), "timeout")
+        original = list(self.calls)
+        self.failures.clear()
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertEqual(self.calls, original)
+        self.assertFalse(self.db.exists())
+
+    def test_a_linked_title_is_not_an_official_event_or_clearance(self):
+        self.assertEqual(self._notice("unit"), "new")
+        from tianshu.events import public_events
+        self.assertFalse(public_events(self.db, self.at, False))
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+        for item in (self.root/"runtime").glob("*.proof-*"):
+            self.assertNotIn("不保留正文", item.read_text())
+
+    def _disclosure(self, value):
+        code = "990099.SZ"
+        day = self.at.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = int(day.replace(month=6, day=30).timestamp()) * 1000
+        row = dict(thscode=code, ticker=code[:6], fiscal_year=day.year, fiscal_period="Q2", period="quarterly",
+                   currency="CNY", period_end_ms=end, report_date_ms=int(day.timestamp()) * 1000)
+        query = dict(thscode=code, report=f"{day.year}-2")
+        groups = [dict(ability=k, indicators=[]) for k in
+                  ("growth", "profitability", "solvency", "operation", "cash-flow")]
+        groups[1]["indicators"].append(dict(index_id="index_weighted_avg_roe", value="12"))
+        stock, = self.bodies["daily_inputs"]["snapshot"]["evidence"]
+        when = (self.at+timedelta(milliseconds=1500)).isoformat()
+        payload = dict(entity_id=A, trade_date=stock["trade_date"], batch_id=self.plan["batch_id"],
+                       known_at=when, recorded_at=when, observed_at=day.replace(hour=14).isoformat(),
+                       field="roe_pct", value=value, unit="percent", upstream=HOST, evidence_ref="unit-report")
+        stock["research"] = [dict(schema_version=0, source=HOST, quality="available", entity_id=A,
+                                  source_time=when, received_time=when, payload=payload)]
+        return self._news_supplements([
+            ("income-statements", dict(thscode=code, period="quarterly"), dict(timestamp=end, item=[row])),
+            ("financial-indicators", query, dict(query, abilities=groups))])
+
+    def test_conflicting_percentage_does_not_enter_research(self):
+        self.assertEqual(self._disclosure(13), "rejected")
+        self.assertNotIn("reference", self.calls)
+        self.assertFalse(self.db.exists())
+
+    def test_matching_financial_receipts_allow_the_reviewed_input(self):
+        self.assertEqual(self._disclosure(12), "new")
+        self.assertEqual(self.cycle(), "complete")
+        self.assertEqual(self.calls.count("financial-indicators"), 1)
+
     def test_supplement_can_pause_the_same_host_before_benchmark(self):
         self.assertEqual(self._calendar(limit=True), "rate_limit")
         self.at += timedelta(minutes=1)

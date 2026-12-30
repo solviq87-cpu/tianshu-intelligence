@@ -11,7 +11,7 @@ from decimal import Decimal
 import re
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, STOCK, _quote_number
+from tools.verify_daily import CHINA, STOCK, _quote_number, _source_id
 from .events import _document, _validate
 from .facts import _check, _fingerprint, _text
 from .research_rules import RESEARCH_FIELDS
@@ -319,3 +319,41 @@ def verify_disclosure(indicator, statement, packet):
     _check(indicator["percentages"].get(field) is not None and p["unit"] == RESEARCH_FIELDS[field]
            and _quote_number(p["value"]) == indicator["percentages"][field], "财务指标或单位冲突")
     return packet
+
+
+def reconcile_batch(results, snapshot, upstream):
+    """Compare overlapping receipts only. Never fill in a risk label or release time."""
+    listings, details, statements, indicators = [], {}, {}, {}
+    for result in results:
+        kind = result["kind"]
+        for item in result["items"]:
+            if kind == "notice-list":
+                listings.append(item)
+            elif kind == "notice-detail":
+                details[item["seq"]] = item
+            elif kind == "financial-indicators":
+                indicators[item["entity_id"], item["report"]] = item
+            elif kind in _STATEMENTS and item["disclosed_on"]:
+                key = item["entity_id"], item["disclosed_on"]
+                statements.setdefault(key, {}).setdefault(item["report"], item)
+    for item in listings:
+        if item["seq"] in details:
+            link_notice(item, details[item["seq"]])
+    if not statements or not indicators:
+        return
+    fields = {field for _, field in _INDICATORS.values()}
+    for stock in snapshot["evidence"]:
+        entity = stock["entity_id"]
+        for packet in stock.get("research", ()):
+            p = packet["payload"]
+            if p["field"] not in fields or _source_id(p["upstream"]) != _source_id(upstream):
+                continue
+            released = parse_timestamp(p["observed_at"]).astimezone(CHINA).date().isoformat()
+            reports = statements.get((entity, released), {})
+            for period, report in reports.items():
+                indicator = indicators.get((entity, period))
+                if indicator and p["field"] in indicator["percentages"]:
+                    # Two quarters may be disclosed together. Neither a matching
+                    # percentage nor the most recent period resolves that tie.
+                    _check(len(reports) == 1, "同日披露多个报告期，无法唯一核对财务分项")
+                    verify_disclosure(indicator, report, packet)

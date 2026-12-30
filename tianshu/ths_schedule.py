@@ -365,18 +365,25 @@ def _collect_parts(reader, entities, use_dump):
         _closing_part(reader, "snapshot", [key])
 
 
+def _reconcile(proofs, snapshot):
+    news = []
+    for module, kind, result in proofs:
+        module.reconcile(kind, result, snapshot)
+        if module is ths_news:
+            news.append(result)
+    if news:
+        ths_news.reconcile_batch(news, snapshot, HOST)
+
+
 def check_cached_quote(reader, traded, snapshot):
     """Recheck pre-upgrade first receipts, never fetch or spend a second slot."""
     if not native_route(reader.plan, "daily"):
         return
     for entity in sorted(traded):
         _closing_part(reader, "snapshot", [entity], replay=True)
-    proofs = _queries(reader.plan["financial_api"], reader.checked_time())
-    for key, (kind, query) in proofs.items():
-        if kind in ("index-snapshot", "index-historical", "index-historical-batch"):
-            _check(key in reader.state["receipts"], "缺少指数补证")
-            module, _, result = _supplement(reader, key, kind, query)
-            module.reconcile(kind, result, snapshot)
+    queries = _queries(reader.plan["financial_api"], reader.checked_time())
+    _check(queries.keys() <= reader.state["receipts"].keys(), "缺少已登记的收盘补证")
+    _reconcile((_supplement(reader, key, kind, query) for key, (kind, query) in queries.items()), snapshot)
 
 
 def daily_quote(reader, securities):
@@ -422,8 +429,7 @@ def daily_quote(reader, securities):
         origin = _fingerprint([receipts, scope])
         snapshot["observations"] = [_stock(reader, ev, bars[ev["entity_id"]], ticks[ev["entity_id"]], origin, scope)
                                     for ev in snapshot["evidence"]]
-        for module, kind, result in proofs:
-            module.reconcile(kind, result, snapshot)
+        _reconcile(proofs, snapshot)
         return dict(snapshot=snapshot, quote_origin=dict(upstream=HOST, evidence_ref=origin)), at
     quote, received = reader.once("daily_inputs", inputs)
     return "daily", quote, received, _canonical(quote).encode()
