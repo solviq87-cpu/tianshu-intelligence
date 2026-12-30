@@ -1,6 +1,7 @@
 """Single local coordinator. The workbench and rule modules never fetch a feed."""
 from contextlib import nullcontext
 from datetime import datetime, time, timedelta, timezone
+from hashlib import sha256
 import json
 from pathlib import Path
 from threading import Event
@@ -14,7 +15,7 @@ from .auto_events import collect_events, next_events
 from .auto_session import collect_session, next_tick
 from .auto_study import collect_study
 from .session import market_phase
-from .collection import Reader, decode, private_read, validate
+from .collection import Reader, RequestPending, decode, private_read, validate
 from .operations import _exclusive, capacity
 from .pipeline import _check, _scheduled_closure
 
@@ -103,7 +104,12 @@ def collect_close(reader, db, required_bytes):
         return dict(data, **quote, batch_id=permit["batch_id"])
 
     def fetch(kind):
-        return reader.once(kind, {"daily": quotes, "reference": benchmark}[kind], with_route=True)
+        load = None
+        if kind == "daily" and "financial_api" in plan:
+            from .ths_schedule import native_route, daily_quote
+            if native_route(plan, kind):
+                load = lambda: daily_quote(reader, permit["master"]["securities"])
+        return reader.once(kind, {"daily": quotes, "reference": benchmark}[kind], with_route=True, load=load)
 
     def received():
         return max(parse_timestamp(reader.state["receipts"][k]["at"]) for k in ("context", "daily", "reference"))
@@ -134,6 +140,10 @@ def _execute(reader, key, action):
         return job
     try:
         result = action()
+    except RequestPending as pending:
+        jobs[key] = dict(state="waiting", at=_utc(reader.clock()), next=_utc(pending.due))
+        reader.save()
+        return jobs[key]
     except EvidenceConflict:
         jobs[key] = dict(state="conflict", at=_utc(reader.clock()))
         reader.save()
@@ -314,19 +324,31 @@ def execute(args):
         return
     _check(args.profile, "需要本人核准的采集配置")
     raw = private_read(args.profile)
+    plan = decode(raw)
+    def key_digest():
+        if isinstance(plan, dict) and "financial_api" in plan:
+            from .ths_schedule import credential
+            return sha256(credential(plan).encode("ascii")).digest()
+
+    try:
+        validate(plan)
+        approved_key = key_digest()
+    except _INVALID as exc:
+        raise ValueError("请核对采集配置和私有凭据") from exc
     # Bind the generation before the prompt so concurrent recovery cannot
     # transfer an old approval to the replacement credentials.
     revision = owner.recovery_revision(args.db)
     owner_cli.verify(args.db)
 
     def current():
-        return owner.recovery_revision(args.db) == revision and private_read(args.profile) == raw
+        return (owner.recovery_revision(args.db) == revision and private_read(args.profile) == raw
+                and key_digest() == approved_key)
 
     def emit(summary):
         print(json.dumps(summary, ensure_ascii=False), flush=True)
 
     def start(ready=None):
-        run(args.db, decode(raw), once=args.once, required_bytes=args.required_bytes,
+        run(args.db, plan, once=args.once, required_bytes=args.required_bytes,
             report=None if ready else emit, current=current, ready=ready)
 
     if args.background:

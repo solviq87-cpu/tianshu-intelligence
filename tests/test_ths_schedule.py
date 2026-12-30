@@ -1,0 +1,155 @@
+"""Exercise the ordinary scheduler. Only synthetic receipts, fail on all socket I/O."""
+from datetime import timedelta
+import json
+from pathlib import Path
+import secrets
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from tests.test_auto_session import live_profile
+from tests.test_collection import inputs, endpoint
+from tests.test_refresh import Clock, seed
+from tests.test_ths import fixture, A
+from tianshu.archive import list_runs
+from tianshu.collection import Reader
+from tianshu.operations import verify_archive
+from tianshu.review import public_reviews
+from tianshu.scheduler import run
+from tianshu.ths_schedule import HOST, ENDPOINTS
+
+
+class NativeSchedule(TestCase):
+    def setUp(self):
+        self.enterContext(patch("socket.create_connection", side_effect=AssertionError("offline only")))
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.db = self.root / "work.sqlite"
+        self.key = self.root / "private.key"
+        self.key.touch(mode=0o600)
+        self.placeholder = secrets.token_hex(24)
+        self.key.write_text(self.placeholder)
+        self.plan, self.bodies, self.at = inputs("https://example.invalid/")
+        self.bodies["daily_inputs"] = dict(snapshot=self.bodies.pop("daily")["snapshot"])
+        evidence = self.bodies["daily_inputs"]["snapshot"]
+        del evidence["observations"]
+        del evidence["evidence"][0]["amount"]
+        self.plan["routes"]["daily_inputs"] = endpoint("https://example.invalid/daily_inputs",
+                                                       evidence["market"]["source"], "unit-local")
+        self.enable("daily")
+        self.calls = []
+        self.failures = {}
+        self.enterContext(patch("tianshu.collection._download", self.download))
+
+    def enable(self, kind):
+        self.plan["sources"].append(HOST)
+        self.plan["routes"][kind] = endpoint(ENDPOINTS[kind], HOST, HOST) | dict(min_interval_ms=500)
+        self.plan["financial_api"] = dict(key_file=str(self.key), valid_seconds=12, auction=kind == "primary")
+
+    def download(self, url, query, timeout, limit, *, api_key=None):
+        key = url.path.split("/")[-1]
+        self.calls.append(key)
+        if url.hostname == "example.invalid":
+            self.assertIsNone(api_key)
+            if key in self.failures:
+                raise self.failures[key]
+            return json.dumps(self.bodies[key]).encode()
+        self.assertEqual(api_key, self.placeholder)
+        self.assertNotIn(self.placeholder, str(query))
+        self.assertIn(url.geturl(), ENDPOINTS.values())
+        if url.path.endswith("/historical-batch"):
+            self.assertEqual((query["interval"], query["adjust"]), ("1d", "none"))
+            kind = "daily"
+        else:
+            kind = "auction" if "stage" in query else "snapshot"
+        if kind in self.failures:
+            status, data = self.failures[kind]
+        else:
+            entities = [v[-2:]+":stock:"+v[:6] for v in query["thscodes"].split(",")]
+            status = 200
+            data = fixture(kind, entities, self.at, stage=query.get("stage"), batch=kind=="daily")
+        return status, json.dumps(data).encode()
+
+    def cycle(self):
+        return run(self.db, self.plan, clock=lambda: self.at, once=True)["close"]["state"]
+
+    def test_replacing_key_during_approval_requires_a_new_start(self):
+        from tianshu.scheduler import execute
+        profile = self.root / "plan.json"
+        profile.touch(mode=0o600)
+        profile.write_text(json.dumps(self.plan))
+        args = SimpleNamespace(db=self.db, profile=profile, stop=False, once=True,
+                               background=False, required_bytes=None)
+        with (patch("tianshu.scheduler.owner.recovery_revision", return_value=1),
+              patch("tianshu.scheduler.owner_cli.verify",
+                    side_effect=lambda db: self.key.write_text(secrets.token_hex(24))),
+              patch("tianshu.scheduler.datetime", wraps=type(self.at)) as clock):
+            clock.now.return_value = self.at
+            with self.assertRaises(ValueError):
+                execute(args)
+        self.assertFalse(self.calls)
+
+    def test_daily_caches_each_leg_across_quota_wait_and_missing_independent_price(self):
+        self.assertEqual(self.cycle(), "waiting")
+        self.assertEqual(self.cycle(), "waiting")
+        self.assertEqual(self.calls, ["context", "historical-batch"])
+        self.at += timedelta(milliseconds=500)
+        self.bodies["daily_inputs"]["snapshot"]["evidence"][0]["known_at"] = self.at.isoformat()
+        self.failures["reference"] = TimeoutError()
+        self.assertEqual(self.cycle(), "timeout")
+        self.assertFalse(self.db.exists())
+        del self.failures["reference"]
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle(), "new")
+        self.assertEqual(self.cycle(), "complete")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "daily_inputs",
+                                      "reference", "reference"])
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+        result, = list_runs(self.db, self.at)
+        row, = result["rows"]
+        self.assertEqual((result["source"], result["benchmark_source"]), (HOST, "unit-price"))
+        self.assertEqual((row["price"], row["prior"], row["amount"], row["bar"]["volume"]),
+                         ("102", "100", "10200000", "100000"))
+        review, = public_reviews(self.db, self.at, False)
+        self.assertEqual(review["rows"][0]["signal_id"], row["signal_id"])
+        for p in self.root.rglob("*"):
+            if p.is_file() and p != self.key:
+                self.assertNotIn(self.placeholder.encode(), p.read_bytes())
+
+    def test_wrong_source_and_price_conflict_do_not_get_relabelled(self):
+        route = self.plan["routes"]["reference"]
+        with patch.dict(route, upstream=HOST), self.assertRaises(ValueError):
+            self.cycle()
+        self.assertFalse(self.calls)
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(seconds=1)
+        self.failures["snapshot"] = 200, fixture("snapshot", [A], self.at, price=103, amount=10300000)
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertFalse(self.db.exists())
+        self.assertNotIn("reference", self.calls)
+
+    def test_daily_limited_and_permission_errors_survive_restart(self):
+        for status, code, message in ((429, 4001, "daily_limited"), (403, 2004, "denied")):
+            with self.subTest(code=code):
+                self.db = self.root / (message+".sqlite")
+                self.calls.clear()
+                self.failures["daily"] = status, dict(code=code, message=message, data=None)
+                self.assertIn(self.cycle(), ("rate_limit", "rejected"))
+                self.at += timedelta(minutes=1)
+                self.cycle()
+                self.assertEqual(self.calls, ["context","historical-batch"])
+                self.assertFalse(self.db.exists())
+
+    def test_auction_assembly_never_becomes_an_official_open_or_timed_quote(self):
+        from tianshu.ths_schedule import session_prices
+        from tianshu.session import market_phase
+        data, rights, _ = seed()
+        data["refresh"]["batch_size"] = 1
+        self.plan = live_profile("https://example.invalid/", data, rights)
+        self.enable("primary")
+        for stamp, stage in (("09:17:30","live"), ("09:25:30","final"), ("09:26:30","final")):
+            self.at = Clock(stamp).time
+            reader = Reader(self.db, self.plan, lambda: self.at)
+            self.assertEqual(session_prices(reader, [A], market_phase(self.at)), [])
+            self.assertEqual(reader.state["auction"][A]["stage"], stage)
+        self.assertEqual(len(self.calls), 2)

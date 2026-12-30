@@ -105,6 +105,10 @@ def collect_session(reader, db, rights, validate_context, required_bytes):
 
     def fetch(kind, entities):
         _check(market_phase(reader.checked_time()) == phase, "阶段已经切换")
+        if kind == "primary" and "financial_api" in reader.plan:
+            from .ths_schedule import native_route, session_prices
+            if native_route(reader.plan, kind):
+                return session_prices(reader, entities, phase)
         data, at, _ = reader.request(kind, "intraday", phase=phase, entity_id=entities)
         _check(market_phase(at) == phase and isinstance(data, list), "盘中回包阶段或封装不符")
         # The adapter records arrival after the entire response. Never trust

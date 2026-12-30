@@ -82,7 +82,7 @@ def validate(plan):
     if "closing_at" in plan:
         _check("daily" in plan["routes"], "收盘封板须有日线来源及单独许可")
         keys.add("closing_at")
-    _check(plan.keys() - {"intraday", "study", "events"} == keys and all(plan[k] is True for k in flags)
+    _check(plan.keys() - {"intraday", "study", "events", "financial_api"} == keys and all(plan[k] is True for k in flags)
            and _text(plan["evidence_ref"]) and _text(plan["batch_id"])
            and all(type(plan[k]) is int and 0 < plan[k] < 2**31
                    for k in ("timeout_ms", "max_bytes", "retry_seconds"))
@@ -96,6 +96,10 @@ def validate(plan):
     if "daily_at" in keys:
         required.update({"daily", "reference"})
     optional = {"daily_fallback", "reference_fallback"} if "daily" in required else set()
+    if "financial_api" in plan:
+        from .ths_schedule import validate_routes
+        if validate_routes(plan):
+            required.add("daily_inputs")
     if "events" in plan:
         from .auto_events import validate_settings as check_subscription
         check_subscription(plan)
@@ -138,7 +142,17 @@ def _independent(left, right):
            "两路不可共用来源、上游或同一请求入口")
 
 
-def _download(url, query, timeout, limit):
+class RequestPending(ConnectionRefusedError):
+    """A scheduled wait for the next permitted request, not a failed batch."""
+    def __init__(self, due):
+        super().__init__()
+        self.due = due
+
+
+def _download(url, query, timeout, limit, *, api_key=None):
+    if api_key is not None:
+        from .ths_schedule import ENDPOINTS
+        _check(url.geturl() in ENDPOINTS.values(), "同花顺请求地址未核准")
     start = monotonic()
     connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
     client = connection(url.hostname, url.port, timeout=timeout)
@@ -160,15 +174,19 @@ def _download(url, query, timeout, limit):
         # A per-read socket timeout alone would allow a trickle response forever.
         timer = Timer(remaining, cancel)
         timer.start()
-        client.request("GET", url.path + "?" + urlencode(query, doseq=True),
-                       headers={"Accept": "application/json", "Cache-Control": "no-cache",
-                                "Connection": "close"})
+        headers = {"Accept": "application/json", "Cache-Control": "no-cache", "Connection": "close"}
+        if api_key is not None:
+            headers["X-api-key"] = api_key
+        client.request("GET", url.path + "?" + urlencode(query, doseq=True), headers=headers)
         with client.getresponse() as res:
-            if res.status == 429:
+            if api_key is not None and (res.status in (401, 403) or res.status >= 500):
+                return res.status, b"{}"
+            if res.status == 429 and api_key is None:
                 raise ConnectionRefusedError()
             if res.status in (502, 503, 504):
                 raise OSError("采集服务暂不可用")
-            _check(res.status == 200 and res.headers.get_content_type() == "application/json"
+            _check((res.status == 200 or api_key is not None and 400 <= res.status < 500)
+                   and res.headers.get_content_type() == "application/json"
                    and not res.getheader("Content-Encoding"), "行情服务未返回可核对的原件")
             lengths = res.headers.get_all("Content-Length", [])
             _check((not lengths and res.chunked) or (len(lengths) == 1 and not res.chunked
@@ -176,7 +194,7 @@ def _download(url, query, timeout, limit):
             raw = res.read(limit + 1)
             _check(0 < len(raw) <= limit and (not lengths or len(raw) == int(lengths[0])),
                    "采集响应超限或截断")
-            return raw
+            return raw if api_key is None else (res.status, raw)
     except HTTPException as exc:
         raise ValueError("采集协议不符") from exc
     finally:
@@ -248,24 +266,36 @@ class Reader:
     def request(self, kind, mode, **filters):
         return self._read_route(kind, mode, filters)[1:]
 
-    def _read_route(self, kind, mode, filters):
+    def _read_route(self, kind, mode, filters, *, native=None):
         plan = self.plan
         backup = kind + "_fallback"
-        can_switch = mode == "daily" and kind in ("daily", "reference") and backup in plan["routes"]
+        can_switch = native is None and mode == "daily" and kind in ("daily", "reference") and backup in plan["routes"]
         route = plan["routes"][kind]
         url = _endpoint(route, set(plan["sources"]))
         now = self.clock()
         self._valid(now)
         key = _source_id(route["upstream"])
         used = self.state["budgets"].setdefault(key, dict(count=0))
+        if native is not None:
+            url, query = native
+            if used.get("paused"):
+                raise ConnectionRefusedError()
+            if used.get("retry_at") and now < parse_timestamp(used["retry_at"]):
+                raise RequestPending(parse_timestamp(used["retry_at"]))
         if (used["count"] >= route["daily_limit"] or "last" in used and
                 now - parse_timestamp(used["last"]) < timedelta(milliseconds=route["min_interval_ms"])):
             if can_switch:
                 return self._read_route(backup, mode, filters)
+            if native is not None and used["count"] < route["daily_limit"]:
+                raise RequestPending(parse_timestamp(used["last"]) + timedelta(milliseconds=route["min_interval_ms"]))
             raise ConnectionRefusedError()
+        if native is not None:
+            from .ths_schedule import credential
+            secret = credential(plan)
         used.update(count=used["count"] + 1, last=_utc(now))
         self.save()
-        query = dict(trade_date=self.day, batch_id=plan["batch_id"], mode=mode, **filters)
+        if native is None:
+            query = dict(trade_date=self.day, batch_id=plan["batch_id"], mode=mode, **filters)
         sent = self.clock()
         self._valid(sent)
         if mode == "intraday":
@@ -284,19 +314,29 @@ class Reader:
         # Only switch when a whole leg is unavailable. Never retry a local
         # journal failure, invalid document or conflicting price via another source.
         try:
-            raw = _download(url, query, timeout, plan["max_bytes"])
-        except OSError:
+            if native is not None:
+                status, raw = _download(url, query, timeout, plan["max_bytes"], api_key=secret)
+                _check(secret.encode("ascii") not in raw, "原件包含受保护信息")
+            else:
+                raw = _download(url, query, timeout, plan["max_bytes"])
+        except OSError as exc:
             if can_switch:
                 return self._read_route(backup, mode, filters)
+            if native is not None and not isinstance(exc, (ConnectionError, TimeoutError)):
+                raise ConnectionError("行情服务暂不可达") from exc
             raise
         received = self.clock()
         self._valid(received)
         _check(received >= sent, "行情回应时本机时间回拨")
         if (received - sent).total_seconds() >= timeout:
             raise TimeoutError()
+        if native is not None:
+            body = decode(raw)
+            _check(secret not in _canonical(body), "拒绝保存回显凭据的响应")
+            return status, body, received, raw
         return kind, decode(raw), received, raw
 
-    def once(self, kind, verify, *, with_route=False):
+    def once(self, kind, verify, *, with_route=False, load=None):
         """Keep an accepted leg across retries, including the first local receipt."""
         def check(value, received, selected):
             if with_route:
@@ -314,7 +354,7 @@ class Reader:
             _check(received <= self.clock(), "原件尚未收到")
             return check(decode(raw), received, records[kind].get("route", kind))
         query = {"closing": 1} if kind == "context" and "closing_at" in self.plan else {}
-        selected, value, received, raw = self._read_route(kind, "daily", query)
+        selected, value, received, raw = load() if load else self._read_route(kind, "daily", query)
         result = check(value, received, selected)
         _replace(path, raw)
         records[kind] = dict(at=_utc(received), digest=sha256(raw).hexdigest())
