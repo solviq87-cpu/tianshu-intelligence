@@ -50,8 +50,8 @@ class Movements(TestCase):
                 entity = q["entity_id"]
                 q["payload"].update(close_cny_unadjusted=c, reference_close_cny=p)
                 ref["closes"][entity], ref["reference_closes"][entity] = c, p
-                ev["amount"] = c * 1_000_000
                 low, high = Decimal(".9")*p, Decimal("1.1")*p
+                ev["amount"] = (p + high + low + c) * 250_000
                 ev["bar"]["payload"].update(open=p, high=high, low=low, close=c, upper_limit=high, lower_limit=low)
                 if c > p:
                     data["market"]["breadth"]["payload"].update(qualified_up=1, qualified_flat=0)
