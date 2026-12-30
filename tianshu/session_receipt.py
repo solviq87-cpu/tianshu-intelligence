@@ -1,6 +1,7 @@
 """Read and verify frozen intraday receipts without invoking any writer or scheduler."""
 
 from decimal import Decimal
+from fractions import Fraction
 from hashlib import sha256
 import json
 
@@ -125,6 +126,70 @@ def _read_screen(key, digest, frozen, proof):
     return json.loads(frozen)
 
 
+def _opening_scope(permit):
+    """Calendar phase and later publication times may change, rights and membership may not."""
+    roster = permit["market_roster"]
+    return _fingerprint(dict(
+        permit, sources=sorted(permit["sources"]),
+        calendar={k: v for k, v in permit["calendar"].items() if k not in ("known_at", "phase")},
+        master={k: v for k, v in permit["master"].items() if k != "known_at"},
+        market_roster={k: roster[k] for k in ("source", "upstream", "scope")}
+        | {"entities": sorted(roster["entities"])}))
+
+
+def opening_checkpoint(con, p, permit, rows, quotes, frozen, anchor):
+    """The first continuous scan can follow one proven local opening, never just a leaderboard."""
+    from .auction import _Missing
+    from .market import check_exact_amount
+
+    scope = _opening_scope(permit)
+    matches = {k: row["auction"]["matched"]["observation_id"] for k, row in rows.items()
+               if row["auction"].get("matched")}
+    receipts = con.execute("""SELECT batch_id,digest FROM session_screens
+            WHERE mode=? AND trade_date=? AND kind='opening' LIMIT 2""", (p["mode"], p["trade_date"])).fetchall()
+    if len(receipts) != 1 or receipts[0][0] != p["batch_id"]:
+        raise _Missing("前哨缺唯一同批开盘撮合原件")
+    if anchor:
+        if (anchor["receipt"] != receipts[0][1] or anchor["scope"] != scope
+                or anchor["matches"] != _fingerprint(matches)):
+            raise _Missing("前哨接续的授权、名册或开盘撮合原件已变化")
+        return anchor
+    record = con.execute("""SELECT s.*,c.digest,c.frozen FROM session_screens s JOIN captures c
+            USING(mode,trade_date,batch_id,as_of) WHERE s.mode=? AND s.trade_date=? AND s.batch_id=?
+            AND s.kind='opening'""", (p["mode"], p["trade_date"], p["batch_id"])).fetchone()
+    _check(record, "前哨开盘留存缺原始回包")
+    earlier = _read_screen(record[:6], record[8], *record[6:8])
+    checked = parse_timestamp(earlier["checked_at"])
+    if (earlier["count"] is None or earlier["version"] != frozen["version"] or not earlier.get("scan_end")
+            or not parse_timestamp(earlier["captured_at"]) <= checked < parse_timestamp(earlier["scan_end"])
+            or market_phase(checked) != "开盘撮合" or checked >= parse_timestamp(p["captured_at"])
+            or parse_timestamp(frozen["checked_at"]) >= parse_timestamp(p["valid_until"])
+            or any(not row.get("quote_timely") for row in rows.values())):
+        raise _Missing("前哨缺完整、校时有效且先于首帧的开盘撮合与盘中实报")
+    original, rights = _decode((*record[:4], *record[8:]))
+    if _opening_scope(rights) != scope:
+        raise _Missing("前哨与开盘撮合授权或名册不一致")
+    opening = original["screen"]["payload"]
+    _check(opening["kind"] == "opening" and opening["captured_at"] == earlier["captured_at"]
+           and record[5] == _utc(opening["captured_at"]), "前哨开盘原件与留存时点冲突")
+    by_key = {q["entity_id"]: q for q in quotes}
+    for item in opening["opening"]["items"]:
+        key = item["entity_id"]
+        stock = permit["master"]["securities"][key]
+        if matches.get(key) != item["observation_id"] or not all(
+                stock.get(k) for k in ("limit_up_cny", "limit_down_cny")):
+            raise _Missing("前哨缺同股开盘撮合或当日上下限价依据")
+        q = by_key[key]
+        # Remove known opening shares and yuan. Keep one open tick as
+        # the OHLC witness only when the later trade is at another price.
+        # A same-price continuous print still needs its own traded share.
+        witness = int(q["price_cny"] != q["open_cny"])
+        check_exact_amount((q[k] for k in ("open_cny", "high_cny", "low_cny", "price_cny")),
+                           q["volume_shares"] - item["volume_shares"] + witness,
+                           Fraction(q["amount_cny"]) - Fraction(item["amount_cny"]) + witness * Fraction(q["open_cny"]))
+    return dict(scope=scope, matches=_fingerprint(matches), receipt=record[7], screen=_fingerprint(earlier))
+
+
 def check_aggregates(con, p, quotes):
     """Momentum and preseal consume the same tape, including after a restart."""
     if p["mode"] != "intraday":
@@ -170,26 +235,30 @@ def reconcile_preseal(con, run, packet, *, available):
             AND s.batch_id=? AND s.as_of<=? AND s.kind='preseal' ORDER BY s.as_of""",
             scope)
     from .preseal import _Missing, _segments
-    shots = None
+    shots = origin = None
     verified = []
     for index, record in enumerate(records):
+        screen = _read_screen(record[:6], record[8], *record[6:8])
+        if _utc(screen["checked_at"]) > _utc(run["as_of"]) or screen["count"] is None:
+            return None
         if shots is None:
             _check("snapshots" in packet["payload"], "不可用事件归档替换本机前哨快照")
             try:
                 start, shots = _segments(run, packet["payload"]["snapshots"])
             except _Missing:
                 return ()
-            _check(start == "cold-continuous", "前哨冷启动依据与盘中留存不符")
-        screen = _read_screen(record[:6], record[8], *record[6:8])
-        if _utc(screen["checked_at"]) > _utc(run["as_of"]) or screen["count"] is None:
-            return None
+            origin = screen.get("preseal_opening")
+            _check(start == ("cold-open" if origin else "cold-continuous"), "前哨冷启动依据与盘中留存不符")
         original, _ = _decode((*record[:4], *record[8:]))
         p = original["screen"]["payload"]
+        _check(screen.get("preseal_opening") == origin
+               and p["start"] == ("continue" if origin or index else "cold-continuous"),
+               "前哨开盘依据或接续次序与盘中留存不符")
         for quote in p["quotes"]["items"]:
             quote.pop("observation_id")
         _check(index < len(shots) and shots[index] == dict(captured_at=p["captured_at"], quotes=p["quotes"]),
                "前哨收盘快照与原盘中时点或量价不符")
-        verified.append(dict(at=p["captured_at"], events=screen["preseal_events"],
+        verified.append(dict(at=p["captured_at"], events=screen["preseal_events"], opening=origin,
                              veto=screen.get("veto", {}), entries=screen["entries"]))
     _check(shots is None or len(verified) == len(shots), "不可在本机前哨留档之后追加未验证的快照")
     return tuple(verified)

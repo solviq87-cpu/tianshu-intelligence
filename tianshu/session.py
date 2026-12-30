@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import NamedTuple
 from datetime import datetime, time, timedelta
-from decimal import Context, Decimal, localcontext
+from decimal import Decimal
 from hashlib import sha256
 from itertools import groupby
 import re
@@ -12,8 +12,11 @@ from contracts.daily_eligibility import DailyFacts, SnapshotKey, risk_reasons, w
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _price, _source_id
 from .facts import _canonical, _check, _fingerprint, _scheduled_closure, _simulated_source, _text, _utc
-from .market import _change, _percent, trade_detail, comparable
+from .market import _change, _percent, trade_detail, comparable, opening_result
 from .session_proof import corroborate, evidence_cap, market_minutes, validate_policy
+
+RISK_STOP_REASONS = frozenset(("市场硬风险", "板块硬风险", "公告硬风险", "个股风险分达到85",
+                               "既有硬风险缺后续实报与更新依据"))
 
 # Ordinary Shanghai / Shenzhen A shares only. The dated calendar must
 # independently confirm an ordinary session and the phase at the cutoff.
@@ -295,9 +298,7 @@ def _auction(prices, prior):
                    "同日实际开盘撮合价冲突")
         auction[kind] = dict(info)
     if "matched" in auction:
-        opening = Decimal(auction["matched"]["price"])
-        with localcontext(Context(prec=34)):
-            auction.update(low_open=opening < prior, gap_pct=f"{(opening - prior) * 100 / prior:+.2f}")
+        auction.update(opening_result(auction["matched"]["price"], prior))
     return auction
 
 

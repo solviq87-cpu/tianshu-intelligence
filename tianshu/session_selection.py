@@ -21,7 +21,8 @@ from .daily_patterns import _count
 from .momentum import momentum_ranking
 from .pool_archive import _POOL_VERSION, _exists as has_bars, prior_bars
 from .session_proof import confirmation, evidence_cap, scan_deadline, screen_risks
-from .session import _source, _timeline, _reading, market_phase, phase_end, validate_screen as validate_screen
+from .session import (RISK_STOP_REASONS, _source, _timeline, _reading, market_phase, phase_end,
+                      validate_screen as validate_screen)
 from .session_receipt import (_read_screen, _screens_exist, check_aggregates, reconcile_screen as reconcile_screen,
                               signal_chain, signal_key, signal_scan)
 
@@ -47,22 +48,34 @@ class _Prior:
                           access_at=self.checked_at)
 
 
-def _preseal(con, p, view, rows, histories, quotes, frozen):
+def _preseal(con, p, permit, view, rows, histories, quotes, frozen):
     # No caller may submit a cooldown, warning list or an earlier computed state.
+    from .session_receipt import opening_checkpoint
+
     previous = con.execute("""SELECT s.*,c.digest FROM session_screens s JOIN captures c
              USING(mode,trade_date,batch_id,as_of) WHERE s.mode=? AND s.trade_date=? AND s.kind='preseal'
              ORDER BY s.as_of DESC,s.rowid DESC LIMIT 1""", (p["mode"], p["trade_date"])).fetchone()
-    state = None
+    state = anchor = None
+    matched = any(r["auction"].get("matched") for r in view["rows"])
     if previous:
         _check(p["start"] == "continue" and p["batch_id"] == previous[2], "前哨已有前态，不可跨批或重置")
         earlier = _read_screen(previous[:6], previous[8], *previous[6:8])
-        if "preseal_state" not in earlier:
+        if "preseal_state" not in earlier or earlier["version"] != frozen["version"]:
             raise _Missing("前哨较早扫描缺证，无法证明冷却与触发次序")
         state = json.loads(earlier["preseal_state"], parse_float=Decimal)
-    elif p["start"] != "cold-continuous" or any(r["auction"].get("matched") for r in view["rows"]):
+        anchor = earlier.get("preseal_opening")
+        if matched and not anchor:
+            raise _Missing("不能用后补的开盘撮合改写前哨冷启动")
+    elif p["start"] == "cold-continuous" and (matched or con.execute(
+            "SELECT 1 FROM session_screens WHERE mode=? AND trade_date=? AND kind='opening' LIMIT 1",
+            (p["mode"], p["trade_date"])).fetchone()):
         raise _Missing("缺前哨连续竞价冷启动依据或更早的撮合前态")
     shot = dict(captured_at=p["captured_at"], quotes=dict(count=len(quotes), items=quotes))
     events, denied, state = live_preseal(p["trade_date"], shot, rows, histories, state)
+    if anchor or (not previous and p["start"] == "continue"):
+        # As in the closing cold-open projection, opening strength never
+        # supplies continuous-auction triggers or resets an earlier cooldown.
+        frozen["preseal_opening"] = opening_checkpoint(con, p, permit, rows, quotes, frozen, anchor)
     frozen["preseal_state"] = _canonical(state)
     frozen["preseal_events"] = events
     for entity, (_, reason) in denied.items():
@@ -132,7 +145,7 @@ def _rank(con, p, permit, view, rows, filters, frozen):
                    "前哨交易状态与当时名册冲突")
         quotes.append(item)
     if p["kind"] == "preseal":
-        hits = _preseal(con, p, view, rows, histories, quotes, frozen)
+        hits = _preseal(con, p, permit, view, rows, histories, quotes, frozen)
         check_aggregates(con, p, quotes)
         return hits
     data = dict(p, quotes=dict(count=len(quotes), items=quotes))
@@ -147,18 +160,38 @@ def _key(snapshot):
             packet["kind"], _utc(packet["captured_at"]))
 
 
+def _latest_screen(con, p, cutoff=None):
+    """A clearance that was checked later must not release an earlier stop."""
+    if not _screens_exist(con):
+        return {}
+    for previous in con.execute("""SELECT s.*,c.digest FROM session_screens s JOIN captures c
+            USING(mode,trade_date,batch_id,as_of) WHERE s.mode=? AND s.trade_date=?
+            AND (? IS NULL OR s.as_of<=?) ORDER BY s.as_of DESC,s.rowid DESC""",
+            (p["mode"], p["trade_date"], cutoff, cutoff)):
+        earlier = _read_screen(previous[:6], previous[8], *previous[6:8])
+        if cutoff is None or _utc(earlier["checked_at"]) <= cutoff:
+            return earlier
+    return {}
+
+
 def _risk_history(con, p, cutoff=None):
     """Share the latest carried vetoes with the scheduler as well as the next screen."""
-    if not _screens_exist(con):
-        return {}, {}
-    previous = con.execute("""SELECT s.*,c.digest FROM session_screens s JOIN captures c
-            USING(mode,trade_date,batch_id,as_of) WHERE s.mode=? AND s.trade_date=?
-            AND (? IS NULL OR s.as_of<=?) ORDER BY s.as_of DESC,s.rowid DESC LIMIT 1""",
-            (p["mode"], p["trade_date"], cutoff, cutoff)).fetchone()
-    if previous:
-        earlier = _read_screen(previous[:6], previous[8], *previous[6:8])
-        return earlier.get("risk_stops", {}), earlier.get("risk_gaps", {})
-    return {}, {}
+    earlier = _latest_screen(con, p, cutoff)
+    return earlier.get("risk_stops", {}), earlier.get("risk_gaps", {})
+
+
+def unresolved_stops(con, view, now):
+    """Keep an unresolved veto without borrowing another batch's ranking or prices."""
+    mode, day = view["mode"], view["trade_date"]
+    scope = dict(mode="intraday" if mode == "daily" else mode, trade_date=day)
+    latest = _latest_screen(con, scope, _utc(now))
+    result = {}
+    for key, (known, source) in latest.get("risk_stops", {}).items():
+        reasons = latest.get("veto", {}).get(key) or ["既有硬风险缺后续实报与更新依据"]
+        _check(set(reasons) <= RISK_STOP_REASONS, "盘中硬风险原因与原规则不符")
+        result[key] = dict(trade_date=day, entity_id=key, known_at=known,
+                           source_time=source, checked_at=latest["checked_at"], reasons=reasons)
+    return result
 
 
 def _risk_stops(con, p, rows, frozen, risk, records):
@@ -318,7 +351,7 @@ def _holds(con, view, now):
 
 
 def _condition(view, row, screen, entry, hold, now):
-    if hold == "block" or row["status"] in ("暂停", "风险拦截"):
+    if hold == "block" or row.get("risk_stop") or row["status"] in ("暂停", "风险拦截"):
         return "风险拦截"
     if row["status"] == "冲突":
         return "报价冲突"
@@ -349,9 +382,15 @@ def apply_screens(con, view, now):
     # A code-level hold also applies without a screen or hit. Keep the quote
     # status and price independent for valuation, even if the name has changed.
     holds = _holds(con, view, now)
+    stops = unresolved_stops(con, view, now)
     for row in view["rows"]:
         if hold := holds.get(row["entity_id"]):
             row["event_hold"] = hold
+        entity = row["entity_id"]
+        if entity in stops:
+            row["risk_stop"] = stops[entity]
+            row["reasons"] = list(dict.fromkeys([*row["reasons"], *stops[entity]["reasons"]]))
+            row.pop("level_watch", None)
     if not _screens_exist(con):
         return
     scope = view["mode"], view["trade_date"], view["batch_id"]
@@ -366,7 +405,7 @@ def apply_screens(con, view, now):
         first["latest"] = item
         hits = first.setdefault("first", {})
         for entry in item["entries"]:
-            hits.setdefault(entry["entity_id"], (item["captured_at"], entry))
+            hits.setdefault(entry["entity_id"], (item["captured_at"], item["checked_at"], entry))
     if not groups:
         return
     rows = {r["entity_id"]: r for r in view["rows"]}
@@ -383,7 +422,7 @@ def apply_screens(con, view, now):
             if key not in current:
                 rows[key].setdefault("prefilters", []).append(dict(name=latest["name"], phase=latest["phase"],
                                                                   reasons=decision["reasons"]))
-        for key, (at, original) in group["first"].items():
+        for key, (at, checked, original) in group["first"].items():
             row, entry = rows[key], current.get(key)
             state = _condition(view, row, latest, entry, holds.get(key), now)
             assessment = entry and entry.get("decision")
@@ -393,6 +432,8 @@ def apply_screens(con, view, now):
             row.setdefault("screens", []).append(dict(
                 name=latest["name"], phase=latest["phase"], version=latest["version"], state=state, formal=False,
                 first_at=at, first_price=original["price"], first_rank=original["rank"],
+                first_checked_at=checked, first_source_time=original["source_time"],
+                first_received_time=original["received_time"],
                 first_reasons=original["reasons"], latest_at=latest["captured_at"],
                 rank=entry["rank"] if entry else None, reasons=entry["reasons"] if entry else []))
             if assessment:
@@ -730,7 +771,7 @@ def reconcile_signals(con, run, session, now):
         trigger = first["decision"]
         price = Decimal(row["price"])
         origin = dict(close=row["signal_id"], snapshot=row["snapshot_id"])
-        if (prior["status"] in ("风险撤回", "已撤回") or row["status"] == "blocked"
+        if (prior["status"] in ("风险撤回", "已撤回") or row["status"] == "blocked" or readings[entity].get("risk_stop")
                 or readings[entity].get("event_hold") == "block"):
             kind, status, reason = "withdrawal", "收盘撤回", "原判已撤回或收盘有硬风险，不恢复机会"
         elif (row["name"] != first["security"] or row["sector"] != first["sector"]

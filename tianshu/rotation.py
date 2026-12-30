@@ -10,7 +10,7 @@ from statistics import median
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, normalized_id
 from .facts import _previous
-from .market import _change, _percent, _positive, _summary, overview
+from .market import _change, _percent, _positive, _summary, limit_result, overview
 from .pool_receipt import sector_roles
 
 
@@ -228,7 +228,7 @@ def _market(run, view, rows, evidence, prior):
                 market["facts"].append("参照指数上涨，市场成交量减少")
     sealed_ids = None
     if market["sealed"] is not None:
-        sealed_ids = {e for e, r in rows.items() if Decimal(r["price"]) == Decimal(r["bar"]["upper_limit"])}
+        sealed_ids = {e for e, r in rows.items() if limit_result(r["bar"]) == "收盘涨停"}
     changes = {e: _change(r["price"], r["prior"]) for e, r in rows.items()}
     mean = sum(changes.values()) / len(rows) if complete else None
     close = parse_timestamp(run["trade_date"] + "T15:00:00+08:00")

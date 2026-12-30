@@ -83,6 +83,27 @@ def preseal_frame():
     return data, grant, now
 
 
+def opening_to_preseal():
+    """Synthetic matched prints, then independent continuous trades on the same tape."""
+    opening, grant, _ = confirmed(opening=True)
+    opening = json.loads(_canonical(opening).replace("09:25:50", "09:25:00")
+                         .replace("09:25:51", "09:25:02").replace("09:26:00", "09:25:06"), parse_float=Decimal)
+    items = opening["screen"]["payload"]["opening"]["items"]
+    for item, tick in zip(items, opening["observations"]):
+        item["observation_id"] = _fingerprint(tick)
+    for field in ("volume_shares", "amount_cny", "main_net_cny"):
+        items[0][field] *= 100
+    frame, permission, now = preseal_frame()
+    grant["signal_policy"]["levels"].update(permission["signal_policy"]["levels"])
+    permission["signal_policy"] = deepcopy(grant["signal_policy"])
+    payload = frame["screen"]["payload"]
+    payload["start"] = "continue"
+    payload["quotes"]["items"][0].update(open_cny=Decimal("10.2"), amount_cny=204_000_000)
+    frame["observations"][:0] = deepcopy(opening["observations"])
+    frame["clock_samples"][:0] = deepcopy(opening["clock_samples"])
+    return (opening, grant, datetime.fromisoformat(opening["as_of"])), (frame, permission, now)
+
+
 def simultaneous():
     first, grant, instant = preseal_frame()
     later, _, _ = confirmed()
@@ -118,6 +139,20 @@ def preseal_close(frames):
                              current_seals=dict(count=1, items=[A]),
                              snapshots=dict(start="cold-continuous", scans=dict(count=len(shots), items=shots)))
     raw["market"]["preseal"] = packet
+    return raw, ref, grant
+
+
+def opening_close(opening, frames):
+    raw, ref, grant = preseal_close(frames)
+    raw["evidence"][0]["bar"]["payload"]["open"] = Decimal("10.2")
+    raw["market"]["preseal"]["payload"]["snapshots"]["start"] = "cold-open"
+    auction = deepcopy(raw["market"]["preseal"])
+    auction["source_time"] = ts("15:08:00")
+    payload = auction["payload"]
+    payload.pop("snapshots")
+    payload.update({k: deepcopy(opening["screen"]["payload"][k]) for k in ("captured_at", "opening", "prior_seals")})
+    payload.update(source_order=None, sectors=None)
+    raw["market"]["auction"] = auction
     return raw, ref, grant
 
 
@@ -651,6 +686,177 @@ class SessionSignalTests(TestCase):
         self.assertNotEqual(a["first_reasons"], b["first_reasons"])
         notice, = pending(self.db, at)
         self.assertEqual((notice["signal_id"], notice["version"]), (a["signal_id"], 1))
+
+    def test_verified_opening_continues_once_across_restart_and_reconciles_at_close(self):
+        (opening, rights, at), (first, grant, now) = opening_to_preseal()
+        ingest_session(self.db, opening, rights, at)
+        db = self.db.with_name("after-open.db")
+        backup(self.db, db)
+        ingest_session(db, first, grant, now)
+        view = public_session(db, now, False)
+        old, active = view["rows"][0]["intraday_signals"]
+        self.assertEqual((old["state"], active["state"]), ("已过期", "有效"))
+        self.assertNotEqual(old["signal_id"], active["signal_id"])
+        screen = view["rows"][0]["screens"][-1]
+        self.assertEqual((screen["name"], screen["first_source_time"]), ("封板前哨", ts("09:59:50")))
+        self.assertFalse(ingest_session(db, first, grant, now))
+        self.assertNotIn("preseal_opening", json.dumps(view))
+        second, instant = repeat(first, "10:00:01")
+        reset = deepcopy(second)
+        reset["screen"]["payload"]["start"] = "cold-continuous"
+        with self.assertRaisesRegex(ValueError, "不可跨批或重置"):
+            ingest_session(db, reset, grant, instant)
+        resumed = self.db.with_name("after-first.db")
+        backup(db, resumed)
+        ingest_session(resumed, second, grant, instant)
+        visible = public_session(resumed, instant, False)
+        self.assertEqual(visible["screens"][-1]["count"], 0)
+        self.assertEqual([n["state"] for n in pending(resumed, instant)], ["待审核", "已过期"])
+        raw, ref, permit = opening_close(opening, [first, second])
+        end = datetime.fromisoformat(ref["as_of"])
+        for change in ("reset", "replace", "drop"):
+            with self.subTest(change=change):
+                bad = deepcopy(raw)
+                market = bad["market"]
+                if change == "reset":
+                    market["preseal"]["payload"]["snapshots"]["start"] = "cold-continuous"
+                elif change == "replace":
+                    market["auction"]["payload"]["opening"]["items"][0]["main_pct"] = 0
+                else:
+                    market["preseal"]["payload"]["snapshots"]["scans"] = dict(
+                        count=1, items=market["preseal"]["payload"]["snapshots"]["scans"]["items"][1:])
+                with self.assertRaisesRegex(ValueError, "前哨|对账"):
+                    save(resumed, analyze(bad, ref, end, permit), end)
+        run = analyze(raw, ref, end, permit)
+        save(resumed, run, end)
+        owner = run["rows"][0]
+        result = public_pools(resumed, end, False, owner["signal_id"], owner["snapshot_id"])
+        pool = next(p for p in result["pools"] if p["name"] == "封板前哨")
+        self.assertEqual((pool["state"], pool["warned_count"]), ("ready", 1))
+        self.assertEqual([(e["kind"], e["at"]) for e in pool["triggers"]],
+                         [("auction", ts("09:25:06")), ("surge", ts("10:00:00"))])
+        self.assertEqual(pool["lifecycle"][0]["first_source_time"], ts("09:25:00"))
+
+    def test_first_preseal_rejects_missing_stale_ambiguous_or_unrelated_opening(self):
+        for case in ("bare-match", "no-prior", "late", "two-openings", "different-rights",
+                     "limits", "different-match", "cold-reset", "late-trade"):
+            with self.subTest(case=case):
+                db = self.db.with_name(case + ".db")
+                shutil.copyfile(self.base, db)
+                (opening, rights, at), (data, grant, now) = opening_to_preseal()
+                if case == "bare-match":
+                    opening.pop("screen")
+                elif case == "no-prior":
+                    opening["screen"]["payload"]["prior_seals"] = None
+                elif case == "late":
+                    at += timedelta(seconds=10)
+                elif case == "different-rights":
+                    grant["evidence_ref"] += "-changed"
+                elif case == "limits":
+                    for authorization in (rights, grant):
+                        del authorization["master"]["securities"][B]["limit_down_cny"]
+                elif case == "different-match":
+                    extra = deepcopy(data["observations"][0])
+                    extra.update(source_time=ts("09:25:07"), received_time=ts("09:25:08"))
+                    data["observations"].insert(2, extra)
+                elif case == "cold-reset":
+                    data["screen"]["payload"]["start"] = "cold-continuous"
+                elif case == "late-trade":
+                    now += timedelta(seconds=6)
+                ingest_session(db, opening, rights, at)
+                if case == "two-openings":
+                    again, instant = repeat(opening, "09:25:07")
+                    ingest_session(db, again, rights, instant)
+                ingest_session(db, data, grant, now)
+                view = public_session(db, now, False)
+                self.assertIsNone(view["screens"][-1]["count"])
+                self.assertFalse(view["formal"])
+                self.assertFalse(any(n["state"] == "待审核" for n in pending(db, now)))
+
+    def test_opening_does_not_bypass_cumulative_shares_current_risk_or_new_levels(self):
+        for case in ("amount", "shares", "same-price", "blocked", "no-risk", "below"):
+            with self.subTest(case=case):
+                db = self.db.with_name(case + ".db")
+                shutil.copyfile(self.base, db)
+                (opening, rights, at), (data, grant, now) = opening_to_preseal()
+                p = data["screen"]["payload"]
+                quote = p["quotes"]["items"][0]
+                if case == "amount":
+                    quote["amount_cny"] = 200_000_100
+                elif case == "shares":
+                    quote.update(volume_shares=1_000_000, amount_cny=10_200_000)
+                elif case == "same-price":
+                    match = opening["observations"][0]
+                    match["payload"]["price_cny_unadjusted"] = quote["price_cny"]
+                    data["observations"][0] = deepcopy(match)
+                    opening["screen"]["payload"]["opening"]["items"][0].update(
+                        observation_id=_fingerprint(match), amount_cny=208_000_000,
+                        volume_shares=20_000_000, main_net_cny=20_800_000)
+                    quote.update(open_cny=quote["price_cny"], high_cny=quote["price_cny"],
+                                 low_cny=quote["price_cny"], amount_cny=208_000_000)
+                elif case == "blocked":
+                    p["confirmation"]["market_risk"]["blocked"] = True
+                elif case == "no-risk":
+                    p.pop("confirmation")
+                else:
+                    for authorization in (rights, grant):
+                        authorization["signal_policy"]["levels"]["preseal"][A]["volume_shares"] += 1
+                ingest_session(db, opening, rights, at)
+                if case in ("amount", "shares", "same-price"):
+                    with self.assertRaisesRegex(ValueError, "精确股数"):
+                        ingest_session(db, data, grant, now)
+                    continue
+                ingest_session(db, data, grant, now)
+                view = public_session(db, now, False)
+                self.assertEqual(view["screens"][-1]["order"], [A])
+                expected = {"blocked": "blocked", "no-risk": "observe", "below": "no_match"}
+                self.assertEqual(view["rows"][0]["screens"][-1]["confirmation"]["status"], expected[case])
+                self.assertFalse(view["formal"])
+                changes = [n["change"] for n in pending(db, now) if n["state"] == "待审核"]
+                self.assertEqual(changes, ["风险撤回"] if case == "blocked" else [])
+
+    def test_preseal_cannot_rebind_opening_after_first_frame(self):
+        (opening, rights, at), (first, grant, now) = opening_to_preseal()
+        ingest_session(self.db, opening, rights, at)
+        ingest_session(self.db, first, grant, now)
+        for case in ("rights", "matched"):
+            with self.subTest(case=case):
+                db = self.db.with_name(case + ".db")
+                backup(self.db, db)
+                later, instant = repeat(first, "10:00:01")
+                permission = deepcopy(grant)
+                if case == "rights":
+                    permission["evidence_ref"] += "-changed"
+                else:
+                    extra = deepcopy(later["observations"][0])
+                    extra.update(source_time=ts("09:25:07"), received_time=ts("09:25:08"))
+                    later["observations"].append(extra)
+                ingest_session(db, later, permission, instant)
+                view = public_session(db, instant, False)
+                self.assertIsNone(view["screens"][-1]["count"])
+                self.assertFalse(view["formal"])
+                self.assertEqual(pending(db, instant)[0]["state"], "暂停待核")
+
+    def test_independent_clearance_cannot_rewrite_an_opening_veto_at_close(self):
+        (opening, rights, at), (first, grant, now) = opening_to_preseal()
+        opening["screen"]["payload"]["confirmation"]["market_risk"]["blocked"] = True
+        ingest_session(self.db, opening, rights, at)
+        self.assertFalse(public_session(self.db, at, False)["formal"])
+        ingest_session(self.db, first, grant, now)
+        # A new trade and a fresh risk decision allow only the later signal.
+        signal, = public_session(self.db, now, False)["rows"][0]["intraday_signals"]
+        self.assertEqual((signal["phase"], signal["state"]), ("上午连续竞价", "有效"))
+        raw, ref, permit = opening_close(opening, [first])
+        end = datetime.fromisoformat(ref["as_of"])
+        run = analyze(raw, ref, end, permit)
+        save(self.db, run, end)
+        owner = run["rows"][0]
+        result = public_pools(self.db, end, False, owner["signal_id"], owner["snapshot_id"])
+        pool = next(p for p in result["pools"] if p["name"] == "封板前哨")
+        self.assertEqual(pool["lifecycle"][0]["revoked_at"], ts("09:25:06"))
+        self.assertIn("市场硬风险", pool["lifecycle"][0]["reason"])
+        self.assertIn(A, pool["risk_veto"])
+        self.assertFalse(pool["members"])
 
     def test_original_preseal_frames_cannot_be_replaced_and_preserve_veto_on_close(self):
         first, grant, at = preseal_frame()

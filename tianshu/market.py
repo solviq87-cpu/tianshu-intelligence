@@ -62,6 +62,22 @@ def _change(price, prior):
     return Fraction(Decimal(price)) / Fraction(Decimal(prior)) - 1
 
 
+def opening_result(opening, prior):
+    """A matched opening price relative to that session's applicable reference."""
+    change = _change(opening, prior)
+    return dict(low_open=change < 0, gap_pct=_percent(change))
+
+
+def limit_result(bar):
+    """Price facts only. A touch says nothing about a tradeable queue or its time."""
+    if not all(bar.get(k) for k in ("close", "high", "upper_limit")):
+        return None
+    upper = Decimal(bar["upper_limit"])
+    if Decimal(bar["close"]) == upper:
+        return "收盘涨停"
+    return "触板未封" if Decimal(bar["high"]) == upper else "未触板"
+
+
 def context_evidence(payload, sector_counts, close_time):
     """Validate a frozen sector denominator and index comparison if provided."""
     sectors = payload["sector_sizes"]
@@ -95,10 +111,9 @@ def _summary(rows):
     changes = [_change(r["price"], r["prior"]) for r in rows]
     amounts = [Decimal(r["amount"]) for r in rows if r["amount"] is not None]
     bars = [r.get("bar", {}) for r in rows]
-    limits = [b for b in bars if b.get("upper_limit")]
+    limits = [result for b in bars if (result := limit_result(b))]
     lower = [b for b in bars if b.get("lower_limit")]
-    sealed = sum(Decimal(b["close"]) == Decimal(b["upper_limit"]) for b in limits)
-    opened = sum(Decimal(b["high"]) == Decimal(b["upper_limit"]) for b in limits) - sealed
+    sealed, opened = limits.count("收盘涨停"), limits.count("触板未封")
     down_limit = sum(Decimal(b["close"]) == Decimal(b["lower_limit"]) for b in lower)
     best = max(changes)
     leader = None
