@@ -92,6 +92,9 @@ def collect_close(reader, db, required_bytes):
                "逐股收盘来路必须逐一绑定获准的原表路由")
 
     def quotes(data, at, route):
+        if "financial_api" in plan and route is routes["daily"] and "daily" in reader.state["receipts"]:
+            from .ths_schedule import check_cached_quote
+            check_cached_quote(reader, traded)
         snapshot = data["snapshot"]
         origin = data["quote_origin"]
         suppliers("daily", origin)

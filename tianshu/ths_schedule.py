@@ -141,7 +141,13 @@ def _supplement(reader, key, kind, query):
     def verify(receipt, at):
         _check(receipt["kind"] == kind and receipt["at"] == _utc(at) and receipt["request"] == key,
                "补证路由或收件时刻不符")
-        return module, kind, receipt["result"]
+        result = receipt["result"]
+        if kind == "index-snapshot" and any(row["source_time"] for row in result["items"]):
+            # Older mapped supplements kept no response count. A missing
+            # denominator cannot retrospectively certify an individual clock.
+            _check(ths._single_snapshot(result["items"], result.get("total"), query["thscodes"].split(","))
+                   and result["items"][0]["source_time"] == result["ready_time"], "指数快照时点归属不明")
+        return module, kind, result
 
     return reader.once(key, verify, load=load)
 
@@ -357,6 +363,19 @@ def _collect_parts(reader, entities, use_dump):
             _daily_bars(reader, entities[start:])
     for key in entities[offset:]:
         _closing_part(reader, "snapshot", [key])
+
+
+def check_cached_quote(reader, traded):
+    """Recheck pre-upgrade first receipts, never fetch or spend a second slot."""
+    if not native_route(reader.plan, "daily"):
+        return
+    for entity in sorted(traded):
+        _closing_part(reader, "snapshot", [entity], replay=True)
+    proofs = _queries(reader.plan["financial_api"], reader.checked_time())
+    for key, (kind, query) in proofs.items():
+        if kind == "index-snapshot":
+            _check(key in reader.state["receipts"], "缺少指数快照补证")
+            _supplement(reader, key, kind, query)
 
 
 def daily_quote(reader, securities):

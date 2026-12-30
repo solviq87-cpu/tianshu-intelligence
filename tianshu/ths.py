@@ -165,11 +165,17 @@ def _identity(row, codes, result):
     return entity
 
 
+def _single_snapshot(rows, total, codes):
+    """A batch maximum belongs to a row only for a consistent singleton."""
+    _check(type(total) is int and len(rows) <= total <= len(codes), "快照总数与请求范围不符")
+    return len(codes) == total == len(rows) == 1
+
+
 def _snapshots(result, data, codes, query, day, received):
     auction = "stage" in query
+    _check("timestamp" in data, "快照缺少时刻信息")
     total = data.get("total")
-    _check(type(total) is int and total >= len(data["item"]) and "timestamp" in data,
-           "快照数量或就绪信息异常")
+    single = _single_snapshot(data["item"], total, codes)
     ready = _stamp(data["timestamp"], received)
     _check(received.date().isoformat() == day and (ready is None or ready.date() == received.date()),
            "快照与请求日期不符")
@@ -220,7 +226,7 @@ def _snapshots(result, data, codes, query, day, received):
                 item["name"] = record["name"]
             item.update(price_cny_unadjusted=last, reference_close_cny=prior, change_cny=change,
                         change_pct=pct,
-                        source_time=ready.isoformat() if len(codes) == 1 and ready else None,
+                        source_time=ready.isoformat() if single and ready else None,
                         **_prices(record, last))
         result["items"].append(item)
 

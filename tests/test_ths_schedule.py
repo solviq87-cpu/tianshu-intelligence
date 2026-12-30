@@ -334,6 +334,102 @@ class NativeSchedule(TestCase):
         self.assertFalse(self.db.exists())
         self.assertNotIn("reference", self.calls)
 
+    def test_ambiguous_snapshot_time_cannot_complete_daily_or_repeat_history(self):
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(milliseconds=500)
+        bad = fixture("snapshot", [A], self.at)
+        bad["data"]["total"] = 8
+        self.failures["snapshot"] = 200, bad
+        stock = self.bodies["daily_inputs"]["snapshot"]["evidence"][0]
+        stock["known_at"] = self.at.isoformat()
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertFalse(self.db.exists())
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot"])
+        self.assertEqual(Reader(self.db, self.plan, lambda: self.at).state["budgets"][HOST]["count"], 2)
+        del self.failures["snapshot"]
+        self.at += timedelta(seconds=4)
+        stock["known_at"] = self.at.isoformat()
+        self.assertEqual(self.cycle(), "new")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "snapshot", "daily_inputs", "reference"])
+        self.assertEqual(list_runs(self.db, self.at)[0]["rows"][0]["status"], "eligible")
+
+    def test_pre_upgrade_daily_with_a_batch_clock_is_rechecked_before_restart(self):
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(milliseconds=500)
+        bad = fixture("snapshot", [A], self.at)
+        bad["data"]["total"] = 8
+        self.bodies["daily_inputs"]["snapshot"]["evidence"][0]["known_at"] = self.at.isoformat()
+        self.failures.update(snapshot=(200, bad), reference=TimeoutError())
+        # Reproduce the former singleton test. A valid receipt hash alone
+        # cannot establish that the original clock belonged to this stock.
+        with patch.object(ths, "_single_snapshot", return_value=True):
+            self.assertEqual(self.cycle(), "timeout")
+        self.assertIn("daily", Reader(self.db, self.plan, lambda: self.at).state["receipts"])
+        self.failures.clear()
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "daily_inputs", "reference"])
+        self.assertFalse(self.db.exists())
+
+    def test_index_clock_replay_needs_the_original_total_and_does_not_refetch(self):
+        from tianshu import ths_market
+        from tianshu.facts import _utc
+        from tianshu.ths_schedule import _queries, _supplement
+        opts = self.plan["financial_api"]
+        opts["supplements"] = [dict(kind="index-snapshot", params={"thscodes": "000300.SH"},
+                                     evidence_ref="unit-index")]
+        (key, (kind, query)), = _queries(opts, self.at).items()
+        raw = dict(timestamp=int(self.at.timestamp()) * 1000, total=1,
+                   item=[dict(thscode="000300.SH", ticker="000300", last_price=1010)])
+        source = ths_market.parse(kind, query, raw, self.at)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        # Mapped supplements intentionally do not store the original body.
+        # Verify both a current receipt and an older one without its count.
+        def replay(name, verify, *, load):
+            self.assertEqual(name, key)
+            return verify(dict(kind=kind, request=key, result=source, at=_utc(self.at)), self.at)
+
+        with patch.object(reader, "once", replay):
+            self.assertEqual(_supplement(reader, key, kind, query)[2]["total"], 1)
+            del source["total"]
+            with self.assertRaises(ValueError):
+                _supplement(reader, key, kind, query)
+        self.assertFalse(self.calls)
+
+    def test_ambiguous_intraday_snapshot_cannot_lend_its_time_to_a_fallback(self):
+        from tests.test_auto_session import wire
+        from tests.test_session import packet
+        from tianshu.session_store import public_session
+        data, rights, _ = seed()
+        data["refresh"].update(batch_size=1, market_at=["10:20", "13:15"])
+        target, = data["focus"]
+        self.plan = live_profile("https://example.invalid/", data, rights)
+        self.enable("primary")
+        self.bodies["context"] = {k: rights[k] for k in ("calendar", "master")}
+        alternate = wire(packet(target, "10:00:00", "trade", 103))
+        alternate["source"], alternate["payload"]["upstream"] = "unit-fill", "unit-other"
+        self.bodies["fallback"] = [alternate]
+        for backup in (True, False):
+            with self.subTest(backup=backup):
+                self.db = self.root / f"intraday-{backup}.sqlite"
+                self.calls.clear()
+                if not backup:
+                    del self.plan["routes"]["fallback"]
+                clock = Clock("10:00:01")
+                self.at = clock.time
+                bad = fixture("snapshot", [target], self.at)
+                bad["data"]["total"] = 8
+                self.failures["snapshot"] = 200, bad
+                stats = run(self.db, self.plan, clock=clock, once=True)["session"]
+                self.assertEqual((stats["state"], stats["accepted"]), ("partial", int(backup)))
+                row, = [s for s in public_session(self.db, clock(), False)["rows"] if s["entity_id"] == target]
+                self.assertEqual(self.calls, ["context", "snapshot"] + (["fallback"] if backup else []))
+                if backup:
+                    self.assertEqual((row["price"], row["pct"], row["source"], row["source_time"]),
+                                     ("103", "+3.00", "unit-fill", alternate["source_time"]))
+                else:
+                    self.assertEqual((row["price"], row["source_time"], row["fresh"]), (None, None, False))
+
     def test_server_delay_outlasts_retry_and_restarts_on_every_host_alias(self):
         from tianshu.collection import RequestPending
 

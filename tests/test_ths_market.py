@@ -98,6 +98,8 @@ class ReferenceTests(TestCase):
                     turnover=1_234_567_890, volume=20_000_000)
         payload = dict(timestamp=ms(clock="15:00:00"), item=[item], total=1)
         result = parse("index-snapshot", q, payload, AT)
+        with self.assertRaises(ValueError):
+            parse("index-snapshot", q, dict(payload, total=8), AT)
         self.assertIn('"change_pct":1.00', _canonical(result))
         self.assertEqual(result["items"][0]["volume_shares"], 20_000_000)
         data = snapshot()
