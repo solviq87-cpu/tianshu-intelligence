@@ -9,7 +9,7 @@ from .facts import _check, _fingerprint, _utc
 from .operations import _read, writer
 from .refresh import _latest, refresh_source
 from .session_receipt import _Resume
-from .session import market_phase, phase_end, _PHASES, _priority
+from .session import market_phase, phase_end, _PHASES, _priority, _check_pacing
 from .session_proof import market_minutes
 from .session_store import ingest_session
 
@@ -18,17 +18,16 @@ def validate_settings(plan):
     opts = plan["intraday"]
     start = time.fromisoformat(opts["prepare_at"])
     budget = opts["refresh"]
-    market_minutes(budget)
+    _check_pacing(budget)
     _check(opts.keys() - {"clock_policy", "signal_policy"} == {"prepare_at", "refresh", "focus", "tick_seconds",
            "context_seconds", "base_seconds", "trip_after", "probe_size"}
            and start.tzinfo is None and start <= _PHASES[0][0]
            and all(type(opts[k]) is int and 0 < opts[k] <= 86400
                    for k in ("context_seconds", "tick_seconds", "base_seconds", "trip_after", "probe_size"))
-           and budget.keys() - {"market_minutes"} == {"limits", "batch_size", "focus_seconds"}
+           and budget.keys() - {"market_minutes", "market_at"} == {"limits", "batch_size", "focus_seconds"}
            and set(budget["limits"]) == {"event", "focus", "market"}
            and all(type(n) is int and n >= 0 for n in budget["limits"].values())
            and type(budget["batch_size"]) is int and budget["batch_size"] > 0
-           and type(budget["focus_seconds"]) is int and 5 <= budget["focus_seconds"] <= 10
            and opts["tick_seconds"] <= budget["focus_seconds"] and isinstance(opts["focus"], list),
            "须核准盘前时刻、重点、分组、退避和采集预算")
 
@@ -62,6 +61,7 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes, resume
             _check(all(original[k] == value for k, value in rights.items())
                    and previous.get("focus", []) == opts["focus"]
                    and market_minutes(previous["refresh"]) == market_minutes(opts["refresh"])
+                   and previous["refresh"].get("market_at") == opts["refresh"].get("market_at")
                    and all(previous["refresh"].get(k) == v for k, v in opts["refresh"].items()),
                    "当日获准批次或预算已变更")
     now = reader.checked_time()
@@ -105,8 +105,8 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes, resume
     return True
 
 
-def _hint(reader, rows, basic):
-    """One optional low-frequency replay, after the ordinary price lanes."""
+def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
+    """One optional low-frequency observation, never a priority price lane."""
     from .quote_rows import hint_code
     now = reader.checked_time()
     phase = market_phase(now)
@@ -114,10 +114,16 @@ def _hint(reader, rows, basic):
             or now + HINT_WINDOW >= min(phase_end(now), parse_timestamp(reader.plan["valid_until"]))):
         return None
     routes = reader.plan["routes"]
+    if "events" in reader.plan:
+        from .auto_events import next_events
+        next_notice = next_events(reader.plan, now, reader.state["jobs"].get("events", {}))
+        deadline = min(next_notice, deadline) if deadline else next_notice
+        if now + HINT_WINDOW >= deadline:
+            return None
     after = reader.state.get("hint_after", {})
     choices = []
     if "breadth_hint" in routes:
-        choices.append((after.get("changedist", ""), "breadth_hint", None))
+        choices.append((1, after.get("changedist", ""), "breadth_hint", None))
     if "quote_hint" in routes:
         for row in rows:
             key = row["entity_id"]
@@ -128,35 +134,50 @@ def _hint(reader, rows, basic):
                 symbol = hint_code([key])
             except ValueError:
                 continue  # Unsupported by this endpoint, not by the whole roster.
-            choices.append((after.get(symbol, ""), "quote_hint", key))
+            move = any(e["kind"] == "move" and e["active"] for e in row.get("events", ()))
+            choices.append((0 if move else 1, after.get(symbol, ""), "quote_hint", key))
+    choices = [c for c in choices if not c[1] or now >= parse_timestamp(c[1])]
     if not choices:
         return None
-    due, name, entity = min(choices)
-    if due and now < parse_timestamp(due):
-        return None
+    _, _, name, entity = min(choices)
     query = {"entity_id": [entity]} if entity else {}
+    if routes[name]["url"].startswith("https://"):
+        # Allow a longer public-network request only from measured spare time.
+        # An unavailable optional feed must never raise the normal tick budget.
+        bounds = [phase_end(now), parse_timestamp(reader.plan["valid_until"])]
+        bounds.extend(t for t in (deadline, tick_deadline) if t is not None)
+        if tick_deadline is None or reader.plan["timeout_ms"] < 1000:
+            return None
+        cutoff = min(bounds) - timedelta(milliseconds=250)
+        if (cutoff - now).total_seconds() < 1:
+            return None
+        query["_hint_deadline"] = cutoff
     body, at, raw = reader.request(name, "intraday", phase=phase, **query)
     return (HINTS[name].split("-")[1], body, raw, at, entity)
 
 
 def collect_session(reader, db, rights, validate_context, required_bytes, *, resume=None):
-    phase = market_phase(reader.checked_time())
+    start = reader.checked_time()
+    phase = market_phase(start)
+    tick_deadline = next_tick(reader.plan["intraday"], start, {})
     resume = resume or _Resume()
     if not _prepare(reader, db, rights, phase, validate_context, required_bytes, resume):
         return dict(state="closed")
     if phase == "盘前":
         return dict(state="prepared", phase=phase)
 
-    def fetch(kind, entities):
+    def fetch(kind, entities, *, sweep_at=None):
         _check(market_phase(reader.checked_time()) == phase, "阶段已经切换")
         route = reader.plan["routes"][kind]
         if kind == "primary" and "financial_api" in reader.plan:
             from .ths_schedule import native_route, session_prices
             if native_route(reader.plan, kind):
-                return session_prices(reader, entities, phase)
+                prices = session_prices(reader, entities, phase, sweep_at=sweep_at)
+                reader.state.pop("moves_before_quotes", None)
+                return prices
         query = {} if route.get("format") == "akshare-spot-em" else {"entity_id": entities}
-        data, at, raw = reader.request(kind, "intraday", phase=phase, **query)
-        if kind == "primary":
+        data, at, raw = reader.request(kind, "intraday", phase=phase, _sweep_at=sweep_at, **query)
+        if kind in ("primary", "fallback"):
             reader.state.pop("moves_before_quotes", None)
         if route.get("format") in BASIC:
             from .quote_rows import basic_rows
@@ -190,11 +211,12 @@ def collect_session(reader, db, rights, validate_context, required_bytes, *, res
             missed = True
     inactive = {k for k in ("primary", "fallback") if "format" in reader.plan["routes"].get(k, {})
                 and phase not in ("上午连续竞价", "下午连续竞价")}
-    hint = partial(_hint, reader) if HINTS.keys() & reader.plan["routes"].keys() else None
+    hint = partial(_hint, reader, tick_deadline=tick_deadline) if HINTS.keys() & reader.plan["routes"].keys() else None
+    sweep = reader.state.setdefault("market_sweep", {}) if "market_at" in reader.plan["intraday"]["refresh"] else None
 
     with writer(db, required_bytes=required_bytes):
         stats = refresh_source(db, _controls(reader), fetch, clock=reader.checked_time, events=moves,
-                               inactive=inactive, _resume=resume, _hint=hint)
+                               inactive=inactive, _resume=resume, _hint=hint, _sweep=sweep)
     reader.state.pop("moves_before_quotes", None)
     degraded = (missed or stats.get("primary_retry_at") or stats.get("fallback_retry_at") or stats.get("bulk_backoff")
                 or stats.get("hint_unavailable") or stats["rejected"] or stats["cancelled"] or stats["backoff"]
@@ -219,6 +241,12 @@ def next_tick(opts, start, job):
         targets.append(parse_timestamp(job["next"]))
     elif phase not in ("午休", "收盘及盘后", "盘前"):
         targets.append(start + timedelta(seconds=opts["tick_seconds"]))
+        # A long focus interval cannot skip an explicitly scheduled sweep,
+        # including the last minute before a phase change.
+        for label in opts.get("refresh", {}).get("market_at", []):
+            slot = datetime.combine(local.date(), time.fromisoformat(label), CHINA)
+            if slot > local:
+                targets.append(slot)
     elif phase == "盘前":
         prepare = datetime.combine(local.date(), time.fromisoformat(opts["prepare_at"]), CHINA)
         if start < prepare:

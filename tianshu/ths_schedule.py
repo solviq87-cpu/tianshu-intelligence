@@ -87,17 +87,17 @@ def credential(plan):
     return secret
 
 
-def _fetch(reader, route, kind, entities, phase=None, **options):
+def _fetch(reader, route, kind, entities, phase=None, *, sweep_at=None, **options):
     url, query = ths.request(kind, entities, reader.day, **options)
     def parse(status, body, at):
         return ths.parse(kind, entities, reader.day, status, body, at, **options)
-    return _authorized(reader, route, url, query, parse, phase)
+    return _authorized(reader, route, url, query, parse, phase, sweep_at=sweep_at, entities=entities)
 
 
-def _authorized(reader, route, url, query, parse, phase=None):
+def _authorized(reader, route, url, query, parse, phase=None, *, sweep_at=None, entities=None):
     mode = "intraday" if phase else "daily"
-    status, body, received, raw = reader._read_route(route, mode, {"phase": phase},
-                                                      native=(urlsplit(url), query))
+    status, body, received, raw = reader._read_route(route, mode, {"phase": phase, "entity_id": entities},
+                                                      native=(urlsplit(url), query), sweep_at=sweep_at)
     usage = reader.state["budgets"][HOST]
     try:
         packet = parse(status, body, received)
@@ -146,7 +146,7 @@ def _supplement(reader, key, kind, query):
     return reader.once(key, verify, load=load)
 
 
-def session_prices(reader, entities, phase):
+def session_prices(reader, entities, phase, *, sweep_at=None):
     opts = reader.plan["financial_api"]
     _check(len(entities) == 1, "快照须逐股核时")
     entity, = entities
@@ -160,7 +160,7 @@ def session_prices(reader, entities, phase):
             return []
         packet, received, raw = _fetch(reader, "primary", "auction", entities, phase, stage=stage)
     else:
-        packet, received, raw = _fetch(reader, "primary", "snapshot", entities, phase)
+        packet, received, raw = _fetch(reader, "primary", "snapshot", entities, phase, sweep_at=sweep_at)
     digest = sha256(raw).hexdigest()
     # Preserve the private original without storing the request header or URL.
     _replace(reader.path.with_name(reader.path.name + "." + reader.day + "." + digest), raw)

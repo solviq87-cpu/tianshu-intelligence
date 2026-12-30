@@ -423,8 +423,8 @@ def session_at(con, now, demo, *, cache=None):
             return {"unavailable": "本机时间发生回拨，请校准时钟再读取盘中观测。"}
         if data["trade_date"] != now.astimezone(CHINA).date().isoformat():
             return {"unavailable": "上一交易日盘中观测已过期，请导入当日原件。"}
-    basic, schedule, hints = {}, {}, {}
-    last = last_refresh(con, record, rights, now, basic=basic, schedule=schedule, hints=hints)
+    basic, schedule, hints, progress = {}, {}, {}, {}
+    last = last_refresh(con, record, rights, now, basic=basic, schedule=schedule, hints=hints, progress=progress)
     if now >= parse_timestamp(rights["valid_until"]):
         return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
     result = _analyze(data, rights, now, history=_other_quotes(con, data, rights, now), cache=cache)
@@ -440,7 +440,7 @@ def session_at(con, now, demo, *, cache=None):
     if tracked or basic or schedule:
         budget = data.get("refresh")
         result["refresh"] = _refresh(result["rows"], budget | schedule if budget else budget,
-                                     now, basic=basic, timed=bool(last and last.get("timed_priority")))
+                                     now, basic=basic, timed=bool(last and last.get("timed_priority")), progress=progress)
     # An aggregate display is never a market denominator or a risk clearance.
     if "changedist" in hints:
         result["distribution_hint"] = {k: v for k, v in hints.pop("changedist").items() if k != "origin"}

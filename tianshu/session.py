@@ -11,7 +11,7 @@ import re
 from contracts.daily_eligibility import warning_name
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _price, _source_id
-from .facts import _canonical, _check, _fingerprint, _scheduled_closure, _simulated_source, _text
+from .facts import _canonical, _check, _fingerprint, _scheduled_closure, _simulated_source, _text, _utc
 from .market import _change, _percent, trade_detail, comparable
 from .session_proof import corroborate, market_minutes, validate_policy
 
@@ -493,17 +493,60 @@ def _priority(row):
         e["kind"] == "move" and e["active"] for e in row["events"])
 
 
-def _refresh(rows, policy, current, *, basic=None, timed=False):
+def _pending_move(row, received=None):
+    """An unexpired price from before a move cannot confirm that move."""
+    return any(e["kind"] == "move" and e["active"] and
+               (not received or parse_timestamp(e["received_time"]) > received) and
+               (not row["source_time"] or parse_timestamp(e["source_time"]) > parse_timestamp(row["source_time"]))
+               for e in row["events"])
+
+
+def _check_pacing(policy):
+    minutes = market_minutes(policy)
+    seconds = policy["focus_seconds"]
+    _check(type(seconds) is int and 5 <= seconds < minutes * 60, "重点间隔须至少五秒且短于基础观察窗口")
+    if "market_at" in policy:
+        slots = policy["market_at"]
+        _check("market_minutes" not in policy and isinstance(slots, list) and len(slots) in (2, 3)
+               and all(isinstance(s, str) and re.fullmatch("[0-9]{2}:[0-5][0-9]", s)
+                       and ("09:30" <= s < "11:30" or "13:00" <= s < "14:57") for s in slots)
+               and slots == sorted(set(slots)), "限次轮转须按先后指定两个或三个连续竞价时刻，不与间隔轮询混用")
+
+
+def _market_slot(policy, now):
+    """Only the latest scheduled sweep in this continuous session may run."""
+    local = now.astimezone(CHINA)
+    for label in reversed(policy.get("market_at", ())):
+        start = datetime.combine(local.date(), time.fromisoformat(label), CHINA)
+        if start <= local and market_phase(start) == market_phase(now):
+            return start
+    return None
+
+
+def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
     """Plan only. No default request capacity, backoff or focus interval."""
     plan = dict(enabled=False, batches=[], waiting=[], backoff=[], cancelled=[], after={})
     if policy is None or market_phase(current) in ("盘前", "午休", "收盘及盘后"):
         return plan
+    _check_pacing(policy)
     minutes = market_minutes(policy)
-    _check(set(policy) <= {"limits", "batch_size", "focus_seconds", "market_minutes", "after", "failures", "in_flight"}
+    window = timedelta(minutes=minutes)
+    interval = timedelta(seconds=policy["focus_seconds"])
+    fixed = "market_at" in policy
+    slot = _market_slot(policy, current) if fixed else None
+    sweep = (progress or {}).get("market_sweep", {})
+    moves = (progress or {}).get("move_checks", {})
+    bulk_only = sweep.get("bulk_only")
+    if fixed:
+        plan.update(market_at=policy["market_at"].copy(), focus_seconds=policy["focus_seconds"])
+    if not slot or not sweep or sweep.get("at") != _utc(slot):
+        sweep = {}
+    primary = sweep.get("primary", {})
+    backup = sweep.get("fallback", {})
+    _check(set(policy) <= {"limits", "batch_size", "focus_seconds", "market_minutes", "market_at", "after", "failures", "in_flight"}
            and set(policy["limits"]) == set(_LANES)
            and all(_natural(n) for n in policy["limits"].values())
-           and _natural(policy["batch_size"]) and policy["batch_size"]
-           and type(policy["focus_seconds"]) is int and 5 <= policy["focus_seconds"] <= 10,
+           and _natural(policy["batch_size"]) and policy["batch_size"],
            "缺少分组预算、分批大小或重点刷新间隔")
     all_ids = {r["entity_id"] for r in rows}
     after = policy.get("after", {})
@@ -537,15 +580,24 @@ def _refresh(rows, policy, current, *, basic=None, timed=False):
         age = row["age_ms"]
         local = (basic or {}).get(entity)
         received = parse_timestamp(local["received_time"]) if local else None
-        if any(e["kind"] == "move" and e["active"] and
-               (timed or not received or parse_timestamp(e["received_time"]) > received) and
-               (not row["source_time"] or parse_timestamp(e["source_time"]) > parse_timestamp(row["source_time"]))
-               for e in row["events"]):
+        checked = None if timed else received
+        if moves.get(entity):
+            attempted = parse_timestamp(moves[entity])
+            checked = max(checked, attempted) if checked else attempted
+        if not bulk_only and _pending_move(row, checked):
             queues["event"].append(entity)
-        cooling = not timed and received and current - received < timedelta(seconds=policy["focus_seconds"])
-        if _priority(row) and not cooling and (row["price"] is None or (
-                age >= 1000 * policy["focus_seconds"]
-                and current - parse_timestamp(row["received_time"]) >= timedelta(seconds=5))):
+        cooling = not timed and received and current - received < interval
+        priority = not bulk_only and _priority(row)
+        receipt = parse_timestamp(row["received_time"]) if (fixed or priority) and row["received_time"] else None
+        if (priority and receipt and (fixed or policy["focus_seconds"] > 10) and current - receipt < interval
+                and market_phase(receipt) == market_phase(current)):
+            # A shorter validity period must blank the price, never quietly
+            # accelerate a deliberately slower focus lane. Moves stay first.
+            if policy["limits"]["focus"]:
+                continue
+            cooling = True
+        if priority and not cooling and (row["price"] is None or (
+                age >= 1000 * policy["focus_seconds"] and current - receipt >= timedelta(seconds=5))):
             # An old source clock cannot spend the next focus slot twice.
             # A genuinely new event still has its own priority above.
             queues["focus"].append(entity)
@@ -554,7 +606,20 @@ def _refresh(rows, policy, current, *, basic=None, timed=False):
                 continue
         # With an explicitly slower sweep, an expired base print stays
         # unavailable until its slot. Events and focus keep their own budget.
-        if received and current - received < timedelta(minutes=minutes):
+        if fixed:
+            if not slot or not policy["limits"]["market"] or (priority and cooling and policy["limits"]["focus"]):
+                continue
+            # A valid receipt may since have expired. It must disappear
+            # from coverage without authorising another sweep via fallback.
+            if (received and received >= slot) or (receipt and receipt >= slot
+                    and receipt - parse_timestamp(row["source_time"]) < window):
+                continue
+            if primary.get(entity) or backup.get(entity) or (
+                    (entity in primary or "*" in primary) and (not sweep.get("backup") or entity in backup)):
+                continue
+            queues["market"].append(entity)
+            continue
+        if received and current - received < window:
             continue
         if (age is None or age >= minutes * 60_000 or
                 row["price"] is None and (minutes == 10 or row["status"] != "过期")):

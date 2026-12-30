@@ -17,6 +17,7 @@ from .facts import _check
 BASIC = {"akshare-spot-em": "eastmoney", "tdx-tq-pricevol": "tdx"}
 HINTS = {"quote_hint": "ashareapi-quote", "breadth_hint": "ashareapi-changedist"}
 HINT_TIMEOUT_SECONDS = 1
+HINT_DIRECT_MAX_SECONDS = 5
 HINT_WINDOW = timedelta(seconds=HINT_TIMEOUT_SECONDS, milliseconds=250)  # include journal writes
 
 
