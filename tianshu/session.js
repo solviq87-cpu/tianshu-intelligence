@@ -24,9 +24,13 @@ function screenPanel(data){
           <br>首次 ${esc(clock(e.first_at))} · ${price(e.first_price)} 元　${esc(e.state)}</p>`;
       }).join("")}`).join("")}</section>`;
 }
+function sessionHold(row){
+  return row.event_hold==="block"?"事件风险拦截":row.event_hold==="review"?"事件待核":"";
+}
 function sessionEvidence(row){
   const auction=row.auction, relay=row.relay;
   const fields=[];
+  if(row.event_hold)fields.push(["同代码日线事件",sessionHold(row)+"，请核对证券身份及事件记录"]);
   if(row.source)fields.push(["行情证据",esc(row.source)+" · 源 "+esc(clock(row.source_time))+" · 接收 "+esc(clock(row.received_time))]);
   const earlier=row.previous_quote;
   if(earlier)fields.push(["前批较新报价",price(earlier.price)+" 元 · "+esc(earlier.source)+" · 源 "+
@@ -84,7 +88,7 @@ function sessionRows(rows,open,daily){
   return rows.map(r=>`<details data-entity="${esc(r.entity_id)}" ${open.has(r.entity_id)?"open":""}>
       <summary class="session-row"><span><b>${esc(r.name)}</b><small>${esc(code(r))}</small></span>
       <span>${r.price===null?"—":price(r.price)}<small>前收 ${price(r.prior)}</small></span>
-      <span>${r.focus?"重点 · ":""}${esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
+      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":""}${esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
       ${icon("down")}</summary><dl>${sessionEvidence(r)}</dl>
       ${daily.has(r.entity_id)?`<button class="text-link" data-session-daily="${esc(r.entity_id)}">查看同批日线判定 →</button>`:""}</details>`).join("");
 }

@@ -246,6 +246,12 @@ def _condition(view, row, screen, entry, hold, now):
 
 def apply_screens(con, view, now):
     """Project immutable hits and their first prices. Never recalculate a score on read."""
+    # A code-level hold also applies without a screen or hit. Keep the quote
+    # status and price independent for valuation, even if the name has changed.
+    holds = _holds(con, view, now)
+    for row in view["rows"]:
+        if hold := holds.get(row["entity_id"]):
+            row["event_hold"] = hold
     if not _exists(con):
         return
     scope = view["mode"], view["trade_date"], view["batch_id"]
@@ -264,7 +270,6 @@ def apply_screens(con, view, now):
     if not groups:
         return
     rows = {r["entity_id"]: r for r in view["rows"]}
-    holds = _holds(con, view, now)
     view["screens"] = []
     for group in groups.values():
         latest = group["latest"]

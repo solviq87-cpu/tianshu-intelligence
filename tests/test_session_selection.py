@@ -11,11 +11,13 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from tests.test_auction import example
+from tests.test_events import event_fixture, revision
 from tests.test_momentum import DAY as ORIGINAL_DAY, fixture
 from tests.test_pool_input import record
 from tests.test_session import A, B, BATCH, DAY, packet, ts
 from tests.test_session_proof import proof_fixture
-from tianshu.archive import backup, save
+from tianshu.archive import backup, list_runs, save
+from tianshu.events import ingest_events
 from tianshu.pipeline import _canonical, _fingerprint, analyze
 from tianshu.pool_archive import _bar_source, _previous
 from tianshu.review import public_reviews
@@ -117,6 +119,38 @@ class SelectionTests(TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.db = Path(tmp.name) / "screens.sqlite"
+
+    def test_unscreened_quote_shows_only_known_unresolved_daily_holds(self):
+        for name in ("合成0", "同码异名"):
+            with self.subTest(name=name):
+                db = self.db.with_name(name + ".sqlite")
+                prior = save_close(db, _previous(DAY))
+                original, = list_runs(db, prior)
+                batch, rights = event_fixture(original)
+                packet, permit, now = screen_fixture()
+                packet.pop("screen")
+                permit["master"]["securities"][A]["name"] = name
+                ingest_session(db, packet, permit, now)
+                first = batch["events"][0]
+                correction = revision(first, "changed", "correct", "unknown", "合成更正")
+                release = revision(correction, "clear", "resolve", "resolved", "合成正式解除")
+                for i, event in enumerate((first, correction, release), 1):
+                    ingest_events(db, batch | {"events": [event]}, rights, now + timedelta(seconds=i))
+
+                before = public_session(db, now, False)["rows"]
+                self.assertNotIn("event_hold", before[0])
+                self.assertEqual(before[0]["name"], name)
+                for seconds in (1, 2):
+                    view = public_session(db, now + timedelta(seconds=seconds), False)
+                    row, other = view["rows"]
+                    self.assertFalse(view["formal"])
+                    self.assertEqual(row["event_hold"], "block")
+                    self.assertNotIn("event_hold", other)
+                    for key in ("price", "status", "name", "source_time"):
+                        self.assertEqual(row[key], before[0][key])
+                end = now + timedelta(seconds=3)
+                self.assertNotIn("event_hold", public_session(db, end, False)["rows"][0])
+                self.assertEqual(list_runs(db, end)[0]["rows"][0]["status"], original["rows"][0]["status"])
 
     def test_opening_ranking_and_momentum_use_only_prior_bars_and_are_not_formal(self):
         history(self.db)
