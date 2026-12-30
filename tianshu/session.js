@@ -96,7 +96,8 @@ function sessionEvidence(row){
   }
   for(const e of row.prefilters||[])fields.push([esc(e.name),esc(e.phase)+" · "+esc(e.reasons.join(" · "))]);
   const kinds={move:"异动",focus_in:"加入重点",focus_out:"退出重点"};
-  for(const e of row.events)fields.push([kinds[e.kind],esc(e.reason)+" · "+esc(e.source)+" · "+esc(clock(e.source_time))+(e.active?"":" · 已过期")]);
+  for(const e of row.events)fields.push([kinds[e.kind],esc(e.reason)+" · "+esc(e.source)+" · "+esc(clock(e.source_time))+
+    (e.focus_state?" · "+esc(e.focus_state):e.active?"":" · 已过期")]);
   if(row.intervals_ms?.length)fields.push(["重点实收间隔",row.intervals_ms.slice(-5).map(n=>(n/1000)+" 秒").join(" / ")]);
   if(row.risk_stop)fields.push(["硬风险已知",esc(stamp(row.risk_stop.known_at))+" · 未取得更新的解除依据"]);
   if(row.reasons.length)fields.push(["需注意",esc(row.reasons.join(" · "))]);

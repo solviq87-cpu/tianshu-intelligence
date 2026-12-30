@@ -43,8 +43,12 @@ function renderPools(area,data){
     if(relayFacts.has(poolRow))facts.push(relayFacts.get(poolRow));
     if(proof.wash)facts.push({...proof.wash,group:"洗盘观察",name:"洗盘、中继与吸筹核对"});
     const groups=[...new Set(facts.map(x=>x.group))];
-    node.innerHTML=`<div class="section-head"><span>日线原判 ${badge(row.status)}　${esc(row.reasons.join(" · "))}</span>
+    node.innerHTML=`<div class="section-head"><span>日线原判 ${badge(row.original_status||row.status)}　${esc(row.reasons.join(" · "))}</span>
       <button class="text-link" data-open-stock="${esc(poolRow)}">查看原判与行情 →</button></div>
+      ${row.original_status?`<p>后续核对 ${badge(row.status)}</p>`:""}
+      ${row.event_hold?`<p class="warning">${row.event_hold==="block"?"后续情报触发风险拦截":"后续情报待复核，机会已暂停"}</p>`:""}
+      ${row.session_warning?`<p class="warning">${esc(row.session_warning)}</p>`:""}
+      ${row.sector_warnings?.length?`<p class="warning">板块风险待复核 · ${esc(row.sector_warnings.join(" · "))}</p>`:""}
       <p class="muted">${proof.history_count?"本次连续窗口 "+proof.history_count+" 根，始于 "+esc(proof.first_date):"缺当日完整价格区间，未接续历史窗口"}
       ${data.session_at?" · 盘中批次 "+esc(clock(data.session_at)):" · 无同批盘中留档"}</p>
       ${(proof.intraday_signals||[]).map(s=>`<p>盘中信号 ${esc(s.signal_id.slice(0,10))} · 第 ${s.version} 版 · ${esc(s.state)}
@@ -79,6 +83,7 @@ function renderPools(area,data){
     const rows=batch.rows.filter(visible);
     const members=pool.members.filter(m=>visible(records.get(m.signal_id)));
     const inactive=(pool.inactive||[]).filter(m=>visible(records.get(m.signal_id)));
+    const personal=(pool.session_focus||[]).filter(m=>visible(records.get(m.signal_id)));
     const entry=m=>{
       const r=records.get(m.signal_id);
       return `<button class="pool-item" data-pool-member="${esc(m.signal_id)}">
@@ -88,7 +93,8 @@ function renderPools(area,data){
     };
     $("pool-members").innerHTML=(members.map(entry).join("")||
       `<p class="empty">${pool.members.length?"当前搜索没有匹配结果":pool.state==="ready"?"本批 0 只命中":"暂无可确认的名单"}</p>`)
-      +(inactive.length?`<details><summary>未生效或已失效的原记录</summary>${inactive.map(entry).join("")}</details>`:"");
+      +(inactive.length?`<details><summary>${pool.name==="重点跟踪"&&!pool.session_focus?"退出或失效的重点记录":"未生效或已失效的原记录"}</summary>${inactive.map(entry).join("")}</details>`:"")
+      +(personal.length?`<details><summary>盘中重点记录（不计入扫描名单）</summary>${personal.map(entry).join("")}</details>`:"");
     if(!rows.includes(records.get(poolRow)))poolRow=members[0]?.signal_id||rows[0]?.signal_id;
     $("pool-stock").replaceChildren(...rows.map(r=>new Option(r.name+" · "+code(r),r.signal_id)));
     if(poolRow)$("pool-stock").value=poolRow;

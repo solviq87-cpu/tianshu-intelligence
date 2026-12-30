@@ -503,7 +503,7 @@ def _priority(row, now=None):
 def _watch_levels(snapshot, permit, rows, groups, market, current):
     """Use only the original stock's approved levels and exact continuous trade."""
     policy = permit.get("signal_policy")
-    if (not policy or permit["mode"] != "intraday" or "screen" in snapshot
+    if (not policy or permit["mode"] != "intraday"
             or not (snapshot.get("refresh") or {}).get("limits", {}).get("focus")
             or market_phase(current) not in _ALLOWED["trade"]
             or not market or not market["valid"] or market["absent"] or market["outside"]):
@@ -514,12 +514,17 @@ def _watch_levels(snapshot, permit, rows, groups, market, current):
     if current >= until:
         return
     levels = policy["levels"]
+    # A publication replaces a local follow-up only for its own rule.
+    # Missing fields on another screen cannot erase the observed trade.
+    # The shared risk overlay and one-attempt ledger still apply by stock.
+    published = snapshot.get("screen", {}).get("payload", {}).get("kind")
     for row in rows:
         if (not row["timely"] or row["kind"] != "trade" or row["status"] != "观察" or row["reasons"]
                 or _already_tracked(row) or any(e["kind"] == "focus_out" and e["active"] for e in row["events"])):
             continue
         key = row["entity_id"]
-        limits = [(kind, levels[kind][key]) for kind in ("momentum", "preseal") if key in levels.get(kind, {})]
+        limits = [(kind, levels[kind][key]) for kind in ("momentum", "preseal")
+                  if kind != published and key in levels.get(kind, {})]
         if not limits:
             continue
         at = parse_timestamp(row["source_time"])

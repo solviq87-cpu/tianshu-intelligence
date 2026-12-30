@@ -10,6 +10,7 @@ from fractions import Fraction
 
 from contracts.observation import parse_timestamp
 from .daily_patterns import analyze_patterns
+from .movement import focus_reasons
 from .pool_filters import relay_projections
 from .pool_receipt import _member
 
@@ -133,7 +134,7 @@ def _trend(rows, name, roster=None):
     return [m for _, m in hits[:limit]], gaps
 
 
-def _session_members(rows, session, name, cutoff):
+def _session_members(rows, session, name, cutoff, past):
     source = {r["entity_id"]: r for r in session["rows"]}
     if len(source) != len(session["rows"]):
         raise ValueError("盘中证据重复")
@@ -164,14 +165,17 @@ def _session_members(rows, session, name, cutoff):
         # revive an earlier focus_in after a later exit or expired re-entry.
         valid = [e["active"] is True and bool(e.get("valid_until")) and cutoff < parse_timestamp(e["valid_until"])
                  for e in events]
-        reasons = [f"{e['source_time']} {e['reason']}（{'有效' if ok else '已失效'}）"
-                   for e, ok in zip(events, valid)]
+        reasons = (focus_reasons(events, cutoff) if focused else
+                   [f"{e['source_time']} {e['reason']}（{'有效' if ok else '已失效'}）"
+                    for e, ok in zip(events, valid)])
         if (focused and item["focus"]) or (not focused and events):
             member = _member(row, reasons or ["本批已核关注名单"])
             current = (bool(valid) and valid[-1] and events[-1]["kind"] == "focus_in") if focused else any(valid)
             member["active"] = (current and row["status"] == "eligible" and item.get("status") == "观察"
                                 and bool(item.get("valid_until")) and cutoff < parse_timestamp(item["valid_until"]))
             hits.append(member)
+        elif focused and events:
+            past.append(_member(row, reasons))
         elif not focused:
             # A quote alone cannot establish a complete no-event history.
             gaps += 1
@@ -197,13 +201,14 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
     if scan is None:
         values["十四条件"] = _fourteen(rows)
     values["稳态上行"] = _trend(rows, "稳态上行")
+    past = []
     if session is not None:
         cutoff = parse_timestamp(run["as_of"])
         if (any(session[k] != run[k] for k in ("mode", "trade_date", "batch_id"))
                 or parse_timestamp(session["as_of"]) > cutoff):
             raise ValueError("盘中池与日线的用途、交易日、批次或截止时间不符")
         for name in ("异动轨迹", "重点跟踪", "涨停图谱"):
-            values[name] = _session_members(rows, session, name, cutoff)
+            values[name] = _session_members(rows, session, name, cutoff, past)
 
     if market and "relay" in market:
         if relay_reviews:
@@ -233,8 +238,15 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
             found, notes = projection("重点跟踪", focused, _member, "按同批候选原顺序筛选聚焦股，个人关注另见盘中")
         else:
             found, notes = missing("重点跟踪", run, scan["missing"])
+        # Manual entries and exits survive the ranked projection. They cannot
+        # add a member to it or make an incomplete scan appear complete.
+        history = [dict(m, active=False) for m in values.get("重点跟踪", ([],))[0]] + past
+        if history:
+            notes["重点跟踪"]["session_focus"] = history
         values.update(found)
         annotations.update(notes)
+    elif past:
+        annotations["重点跟踪"] = dict(inactive=past)
     if wash:
         values.update(wash[0])
         annotations.update(wash[1])

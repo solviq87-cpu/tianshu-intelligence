@@ -95,6 +95,21 @@ def level_watch_fixture():
     return data, permit, now
 
 
+def _incomplete_preseal(data, grant, *, veto):
+    from tests.test_session_signals import preseal_frame
+    screen = preseal_frame()[0]["screen"]
+    p = screen["payload"]
+    p.update(universe_count=3, observed_count=3, quotes=None)
+    if veto:
+        risk = p["confirmation"]
+        risk["securities"][A].update(sector=grant["master"]["securities"][A]["sector"],
+                                    source_time=data["observations"][0]["source_time"])
+        risk["market_risk"]["blocked"] = True
+    else:
+        del p["confirmation"]
+    return screen
+
+
 class SessionTests(unittest.TestCase):
     def test_observed_levels_are_one_expiring_request_for_evidence_only(self):
         data, permit, now = level_watch_fixture()
@@ -125,6 +140,62 @@ class SessionTests(unittest.TestCase):
         c["events"] = [dict(kind="move", active=True, source_time=ts("09:59:59"))]
         self.assertEqual(_refresh(view["rows"], data["refresh"], instant)["batches"],
                          [dict(lane="event", entities=[C]), dict(lane="focus", entities=[A])])
+
+    def test_incomplete_preseal_does_not_cancel_an_independent_momentum_level(self):
+        from tests.test_refresh import Clock, controls
+        from tianshu.refresh import refresh_source
+
+        for case in ("unrelated", "same_rule", "risk", "expired", "no_budget"):
+            with self.subTest(case=case), TemporaryDirectory() as tmp:
+                db = Path(tmp) / "quotes"
+                data, grant, now = level_watch_fixture()
+                screen = _incomplete_preseal(data, grant, veto=case == "risk")
+                policy = grant["signal_policy"]
+                if case == "same_rule":
+                    policy["levels"]["preseal"] = policy["levels"].pop("momentum")
+                elif case == "expired":
+                    policy["valid_until"] = ts("10:00:05")
+                elif case == "no_budget":
+                    data["refresh"]["limits"]["focus"] = 0
+                ingest_session(db, data, grant, now)
+                routes = controls()
+                routes.pop("fallback")
+                calls, sweep = [], {}
+
+                def fetch(route, keys):
+                    calls.append((route, keys))
+                    return [dict(q, received_time=clock().isoformat())
+                            for q in data["observations"] if q["entity_id"] in keys]
+
+                clock = Clock("10:00:00.1")
+                stats = refresh_source(db, routes, fetch, clock=clock, events=[screen], _sweep=sweep)
+                self.assertEqual((stats["screens"], stats["rejected"], calls), (1, 0, []))
+                view = public_session(db, now + timedelta(seconds=5), False)
+                self.assertIsNone(view["screens"][0]["count"])
+                self.assertEqual(bool(view["rows"][0].get("level_watch")), case == "unrelated")
+                expected = [{"lane": "focus", "entities": [A]}] if case == "unrelated" else []
+                self.assertEqual(view["refresh"]["batches"], expected)
+                # Replaying the same source print, even after another interval,
+                # must not cost another focus slot or produce a signal.
+                for at in ("10:00:05.2", "10:00:10.5"):
+                    clock = Clock(at)
+                    stats = refresh_source(db, routes, fetch, clock=clock, _sweep=sweep)
+                    self.assertFalse(stats["formal"])
+                    self.assertEqual(calls, [("primary", [A])] if expected else [])
+
+    def test_unranked_risk_removes_the_followup_from_manual_capture_projection(self):
+        # No auto-refresh journal exists to trigger a second queue projection.
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp) / "quotes"
+            data, grant, now = level_watch_fixture()
+            data["screen"] = _incomplete_preseal(data, grant, veto=True)
+            ingest_session(db, data, grant, now)
+            view = public_session(db, now + timedelta(seconds=5), False)
+            row = view["rows"][0]
+            self.assertIn("市场硬风险", row["risk_stop"]["reasons"])
+            self.assertNotIn("level_watch", row)
+            self.assertEqual(view["refresh"]["batches"], [])
+            self.assertFalse(view["formal"])
 
     def test_level_discovery_uses_only_exact_same_stock_evidence_and_approved_budget(self):
         for case in ("price", "volume", "low_cash", "lot", "rounded_cash", "bare", "older", "warning", "conflict",

@@ -13,6 +13,7 @@ from .facts import _CLOSURES, _previous, _scheduled_closure
 from .evidence import _sector_history, project_evidence
 from .journal import _checked_runs, _transaction, _utc, daily_deadline
 from .market import limit_result, opening_result, overview
+from .movement import focus_reasons
 from .outcomes import closing_path
 from .rotation import rotation
 from .events import event_holds
@@ -247,7 +248,11 @@ def _snapshot(run, instant, session, holds=None, *, con=None):
     rows = []
     for row in projected["rows"]:
         entity = row["entity_id"]
-        facts = _intraday(row, readings.get(entity), cutoff)
+        reading = readings.get(entity)
+        facts = _intraday(row, reading, cutoff)
+        if (reading and reading.get("events") and facts["session_status"] != "冲突"
+                and (changes := focus_reasons(reading["events"], decision))):
+            facts["focus_changes"] = changes
         if entity in stops and "risk_stop" not in facts:
             # A new batch or an expired tape cannot provide a clearance.
             # Preserve only the unresolved internal hold, not another feed's facts.

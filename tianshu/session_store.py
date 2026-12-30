@@ -12,6 +12,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close, _independent_exchange
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, traded_scope
+from .movement import focus_timeline
 from .session import _EVENTS, _reading, analyze_session, _already_tracked, _analyze, _priority, _refresh
 from .session_receipt import _decode, _freeze, _Resume, last_refresh
 
@@ -447,7 +448,9 @@ def _apply_priorities(rows, priorities, now):
             row["priority"] = True
         elif not paused and entity in sectors and until and now < until and not _already_tracked(row):
             row["sector_watch"] = row["priority"] = True
-        if row.get("priority") or paused and row.get("level_watch"):
+        # The screen may already have stripped a deferred check. Rebuild the
+        # displayed plan too, including after a manual capture with no log.
+        if row.get("priority") or paused and (row.get("level_watch") or row.get("risk_stop")):
             row.pop("level_watch", None)
             changed = True
     return changed
@@ -504,8 +507,12 @@ def session_at(con, now, demo, *, cache=None):
         result["coverage"]["untimed"] = visible
     result["session_scope"] = session_scope(result)
     result.pop("batch_id")
+    checked = parse_timestamp(result["checked_at"])
     for row in result["rows"]:
         row.pop("trade_detail", None)
+        if row["events"]:
+            for event, state in focus_timeline(row["events"], checked):
+                event["focus_state"] = state
         for detail in (row, *row["events"], row["auction"].get("indicative", {}), row["auction"].get("matched", {})):
             detail.pop("observation_id", None)
     return result

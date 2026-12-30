@@ -125,6 +125,7 @@ function renderReview(area,reviews){
         <p>原计划 · ${esc(t.plan)}${t.event_hold?" · 后续风险待复核，暂停适用":""}</p>
         ${laterOpening(r.later_openings?.[t.signal_id])}
         <details><summary>当日依据与风险</summary>
+          ${(t.focus_changes||[]).map(reason=>`<p>盘中重点 · ${esc(reason)}</p>`).join("")}
           ${(t.screens||[]).map(s=>`<p>${esc(s.name)} · 原第 ${s.first_rank} 名 · ${esc(s.first_reasons.join(" · "))}</p>`).join("")}
           <p>竞价指示 ${t.indicative?price(t.indicative)+" 元":"缺证"} · 撮合 ${t.matched?price(t.matched)+" 元":"缺证"} · 收盘封板 ${t.streak?t.streak+" 板":"未确认"}</p>
           ${t.hits.length?"<p>原日线命中 · "+esc(t.hits.join("、"))+"</p>":""}
