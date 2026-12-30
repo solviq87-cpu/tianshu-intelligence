@@ -532,7 +532,7 @@ class WorkbenchTests(unittest.TestCase):
         ev, = data["evidence"]
         del ev["amount"], ev["turnover_pct"]
         ev.update(turnover_bp=200, volume_ratio=1.5,
-                  amount_parts=dict(auction_cny=4_999_000, after_hours_cny=999.999,
+                  amount_parts=dict(auction_cny=4_998_979.999, after_hours_cny=1_020,
                                     total_wan_cny=500))
         for field in ("breakoutScore", "volumeScore", "liquidityScore"):
             del ev["factors"][field]
@@ -546,7 +546,7 @@ class WorkbenchTests(unittest.TestCase):
         self.assertIn("量比 1.5", row["rules"][2]["reasons"][1])
         self.assertIn("流动性 30 分", row["rules"][3]["reasons"][1])
         self.db = self.directory / "unconfirmed.sqlite"
-        ev["amount_parts"]["after_hours_cny"] = 1000
+        ev["amount_parts"]["auction_cny"] = 4_998_980
         ev["turnover_bp"] = None
         self.ingest(data, ref, permit)
         row, = public_runs(self.db, AS_OF, False)[0]["rows"]

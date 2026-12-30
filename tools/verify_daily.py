@@ -196,7 +196,7 @@ def _source_id(value):
     # are not independent checks of their own provider. Preserve the
     # known pre-rename spellings without treating every AKShare feed alike.
     function = host.removesuffix("()")
-    api = function.removeprefix("akshare.").removeprefix("ak.")
+    api = function.rsplit(".", 1)[-1] if function.startswith(("akshare.", "ak.")) else function
     if api == "stock_zh_a_hist":
         return "eastmoney"
     if api in ("stock_zh_a_spot", "stock_zh_a_minute", "stock_zh_a_daily"):
@@ -204,7 +204,7 @@ def _source_id(value):
     if re.fullmatch(r"stock_[a-z0-9_]+_(em|sina|tx|xq|ths)", api):
         return {"em": "eastmoney", "tx": "tencent", "sina": "sina", "xq": "xueqiu",
                 "ths": "fuyao.aicubes.cn"}[api.rsplit("_", 1)[-1]]
-    if re.fullmatch(r"(?:tqcenter\.)?tq\.(?:get_[a-z0-9_]+|subscribe_hq|refresh_cache)", function):
+    if re.fullmatch(r"(?:tqcenter(?:\.tq)?|tq)\.(?:get_[a-z0-9_]+|subscribe_hq|refresh_cache)", function):
         return "tdx"
     if host in _IDENTITIES:
         return _IDENTITIES[host]

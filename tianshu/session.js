@@ -123,20 +123,68 @@ function sessionRows(rows,open,daily,lazy=false){
       <summary class="session-row"><span><b>${esc(r.name)}</b><small>${esc(code(r))}</small></span>
       <span>${r.basic?`基础观察 ${price(r.basic.value)} · ${esc(r.basic.pct)}%`:r.price===null?"—":price(r.price)}${r.pct==null?"":` <b class="${changeClass(r)}">${esc(r.pct)}%</b>`}
         <small>前收 ${price(r.prior)}${r.basic?" · 源时刻缺失":r.price===null?"":r.kind==="indicative"?" · 指示价":r.timely?" · 已核时":" · 仅观察"}</small></span>
-      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":r.priority?"优先刷新 · ":""}${r.formal?"信号有效":r.basic?"仅供核对":esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
+      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":r.priority?"优先刷新 · ":""}${r.formal?"信号有效":r.basic?"仅供核对":esc(r.status)}<small>${r.age_ms==null?"无源时间":"核对时距源 "+(r.age_ms/1000)+" 秒"}</small></span>
       ${icon("down")}</summary><dl>${!lazy||open.has(r.entity_id)?sessionEvidence(r):""}</dl>
       ${daily.has(r.entity_id)?`<button class="text-link" data-session-daily="${esc(r.entity_id)}">查看同批日线判定 →</button>`:""}</details>`).join("");
 }
-function renderSession(area,data){
+// A delayed reply cannot extend a signal. The display can remove an
+// approval, never grant one. The next server read remains authoritative.
+function sessionRequestClock(){
+  const wall=Date.now(), start=performance.now();
+  return ()=>Math.max(performance.now()-start,Date.now()-wall);
+}
+function watchSessionExpiry(data,elapsed,repaint){
+  if(!elapsed||data?.mode!=="intraday"||!data.formal)return;
+  const checked=Date.parse(data.checked_at);
+  const pending=[];
+  for(const row of data.rows){
+    for(const signal of row.intraday_signals||[]){
+      if(!signal.formal)continue;
+      const left=Date.parse(signal.expires_at)-checked;
+      pending.push({row,signal,due:Number.isFinite(left)?Math.max(0,left-1):0});
+    }
+  }
+  pending.sort((a,b)=>b.due-a.due);
+  function check(later){
+    const age=elapsed();
+    let changed=false;
+    while(pending.length&&pending.at(-1).due<=age){
+      const {row,signal}=pending.pop();
+      const state="已到复核时限";
+      signal.formal=false;
+      signal.state=state;
+      for(const entry of row.screens||[]){
+        if(entry.signal_id===signal.signal_id){entry.formal=false;entry.state=state;}
+      }
+      row.formal=row.intraday_signals.some(s=>s.formal);
+      changed=true;
+    }
+    if(changed){
+      data.formal=data.rows.some(r=>r.formal);
+      data.awaitingRefresh=true;
+      if(later)repaint();
+    }
+    if(pending.length)setTimeout(()=>check(true),Math.max(1,pending.at(-1).due-age));
+  }
+  check(false);
+}
+function renderSession(area,data,elapsed){
   if(!data||data.unavailable){
     $("caption").textContent=data?.unavailable||"尚无盘中留档。等待获授权的盘中观测。";
     $("mode").textContent="";
     area.replaceChildren();
     return;
   }
+  let marker;
+  watchSessionExpiry(data,elapsed,()=>{
+    if(marker&&marker.parentNode===area){
+      renderSession(area,data);
+      marker=area.firstElementChild;
+    }
+  });
   const c=data.coverage, plan=data.refresh, live=data.mode==="intraday";
   $("mode").textContent=sessionMode(data);
-  $("caption").textContent=data.phase+" · 批次 "+stamp(data.as_of)+" · "+(live?"核对于 ":"按原时点核对 ")+clock(data.checked_at)+(data.formal?" · 有效信号已入本机待审":" · 暂无有效信号");
+  $("caption").textContent=data.phase+" · 批次 "+stamp(data.as_of)+" · "+(live?"核对于 ":"按原时点核对 ")+clock(data.checked_at)+(data.formal?" · 有效信号已入本机待审":data.awaitingRefresh?" · 已到复核时限，等待新结果":" · 暂无有效信号");
   const lanes={event:"事件优先",focus:"重点轮转",market:"基础覆盖"};
   const delays=c.delays_ms;
   const daily=sessionDaily(data);
@@ -201,5 +249,6 @@ function renderSession(area,data){
     area.append(summary);
   }
   // Refresh only the active local projection. Freshness is computed by the server.
+  marker=area.firstElementChild;
   if(live)return 5000;
 }

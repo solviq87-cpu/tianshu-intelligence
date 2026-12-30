@@ -12,7 +12,7 @@ from tools.verify_daily import CHINA, daily_measures, normalized_id, verified_cl
 from .facts import (_LOW_COVERAGE, _announcements, _risk, _bound_payload, _canonical, _check, _fingerprint,
                     _scheduled_closure, _simulated_source, _text, traded_scope)
 from .strategy import evaluate, observed_breadth
-from .market import context_evidence, daily_bar
+from .market import check_exact_amount, context_evidence, daily_bar
 from .charts import validate_minutes
 from .chart_evidence import validate_chart_evidence
 from .rotation import ROTATION_FIELDS, rotation_evidence
@@ -205,6 +205,20 @@ def _check_market_totals(ev, native, bar, amount, turnover, independent):
             _check(maximum - 198 <= Decimal(bar["volume"]) <= maximum, "深市原表整手区间与日线股数冲突")
 
 
+def _auction_limit(venue, bar, ev, price):
+    """An exact split can tighten a ceiling, never create a reported volume."""
+    parts = venue or ev.get("amount_parts", {})
+    limit = venue.get("auction_volume_upper_shares")
+    if parts.get("after_hours_cny") is not None and parts.get("auction_cny") is not None:
+        after = Fraction(parts["after_hours_cny"]) / Fraction(price)
+        _check(after.denominator == 1 and parts["auction_cny"] > 0, "盘后固定价格金额或竞价金额冲突")
+        if bar.get("volume") is not None:
+            auction = int(bar["volume"]) - after.numerator
+            check_exact_amount((bar[k] for k in ("open", "high", "low", "close")), auction, parts["auction_cny"])
+            limit = min(limit, auction) if limit is not None else auction
+    return limit
+
+
 def snapshotter(market):
     """Retain the canonical bytes of [observation, evidence, market] in every reader."""
     market_suffix = ("," + _canonical(market) + "]").encode()
@@ -332,6 +346,8 @@ def _run(data, ref, now, permit):
         independent = checks.get(entity)
         if independent:
             _check_market_totals(ev, native, bar, amount, turnover, independent)
+        venue = native or independent or {}
+        auction_cap = _auction_limit(venue, bar, ev, price)
         # Each disclosed limit must bracket the day's applicable reference.
         for bounds in (bar, independent["bar"] if independent else {}):
             _check(("upper_limit" not in bounds or Decimal(bounds["upper_limit"]) >= prior)
@@ -345,14 +361,13 @@ def _run(data, ref, now, permit):
         if "minutes" in ev:
             # A 15:00 minute cannot contain later fixed-price trades. Keep the
             # verified full-day figures intact for daily rules and archives.
-            venue = native or independent or {}
             minute_amount = (venue or ev.get("amount_parts", {})).get("auction_cny", valid_amount)
             limits = bar
-            if venue:
-                cap = venue["auction_volume_upper_shares"]
+            if auction_cap is not None:
+                cap = auction_cap
                 if bar.get("volume") is not None:
                     cap = min(cap, Decimal(bar["volume"]))
-                limits = venue["bar"] | bar | {"volume": cap}
+                limits = venue.get("bar", {}) | bar | {"volume": cap}
             chart["minutes"] = validate_minutes(ev["minutes"], ev, verified, known, "decision_at" in data,
                                                 price=price, amount=minute_amount, bar=limits or None)
         sector, sector_reason = _risk(ev.get("sector_risk"))

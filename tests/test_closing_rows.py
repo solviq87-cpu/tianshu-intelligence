@@ -514,12 +514,44 @@ class CloseWireTests(TestCase):
                        dict(High=["10"]), dict(ForwardFactor=[]), dict(ErrorId="1")):
             with patch.dict(item, change), self.assertRaises(ValueError):
                 _dated_rows(json.dumps(body).encode(), "tdx-tq-day", DAY, [self.entity])
-        with patch.dict(body["result"], has_more=True), self.assertRaises(ValueError):
-            _dated_rows(json.dumps(body).encode(), "tdx-tq-day", DAY, [self.entity])
+        for change in (dict(has_more=True), dict(stock_page_count=7), dict(stock_page_index=1),
+                       dict(stock_page_size=False), dict(stock_page_size=0), dict(next_stock_page_index=3)):
+            with patch.dict(body["result"], change), self.assertRaises(ValueError):
+                _dated_rows(json.dumps(body).encode(), "tdx-tq-day", DAY, [self.entity])
         body, _ = self.native_day(False)
         for change in (dict(日期="2026-07-06"), dict(股票代码="000001"), dict(成交量=1.5), dict(换手率=0)):
             with self.assertRaises(ValueError):
                 _dated_rows(json.dumps(body+[dict(body[0], **change)]).encode(), "akshare-day-em", DAY, [self.entity])
+
+    def test_disclosed_split_caps_minutes_and_cannot_justify_impossible_amounts(self):
+        from tests.test_charts import minutes
+        for case in ("partial", "zero", "few", "minute", "edge", "match"):
+            with self.subTest(case=case):
+                self.db = self.db.with_name(case + ".sqlite")
+                body, proof = self.native_day(False)
+                value = 5_001_100 if case != "edge" else 500_100 * 11 - 1
+                body[0].update(成交额=value, 成交量=5001)
+                proof.update(raw_sha256=sha256(json.dumps(body).encode()).hexdigest(), volume_shares=500100)
+                post = {"partial": 1, "zero": value, "few": 5_001_095}.get(case, 1100)
+                ev = self.snapshot["evidence"][0]
+                ev.update(amount_unit="CNY", amount_parts=dict(auction_cny=value-post, after_hours_cny=post,
+                                                              total_wan_cny=(value + 50)//100 / 100))
+                if case in ("match", "minute"):
+                    item = ev["minutes"] = minutes()
+                    item.update(entity_id=self.entity, source="unit-local", source_time=ts("15:00:00"),
+                                received_time=ts("15:01:00"))
+                    shares = 500001 if case == "minute" else 100
+                    point = dict(end=ts("09:32:00"), open=9.9, high=9.9, low=9.9, close=9.9,
+                                 volume=shares, amount=shares*99/10)
+                    item["payload"].update(entity_id=self.entity, trade_date=DAY, batch_id=ev["batch_id"],
+                                           upstream="unit-local", known_at=ts("15:02:00"), bars=[point])
+                result = self.cycle()
+                if case == "match":
+                    self.assertEqual(result["state"], "new")
+                    self.assertEqual(verify_archive(self.db)["runs"], 1)
+                else:
+                    self.assertIn(result["state"], ("conflict", "rejected"))
+                    self.assertFalse(self.db.exists())
 
     def test_csv_alone_cannot_supply_the_missing_time_and_correct_evidence_is_reused(self):
         self.profile()

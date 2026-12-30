@@ -9,6 +9,7 @@ from tools.verify_daily import (CHINA, SSE_COLUMNS, _exchange_close, _in_units, 
                                 daily_measures)
 from .auto_close import EvidenceConflict
 from .collection_state import RequestPending, decode
+from .market import check_exact_amount
 from .facts import _canonical, _check, _fingerprint, _text, _utc
 
 
@@ -49,6 +50,13 @@ def _dated_rows(data, wire, day, pending):
         _check(result["ErrorId"] == "0" and result["has_more"] is False and result["KlinePaged"] is True
                and type(result["stock_total"]) is int and result["stock_total"] == len(values)
                and counts.keys() == values.keys(), "通达信日线不完整或分页不明")
+        for field, expected in (("stock_page_index", 0), ("stock_page_count", 1),
+                                ("next_stock_page_index", 1)):
+            if field in result:
+                _check(type(result[field]) is int and result[field] == expected, "通达信原件页码冲突")
+        if "stock_page_size" in result:
+            _check(type(result["stock_page_size"]) is int and result["stock_page_size"] >= len(values) > 0,
+                   "通达信原件分页容量冲突")
         labels = {e[-6:]+"."+e[:2]: e for e in pending}
         columns = {"Date", "Time", "Open", "High", "Low", "Close", "Volume", "Amount", "ForwardFactor"}
         for code, entry in values.items():
@@ -140,8 +148,7 @@ def _complete_day(route, ev, bar, proof):
                and abs(100 * move / Fraction(prior) - Fraction(bar["rate"])) <= Fraction(1, 200)
                and abs(100 * spread / Fraction(prior) - Fraction(bar["amplitude"])) <= Fraction(1, 200),
                "东财日线手数、涨幅、振幅或适用前收不符")
-    _check(Fraction(bar["low_cny"])*volume <= original <= Fraction(bar["high_cny"])*volume,
-           "日线金额、股数与价格范围冲突")
+    check_exact_amount((bar["open_cny"], bar["high_cny"], bar["low_cny"], close), volume, original)
     bar.update(volume_shares=shares, reference_close_cny=prior)
     return required
 

@@ -17,6 +17,16 @@ def _positive(value, *, zero=False):
     return value
 
 
+def check_exact_amount(prices, shares, amount):
+    """Each distinct open, high, low and close needs at least one traded share."""
+    ticks = {Fraction(Decimal(p)) for p in prices}
+    remaining = shares - len(ticks)
+    minimum = sum(ticks) + remaining * min(ticks)
+    maximum = sum(ticks) + remaining * max(ticks)
+    if remaining < 0 or not minimum <= amount <= maximum:
+        raise ValueError("成交金额与精确股数和当日四价矛盾")
+
+
 def daily_bar(payload, price, amount, native):
     """Verify the unadjusted bar against the already validated close."""
     if (payload["price_basis"], payload["currency"], payload["volume_unit"]) != ("unadjusted", "CNY", "share"):

@@ -121,15 +121,19 @@ function renderLookup(area,saved){
     const request=new AbortController();
     workspaceRequest=request;
     try{
+      const elapsed=sessionRequestClock();
       const res=await apiFetch("/api/session",{signal:request.signal,cache:"no-store"});
       if(!res.ok)throw Error();
       const next=await res.json();
       if(request.signal.aborted||!field.isConnected)return;
       tape=next&&!next.unavailable?next:null;
+      watchSessionExpiry(tape,elapsed,()=>{
+        if(tape===next&&field.isConnected&&lookupScope==="session")match();
+      });
       issue=next?.unavailable||"尚无盘中留档，无法核对当前报价。";
       daily=tape?sessionDaily(tape):new Map();
       match();restoreScroll(saved);saved=null;
-      workspaceTimer=tape?.mode==="intraday"?setTimeout(refreshTape,Math.min(conserve()?15000:5000,tape.refresh_after_ms??Infinity)):null;
+      workspaceTimer=tape?.mode==="intraday"?setTimeout(refreshTape,Math.min(conserve()?15000:5000,Math.max(1,(tape.refresh_after_ms??Infinity)-elapsed()))):null;
     }catch{
       if(request.signal.aborted||!field.isConnected)return;
       workspaceTimer=null;

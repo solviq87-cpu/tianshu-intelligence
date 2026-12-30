@@ -112,12 +112,12 @@ async function workspacePage(url,display,refresh=false,saved=null){
     $("caption").textContent="正在读取本机留档…";
   }
   try{
-    const started=Date.now();
+    const started=Date.now(), sessionStart=url==="/api/session"?sessionRequestClock():null;
     const res=await apiFetch(url,{signal:request.signal,cache:"no-store"});
     if(!res.ok)throw Error();
     const data=await res.json();
     if(request.signal.aborted)return;
-    const interval=await display(area,data);
+    const interval=await (sessionStart?display(area,data,sessionStart):display(area,data));
     if(request.signal.aborted)return;
     restoreScroll(saved);
     workspaceTimer=null;
