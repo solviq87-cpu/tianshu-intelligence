@@ -13,6 +13,7 @@ from .owner import configured
 from .journal import daily_deadline, _checked_runs, _transaction, _utc
 from .events import apply_events, public_events
 from .tracking import public_tracking
+from .notice_binding import notice_revision
 from .outbox import apply_delivery, public_outbox
 from .review import apply_linkage, public_reviews
 from .study import public_studies
@@ -50,11 +51,12 @@ def _batch_ref(mode, day, batch, stamp):
 
 
 def _heads(db, now):
-    """Read committed cursors in one snapshot. No quotes or archives are replayed."""
+    """Read committed business cursors and the owner-side notification cursor."""
     heads = dict(close=None, event=None, tape=None)
     if not db.exists() or db.stat().st_size == 0:
         return heads
     instant = _utc(now)
+    notices = []
     with _read(db) as con:
         latest = con.execute("""SELECT mode,trade_date,batch_id,as_of FROM runs
             WHERE mode='historical' OR (mode='daily' AND as_of<=?)
@@ -83,12 +85,31 @@ def _heads(db, now):
                                   ORDER BY seq DESC LIMIT 1""", (instant,)).fetchone()
             if shadow:
                 heads["shadow"] = _fingerprint(list(shadow))
+        if _exists(con, "notice_status"):
+            # Only approved notices have a status. State can change without
+            # any new capture, and several updates may share one timestamp.
+            base = """SELECT d.event,e.digest,d.state,d.updated
+                FROM notice_status d JOIN notice_events e ON e.id=d.event"""
+            visible = """ WHERE r.mode='daily' AND r.as_of<=e.known_at
+                AND e.known_at<=d.updated AND d.updated<=:at"""
+            query = base + """ JOIN signals s ON s.id=e.signal AND s.mode='daily'
+                JOIN runs r ON r.id=s.run_id AND r.trade_date=s.trade_date""" + visible
+            if _exists(con, "notice_topics"):
+                query += " UNION ALL " + base + """ JOIN notice_topics t ON t.event=e.id AND e.signal IS NULL
+                    JOIN runs r ON r.id=t.run_id AND r.trade_date=t.trade_date""" + visible
+            notices = con.execute(query + " ORDER BY 1", {"at": instant}).fetchall()
         if _exists(con, "captures"):
             tape = con.execute("""SELECT rowid,digest FROM captures
                 WHERE mode!='synthetic' AND as_of<=? ORDER BY rowid DESC LIMIT 1""",
                                (instant,)).fetchone()
             if tape:
                 heads["tape"] = _fingerprint([*tape, now.astimezone(CHINA).date().isoformat()])
+    # Release the business reader before consulting the independent owner
+    # store. The paired client sees only a change token, never a recipient,
+    # binding revision, receipt, or dispatch authority.
+    revision = notice_revision(db, now)
+    if notices or revision:
+        heads["notice"] = _fingerprint([revision, notices])
     return heads
 
 

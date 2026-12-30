@@ -132,6 +132,7 @@ async function workspacePage(url,display,refresh=false,saved=null){
     if(request.signal.aborted)return;
     workspaceTimer=null;
     if(url==="/api/session"&&accessState?.heads)accessState.heads.tape=null;
+    if(url==="/api/outbox"&&accessState?.heads)accessState.heads.notice=null;
     if(url==="/api/tracking"&&accessState?.heads)accessState.heads.tracking=null;
     if(url==="/api/shadows"&&accessState?.heads)accessState.heads.shadow=null;
     if(url==="/api/studies"&&accessState?.heads)accessState.heads.study=null;
@@ -332,7 +333,9 @@ function followArchive(heads,resume=null){
   const previous=accessState.heads;
   const keep=inspectingBatch();
   const next=heads.close!==((keep?runs[0]:run)?.batch_ref??null);
-  if(next||heads.event!==previous?.event){
+  // A terminal-side approval, receipt or revocation can change both the
+  // notification page and an already open stock, without a new quote.
+  if(next||heads.event!==previous?.event||heads.notice!==previous?.notice){
     load(!next||keep,null,false,heads);
     return;
   }

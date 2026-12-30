@@ -1,8 +1,10 @@
 """One new, revocable recipient in the private owner vault. No credentials."""
+from contextlib import closing
 from datetime import time, timedelta
 import json
 import re
 import secrets
+import sqlite3
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
@@ -62,6 +64,25 @@ def active_binding(db, now):
         return None
     with owner._access(db, now, "authenticate") as (con, identity, _):
         return _binding(con, identity[0], now)
+
+
+def notice_revision(db, now):
+    """Opaque change token for paired readers. Never inspect or consume a grant."""
+    # A business restore must not hide an already consumed owner claim. Read
+    # the audit cursor without starting an owner action or expiring tokens.
+    with owner._checked_storage():
+        path, store, marker = owner._paths(db)
+        if not store.exists() and not marker.exists():
+            return None
+        with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as con:
+            con.execute("PRAGMA trusted_schema=OFF")
+            con.execute("BEGIN")
+            ident = owner._identity(con, path, marker)[0]
+            change = con.execute("""SELECT rowid,at FROM audit WHERE success=1 AND at<=?
+                AND (operation='notice_claim' OR (operation='consume_confirmation'
+                     AND action IN ('notice_bind','notice_unbind')))
+                ORDER BY rowid DESC LIMIT 1""", (_utc(now),)).fetchone()
+            return _fingerprint([ident, *change]) if change else None
 
 
 def window_terms(policy, binding, plan, now):

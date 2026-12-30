@@ -20,7 +20,7 @@ from tianshu.maintenance import status
 from tianshu.notice_binding import active_binding, binding_terms, replace_binding, window_terms
 from tianshu.outbox import public_outbox
 from tianshu.pipeline import analyze, _fingerprint
-from tianshu.web import public_runs
+from tianshu.web import _heads, public_runs
 
 
 def terms(now):
@@ -118,12 +118,55 @@ class DeliveryTests(TestCase):
         with self.assertRaises(ValueError):
             backup(copy, copy.with_suffix(".bad"))
 
+    def test_paired_refresh_tracks_dispatch_and_revocation_without_a_new_quote(self):
+        initial = _heads(self.db, self.now)
+        self.assertNotIn("notice", initial)
+        unbound = Path(self.enterContext(TemporaryDirectory())) / "local.sqlite"
+        backup(self.db, unbound)
+        self.assertEqual(_heads(unbound, self.now), initial)
+        self.assertFalse((unbound.parent / "credentials").exists())
+        self.assertFalse((unbound.parent / "runtime").exists())
+        self.bind()
+        bound_at = self.now
+        # A read before the binding must neither disclose nor revoke it.
+        self.assertEqual(_heads(self.db, AS_OF), initial)
+        binding = active_binding(self.db, self.now)
+        updates = []
+
+        def check(expected):
+            heads = _heads(self.db, self.now)
+            cursor = heads.pop("notice")
+            self.assertEqual(heads, initial)
+            self.assertRegex(cursor, r"^[a-f0-9]{64}$")
+            self.assertNotIn(cursor, (binding["revision"], binding["owner_ref"], binding["approval"]))
+            self.assertNotIn(cursor, updates)
+            updates.append(cursor)
+            self.assertEqual(self.view()["items"][0]["state"], expected)
+            self.assertEqual(public_runs(self.db, self.now, False)[0]["rows"][0]["notification"], expected)
+            self.assertEqual(_heads(self.db, self.now)["notice"], cursor)
+
+        check("待审核")
+        self.auth.side_effect = lambda *args: check("已入队") or TOKEN
+        self.send.side_effect = lambda *args: check("派发中") or self.send.return_value
+        self.assertEqual(self.dispatch(self.approve()), "网关受理")
+        check("网关受理")
+        self.receipt(self.witness())
+        check("实收证据已核")
+        self.assertEqual(_heads(self.db, bound_at), dict(initial, notice=updates[0]))
+        replace_binding(self.db, None, None, None, self.confirm("unbind", binding["revision"]), self.now)
+        check("实收证据已核")
+        self.assertFalse(self.view()["enabled"])
+        self.auth.assert_called_once()
+        self.send.assert_called_once()
+
     def test_owner_audit_stops_repeat_after_restoring_a_preclaim_business_copy(self):
         self.bind()
         earlier = self.db.with_name("prior.sqlite")
         backup(self.db, earlier)
+        before = _heads(self.db, self.now)
         self.assertEqual(self.dispatch(self.approve()), "网关受理")
         earlier.replace(self.db)  # isolated temporary business file only, same owner vault
+        self.assertNotEqual(_heads(self.db, self.now)["notice"], before["notice"])
         self.assertEqual(self.view()["items"][0]["state"], "已占用，结果待核")
         self.assertEqual(public_runs(self.db, self.now, False)[0]["rows"][0]["notification"], "已占用，结果待核")
         with self.assertRaisesRegex(ValueError, "已占用"):
