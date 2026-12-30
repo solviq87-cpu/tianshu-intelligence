@@ -204,35 +204,41 @@ def _append(con, data, event, signal, permit, now, on_change):
 def ingest_events(db, data, permit, now, *, on_change=None):
     """Append an authorized batch atomically, without rewriting any original verdict."""
     _scope(data, permit, now)
-    if on_change is None:
-        from .outbox import record_change
-        on_change = record_change
     for event in data["events"]:
         _validate(event, permit, now)
     _check(db.exists(), "缺少原始判定留档")
-    with _transaction(db, now) as (con, instant):
-        found = con.execute("SELECT id FROM runs WHERE mode=? AND trade_date=? AND batch_id=? AND as_of<=?",
-                            (data["mode"], data["trade_date"], data["batch_id"], instant)).fetchone()
-        _check(found, "事件与原判定的用途、日期、批次或时点不符")
-        run, = _checked_runs(con, found[0])
-        rows = {row["entity_id"]: row for row in run["rows"]}
-        con.execute("""CREATE TABLE IF NOT EXISTS news_events(
-            mode TEXT NOT NULL, signal_id TEXT NOT NULL, event_id TEXT NOT NULL,
-            previous_id TEXT, root_id TEXT NOT NULL, document TEXT NOT NULL, imported_at TEXT NOT NULL,
-            hold TEXT CHECK (hold IN ('block','review')), record TEXT NOT NULL, authorization TEXT NOT NULL, digest TEXT NOT NULL,
-            PRIMARY KEY(mode,signal_id,event_id), UNIQUE(mode,signal_id,previous_id),
-            FOREIGN KEY(mode,signal_id) REFERENCES signals(mode,signal_id),
-            FOREIGN KEY(mode,signal_id,previous_id) REFERENCES news_events(mode,signal_id,event_id))""")
-        count = 0
-        for event in data["events"]:
-            row = rows.get(event["entity_id"])
-            _check(row and row["sector"] == event["sector"], "事件与该批次的证券或板块不符")
-            inserted = _append(con, data, event, row["signal_id"], permit, now, on_change)
-            if inserted and data["mode"] == "daily":
-                from .notice_topics import capture_official
-                capture_official(con, db, row["signal_id"], event, now)
-            count += inserted
-        return count
+    with _transaction(db, now) as (con, _):
+        return _write_events(con, db, data, permit, now, on_change)
+
+
+def _write_events(con, db, data, permit, now, on_change=None):
+    """Write a validated group and all linked review changes in the caller's transaction."""
+    if on_change is None:
+        from .outbox import record_change
+        on_change = record_change
+    instant = _utc(now)
+    found = con.execute("SELECT id FROM runs WHERE mode=? AND trade_date=? AND batch_id=? AND as_of<=?",
+                        (data["mode"], data["trade_date"], data["batch_id"], instant)).fetchone()
+    _check(found, "事件与原判定的用途、日期、批次或时点不符")
+    run, = _checked_runs(con, found[0])
+    rows = {row["entity_id"]: row for row in run["rows"]}
+    con.execute("""CREATE TABLE IF NOT EXISTS news_events(
+        mode TEXT NOT NULL, signal_id TEXT NOT NULL, event_id TEXT NOT NULL,
+        previous_id TEXT, root_id TEXT NOT NULL, document TEXT NOT NULL, imported_at TEXT NOT NULL,
+        hold TEXT CHECK (hold IN ('block','review')), record TEXT NOT NULL, authorization TEXT NOT NULL, digest TEXT NOT NULL,
+        PRIMARY KEY(mode,signal_id,event_id), UNIQUE(mode,signal_id,previous_id),
+        FOREIGN KEY(mode,signal_id) REFERENCES signals(mode,signal_id),
+        FOREIGN KEY(mode,signal_id,previous_id) REFERENCES news_events(mode,signal_id,event_id))""")
+    count = 0
+    for event in data["events"]:
+        row = rows.get(event["entity_id"])
+        _check(row and row["sector"] == event["sector"], "事件与该批次的证券或板块不符")
+        inserted = _append(con, data, event, row["signal_id"], permit, now, on_change)
+        if inserted and data["mode"] == "daily":
+            from .notice_topics import capture_official
+            capture_official(con, db, row["signal_id"], event, now)
+        count += inserted
+    return count
 
 
 def public_events(db, now, demo):

@@ -4,12 +4,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from tests.test_events import event_fixture, revision
 from tests.test_workbench import fixture
 from tianshu.archive import _utc, backup, save
 from tianshu.auto_events import collect_events, next_events
 from tianshu.events import public_events
+from tianshu.notice_topics import capture_official
+from tianshu.operations import _read
 from tianshu.pipeline import analyze
 from tianshu.web import public_runs
 
@@ -93,9 +96,11 @@ class AutomaticEvents(TestCase):
         reader = self.source
         old = self.db.with_suffix(".before")
         backup(self.db, old)
-        self.collect(self.first)
+        with patch.object(reader, "save", side_effect=OSError), self.assertRaises(OSError):
+            self.collect(self.first)
         before = public_events(self.db, reader.now, False)
-        reader.state.pop("event_cursor")
+        self.assertEqual(len(before), 1)
+        self.assertNotIn("event_cursor", reader.state)
         reader.now += timedelta(hours=1)
         self.assertEqual(self.collect(self.first)["reused"], 1)
         self.assertEqual(public_events(self.db, reader.now, False), before)
@@ -111,6 +116,47 @@ class AutomaticEvents(TestCase):
         with self.assertRaisesRegex(ValueError, "游标"):
             self.collect()
         self.assertEqual(len(reader.calls), requests)
+
+    def test_one_page_keeps_interleaved_days_and_rolls_back_partial_risk_changes(self):
+        reader = self.source
+        self.collect(self.first)
+        reader.now = datetime.fromisoformat("2026-07-07T15:09:00+08:00")
+        today = event_fixture(daily(self.db, "2026-07-07"))[0]["events"][0] | dict(event_id="today")
+        old = revision(self.first, "old-fix", "correct", "risk", "前日更正")
+        new = revision(today, "today-fix", "correct", "risk", "当日更正")
+
+        def stored():
+            with _read(self.db) as con:
+                return [con.execute("SELECT * FROM " + table + " ORDER BY rowid").fetchall()
+                        for table in ("news_events", "notice_events", "notice_jobs")]
+
+        first = stored()
+        with self.assertRaisesRegex(ValueError, "板块"):
+            self.collect(today, old | dict(sector="其他"))
+        self.assertEqual((stored(), reader.state["event_cursor"]["offset"]), (first, 1))
+        result = self.collect(today, old, new)
+        self.assertEqual((result["accepted"], reader.saved[-1]["offset"]), (3, 4))
+        events = public_events(self.db, reader.now, False)
+        self.assertEqual([(e["event_id"], e["trade_date"]) for e in reversed(events)],
+                         [("item-1", "2026-07-06"), ("today", "2026-07-07"),
+                          ("old-fix", "2026-07-06"), ("today-fix", "2026-07-07")])
+
+    def test_permission_and_poll_window_must_still_hold_at_commit(self):
+        reader = self.source
+        start = reader.now
+        for field, stop in (("permission", start.replace(hour=9)), ("window", start.replace(hour=22))):
+            reader.now = start
+            reader.plan["valid_until"] = (stop if field == "permission" else stop + timedelta(days=1)).isoformat()
+
+            def late(*args):
+                capture_official(*args)
+                reader.now = stop
+
+            with self.subTest(field), patch("tianshu.notice_topics.capture_official", late):
+                with self.assertRaises(ValueError):
+                    self.collect(self.first)
+                self.assertFalse(public_events(self.db, start, False))
+                self.assertNotIn("event_cursor", reader.state)
 
     def test_unrelated_documents_unknown_chains_and_changed_responses_do_not_move_cursor(self):
         reader = self.source
