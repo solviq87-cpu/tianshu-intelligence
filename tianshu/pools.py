@@ -178,7 +178,7 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
     scan = None
     if market and "raw_scan" in market.get("system_picks", {}).get("payload", {}):
         from .system_picks import compute_scan
-        scan = compute_scan(run, market["system_picks"], histories or {})
+        scan = compute_scan(run, market["system_picks"], histories or {}, frontier=frontier)
     values = {}
     matches, gaps = _quant(rows, quant_priors or {}, run.get("as_of"))
     values["量化发现"] = matches[:50], gaps
