@@ -8,9 +8,10 @@ from itertools import combinations
 from posixpath import normpath
 import re
 import socket
-from threading import Timer
+from threading import Event, Thread, Timer
 from time import monotonic
 from urllib.parse import urlsplit, urlencode
+from urllib.request import getproxies_environment, proxy_bypass_environment
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _source_id, feed_host
@@ -189,8 +190,8 @@ class _Limited(ConnectionRefusedError):
         return due
 
 
-def _response_body(res, limit, content_type, native):
-    _check((res.status == 200 or native and 400 <= res.status < 500)
+def _response_body(res, limit, content_type, allow_error):
+    _check((res.status == 200 or allow_error)
            and res.headers.get_content_type() == content_type
            and not res.getheader("Content-Encoding"), "行情服务未返回可核对的原件")
     lengths = res.headers.get_all("Content-Length", [])
@@ -233,17 +234,72 @@ def _hint_retry(value):
     return seconds if type(seconds) is int and 0 < seconds <= 86400 else None
 
 
+def _public_connection(url, timeout):
+    """Use the system HTTPS route for the two anonymous public reads only."""
+    _check(url.geturl() in ("https://api.ashareapi.com/v1/quote",
+                            "https://api.ashareapi.com/v1/changedist"), "低频观察地址未核准")
+    proxies = getproxies_environment()
+    proxy = proxies.get("https")
+    if not proxy or proxy_bypass_environment(url.hostname + ":443", proxies):
+        return HTTPSConnection(url.hostname, url.port, timeout=timeout)
+    # CONNECT transports only the official host name. HTTPS, certificate
+    # verification and the actual request still terminate at the approved host.
+    target = urlsplit(proxy)
+    _check(proxy.isascii() and proxy.isprintable() and target.scheme == "http"
+           and target.hostname and target.username is None
+           and target.path in ("", "/") and not target.query and not target.fragment
+           and target.port != 0, "系统网络设置不适用于匿名行情")
+    client = HTTPSConnection(target.hostname, target.port or 80, timeout=timeout)
+    client.set_tunnel(url.hostname, 443)
+    return client
+
+
+def _connect_before(client, remaining):
+    """Bound DNS, tunnel and TLS setup. Only the caller can send the GET."""
+    if remaining <= 0:
+        raise TimeoutError()
+    abandoned = Event()
+    errors = []
+
+    def connect():
+        try:
+            client.connect()
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            if abandoned.is_set():
+                client.close()
+
+    attempt = Thread(target=connect, daemon=True)
+    attempt.start()
+    attempt.join(remaining)
+    if attempt.is_alive():
+        abandoned.set()
+        raise TimeoutError()
+    if errors:
+        raise errors[0]
+
+
 def _download(url, query, timeout, limit, *, api_key=None, content_type="application/json", tq=None, hint=False):
     if api_key is not None:
         from .ths_schedule import ENDPOINTS
         _check(url.geturl() in ENDPOINTS.values(), "同花顺请求地址未核准")
     start = monotonic()
     connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
-    client = connection(url.hostname, url.port, timeout=timeout)
+    public = hint and url.scheme == "https"
+    if public:
+        _check(api_key is None and tq is None, "外部观察只允许匿名读取")
+        client = _public_connection(url, timeout)
+    else:
+        client = connection(url.hostname, url.port, timeout=timeout)
     timer = None
+    limited = False
     try:
         try:
-            client.connect()
+            if public:
+                _connect_before(client, timeout - (monotonic() - start))
+            else:
+                client.connect()
         except ConnectionRefusedError as exc:
             raise OSError("无法连接已登记来源") from exc
         sock = client.sock
@@ -267,10 +323,16 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
             body = _tq_request(*tq)
             client.request("POST", "/", body=_canonical(body).encode(), headers=headers)
         else:
-            client.request("GET", url.path + "?" + urlencode(query, doseq=True), headers=headers)
+            client.request("GET", url.path + ("?" + urlencode(query, doseq=True) if query else ""), headers=headers)
         with client.getresponse() as res:
             delay = res.getheader("Retry-After")
-            if res.status == 503 and delay:
+            if hint and res.status in (429, 502, 503, 504):
+                retry = 0
+                with suppress(ValueError, HTTPException, OSError, RecursionError):
+                    retry = _hint_retry(decode(_response_body(res, limit, content_type, True)))
+                if res.status == 429 or delay or retry != 0:
+                    raise _Limited(delay, retry=retry)
+            if res.status in (502, 503, 504) and delay:
                 raise _Limited(delay)
             if res.status == 429 and api_key is None and not hint:
                 raise _Limited(delay)
@@ -279,27 +341,31 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
             if res.status in (502, 503, 504):
                 raise OSError("采集服务暂不可用")
             try:
-                raw = _response_body(res, limit, content_type, api_key is not None or hint and res.status == 429)
+                raw = _response_body(res, limit, content_type, api_key is not None and 400 <= res.status < 500)
             except (ValueError, HTTPException, OSError) as exc:
                 if res.status == 429:
                     raise _Limited(delay) from exc
                 raise
             if res.status == 429:
-                if hint:
-                    retry = 0
-                    with suppress(ValueError, RecursionError):
-                        retry = _hint_retry(decode(raw))
-                    raise _Limited(delay, retry=retry)
                 # Native envelopes distinguish a short wait from a daily stop.
                 return res.status, raw, delay
+            if hint:
+                # Degraded HTTP 200 responses can also carry cooldowns.
+                retry = _hint_retry(decode(raw))
+                if delay or retry != 0:
+                    raise _Limited(delay, retry=retry)
             return raw if api_key is None else (res.status, raw)
+    except _Limited:
+        # A missed delivery deadline invalidates the data, never the hold.
+        limited = True
+        raise
     except HTTPException as exc:
         raise ValueError("采集协议不符") from exc
     finally:
         if timer:
             timer.cancel()
         client.close()
-        if monotonic() - start >= timeout:
+        if not limited and monotonic() - start >= timeout:
             raise TimeoutError()
 
 
@@ -343,6 +409,17 @@ class Reader:
             if saved["day"] == self.day:
                 _check(saved["config"] == self.state["config"], "同日配置或许可已变更，暂停自动采集")
                 self.state = dict(saved, budgets=_shared_budgets(saved["budgets"]))
+                usage = self.state["budgets"].get("ashareapi", {})
+                if usage.pop("reserved", False):
+                    # A stop between reservation and receipt leaves both the
+                    # actual send time and any upstream response uncertain.
+                    usage["last"] = _utc(now)
+                    pending = self.state.pop("hint_pending", None)
+                    after = self.state.setdefault("hint_after", {})
+                    # Older reservations didn't identify the interrupted call.
+                    for symbol in [pending] if pending else after:
+                        after[symbol] = _utc(now + timedelta(minutes=5))
+                    self.save()
             else:
                 # Preserve the source cutoffs, per-leg first receipt and quota
                 # audit alongside that day's immutable response bodies.
@@ -412,6 +489,8 @@ class Reader:
                    "仅官方低频观察可分配空闲请求预算")
         if hint and url.scheme == "https":
             _check(hint_deadline is not None, "官方低频观察须经调度空闲窗口")
+            _check(plan["timeout_ms"] >= 1000 and hint_deadline >= now + timedelta(seconds=1),
+                   "附加观察空闲预算不足")
         if hint:
             _check(native is None and mode == "intraday" and filters["phase"] in ("上午连续竞价", "下午连续竞价"),
                    "附加观察限连续竞价期间的获准请求")
@@ -448,6 +527,9 @@ class Reader:
         if native is not None:
             from .ths_schedule import credential
             secret = credential(plan)
+        if hint:
+            previous_usage, previous_due = used.copy(), after.get(symbol)
+            self.state["hint_pending"] = symbol
         used.update(count=used["count"] + 1, last=_utc(now))
         if route["min_interval_ms"]:
             used["reserved"] = True
@@ -457,6 +539,17 @@ class Reader:
         if native is None and not hint:
             query = dict(trade_date=self.day, batch_id=plan["batch_id"], mode=mode, **filters)
         sent = self.clock()
+        if hint_deadline is not None and sent + timedelta(seconds=1) > hint_deadline:
+            # The private journal write consumed the window. We know that
+            # no connection has been attempted. Restore both reservations.
+            self.state["budgets"][key] = previous_usage
+            self.state.pop("hint_pending")
+            if previous_due is None:
+                after.pop(symbol)
+            else:
+                after[symbol] = previous_due
+            self.save()
+            raise RequestPending(hint_deadline)
         self._valid(sent)
         if mode == "intraday":
             from .session import market_phase
@@ -474,9 +567,6 @@ class Reader:
         if hint:
             if hint_deadline is not None:
                 timeout = min(timeout, HINT_DIRECT_MAX_SECONDS, (hint_deadline - sent).total_seconds())
-                # The reservation may have taken the remaining idle window.
-                # Do not spend a network call after the original cutoff.
-                _check(timeout >= 1, "附加观察空闲预算不足")
             else:
                 timeout = min(HINT_TIMEOUT_SECONDS, timeout)
         # Only switch when a whole leg is unavailable. Never retry a local
@@ -491,9 +581,6 @@ class Reader:
             elif hint:
                 raw = _download(url, query, timeout, plan["max_bytes"], hint=True)
                 value = decode(raw)
-                retry = _hint_retry(value)
-                if retry != 0:
-                    raise _Limited(None, retry=retry)
             elif route.get("format") in _TQ:
                 request_id = used["count"]
                 tq = (route["format"], filters["entity_id"], request_id, self.day)
@@ -514,6 +601,7 @@ class Reader:
             if reserved:
                 used["last"] = _utc(received)
             if hint:
+                self.state.pop("hint_pending", None)
                 after[symbol] = _utc(received + timedelta(minutes=5))
             if delay:
                 used["retry_at"] = _utc(delay.until(received, plan["retry_seconds"]))

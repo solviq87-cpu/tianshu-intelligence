@@ -5,9 +5,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from unittest import TestCase
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from tests.test_auto_session import live_profile, wire
 from tests.test_collection import feeds
@@ -375,6 +376,127 @@ class HintTests(TestCase):
         self.clock.time += timedelta(seconds=seconds)
         job = run(self.db, self.plan, clock=self.clock, once=True)["session"]
         return job, public_session(self.db, self.clock(), False)
+
+    def direct(self, timeout=6000):
+        for name in ("quote_hint", "breadth_hint"):
+            route = self.routes[name]
+            route["url"] = "https://api.ashareapi.com" + urlsplit(route["url"]).path
+        self.plan["timeout_ms"] = timeout
+        self.plan["intraday"]["tick_seconds"] = 5
+        self.plan["intraday"]["refresh"]["focus_seconds"] = 5
+
+    def test_public_client_uses_only_anonymous_system_route_and_keeps_target_tls(self):
+        from tianshu.collection import _public_connection
+        url = urlsplit("https://api.ashareapi.com/v1/quote")
+        proxies = {"https": "http://local.invalid:3128"}
+        with patch("tianshu.collection.getproxies_environment", return_value=proxies), \
+                patch("tianshu.collection.HTTPSConnection") as make:
+            _public_connection(url, 2)
+            make.assert_called_once_with("local.invalid", 3128, timeout=2)
+            make.return_value.set_tunnel.assert_called_once_with("api.ashareapi.com", 443)
+            make.reset_mock()
+            with patch.dict(proxies, no="api.ashareapi.com"):
+                _public_connection(url, 2)
+                make.assert_called_once_with("api.ashareapi.com", None, timeout=2)
+                make.return_value.set_tunnel.assert_not_called()
+            for proxy in ("http://user@localhost:123", "http://local.invalid/path", "file:///"):
+                with patch.dict(proxies, https=proxy), self.assertRaises(ValueError):
+                    _public_connection(url, 2)
+            with self.assertRaises(ValueError):
+                _public_connection(urlsplit("https://example.invalid/v1/quote"), 2)
+
+    def test_late_connection_never_sends_a_get_or_holds_the_caller(self):
+        from tianshu.collection import _download
+        release, returned = Event(), Event()
+        def delayed_connect():
+            release.wait(3)
+            returned.set()
+        with patch("tianshu.collection._public_connection") as make:
+            client = make.return_value
+            client.connect.side_effect = delayed_connect
+            try:
+                with self.assertRaises(TimeoutError):
+                    _download(urlsplit("https://api.ashareapi.com/v1/changedist"), {}, .1, 4096, hint=True)
+                self.assertFalse(returned.is_set())
+            finally:
+                release.set()
+            self.assertTrue(returned.wait(1))
+            client.request.assert_not_called()
+
+    def test_hint_never_spends_work_already_reserved_for_an_announcement(self):
+        from tianshu.auto_session import _hint
+        from tianshu.collection import Reader
+        self.direct()
+        reader = Reader(self.db, self.plan, self.clock)
+        now = self.clock()
+        self.plan["events"] = dict(start_at="09:00", end_at="15:00", start_date=reader.day)
+        with patch.object(reader, "request", return_value=(breadth_hint(), now, b"{}")) as get:
+            for seconds in (0, 1):
+                reader.state["jobs"]["events"] = dict(next=(now + timedelta(seconds=seconds)).isoformat())
+                self.assertIsNone(_hint(reader, [], {}, tick_deadline=now+timedelta(seconds=5)))
+            get.assert_not_called()
+            reader.state["jobs"]["events"] = dict(next=(now + timedelta(seconds=3)).isoformat())
+            _hint(reader, [], {}, tick_deadline=now+timedelta(seconds=5))
+            self.assertEqual(get.call_args.kwargs["_hint_deadline"], now + timedelta(seconds=2.75))
+
+    def test_unspent_window_preserves_quota_even_after_slow_reservation(self):
+        from tianshu.collection import Reader, _download
+        self.direct(800)
+        def local(url, *args, **kwargs):
+            self.assertEqual(url.hostname, "127.0.0.1")
+            return _download(url, *args, **kwargs)
+        with patch("tianshu.collection._download", local):
+            self.assertEqual(self.tick()[0]["accepted"], 2)
+            self.assertNotIn("ashareapi", Reader(self.db, self.plan, self.clock).state["budgets"])
+            self.db = self.db.with_name("slow.sqlite")
+            self.direct()
+            original = Reader.save
+            def delayed(instance):
+                if instance.state["budgets"].get("ashareapi", {}).get("reserved"):
+                    self.clock.time += timedelta(seconds=4)
+                original(instance)
+            with patch.object(Reader, "save", delayed):
+                self.assertEqual(self.tick()[0]["accepted"], 2)
+            state = Reader(self.db, self.plan, self.clock).state
+            self.assertEqual(state["budgets"]["ashareapi"], {"count": 0})
+            self.assertFalse(state["hint_after"])
+            self.assertNotIn("hint_pending", state)
+
+    def test_interrupted_hint_waits_for_both_cooldowns_from_recovery(self):
+        from tianshu.collection import Reader, RequestPending
+        reader = Reader(self.db, self.plan, self.clock)
+        original = reader.save
+        def interrupted():
+            if not reader.state["budgets"]["ashareapi"].get("reserved"):
+                raise InterruptedError()
+            original()
+        with patch.object(reader, "save", interrupted), self.assertRaises(InterruptedError):
+            reader.request("breadth_hint", "intraday", phase="上午连续竞价")
+        self.clock.time += timedelta(seconds=10)
+        reader = Reader(self.db, self.plan, self.clock)
+        with self.assertRaises(RequestPending):
+            reader.request("quote_hint", "intraday", phase="上午连续竞价", entity_id=[B])
+        self.clock.time += timedelta(seconds=31)
+        reader.request("quote_hint", "intraday", phase="上午连续竞价", entity_id=[B])
+        self.clock.time += timedelta(seconds=268)
+        with self.assertRaises(RequestPending):
+            Reader(self.db, self.plan, self.clock).request("breadth_hint", "intraday", phase="上午连续竞价")
+        self.clock.time += timedelta(seconds=1)
+        Reader(self.db, self.plan, self.clock).request("breadth_hint", "intraday", phase="上午连续竞价")
+
+    def test_delayed_hold_survives_the_delivery_deadline_and_applies_to_other_hints(self):
+        from tianshu.collection import Reader, RequestPending
+        for status in (200, 429, 502, 503, 504):
+            db = self.db.with_name(f"delayed{status}.sqlite")
+            self.replies["v1/changedist"] = (status, "150", {"retry_after_s": 180, "degraded": True})
+            reader = Reader(db, self.plan, self.clock)
+            with patch("tianshu.collection.monotonic", side_effect=[0, 0, 6]), self.assertRaises(ConnectionRefusedError):
+                reader.request("breadth_hint", "intraday", phase="上午连续竞价")
+            self.clock.time += timedelta(seconds=179)
+            with self.assertRaises(RequestPending) as pending:
+                Reader(db, self.plan, self.clock).request("quote_hint", "intraday",
+                                                           phase="上午连续竞价", entity_id=[B])
+            self.assertTrue(pending.exception.limited)
 
     def test_isolated_replays_share_quota_but_never_set_quote_clocks_or_market_counts(self):
         job, view = self.tick()

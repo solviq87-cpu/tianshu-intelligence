@@ -114,6 +114,12 @@ def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
             or now + HINT_WINDOW >= min(phase_end(now), parse_timestamp(reader.plan["valid_until"]))):
         return None
     routes = reader.plan["routes"]
+    if "events" in reader.plan:
+        from .auto_events import next_events
+        next_notice = next_events(reader.plan, now, reader.state["jobs"].get("events", {}))
+        deadline = min(next_notice, deadline) if deadline else next_notice
+        if now + HINT_WINDOW >= deadline:
+            return None
     after = reader.state.get("hint_after", {})
     choices = []
     if "breadth_hint" in routes:
@@ -140,7 +146,7 @@ def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
         # An unavailable optional feed must never raise the normal tick budget.
         bounds = [phase_end(now), parse_timestamp(reader.plan["valid_until"])]
         bounds.extend(t for t in (deadline, tick_deadline) if t is not None)
-        if tick_deadline is None:
+        if tick_deadline is None or reader.plan["timeout_ms"] < 1000:
             return None
         cutoff = min(bounds) - timedelta(milliseconds=250)
         if (cutoff - now).total_seconds() < 1:
