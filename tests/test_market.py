@@ -32,6 +32,20 @@ def market_fixture():
 
 
 class MarketTests(unittest.TestCase):
+    def test_exact_daily_shares_and_turnover_must_allow_each_distinct_price(self):
+        data, ref, scope = market_fixture()
+        stock, = data["evidence"]
+        del stock["minutes"]
+        stock["bar"]["payload"].update(open=100, high=102, low=99, close=102, volume=50_000)
+        for amount in (4_950_004, 5_099_995):
+            stock["amount"] = amount
+            run = analyze(data, ref, AS_OF, scope)
+            self.assertEqual(run["rows"][0]["amount"], str(amount))
+        for amount in (4_950_003, 5_099_996, 5_100_000):
+            stock["amount"] = amount
+            with self.subTest(amount=amount), self.assertRaisesRegex(ValueError, "四价"):
+                analyze(data, ref, AS_OF, scope)
+
     def test_original_denominator_is_not_implied_by_partial_rows(self):
         data, ref, scope = market_fixture()
         run = analyze(data, ref, AS_OF, scope)
@@ -93,3 +107,9 @@ class MarketTests(unittest.TestCase):
             self.assertEqual((bar["count"], bar["volume"], bar["close"]), (5, "50", "102"))
             c.request(port, path("day").replace(row["snapshot_id"], "wrong"), expected=404)
             c.request(port, path("60m")+"&period=day", expected=400)
+            follow = f"/api/session?signal={row['signal_id']}&snapshot={row['snapshot_id']}"
+            evidence = json.loads(c.request(port, follow))
+            self.assertEqual(evidence["entity_id"], row["entity_id"])
+            self.assertEqual(evidence["picked"], row["price"])
+            self.assertIsNone(evidence["close"])
+            c.request(port, follow.replace(row["snapshot_id"], "wrong"), expected=404)

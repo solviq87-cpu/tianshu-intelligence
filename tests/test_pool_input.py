@@ -248,6 +248,7 @@ def training_inputs(db):
             data["market"]["breadth"]["payload"].update(qualified_up=1, qualified_flat=0)
         else:
             evidence["bar"]["payload"]["high"] = 10
+            evidence["amount"] = 9_999_999  # At least one share traded at the 9 yuan low.
         save(db, analyze(data, ref, NOW, permit), NOW)
     return dict(mode="historical", start_date=days[0], end_date=days[-1], targets=[SCAN, SHAPE],
                 authorization_refs=[permit["evidence_ref"]], training_permitted=True, training_ref="training-test",
@@ -936,6 +937,9 @@ class PoolInputTests(TestCase):
                 packet["observed_count"] = 10
             else:
                 data["market"]["breadth"]["payload"].update(qualified_flat=6, qualified_down=1)
+                with self.assertRaisesRegex(ValueError, "涨跌方向"):
+                    analyze(data, ref, NOW, permit)
+                continue
             result = project(self.db.with_suffix("." + issue), (data, ref, permit))
             self.assertEqual(next(p for p in result["pools"] if p["name"] == "系统精选")["state"], "missing")
         # Display labels cannot authorise a smaller scanned set at archive time.

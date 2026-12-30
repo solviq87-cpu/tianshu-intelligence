@@ -90,7 +90,7 @@ def read_progress(db, now, demo, signal, snapshot):
         target = _selected(con, now, demo, signal, snapshot)
         if not target:
             return None
-        run, entity = target
+        _, run, entity = target
         original = _point(entity, run, now)
         if not original:
             return None

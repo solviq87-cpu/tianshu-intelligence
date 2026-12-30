@@ -36,8 +36,11 @@ def daily_bar(payload, price, amount, native):
     if (price != c or not low <= min(o, c) <= max(o, c) <= h
             or type(volume) is not int or not 0 < volume < 2**53):
         raise ValueError("日线高低、成交股数或收盘与核价不符")
-    if amount is not None and not Fraction(low)*volume <= amount <= Fraction(h)*volume:
-        raise ValueError("成交股数与同口径高低价、成交额不相容")
+    if amount is not None:
+        # A daily bar declares exact shares, unlike a rounded exchange lot
+        # display. Distinct OHLC prints consume volume even without a split
+        # between auction and after-hours turnover.
+        check_exact_amount((o, h, low, c), volume, amount)
     bar = {key: str(payload[key]) for key in ("open", "high", "low", "close", "volume")}
     for key in ("upper_limit", "lower_limit", "total_cap_cny", "float_cap_cny", "limit_pct"):
         if key in payload:

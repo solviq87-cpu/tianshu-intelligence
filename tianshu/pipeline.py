@@ -119,20 +119,29 @@ def _authorize(data, reference, permit, day, now, cutoff):
     _check_session(data, reference, permit, day, cutoff)
 
 
-def _market_breadth(market, scores, quotes, close, verified, known, replay):
+def _market_breadth(market, scores, quotes, close, verified, known, replay, *, excluded, evidence):
     packet = market["breadth"]
     fields = ("universe_size", "qualified_observed", "qualified_up", "qualified_down", "qualified_flat")
     payload = _bound_payload(packet, market, "CN:market:A", fields, close, verified, known, replay)
     counts = {key: payload[key] for key in fields}
     score = observed_breadth(**counts)
+    missing = counts["universe_size"] - counts["qualified_observed"]
+    unavailable = {key for key, ev in evidence.items() if ev.get("tradable") is False}
+    reserved = len(excluded) + len(unavailable)
+    _check(counts["universe_size"] >= len(quotes) + len(excluded) and missing >= reserved,
+           "独立市场分母或合格覆盖与已证未交易、不可交易名册冲突")
     # Overlap can disprove a claimed partition, never supply its denominator.
     directions = {"qualified_up": 0, "qualified_down": 0, "qualified_flat": 0}
-    for observation, _ in quotes.values():
+    for entity, (observation, _) in quotes.items():
+        if entity in unavailable:
+            continue
         quote = observation["payload"]
         price, prior = quote["close_cny_unadjusted"], quote["reference_close_cny"]
         key = "qualified_up" if price > prior else "qualified_down" if price < prior else "qualified_flat"
         directions[key] += 1
-    unobserved = counts["universe_size"] - counts["qualified_observed"]
+    # Confirmed exclusions are already outside the qualified partition.
+    # They cannot absorb a contradictory traded return as well.
+    unobserved = missing - reserved
     _check(sum(max(0, n - counts[k]) for k, n in directions.items()) <= unobserved,
            "市场覆盖与本批收盘涨跌方向冲突")
     if score is not None and "breadthScore" in scores:
@@ -281,10 +290,8 @@ def _run(data, ref, now, permit, history):
         context["known_at"] = payload["known_at"]
     if "breadth" in market:
         market_scores, breadth = _market_breadth(
-            market, market_scores, quotes, close_time, verified, market_time, "decision_at" in data)
-        _check(breadth["universe_size"] >= len(master)
-               and breadth["universe_size"] - breadth["qualified_observed"] >= len(excluded),
-               "独立市场分母或合格覆盖与已证未交易名册冲突")
+            market, market_scores, quotes, close_time, verified, market_time, "decision_at" in data,
+            excluded=excluded, evidence=by_key)
         if breadth["score"] is None and market_state == "clear":
             market_state, market_reason = "unknown", _LOW_COVERAGE
     # Delivery order is not part of the identity of a batch.
