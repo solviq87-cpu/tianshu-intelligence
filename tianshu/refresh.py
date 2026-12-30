@@ -14,11 +14,11 @@ from tools.verify_daily import CHINA, _reject_constant, _source_id, _unique_obje
 from .collection_state import RequestPending
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, _text
-from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source,
+from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source, _priority,
                       _analyze, _trial, market_phase, validate_screen)
 from .session_proof import market_minutes
 from .session_receipt import _decode, _Resume, _refresh_state as _state, last_refresh
-from .session_store import _exists, _other_quotes, _persist
+from .session_store import _exists, _other_quotes, _persist, _tracked
 
 _FAILURES = {"timeout", "rate_limit", "zero_fields", "conflict"}
 _ROUTES = ("primary", "fallback")
@@ -35,11 +35,18 @@ def _latest(con):
 def _routes(policy, permit):
     counts = {"timeout_ms", "base_seconds", "trip_after", "probe_size"}
     required = counts | {"primary", "trade_date", "batch_id", "evidence_ref"}
-    _check(policy.keys() - {"subscription"} in (required, required | {"fallback"})
+    _check(policy.keys() - {"subscription", "basic"} in (required, required | {"fallback"})
            and all(_natural(policy[k]) and policy[k] for k in counts)
            and _text(policy["evidence_ref"]) and permit["local_analysis_and_archive"] is True
            and all(policy[k] == permit[k] for k in ("trade_date", "batch_id")),
            "本机刷新需要同批授权、明确的超时、退避、熔断及探针预算")
+    if "basic" in policy:
+        from .collection import BASIC
+        item = policy["basic"]
+        _check(item.keys() == {"format", "version", "valid_seconds"} and item["format"] in BASIC
+               and BASIC[item["format"]] == _source_id(policy["primary"]["upstream"])
+               and _text(item["version"]) and _natural(item["valid_seconds"])
+               and 0 < item["valid_seconds"] <= 86400, "基础观察格式、版本或上游不符")
     if "subscription" in policy:
         events = policy["subscription"]
         _check(events.keys() == {"source", "upstream"}, "异动订阅须明确实际来源和上游")
@@ -85,7 +92,7 @@ def _gap(row, now, window, focus_seconds=None):
     if row["status"] == "观察":
         age = now - parse_timestamp(row["source_time"])
         return (now >= parse_timestamp(row["valid_until"]) or age >= window
-                or (focus_seconds is not None and row["focus"] and age >= timedelta(seconds=focus_seconds)))
+                or (focus_seconds is not None and _priority(row) and age >= timedelta(seconds=focus_seconds)))
     return row["status"] in ("缺失", "过期", "阶段不符")
 
 
@@ -165,6 +172,7 @@ class _Round:
             self.data, self.digest = _state(con, self.scope)
             self._check_clock(con, start)
             self.history = _other_quotes(con, self.snapshot, self.permit, start)
+            self.tracked = _tracked(con, start, self.permit["master"]["securities"])
         self.routes = _routes(policy, self.permit)
         self.phase = self.permit["calendar"]["phase"]
         self.view = self._project(self.snapshot, start)
@@ -176,6 +184,13 @@ class _Round:
             failures=self.budget.get("failures", {}).copy(), failed_by={}, retired={}, seen={}, circuits={
                 route: dict(consecutive=0, reason=None) for route in self.routes})
         _check(self.data["config"] == _fingerprint(policy), "同批不得替换已确认的调度参数或来源")
+        self.basic = policy.get("basic", {})
+        self.full_table = self.basic.get("format") == "akshare-spot-em"
+        if self.basic:
+            scope = _fingerprint([self.permit["master"]["securities"], self.phase])
+            if self.data.get("basic_scope") != scope:
+                self.data.update(basic_scope=scope, basic_rows={})
+                self.data.pop("bulk_at", None)
         self.last = parse_timestamp(self.data.get("checked_at", self.snapshot["as_of"]))
         self.stats = dict(trade_date=self.scope[0], phase=self.phase, batches=[], accepted=0,
                           cancelled=0, rejected=0, discarded=0, waiting=[], backoff=[], formal=False)
@@ -185,7 +200,12 @@ class _Round:
 
     def _project(self, snapshot, now):
         # Re-evaluate freshness, policy, clock and risk even for unchanged ticks.
-        return _analyze(snapshot, self.permit, now, history=self.history, cache=self.resume)
+        view = _analyze(snapshot, self.permit, now, history=self.history, cache=self.resume)
+        if self.tracked:
+            for row in view["rows"]:
+                if row["entity_id"] in self.tracked:
+                    row["priority"] = True
+        return view
 
     def now(self):
         now = self.clock()
@@ -447,7 +467,12 @@ class _Round:
         if reason == "timeout":
             self.stats["cancelled"] += len(entities)
         if reason:
-            return defaultdict(list), [], reason
+            return defaultdict(list), [], reason, None
+        if self.basic and route == "primary":
+            from .quote_rows import BasicRows
+            _check(isinstance(packets, BasicRows) and start <= packets.received <= now,
+                   "基础观察来源或本地实收时点不符")
+            return defaultdict(list), [], None, packets
         arrivals, screens = self._incoming(packets, route, now, requested=entities, since=start)
         current = []
         for screen in screens:
@@ -458,7 +483,7 @@ class _Round:
                 self._screen(screen)
             else:
                 current.append(screen)
-        return arrivals, current, None
+        return arrivals, current, None, None
 
     def _batch(self, lane, route, entities, arrivals, fetch=None, *, limited=False):
         now = self.now()
@@ -466,19 +491,31 @@ class _Round:
         phase = _circuit(circuit, self.policy, now)
         if phase == "熔断":
             return
-        by_id = {r["entity_id"]: r for r in self.view["rows"]}
         focus_seconds = self.budget["focus_seconds"] if fetch is not None else None
+        if self.full_table and route == "primary" and "bulk_at" in self.data:
+            if now - parse_timestamp(self.data["bulk_at"]) < self.window:
+                return
+        by_id = {r["entity_id"]: r for r in self.view["rows"]}
         if route == "fallback":
             primary_down = limited or _circuit(self.data["circuits"]["primary"], self.policy, now) == "熔断"
 
             def missing(entity):
                 row = by_id[entity]
                 failed = primary_down or self.data["failed_by"].get(entity) == "primary"
-                if _gap(row, now, self.window, focus_seconds if failed else None):
+                # A time-free table can cover a base display only. Focus and
+                # event lanes still require a separately authorized timed feed.
+                if self.basic and lane == "market" and not failed:
+                    hint = self.data["basic_rows"].get(entity)
+                    if hint and now < parse_timestamp(hint["display_until"]):
+                        return False
+                if self.basic and lane == "event":
+                    return True
+                repeat = (failed or self.basic) and (lane == "focus" or row["focus"] or row.get("priority"))
+                if _gap(row, now, self.window, focus_seconds if repeat else None):
                     return True
                 # Late focus trades remain observation-only. Other lanes
                 # cannot spend the extra quota for immediate decisions.
-                return (fetch is not None and row["focus"] and row["status"] == "观察"
+                return (fetch is not None and _priority(row) and row["status"] == "观察"
                         and row.get("kind") == "trade"
                         and now - parse_timestamp(row["source_time"]) > timedelta(seconds=15))
 
@@ -487,8 +524,9 @@ class _Round:
             entities = entities[:self.policy["probe_size"]]
         if not entities:
             return
+        basic = None
         if fetch is not None:
-            arrivals, screens, failure = self._pull(fetch, route, entities)
+            arrivals, screens, failure, basic = self._pull(fetch, route, entities)
             now = self.now()
         touched, errors, packets, receipts = [], {}, [], []
         proposed, corrections, staged = set(), set(), {}
@@ -528,7 +566,8 @@ class _Round:
             if not candidates:
                 if fetch is not None:
                     touched.append(entity)
-                    errors[entity] = failure or "conflict"
+                    if basic is None or entity not in basic.rows:
+                        errors[entity] = failure or "conflict"
                 continue
             touched.append(entity)
             before = len(packets)
@@ -566,6 +605,30 @@ class _Round:
                 self.stats["rejected"] += sum(p["entity_id"] in invalid for p in packets)
                 packets = [p for p in packets if p["entity_id"] not in invalid]
         with self._locked(now) as (con, now):
+            if self.basic and route == "primary" and basic is None:
+                # A failed replacement is not a current receipt.
+                if self.full_table:
+                    self.data["basic_rows"].clear()
+                else:
+                    for entity in touched:
+                        self.data["basic_rows"].pop(entity, None)
+            if basic is not None:
+                # Keep a display receipt only. It must never enter a capture,
+                # contribute a source timestamp or displace a priced trade.
+                local = self.data["basic_rows"]
+                if self.full_table:
+                    local.clear()
+                    self.data["bulk_at"] = _utc(basic.received)
+                else:
+                    for entity in touched:
+                        local.pop(entity, None)
+                kept = {k: v for k, v in basic.rows.items() if now < parse_timestamp(v["display_until"])}
+                self.stats["rejected"] += basic.rejected
+                self.stats["basic_received"] = self.stats.get("basic_received", 0) + len(kept)
+                self.stats["cancelled"] += len(basic.rows) - len(kept)
+                errors.update(dict.fromkeys((basic.rows.keys() - kept.keys()) & set(touched), "timeout"))
+                local.update(kept)
+                receipts.append(basic.received)
             # Recheck after waiting for the writer lock. Do not let an
             # expired tick reveal an older price or one side of a conflict.
             expired = {}
@@ -604,6 +667,7 @@ class _Round:
             self.stats["accepted"] += len(packets)
             self.stats["batches"].append(dict(lane=lane, route=route, source=self.routes[route]["source"],
                 entities=touched, status=reason or "ok", accepted=len(packets), probe=phase == "试探",
+                **({"basic_received": len(kept)} if basic is not None else {}),
                 received_time=max(receipts).isoformat() if receipts else None,
                 oldest_age_ms=_millis(now-min(receipts)) if receipts else None))
             self._commit_locked(con, packets, now)
@@ -639,7 +703,10 @@ class _Round:
         pending = {e: until for e, until in self.budget.get("in_flight", {}).items()
                    if e not in retired or parse_timestamp(until) > parse_timestamp(retired[e])}
         schedule = self.budget | dict(after=self.data["after"], failures=failures, in_flight=pending)
-        plan = _refresh(self.view["rows"], schedule, now)
+        timed = bool(self.basic and "fallback" in self.routes and "fallback" not in inactive)
+        plan = _refresh(self.view["rows"], schedule, now, basic=self.data.get("basic_rows"), timed=timed)
+        if timed:
+            self.stats["timed_priority"] = True
         if fetch is None:
             self.data["after"] = plan["after"]
         retired.update(dict.fromkeys(plan["cancelled"], now.isoformat()))
@@ -651,7 +718,10 @@ class _Round:
             for batch in plan["batches"]:
                 entities = [e for e in batch["entities"] if e not in plan["cancelled"]]
                 limited = False
-                for route in self.routes:
+                # If the main format has no source clock, a priority quote
+                # is always a gap. Do not wait for a whole table to fill it.
+                routes = ("fallback",) if timed and batch["lane"] != "market" else self.routes
+                for route in routes:
                     if route in inactive:
                         continue
                     try:
@@ -670,7 +740,11 @@ class _Round:
         else:
             self.data["after"] = plan["after"]
         covered = {entity for batch in self.stats["batches"] for entity in batch["entities"]}
-        self.stats["waiting"] = sorted(set(plan["waiting"]) | (selected - covered))
+        outstanding = set(plan["waiting"]) | (selected - covered)
+        if self.full_table and self.data["basic_rows"]:
+            outstanding -= {e for e, v in self.data["basic_rows"].items()
+                            if parse_timestamp(v["display_until"]) > self.last}
+        self.stats["waiting"] = sorted(outstanding)
         self._commit([], self.now())
         if deferred is not None:
             raise deferred
@@ -712,7 +786,7 @@ def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=(), _re
 
 def refresh_local(db, policy, inbox, *, clock=None):
     """One local pass. The caller supplies only files and explicitly approved controls."""
-    _check(db.exists(), "需要先导入有效盘中批次")
+    _check(db.exists() and "basic" not in policy, "需要先导入有效盘中批次，基础原表须由采集入口处理")
     try:
         return _Round(db, policy, clock or (lambda: datetime.now(timezone.utc))).run(inbox)
     except (KeyError, OSError, TypeError, AttributeError, ArithmeticError, RecursionError) as exc:

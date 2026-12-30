@@ -231,7 +231,7 @@ def _refresh_state(con, scope):
     return json.loads(frozen), digest
 
 
-def last_refresh(con, record, permit, now):
+def last_refresh(con, record, permit, now, *, basic=None):
     """Join the scheduler only to this exact live capture, within the same read."""
     if record[0] != "intraday":
         return None
@@ -240,6 +240,9 @@ def last_refresh(con, record, permit, now):
             and now < parse_timestamp(permit["valid_until"])
             and permit["calendar"]["phase"] == market_phase(now)
             and record[1] == now.astimezone(CHINA).date().isoformat()):
+        if basic is not None and data.get("basic_rows") and data.get("basic_scope") == _fingerprint(
+                [permit["master"]["securities"], permit["calendar"]["phase"]]):
+            basic.update(data["basic_rows"])
         return data["summary"]
     return None
 

@@ -95,7 +95,9 @@ class SessionWorkerTests(TestCase):
         self.assertEqual([k for k,_ in self.calls], ["moves"])
         self.clock.time += timedelta(seconds=8)
         self.cycle()
-        self.assertEqual([q["entity_id"] for k,q in self.calls if k=="primary"], [[B]])
+        self.assertEqual([q["entity_id"] for k,q in self.calls if k=="primary"], [[A, B]])
+        # Active moves retain priority without manufacturing a focus_in event.
+        self.assertFalse(public_session(self.db, self.clock(), False)["rows"][0]["focus"])
         self.calls.clear()
         self.clock = Clock("12:01:00")
         self.assertEqual(self.cycle(), {"state":"pause"})
@@ -257,7 +259,7 @@ class SessionWorkerTests(TestCase):
         quotes = {A: first, B: other}
         self.values["primary"] = lambda q: _canonical([quotes[k] for k in q["entity_id"]]).encode()
         self.values["moves"] = [move]
-        self.clock = Clock("09:59:53")
+        self.clock = Clock("09:59:57")
         self.assertFalse(self.cycle()["session"]["formal"])
         self.assertEqual(pending(self.db, self.clock()), [])
         screens = [wire(x["screen"]) for x in (data, other_screen)]

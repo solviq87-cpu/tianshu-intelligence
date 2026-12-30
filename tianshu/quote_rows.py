@@ -10,6 +10,7 @@ from fractions import Fraction
 from hashlib import sha256
 import json
 import re
+from typing import NamedTuple
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _in_units, _local_stamp, _price, _reported_number
@@ -170,3 +171,120 @@ def packets(format_name, raw: bytes, entities, day, batch_id, source, upstream, 
         result.append(dict(schema_version=0, entity_id=entity, source=source, source_time=at.isoformat(),
                            received_time=receipt, quality="available", payload=payload))
     return result
+
+# These two official return shapes do not contain a per-security source
+# timestamp. They are confined to the scheduler's local display receipt.
+# Never make v0 observations, reset a timed quote or derive a trading date.
+class BasicRows(NamedTuple):
+    received: datetime
+    rows: dict
+    rejected: int
+
+
+def _basic_price(value, reference, stock):
+    price, prior = _yuan(value), _yuan(reference)
+    _check(stock["tradable"] and stock["trade_status"] == "active"
+           and prior == stock["reference_close_cny"]
+           and stock.get("limit_down_cny", price) <= price <= stock.get("limit_up_cny", price),
+           "基础报价与名册、状态或适用前收不一致")
+    return price, prior
+
+
+def _summary(stock, code, price, prior, lots):
+    from .market import _change, _percent
+    _check(0 < lots < 2**53, "基础观察缺实报手数")
+    return dict(entity_id=code, name=stock["name"], value=str(price), reference=str(prior),
+                pct=_percent(_change(price, prior)), volume_lots=lots)
+
+
+_AK_SPOT = frozenset(("序号", "代码", "名称", "最新价", "涨跌幅", "涨跌额", "成交量", "成交额", "振幅",
+                      "最高", "最低", "今开", "昨收", "量比", "换手率", "市盈率-动态", "市净率", "总市值",
+                      "流通市值", "涨速", "5分钟涨跌", "60日涨跌幅", "年初至今涨跌幅"))
+
+
+def _ak_summary(raw, stock, entity):
+    _check(raw.keys() <= _AK_SPOT, "基础观察存在未绑定字段")
+    _check(raw["名称"] == stock["name"], "名称与名册不符")
+    _no_halt(raw["名称"])
+    price, prior = _basic_price(raw["最新价"], raw["昨收"], stock)
+    pct, delta = (_reported_number(raw[k]) for k in ("涨跌幅", "涨跌额"))
+    change = Fraction(price) - Fraction(prior)
+    _check(Fraction(delta) == change and abs(Fraction(pct) - change*100/Fraction(prior)) <= Fraction(1, 200),
+           "基础观察涨幅或涨跌额冲突")
+    lots = _in_units(_reported_number(raw["成交量"]), 1)
+    result = _summary(stock, entity, price, prior, lots)
+    amount = _price(_reported_number(raw["成交额"]))
+    low, high, opening = (_yuan(raw[k]) for k in ("最低", "最高", "今开"))
+    _check(low <= min(price, opening) <= max(price, opening) <= high
+           and stock.get("limit_down_cny", low) <= low and stock.get("limit_up_cny", high) >= high
+           and Fraction(low)*(lots*100-99) <= amount <= Fraction(high)*(lots*100+99),
+           "基础观察高低价与量额冲突")
+    _check((Fraction(pct)*100).denominator == 1, "原报涨幅精度不符")
+    result.update(pct=f"{pct:+.2f}", amount_cny=str(amount))
+    for key, label in (("turnover_pct", "换手率"), ("volume_ratio", "量比"), ("speed_raw", "涨速"),
+                       ("total_cap_cny", "总市值"), ("float_cap_cny", "流通市值")):
+        if raw.get(label) not in (None, "", "-"):
+            value = _reported_number(raw[label])
+            _check(key == "speed_raw" or value > 0 or value == 0 and key in ("turnover_pct", "volume_ratio"),
+                   "基础观察数值无效")
+            result[key] = str(value)
+    if {"total_cap_cny", "float_cap_cny"} <= result.keys():
+        _check(Decimal(result["float_cap_cny"]) <= Decimal(result["total_cap_cny"]), "市值口径冲突")
+    return result
+
+
+def basic_rows(route, data, raw, stocks, requested, received):
+    """Identify each returned row before it may enter the observation-only display."""
+    fmt = route["format"]
+    ak = fmt == "akshare-spot-em"
+    _check(ak or fmt == "tdx-tq-pricevol", "基础观察类型不符")
+    by_code = {}
+    if ak:
+        _check(isinstance(data, list), "需要原快照逐行记录")
+        for entity in stocks:
+            if _STOCK.fullmatch(entity):
+                code = entity[-6:]
+                by_code[code] = None if code in by_code else entity
+        items = ((item.get("代码"), item) if isinstance(item, dict) else (None, None) for item in data)
+    else:
+        _check(isinstance(data, dict), "本地价量须按证券代码返回")
+        by_code = {key[-6:]+"."+key[:2]: key for key in requested if _STOCK.fullmatch(key)}
+        items = data.items()
+    output, conflicts = {}, set()
+    digest = sha256(raw).hexdigest()
+    rejected = 0
+    for code, item in items:
+        entity = by_code.get(code) if isinstance(code, str) else None
+        if not entity or entity in conflicts:
+            # A whole-market AKShare table can include other venues. They
+            # cannot extend the authorized universe or change its denominator.
+            rejected += int(not ak or not isinstance(code, str) or not re.fullmatch("[0-9]{6}", code))
+            continue
+        try:
+            stock = stocks[entity]
+            if ak:
+                result = _ak_summary(item, stock, entity)
+            else:
+                _check(isinstance(item, dict) and item.keys() - {"Zaf", "ErrorId"} == {"Now", "LastClose", "Volume"}
+                       and item.get("ErrorId", "0") == "0", "通达信本地价量字段不符")
+                price, prior = _basic_price(item["Now"], item["LastClose"], stock)
+                result = _summary(stock, entity, price, prior, _in_units(_reported_number(item["Volume"]), 1))
+                if item.get("Zaf") not in (None, ""):
+                    pct = _reported_number(item["Zaf"])
+                    _check((Fraction(pct)*100).denominator == 1 and abs(Fraction(pct) -
+                               100*(Fraction(price)/Fraction(prior) - 1)) <= Fraction(1, 200),
+                           "通达信涨幅口径不符")
+                    result.update(pct=f"{pct:+.2f}")
+                else:
+                    result["pct_basis"] = "按现价与适用前收计算"
+            result.update(received_time=_utc(received), source=route["source"], version=route["version"],
+                          origin=digest, display_until=_utc(min(phase_end(received),
+                              received + timedelta(seconds=route["valid_seconds"]))))
+            _check(entity not in output or output[entity] == result, "同股基础回包有不同数值")
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            output.pop(entity, None)
+            conflicts.add(entity)
+            rejected += 1
+        else:
+            output[entity] = result
+    return BasicRows(received, output, rejected)

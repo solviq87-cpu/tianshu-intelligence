@@ -200,7 +200,7 @@ class QuoteRowsTests(TestCase):
                 quotes = {A: first | change, B: second}
                 replies["primary"] = lambda q: clist(*(quotes[k] for k in q["entity_id"]))
                 replies["moves"] = [move]
-                self.assertFalse(run(db, plan, clock=Clock("09:59:53"), once=True)["session"]["formal"])
+                self.assertFalse(run(db, plan, clock=Clock("09:59:57"), once=True)["session"]["formal"])
                 self.assertCountEqual([k for n, q in calls if n == "primary" for k in q["entity_id"]], [A, B])
                 calls.clear()
                 replies["moves"] = _canonical(screens).encode()

@@ -486,7 +486,13 @@ def _row(entity, stock, readings, current, focus, suspected, history, timelines=
     return row
 
 
-def _refresh(rows, policy, current):
+def _priority(row):
+    # Scheduling only. Never turn a position or an event into a new pool hit.
+    return row["focus"] or row.get("priority") or any(
+        e["kind"] == "move" and e["active"] for e in row["events"])
+
+
+def _refresh(rows, policy, current, *, basic=None, timed=False):
     """Plan only. No default request capacity, backoff or focus interval."""
     plan = dict(enabled=False, batches=[], waiting=[], backoff=[], cancelled=[], after={})
     if policy is None or market_phase(current) in ("盘前", "午休", "收盘及盘后"):
@@ -528,11 +534,15 @@ def _refresh(rows, policy, current):
         if row["status"] == "暂停" or entity in waiting:
             continue
         age = row["age_ms"]
+        local = (basic or {}).get(entity)
+        received = parse_timestamp(local["received_time"]) if local else None
         if any(e["kind"] == "move" and e["active"] and
+               (timed or not received or parse_timestamp(e["received_time"]) > received) and
                (not row["source_time"] or parse_timestamp(e["source_time"]) > parse_timestamp(row["source_time"]))
                for e in row["events"]):
             queues["event"].append(entity)
-        if row["focus"] and (row["price"] is None or (
+        cooling = not timed and received and current - received < timedelta(seconds=policy["focus_seconds"])
+        if _priority(row) and not cooling and (row["price"] is None or (
                 age >= 1000 * policy["focus_seconds"]
                 and current - parse_timestamp(row["received_time"]) >= timedelta(seconds=5))):
             # An old source clock cannot spend the next focus slot twice.
@@ -540,6 +550,8 @@ def _refresh(rows, policy, current):
             queues["focus"].append(entity)
         # With an explicitly slower sweep, an expired base print stays
         # unavailable until its slot. Events and focus keep their own budget.
+        if received and current - received < timedelta(minutes=minutes):
+            continue
         if (age is None or age >= minutes * 60_000 or
                 row["price"] is None and (minutes == 10 or row["status"] != "过期")):
             queues["market"].append(entity)

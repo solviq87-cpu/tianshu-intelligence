@@ -10,7 +10,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close, _independent_exchange
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, traded_scope
-from .session import _EVENTS, _reading, analyze_session, _analyze
+from .session import _EVENTS, _reading, analyze_session, _analyze, _refresh
 from .session_receipt import _decode, _freeze, _Resume, last_refresh
 
 
@@ -395,6 +395,21 @@ def session_reader(db, demo, clock):
     return read
 
 
+def _tracked(con, now, stocks):
+    """Read confirmed revisions only to prioritize an already authorized symbol."""
+    from .positions import _declarations, _present
+    from .tracking import _state, _active
+    if not _present(con):
+        return set()
+    changes = {}
+    for item, _ in _declarations(con, daily=True):
+        key = item["entity_id"]
+        if key in stocks:
+            changes.setdefault(key, []).append(item)
+    at = _utc(now)
+    return {key for key, history in changes.items() if _active(_state(history, at, stocks[key]["name"]))}
+
+
 def session_at(con, now, demo, *, cache=None):
     """Use the caller's transaction for a consistent current projection."""
     record = _current(con, now, demo)
@@ -409,7 +424,8 @@ def session_at(con, now, demo, *, cache=None):
             return {"unavailable": "本机时间发生回拨，请校准时钟再读取盘中观测。"}
         if data["trade_date"] != now.astimezone(CHINA).date().isoformat():
             return {"unavailable": "上一交易日盘中观测已过期，请导入当日原件。"}
-    last = last_refresh(con, record, rights, now)
+    basic = {}
+    last = last_refresh(con, record, rights, now, basic=basic)
     if now >= parse_timestamp(rights["valid_until"]):
         return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
     result = _analyze(data, rights, now, history=_other_quotes(con, data, rights, now), cache=cache)
@@ -417,6 +433,29 @@ def session_at(con, now, demo, *, cache=None):
     result["last_refresh"] = last
     from .session_selection import apply_screens
     apply_screens(con, result, now if data["mode"] == "intraday" else parse_timestamp(result["as_of"]))
+    tracked = _tracked(con, now, rights["master"]["securities"]) if data["mode"] == "intraday" else ()
+    if tracked:
+        for row in result["rows"]:
+            if row["entity_id"] in tracked:
+                row["priority"] = True
+    if tracked or basic:
+        result["refresh"] = _refresh(result["rows"], data.get("refresh"), now, basic=basic,
+                                     timed=bool(last and last.get("timed_priority")))
+    if basic:
+        # Display hints have no source clock. Never place them into price,
+        # freshness, event evidence, screen evaluation, or a holding value.
+        from .evidence import _source
+        visible = 0
+        for row in result["rows"]:
+            hint = basic.get(row["entity_id"])
+            if (hint and row["status"] == "缺失" and not row.get("previous_quote")
+                    and hint["name"] == row["name"] and Decimal(hint["reference"]) == Decimal(row["prior"])
+                    and parse_timestamp(hint["received_time"]) <= now < parse_timestamp(hint["display_until"])):
+                row["basic"] = {k: str(v) for k, v in hint.items()
+                                if k not in ("entity_id", "name", "origin", "display_until", "source")}
+                row["basic"]["source"] = _source(hint["source"])
+                visible += 1
+        result["coverage"]["untimed"] = visible
     result["session_scope"] = session_scope(result)
     result.pop("batch_id")
     for row in result["rows"]:

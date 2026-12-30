@@ -151,23 +151,23 @@ def normalized_id(value):
 # These are conservative exclusions, never a grant or proof of independence.
 # Keep the established Financial-API quota key across in-day upgrades.
 _FEEDS = (
-    ("sse", ("sse.com.cn",), ("上交所", "上海证券交易所", "shanghaistockexchange", "xshg")),
+    ("sse", ("sse.com.cn",), ("上交所", "上海证券交易所", "shanghaistockexchange", "xshg", "sse-close")),
     # SZSE also publishes through sse.org.cn.
-    ("szse", ("szse.cn", "sse.org.cn"), ("深交所", "深圳证券交易所", "shenzhenstockexchange", "xshe")),
+    ("szse", ("szse.cn", "sse.org.cn"), ("深交所", "深圳证券交易所", "shenzhenstockexchange", "xshe", "szse-close")),
     ("bse", ("bse.cn",), ("北交所", "北京证券交易所", "beijingstockexchange", "xbse")),
     ("eastmoney", ("eastmoney.com", "eastmoney.com.cn"),
      ("东财", "东方财富", "东方财富网", "akshare-em", "akshare-东财", "efinance-em", "efinance",
       "akshare-em-daily", "akshare-em-minute", "cnequity-em", "eastmoney-public-history",
-      "stock-data-hub-efinance", "efinance-fund")),
+      "stock-data-hub-efinance", "efinance-fund", "eastmoney-clist", "akshare-spot-em", "akshare-day-em")),
     ("tencent", ("gtimg.cn", "gtimg.com", "qq.com"),
      ("腾讯", "腾讯财经", "腾讯证券", "腾讯自选股", "akshare-tencent-daily", "easyquotation-tencent",
-      "ashare-tencent-route")),
+      "ashare-tencent-route", "tencent-quote")),
     ("sina", ("sina.com.cn", "sinajs.cn", "sina.cn"),
-     ("新浪", "新浪财经", "akshare-sina-minute", "akshare-sina-daily", "easyquotation-sina")),
+     ("新浪", "新浪财经", "akshare-sina-minute", "akshare-sina-daily", "easyquotation-sina", "sina-quote")),
     ("tdx", ("tdx.com.cn",), ("通达信", "mootdx", "pytdx", "pytdx-quote-route", "stock-data-hub-pytdx",
-      "tdx-tq", "tdx_tq", "tqcenter", "通达信tq", "tdxquant", "tdx-tq-pricevol", "tdx-tq-snapshot")),
+      "tdx-tq", "tdx_tq", "tqcenter", "tq", "tdx-tq-day", "通达信tq", "tdxquant", "tdx-tq-pricevol", "tdx-tq-snapshot")),
     ("xueqiu", ("xueqiu.com",), ("雪球", "akshare-xq")),
-    ("baostock", ("baostock.com",), ()),
+    ("baostock", ("baostock.com",), ("baostock-day",)),
     ("fuyao.aicubes.cn", ("fuyao.aicubes.cn", "10jqka.com.cn"),
      ("ths", "同花顺", "同花顺金融", "扶摇", "同花顺扶摇", "hithink", "hithink-financial-api")),
     ("cninfo", ("cninfo.com.cn",), ("巨潮", "巨潮资讯", "巨潮资讯网")),
@@ -195,14 +195,16 @@ def _source_id(value):
     # AKShare names the upstream in many exported functions. Its APIs
     # are not independent checks of their own provider. Preserve the
     # known pre-rename spellings without treating every AKShare feed alike.
-    api = host.removeprefix("akshare.").removeprefix("ak.")
+    function = host.removesuffix("()")
+    api = function.removeprefix("akshare.").removeprefix("ak.")
     if api == "stock_zh_a_hist":
         return "eastmoney"
     if api in ("stock_zh_a_spot", "stock_zh_a_minute", "stock_zh_a_daily"):
         return "sina"
-    if re.fullmatch(r"stock_[a-z0-9_]+_(em|sina|tx|xq)", api):
-        return {"em": "eastmoney", "tx": "tencent", "sina": "sina", "xq": "xueqiu"}[api.rsplit("_", 1)[-1]]
-    if re.fullmatch(r"(?:tqcenter\.)?tq\.(?:get_[a-z0-9_]+|subscribe_hq|refresh_cache)", host):
+    if re.fullmatch(r"stock_[a-z0-9_]+_(em|sina|tx|xq|ths)", api):
+        return {"em": "eastmoney", "tx": "tencent", "sina": "sina", "xq": "xueqiu",
+                "ths": "fuyao.aicubes.cn"}[api.rsplit("_", 1)[-1]]
+    if re.fullmatch(r"(?:tqcenter\.)?tq\.(?:get_[a-z0-9_]+|subscribe_hq|refresh_cache)", function):
         return "tdx"
     if host in _IDENTITIES:
         return _IDENTITIES[host]

@@ -292,9 +292,13 @@ class CollectionTests(TestCase):
 
         groups = {"eastmoney": ("stock_zh_a_hist", "stock_zh_a_hist_em", "akshare.stock_zh_a_spot_em",
                                 "ak.stock_zh_a_hist_min_em", "stock_changes_em", "stock_zt_pool_em",
-                                "stock_board_industry_name_em"),
+                                "stock_board_industry_name_em", "akshare.stock_zh_a_spot_em()",
+                                "stock_zh_a_hist_em()", "akshare-spot-em", "akshare-day-em", "eastmoney-clist"),
                   "sina": ("stock_zh_a_spot_sina", "stock_zh_a_spot", "stock_zh_a_minute"),
-                  "tdx": ("tdx-tq", "tqcenter", "tq.get_pricevol", "tqcenter.tq.get_market_snapshot"),
+                  "tdx": ("tdx-tq", "tqcenter", "tq.get_pricevol", "tqcenter.tq.get_market_snapshot",
+                          "TQ", "tq.get_market_data()", "tq.get_pricevol()", "tdx-tq-day"),
+                  "fuyao.aicubes.cn": ("stock_fund_flow_individual_ths", "stock_fund_flow_concept_ths",
+                                       "stock_fund_flow_big_deal_ths", "akshare.stock_fund_flow_industry_ths()"),
                   "tencent": ("stock_zh_a_spot_tx",), "xueqiu": ("stock_individual_spot_xq",)}
         routes = self.plan["routes"]
         for provider, aliases in groups.items():

@@ -123,6 +123,11 @@ routes.study 按已登记来源取回 trade_date、batch_id、source、upstream�
 
 - 连续竞价的 primary、fallback 如获准接收原格式，可增设 `format` 与正整数 `valid_seconds`。支持 `eastmoney-clist` 的 JSON、`tencent-quote` 和 `sina-quote` 的纯文本，分别绑定 eastmoney、tencent、sina 上游。仅使用逐股时标，逐项核对市场代码、前收、报价与量额。字段位置及单位见[隔离样例](tests/test_quote_rows.py)。不把这些格式的普通成交当竞价原件。超过 15 秒的基础报价不能支持即时信号。盘中待审仍须实际筛选、风险、校时、名册和规则证据。
 
+- 对没有逐股源端时间的快照，仅在已获准自动取数、个人分析、留档和零费用时，在 `routes.primary` 显式登记 `format`、实际三段式 `version`、`valid_seconds` 和原有地址、上游与配额。有效期仅限制本机显示，交易阶段结束即隐藏。工作台显示“基础观察”和本机接收时刻，不进入统一成交价、估值、盘中触发、核价或已核时覆盖。示例都是[合成回包](tests/test_basic_quotes.py)。
+  - `tdx-tq-pricevol` 对应 [通达信本机 TQ](https://help.tdx.com.cn/quant/docs/markdown/mindoc-1hdhbmi50d038.html)，上游 `tdx`。要求已具备支持 TQ 的本人客户端和同机私有运行条件，只在固定 `http://127.0.0.1:17709/` 按沪深代码分组请求 [get_pricevol](https://help.tdx.com.cn/quant/docs/markdown/mindoc-1ctuhthaq5qmg/mindoc-1hce2o96aktmk.html)，现价和前收为元，总量为手。未配置不会尝试连接，不购买云端订阅。
+  - `akshare-spot-em` 对应 [AKShare 1.21.3](https://pypi.org/project/akshare/1.21.3/) 的 `stock_zh_a_spot_em`，上游 `eastmoney`。只接已授权的整表导出件，GET 沿用日期、批次、模式和阶段，不传单股参数。返回原列名 JSON 对象数组，代码保留六位，成交量为手、成交额为元。原表无市场号，仅核对名册中能唯一定位的沪深标的。每个基础周期一次成功取件，逐页请求和上游额度需另核，不能同步等待全表临时抓取。研究用途或源码许可无法证明数据授权。
+- 有独立带时标的 `fallback` 时，优先用其确认异动、重点及当前名册中同代码同名的本人关注和未关闭持仓，其他标的按基础结果缺口补。仅向行情路由提交代码，不附送个人申报。取消关注且持仓关闭后退出该优先队列，已有独立重点或有效异动仍按原规则参与。未配置核时来源时，基础原表不能将优先标的升级为即时信号。
+
 ## 使用获准的私有快照
 
 在受信任的个人电脑本机操作。先由使用者核实来源允许本次用途、本地计算和保存，参考[来源与字段说明](contracts/daily_eligibility.md)。不得通过复制样例、改换标签或手填不存在的授权来获得真实结果。没有被授权的行情和完整点时证据时，请只运行 demo。

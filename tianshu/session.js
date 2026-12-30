@@ -33,6 +33,18 @@ function sessionHold(row){
 function sessionEvidence(row){
   const auction=row.auction, relay=row.relay;
   const fields=[];
+  if(row.basic){
+    const b=row.basic;
+    fields.push(["基础观察",esc(b.source)+" · "+esc(b.version)+" · 本机接收 "+esc(clock(b.received_time))],
+      ["时点待核","原表无逐股源端日期和时间，仅供核对，不用于即时判定或估值。"],
+      ["原报成交量",esc(b.volume_lots)+" 手"]);
+    if(b.pct_basis)fields.push(["观察涨跌幅",esc(b.pct_basis)]);
+    for(const [key,label,unit] of [["amount_cny","原报成交额"," 元"],["speed_raw","涨速原值（单位待核）",""],
+      ["turnover_pct","换手率","%"],["volume_ratio","量比",""],["total_cap_cny","总市值"," 元"],
+      ["float_cap_cny","流通市值"," 元"]]){
+      if(b[key]!=null)fields.push([label,esc(b[key])+unit]);
+    }
+  }
   if(row.event_hold)fields.push(["同代码日线事件",sessionHold(row)+"，请核对证券身份及事件记录"]);
   if(row.source)fields.push(["行情证据",esc(row.source)+" · 源 "+esc(clock(row.source_time))+" · 接收 "+esc(clock(row.received_time))]);
   const earlier=row.previous_quote;
@@ -109,9 +121,9 @@ function wireSessionDaily(area,daily){
 function sessionRows(rows,open,daily,lazy=false){
   return rows.map(r=>`<details data-entity="${esc(r.entity_id)}" ${open.has(r.entity_id)?"open":""}>
       <summary class="session-row"><span><b>${esc(r.name)}</b><small>${esc(code(r))}</small></span>
-      <span>${r.price===null?"—":price(r.price)}${r.pct==null?"":` <b class="${changeClass(r)}">${esc(r.pct)}%</b>`}
-        <small>前收 ${price(r.prior)}${r.price===null?"":r.kind==="indicative"?" · 指示价":r.timely?" · 已核时":" · 仅观察"}</small></span>
-      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":""}${r.formal?"信号有效":esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
+      <span>${r.basic?`基础观察 ${price(r.basic.value)} · ${esc(r.basic.pct)}%`:r.price===null?"—":price(r.price)}${r.pct==null?"":` <b class="${changeClass(r)}">${esc(r.pct)}%</b>`}
+        <small>前收 ${price(r.prior)}${r.basic?" · 源时刻缺失":r.price===null?"":r.kind==="indicative"?" · 指示价":r.timely?" · 已核时":" · 仅观察"}</small></span>
+      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":r.priority?"优先刷新 · ":""}${r.formal?"信号有效":r.basic?"仅供核对":esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
       ${icon("down")}</summary><dl>${!lazy||open.has(r.entity_id)?sessionEvidence(r):""}</dl>
       ${daily.has(r.entity_id)?`<button class="text-link" data-session-daily="${esc(r.entity_id)}">查看同批日线判定 →</button>`:""}</details>`).join("");
 }
@@ -140,7 +152,8 @@ function renderSession(area,data){
   area.innerHTML=`<div class="panel figures">${statistics.map(([k,v])=>`<div><small>${k}</small><strong>${v}</strong></div>`).join("")}</div>
     <div class="panel data-panel"><h2>时点与覆盖</h2>
       <p>${esc(data.time_proof.state)}${data.time_proof.measured_at?" · 测于 "+esc(clock(data.time_proof.measured_at))+"，偏差 "+data.time_proof.offsets_ms.at(-1)+" 毫秒":""}。${data.time_proof.valid?"核对时满足报价时效 "+c.timely+" 只。":"即时资格暂停。"}</p>
-      <p class="muted">${marketWindow(c.market)}</p></div>
+      <p class="muted">${marketWindow(c.market)}</p>
+      ${c.untimed?`<p>另有 ${c.untimed} 只基础观察缺少源时刻，未计入有效报价或即时信号。</p>`:""}</div>
     ${screenPanel(data)}
     <div class="panel data-panel" data-session-rows><div class="section-head"><h2>竞价、封板与异动</h2>
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>
@@ -177,12 +190,12 @@ function renderSession(area,data){
     const route={primary:"主要来源",fallback:"独立补缺"};
     const title=latest.active?"最近一次主动采集":"最近一次本机到件";
     summary.innerHTML='<div class="section-head"><h2>'+title+'</h2><small>'+esc(stamp(latest.checked_at))+'</small></div>'+
-      '<p>已留存 '+latest.accepted+' 条 · 取消 '+latest.cancelled+' · 忽略 '+latest.discarded+' · 拒收 '+latest.rejected+'</p>'+
+      '<p>已留存 '+latest.accepted+' 条'+(latest.basic_received?' · 另收基础观察 '+latest.basic_received+' 条':'')+' · 取消 '+latest.cancelled+' · 忽略 '+latest.discarded+' · 拒收 '+latest.rejected+'</p>'+
       Object.entries(latest.circuits).map(([k,c])=>'<p class="check">'+route[k]+' · '+esc(c.source)+'　'+esc(c.state)+
         (c.reason?' · '+why[c.reason]+' · 连续 '+c.consecutive+' 次':'')+'</p>').join("")+
       latest.batches.map(s=>'<p class="check">'+lanes[s.lane]+' · '+route[s.route]+(s.probe?' · 小批试探':'')+
         ' · '+(why[s.status]||'已核对')+(s.received_time?' · 接收 '+esc(clock(s.received_time)):' · 未核到实收时刻')+
-        ' · '+s.accepted+' 条<br><small>'+
+        ' · '+(s.basic_received!=null?'基础观察 '+s.basic_received:s.accepted)+' 条<br><small>'+
         s.entities.map(ticker).join("、")+'</small></p>').join("")+
       (latest.waiting.length?'<p>等待中的证券　'+latest.waiting.map(ticker).join("、")+'</p>':'');
     area.append(summary);

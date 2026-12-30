@@ -6,6 +6,7 @@ from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 from itertools import combinations
 from posixpath import normpath
+import re
 import socket
 from threading import Timer
 from time import monotonic
@@ -17,7 +18,9 @@ from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _
 from .collection_state import RequestPending, _replace, decode, private_read, runtime
 
 
-_SPOT = {"eastmoney-clist": "eastmoney", "tencent-quote": "tencent", "sina-quote": "sina"}
+_TQ_URL = "http://127.0.0.1:17709/"
+BASIC = {"akshare-spot-em": "eastmoney", "tdx-tq-pricevol": "tdx"}
+_SPOT = {"eastmoney-clist": "eastmoney", "tencent-quote": "tencent", "sina-quote": "sina", **BASIC}
 _CLOSE = {"sse-close": "sse", "szse-close": "szse", "baostock-day": "baostock"}
 _RAW = {"tencent-quote": "text/plain", "sina-quote": "text/plain", "baostock-day": "text/csv",
         "eastmoney-clist": "application/json"}
@@ -30,6 +33,12 @@ def _endpoint(route, sources):
         expected = (_SPOT | _CLOSE).get(wire)
         _check(expected and _source_id(route["upstream"]) == expected
                and feed_host(route["source"]) in (None, expected), "原始格式与获准来源或上游不符")
+        if wire in BASIC:
+            fields.add("version")
+            _check(isinstance(route.get("version"), str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", route["version"]),
+                   "基础观察须登记实际软件版本")
+        if wire == "tdx-tq-pricevol":
+            _check(route["url"] == _TQ_URL, "通达信仅接受本人已核准的本机客户端地址")
         if wire in _SPOT:
             fields.update({"format", "valid_seconds"})
             _check(type(route["valid_seconds"]) is int and 0 < route["valid_seconds"] <= 86400,
@@ -51,6 +60,8 @@ def _endpoint(route, sources):
            target.scheme == "http" and target.hostname == "127.0.0.1" and target.port)
            and target.port != 0 and target.path.startswith("/") and not target.path.startswith("//"),
            "仅允许明确的 HTTPS 来源或指定端口的本机回环服务")
+    declared = feed_host(route["source"])
+    _check(not declared or declared == _source_id(route["upstream"]), "已识别的来源与申报上游不符")
     provider = feed_host(target.hostname)
     _check(not provider or provider == _source_id(route["upstream"]),
            "已识别的直连提供方与申报上游不符")
@@ -84,7 +95,8 @@ def validate(plan):
         if "format" in route:
             wire = route["format"]
             if wire in _SPOT:
-                _check(name in ("primary", "fallback"), "盘中格式不可代替其他原件")
+                _check(name == "primary" or name == "fallback" and wire not in BASIC,
+                       "基础观察只能作主路，独立补采须有逐股时刻")
             elif name in ("daily", "daily_fallback"):
                 required.add("daily_inputs")
             else:
@@ -165,7 +177,26 @@ def _response_body(res, limit, content_type, native):
     return raw
 
 
-def _download(url, query, timeout, limit, *, api_key=None, content_type="application/json"):
+def _tq_request(wire, entities, request_id, day):
+    # Only enumerated local read operations. No free-form client commands.
+    _check(isinstance(entities, list) and entities and len(entities) == len(set(entities))
+           and all(re.fullmatch(r"(?:SH:stock:(?:60[0-9]|688)|SZ:stock:(?:00|30)[0-9])[0-9]{3}", e)
+                   for e in entities), "通达信请求须为已核实的沪深 A 股")
+    codes = [e[-6:]+"."+e[:2] for e in entities]
+    _check(wire == "tdx-tq-pricevol", "未核准的通达信本机取数类型")
+    return dict(id=request_id, method="get_pricevol", params=dict(stock_list=codes))
+
+
+def _tq_result(data, expected):
+    _check(isinstance(data, dict) and data.get("id") == expected and type(data["id"]) is int
+           and not data.get("error") and isinstance(data.get("result"), dict), "通达信本机请求与返回不匹配")
+    result = data["result"]
+    _check(result.get("ErrorId", "0") == "0" and result.get("has_more", False) is False,
+           "通达信本机返回失败或仍有分页")
+    return result.get("Value", result)
+
+
+def _download(url, query, timeout, limit, *, api_key=None, content_type="application/json", tq=None):
     if api_key is not None:
         from .ths_schedule import ENDPOINTS
         _check(url.geturl() in ENDPOINTS.values(), "同花顺请求地址未核准")
@@ -193,7 +224,13 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
         headers = {"Accept": content_type, "Cache-Control": "no-cache", "Connection": "close"}
         if api_key is not None:
             headers["X-api-key"] = api_key
-        client.request("GET", url.path + "?" + urlencode(query, doseq=True), headers=headers)
+        if tq is not None:
+            _check(url.geturl() == _TQ_URL and api_key is None, "通达信只读调用不允许转发")
+            headers["Content-Type"] = "application/json"
+            body = _tq_request(*tq)
+            client.request("POST", "/", body=_canonical(body).encode(), headers=headers)
+        else:
+            client.request("GET", url.path + "?" + urlencode(query, doseq=True), headers=headers)
         with client.getresponse() as res:
             delay = res.getheader("Retry-After")
             if res.status == 503 and delay:
@@ -364,6 +401,10 @@ class Reader:
             if native is not None:
                 status, raw, *delays = _download(url, query, timeout, plan["max_bytes"], api_key=secret)
                 _check(secret.encode("ascii") not in raw, "原件包含受保护信息")
+            elif route.get("format") == "tdx-tq-pricevol":
+                request_id = used["count"]
+                tq = (route["format"], filters["entity_id"], request_id, self.day)
+                raw = _download(url, {}, timeout, plan["max_bytes"], tq=tq)
             elif route.get("format") in _RAW:
                 raw = _download(url, query, timeout, plan["max_bytes"], content_type=_RAW[route["format"]])
             else:
@@ -395,6 +436,8 @@ class Reader:
                 raise
             _check(secret not in _canonical(body), "拒绝保存回显凭据的响应")
             return status, body, received, raw
+        if route.get("format") == "tdx-tq-pricevol":
+            return kind, _tq_result(decode(raw), request_id), received, raw
         leg = kind.removesuffix("_fallback")
         if mode == "daily" and leg in ("daily", "reference") and leg + "_fallback" in plan["routes"]:
             # A delivered but invalid document must never become a usable

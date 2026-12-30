@@ -3,6 +3,7 @@ from datetime import datetime, time, timedelta
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
+from .collection import BASIC
 from .facts import _check, _fingerprint, _utc
 from .operations import _read, writer
 from .refresh import _latest, refresh_source
@@ -38,6 +39,8 @@ def _controls(reader):
     for name in ("primary", "fallback"):
         if name in routes:
             policy[name] = {k: routes[name][k] for k in ("source", "upstream")}
+    if routes["primary"].get("format") in BASIC:
+        policy["basic"] = {k: routes["primary"][k] for k in ("format", "version", "valid_seconds")}
     if "moves" in routes:
         subscription = {k: routes["moves"][k] for k in ("source", "upstream")}
         if subscription != policy["primary"]:
@@ -116,9 +119,14 @@ def collect_session(reader, db, rights, validate_context, required_bytes, *, res
             from .ths_schedule import native_route, session_prices
             if native_route(reader.plan, kind):
                 return session_prices(reader, entities, phase)
-        data, at, _ = reader.request(kind, "intraday", phase=phase, entity_id=entities)
+        query = {} if route.get("format") == "akshare-spot-em" else {"entity_id": entities}
+        data, at, raw = reader.request(kind, "intraday", phase=phase, **query)
         if kind == "primary":
             reader.state.pop("moves_before_quotes", None)
+        if route.get("format") in BASIC:
+            from .quote_rows import basic_rows
+            _check(market_phase(at) == phase, "基础观察回包阶段不符")
+            return basic_rows(route, data, raw, resume.permit["master"]["securities"], entities, at)
         if "format" in route:
             from .quote_rows import packets as project_quotes
             _check(market_phase(at) == phase, "盘中回包阶段不符")
@@ -157,7 +165,9 @@ def collect_session(reader, db, rights, validate_context, required_bytes, *, res
                 or any(b["status"] != "ok" for b in stats["batches"]))
     return dict(state="partial" if degraded else "observed",
                 phase=phase, accepted=stats["accepted"], rejected=stats["rejected"],
-                screens=stats["screens"], waiting=len(stats["waiting"]), formal=stats["formal"])
+                screens=stats["screens"], waiting=len(stats["waiting"]), formal=stats["formal"],
+                **({"basic_received": stats.get("basic_received", 0)}
+                   if reader.plan["routes"]["primary"].get("format") in BASIC else {}))
 
 
 def next_tick(opts, start, job):
