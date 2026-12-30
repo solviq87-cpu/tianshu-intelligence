@@ -38,6 +38,19 @@ def example(clock="10:00:00", trade="09:59:58"):
 
 
 class HoldingSessionTests(TestCase):
+    def test_disclosed_action_pauses_portfolio_totals_without_hiding_the_quote_or_risks(self):
+        items, session, now = example()
+        items[0]["position"]["basis_change"] = "2026-07-06"
+        items[0]["hold"] = "block"
+        view = holding_view(items, session, now)
+        first, other = view["rows"]
+        self.assertEqual((view["valued"], view["complete"], view["market_value"]), (1, False, None))
+        self.assertEqual((first["price"], first["sellable"], first["market_value"], first["pnl"]),
+                         ("10.50", None, None, None))
+        self.assertIn("关联事件风险拦截", first["risks"])
+        self.assertIn("暂停估值", first["status"])
+        self.assertEqual((other["market_value"], other["weight_pct"]), ("3000.00", None))
+
     def test_verified_block_and_withdrawals_reach_holdings_without_changing_valuation(self):
         from pathlib import Path
         from shutil import copyfile

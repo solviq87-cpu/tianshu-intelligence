@@ -5,7 +5,8 @@ import json
 from contracts.observation import parse_timestamp
 from .journal import _checked_runs, _utc
 from .facts import _canonical, _check, _fingerprint
-from .positions import _declarations, _present, crossings, reentry_ready
+from .positions import (_basis_changes, _declarations, _pending_basis, _present,
+                        _quotes, crossings, reentry_ready)
 
 
 def _create(con):
@@ -127,6 +128,7 @@ def capture_watch(con, view, now, capture_digest):
     _create(con)
     rows = {r["entity_id"]: r for r in view["rows"]}
     names = _close_names(con, active, scope[2])
+    quotes = None
     for entity, (change, digest) in active.items():
         watch = change["watch"]
         key = change["change_id"]
@@ -151,6 +153,13 @@ def capture_watch(con, view, now, capture_digest):
                     prior = {last[0]: {}} if last else {}
                 state = prior
         kind, reason = _compare(watch, scope, sample, previous)
+        if reason:
+            # Resolve history only for a possible alert, once per capture.
+            if quotes is None:
+                quotes = _quotes(con)
+                basis = _basis_changes(quotes)
+            if _pending_basis(change, quotes, basis, scope[2]):
+                sample, kind, reason = None, "gap", None
         kind, _ = _admit(watch, state, kind, reason, sample, instant)
         raw = _canonical(dict(sample=sample, reentry_v1=state))
         entry = ("daily", key, "intraday", *scope, instant, kind, raw)
@@ -158,7 +167,7 @@ def capture_watch(con, view, now, capture_digest):
                     (*entry, _proof(entry, previous, digest, capture_digest)))
 
 
-def intraday_alerts(con, history, quotes):
+def intraday_alerts(con, history, quotes, basis):
     """Verify compact links, leaving private authorizations and raw inputs in storage."""
     if not con.execute("SELECT 1 FROM sqlite_master WHERE name='watch_ticks'").fetchone():
         return
@@ -196,7 +205,7 @@ def intraday_alerts(con, history, quotes):
             name = next((row["name"] for (purpose, _), (run, row) in quotes.items()
                          if purpose == "daily" and row["entity_id"] == change["entity_id"]
                          and _utc(run["as_of"]) <= cutoff), None)
-            if name != change["name"]:
+            if name != change["name"] or _pending_basis(change, quotes, basis, cutoff):
                 continue
             alert_id = _fingerprint([change["signal_id"], key, day, kind, declaration, sample["observation_id"]])
             yield dict(mode=mode, entity_id=change["entity_id"], name=change["name"], alert_id=alert_id,

@@ -165,6 +165,9 @@ def _reading(row, item, session, readings, now):
     timely = proof and quote.get("timely") is True and quote.get("fresh") is True and checked == now
     row.update(kind=kind, price=str(price), timely=timely, source=quote["source"], source_time=quote["source_time"],
                received_time=quote["received_time"], valid_until=quote["valid_until"])
+    if position.get("basis_change"):
+        row["sellable_status"] = "权益变动后须重新申报"
+        return "持仓与报价口径待核，暂停估值"
     if _day(effective) != _day(now):
         row["sellable_status"] = "申报已跨日，今日可卖量待核"
     elif _natural(position["sellable"]) and position["sellable"] <= position["quantity"]:
@@ -205,6 +208,8 @@ def holding_view(items, session, now):
             risks.append("原收盘判定已过期")
         if item.get("hold"):
             risks.append("关联事件风险拦截" if item["hold"] == "block" else "关联事件待核")
+        if position.get("basis_change"):
+            risks.append("请核对权益变动后的持仓数量和成本")
         row = dict(signal_id=item["signal_id"], entity_id=key, name=item["name"], kind=None, price=None,
                    source=None, source_time=None, received_time=None, valid_until=None, timely=False, risks=risks,
                    sellable=None, sellable_status="可卖量待核，不从持仓量推算",

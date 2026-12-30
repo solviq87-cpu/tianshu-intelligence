@@ -52,6 +52,67 @@ class TrackingTests(unittest.TestCase):
     def view(self):
         return public_tracking(self.db, self.now, False)
 
+    def test_split_requires_separate_confirmations_of_position_and_watch(self):
+        from tests.test_study import add_adjustment, study_fixture
+        from tianshu.chart_evidence import _chain
+        from tianshu.pipeline import analyze
+
+        db = self.db.with_name("split.sqlite")
+        chain = []
+        for n, (data, ref, permit) in enumerate(study_fixture()[0]):
+            data["mode"] = permit["mode"] = "daily"
+            now = datetime.fromisoformat(ref["as_of"])
+            entity = data["evidence"][0]["entity_id"]
+            if n:
+                data["observations"][0]["payload"].update(reference_close_cny=50, close_cny_unadjusted=50)
+                ref["reference_closes"][entity] = ref["closes"][entity] = 50
+            add_adjustment(data, ref, permit, ("2019-12-31", "2020-01-02", "2020-01-03")[n],
+                           factor=2 if n else 1, action="split" if n == 1 else "none")
+            run = analyze(data, ref, now, permit, db=db)
+            save(db, run, now)
+            chain.append((run, run["rows"][0]))
+            if not n:
+                initial = tracking_fixture(run)
+                initial["watch"].update(above=110, below=90)
+                initial["position"]["cost"] = 100
+                save_tracking(db, initial, now)
+                continue
+            self.assertIsNone(_chain(chain))
+            result = public_tracking(db, now, False)
+            item, = result["items"]
+            self.assertEqual(item["price"], "50")
+            for field in ("pnl", "pnl_pct", "market_value", "weight_pct"):
+                self.assertIsNone(item[field], field)
+            for part in ("watch", "position"):
+                self.assertEqual(item[part]["basis_change"], "2020-01-03")
+            self.assertNotIn("below", [a["kind"] for a in result["alerts"]])
+        with closing(sqlite3.connect(db)) as con:
+            self.assertFalse(con.execute("SELECT * FROM tracking_alerts WHERE kind='below'").fetchall())
+        # A legacy local alert is still checked and archived, but no longer shown.
+        with _transaction(db, now) as (con, _):
+            con.execute("INSERT INTO tracking_alerts VALUES(?,?,?,?,?,?)", (
+                "daily", chain[1][1]["signal_id"], chain[0][1]["signal_id"], "below",
+                initial["change_id"], chain[1][0]["as_of"]))
+        restored = self.db.with_name("split-backup.sqlite")
+        backup(db, restored)
+        post = tracking_fixture(run)
+        post.pop("watch")
+        post["position"].update(quantity=200, cost=50)
+        for i, updates in enumerate(({"effective_at": initial["effective_at"]},
+                                     {"signal_id": initial["signal_id"]}, {})):
+            now += timedelta(seconds=1)
+            save_tracking(restored, post | updates | dict(change_id=f"post-{i}", known_at=now.isoformat()), now)
+            result = public_tracking(restored, now, False)
+            item, = result["items"]
+            self.assertEqual(item["watch"]["basis_change"], "2020-01-03")
+            self.assertNotIn("below", [a["kind"] for a in result["alerts"]])
+            if updates:
+                self.assertIsNone(item["market_value"])
+        self.assertEqual((item["market_value"], item["weight_pct"], item["pnl"]), ("10000", "100.00", "0"))
+        post.pop("position")
+        save_tracking(restored, post | dict(change_id="post-watch", watch=dict(active=True, above=55, below=45)), now)
+        self.assertNotIn("basis_change", public_tracking(restored, now, False)["items"][0]["watch"])
+
     def test_crossings_remain_unique_and_bound_to_original_signal(self):
         self.assertEqual(save_tracking(self.db, self.change, self.now), 1)
         self.assertEqual(save_tracking(self.db, self.change, self.now), 0)
