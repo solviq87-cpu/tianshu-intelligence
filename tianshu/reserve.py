@@ -1,7 +1,7 @@
 """Close-only research projection for the original pre-breakout pool.
 
 Independent calculations reviewed against V6_BO @
-9afcee50a5de318aa48b6bfa10e152120ec534f1, server.js 3125–3135,
+9afcee50a5de318aa48b6bfa10e152120ec534f1, server.js 3125–3135, 19945–46,
 20207–13, 21179–98, 21226–21411, analysis.js 82 and 1569–1679,
 src/core/kline-score-rows.js 5–18. The 17-axis model lives in frontier.
 No early-window replay, cached membership, news attribution or buy signal.
@@ -92,7 +92,10 @@ def _boards(run, data, rows, sealed):
         if n >= 2 or high >= 2 or boards[name][0] >= 2:
             hot[name] = 10*n + 8*high - (6 if n == 1 else 0), n, high
     if len(hot) < 2:
-        for name, (pct, net, _) in boards.items():
+        # Fallback traverses the source's net-inflow ranking before
+        # truncation, even when the incoming sector rows are unsorted.
+        for name in sorted(boards, key=lambda k: boards[k][1], reverse=True):
+            pct, net, _ = boards[name]
             if len(hot) == 8:
                 break
             if name not in hot and pct >= 2.5 and net > 0:

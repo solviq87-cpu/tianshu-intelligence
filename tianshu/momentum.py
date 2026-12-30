@@ -166,7 +166,7 @@ def _tie_break(candidate, main, count, gap, turn):
     return int(_rounded(min(97., max(5., (1 / (1 + exp(-logit)))*100)), 0))
 
 
-def _rank(item, cap_yi, heat, candidate, stamp):
+def _rank(item, cap_yi, heat, candidates, stamp):
     order, values, seals = heat
     name = item["sector"]
     count = seals[name]
@@ -187,12 +187,18 @@ def _rank(item, cap_yi, heat, candidate, stamp):
     raw = _points(points - 4*(cap_yi > 500))
     prior = _need(item["prior"], "缺共享平滑上次写入或原空历史证明")
     smoothed = smooth_score(raw, item["entity_id"], stamp, prior)
-    tie = _tie_break(candidate, main, count, gap, turn)
-    source = "原候选归档" if candidate is not None else "原阶段证实非候选，依原中性项"
+    # The earlier candidate publication affects only a secondary sort.
+    # Null means unknown, never an assertion that no stock was a candidate.
+    tie, note = None, "未用候选同分项"
+    if candidates is not None:
+        candidate = candidates.get(item["entity_id"])
+        tie = _tie_break(candidate, main, count, gap, turn)
+        source = "原候选归档" if candidate is not None else "原阶段证实非候选，依原中性项"
+        note = f"同分排序值 {tie}（{source}，非实测概率）"
     sector = f"封板 {count} 只" if count else "资金前二十五" if name in order[:25] else "非资金前二十五"
     why = [f"涨幅 {pct}%，涨速 {speed}%，换手 {turn}%，成交 {amount/1e8:.2f} 亿元",
            f"主力净占比估算 {main}%，板块{sector}，距涨停 {gap} 个百分点",
-           f"原分 {raw}，共享平滑后 {smoothed['score']}，同分排序值 {tie}（{source}，非实测概率）"]
+           f"原分 {raw}，共享平滑后 {smoothed['score']}，{note}"]
     return smoothed["score"], tie, item["entity_id"], why
 
 
@@ -246,9 +252,17 @@ def momentum_ranking(data, rows, live, histories, filters):
         if decision["hit"]:
             shortlist.append((item, cap))
     heat = _sector_order(data, quotes, capture)
-    candidates = _pool(data, rows, quotes, capture)
-    ranked = [_rank(item, cap, heat, candidates.get(item["entity_id"]), stamp) for item, cap in shortlist]
-    ranked.sort(key=lambda t: (-t[0], -t[1]))
+    candidates = (None if data["stages"] is data["candidates"] is None
+                  else _pool(data, rows, quotes, capture))
+    ranked = [_rank(item, cap, heat, candidates, stamp) for item, cap in shortlist]
+    if candidates is None:
+        ranked.sort(key=lambda t: -t[0])
+        # Include a tie straddling the cut. A lower tie cannot affect the
+        # subsequent chip/volume adjustment, which runs on the top only.
+        if any(a[0] == b[0] for a, b in zip(ranked[:limit], ranked[1:])):
+            raise _Missing("盘中平滑分并列，缺同刻候选阶段与同分排序依据")
+    else:
+        ranked.sort(key=lambda t: (-t[0], -t[1]))
     results = _adjust_at_capture(data, ranked[:limit], rows, quotes, histories)
     return results, len(ranked)
 

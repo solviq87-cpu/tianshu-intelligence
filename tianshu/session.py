@@ -264,14 +264,18 @@ def _focus_history(prices, events, focus):
     changes = iter(e for e in sorted(events, key=lambda e: parse_timestamp(e["received_time"]))
                    if e["kind"] in ("focus_in", "focus_out"))
     change = next(changes, None)
-    end = previous = None
+    end = previous = last_source = None
     intervals = []
     receipts = sorted(r[1] for r, conflict in prices if not conflict and r[3] == "available")
     for receipt in receipts:
         while change and parse_timestamp(change["received_time"]) <= receipt:
-            focus = change["kind"] == "focus_in"
-            end = parse_timestamp(change["valid_until"])
-            previous = None
+            source = parse_timestamp(change["source_time"])
+            # A late, older addition must not reopen an already closed interval.
+            if last_source is None or source > last_source:
+                last_source = source
+                focus = change["kind"] == "focus_in"
+                end = parse_timestamp(change["valid_until"])
+                previous = None
             change = next(changes, None)
         if focus and (end is None or receipt < end):
             if previous is not None and market_phase(previous) == market_phase(receipt):

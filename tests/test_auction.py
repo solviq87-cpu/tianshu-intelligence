@@ -128,6 +128,29 @@ class Auction(TestCase):
         self.assertEqual([m["signal_id"] for m in rows], ["s1"])
         self.assertIn("公告硬风险", meta["inactive"][0]["reasons"])
 
+    def test_sector_order_recomputed_from_raw_closing_flows(self):
+        run, packet, tape, histories = example(4)
+        data = packet["payload"]
+        groups = []
+        for i, (row, live) in enumerate(zip(run["rows"], tape["rows"])):
+            name = f"样本板块{i}"
+            row["sector"] = live["sector"] = name
+            group = deepcopy(data["sectors"]["items"][0])
+            group["name"] = name
+            group["flows"][-1]["main_net_cny"] += i * 100_000_000
+            groups.append(group)
+        data["sectors"] = listed(groups)
+        members, gaps, _ = result(run, packet, tape, histories)
+        self.assertEqual(gaps, 0)
+        self.assertIn("板块第 4", members[0]["reasons"][1])
+        groups.reverse()
+        self.assertEqual(result(run, packet, tape, histories)[0], members)
+        groups[0]["flows"][-1]["main_net_cny"] = None
+        self.assertEqual(result(run, packet, tape, histories)[:2], ([], 4))
+        groups[0]["flows"][-1].update(main_net_cny=1, known_at=at("16:00"))
+        with self.assertRaises(ValueError):
+            result(run, packet, tape, histories)
+
     def test_original_top_twenty_cut_before_profile_adjustment(self):
         data = example(21)
         data[3][stock(20)] = data[3][stock(20)][-5:]

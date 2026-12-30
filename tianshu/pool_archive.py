@@ -10,6 +10,7 @@ from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous
 from .journal import _checked_runs, _transaction, _utc
 from .pool_filters import RELAY_FIELDS, scan_prefilter
 from .daily_patterns import QuantRanks
+from .movement import closing_move, merge_movements
 from .pools import _member, analyze_patterns, project_pools
 from .frontier import FRONTIER_FIELDS, frontier_pools, frontier_row, prepare_frontier
 from .pool_receipt import MARKET_FIELDS, sequence, identities
@@ -237,6 +238,8 @@ def _bar(run, row, bar):
             if key in bar:
                 _check(abs(target - Fraction(bar[key])) <= Fraction(1, 200), "适用限幅与当日限价冲突")
             _check(sign * (Fraction(bar[field]) - target) <= Fraction(1, 200), "日内价格超出给定限幅")
+    if "adjustment" in row:
+        bar = dict(bar, action=row["adjustment"]["action"])
     return dict(bar, trade_date=run["trade_date"], entity_id=row["entity_id"], as_of=run["as_of"],
                 prior=row["prior"], turnover=row["turnover"], amount=row["amount"],
                 snapshot_id=row["snapshot_id"])
@@ -340,7 +343,7 @@ def capture_pools(con, run_id, run, session):
         readings = {r["entity_id"]: r for r in session["rows"]} if session else {}
         source = data["market"]
         frontier = prepare_frontier(source.get("frontier"), run)
-        histories, samples, sources = {}, {}, {}
+        histories, samples, sources, movements = {}, {}, {}, {}
         _closing_facts(source, evidence)
         if "momentum" in source:
             _verify_intraday(con, run, source["momentum"], session)
@@ -369,6 +372,7 @@ def capture_pools(con, run_id, run, session):
                 bars.append(list(record))
             reading = readings.get(entity)
             features = _features(ev, bar, reading)
+            movements[entity] = closing_move(row, window, features.get("float_cap_cny"), ev)
             for proof in features["research"]:
                 item = proof["payload"]
                 if item["field"] == "daily_return_pct":
@@ -398,6 +402,7 @@ def capture_pools(con, run_id, run, session):
                               wash=(wash, annotations), prepared_relay=relay,
                               frontier=frontier, histories=histories,
                               previous_day=_prior_day(con, run, source.get("shortline")))
+        merge_movements(scored, pools, movements)
         pools = frontier_pools(frontier, run, details, pools)
         document = dict(version=_POOL_VERSION, as_of=run["as_of"], rows=details, pools=pools,
                         session_at=session["as_of"] if session else None)

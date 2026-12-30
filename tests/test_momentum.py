@@ -100,6 +100,28 @@ class Momentum(TestCase):
         self.assertFalse(detail["inactive"][0]["formal"])
         self.assertIn("既有风险", detail["inactive"][0]["reasons"])
 
+    def test_independent_sort_requires_publication_only_when_ties_matter(self):
+        run, packet, histories = fixture(3)
+        data = packet["payload"]
+        data.update(stages=None, candidates=None, max_items=1)
+        # A tie at the cut cannot be resolved by inventing neutral features.
+        members, gaps, detail = project(run, packet, histories)
+        self.assertEqual((members, gaps), ([], 3))
+        self.assertIn("并列", detail["reason"])
+        quotes = data["quotes"]["items"]
+        quotes[2]["speed_pct"] = 1
+        members, gaps, _ = project(run, packet, histories)
+        self.assertEqual(([m["signal_id"] for m in members], gaps), (["sig2"], 0))
+        self.assertIn("未用候选同分项", members[0]["reasons"][2])
+        data["max_items"] = 3
+        self.assertEqual(project(run, packet, histories)[:2], ([], 3))
+        quotes[1]["speed_pct"] = 2
+        members, gaps, _ = project(run, packet, histories)
+        self.assertEqual(([m["signal_id"] for m in members], gaps), (["sig1", "sig2", "sig0"], 0))
+        run["rows"][1].update(status="blocked", reasons=["既有风险"])
+        data["max_items"] = 1
+        self.assertEqual(project(run, packet, histories)[:2], ([], 0))
+
     def test_caps_boards_and_measured_inputs(self):
         run, packet, h = fixture(1)
         q = packet["payload"]["quotes"]["items"][0]

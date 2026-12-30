@@ -2,7 +2,7 @@
 
 V6_BO @ 9afcee50a5de318aa48b6bfa10e152120ec534f1
 server.js 6286–92, 6417–66, 6521–31, 6569–6656, 15004–15215,
-16049–70, 20351–63. src/core/auction-{source-rows,resonance-basis}.js
+16049–70, 19945–46, 20351–63. src/core/auction-{source-rows,resonance-basis}.js
 Only a completed opening match is supported. No indication-only preview,
 new history, role prediction, probabilities, order or notification.
 """
@@ -283,16 +283,26 @@ def _ladders(p, rows, live, histories, capture, rotation):
     return prior_roles, _roles(after)
 
 
-def _flows(group, rows):
-    sectors = {}
-    for rank, item in enumerate(_need(sequence(group), "缺板块原排名"), 1):
+def _flows(group, rows, day, source):
+    """Rebuild the original stable sector order from same-day funds."""
+    sectors, net = {}, {}
+    for item in _need(sequence(group), "缺完整板块资金原件"):
         _fields(item, "name flows")
         name = item["name"]
-        _check(_text(name) and name not in sectors and name != "未知", "板块排名缺失或重复")
-        sectors[name] = rank, item["flows"]
+        _check(_text(name) and name not in sectors and name != "未知", "板块缺失或重复")
+        proof = item["flows"]
+        if not isinstance(proof, list) or not proof:
+            raise _Missing("缺板块当日资金原件")
+        latest = proof[-1]
+        _fields(latest, "trade_date known_at main_net_cny")
+        _check(latest["trade_date"] == day and parse_timestamp(day + "T15:00:00+08:00")
+               <= parse_timestamp(latest["known_at"]) <= source, "板块资金跨日或晚于本次扫描")
+        net[name] = _need(_number(latest["main_net_cny"]), "缺板块当日资金")
+        sectors[name] = proof
     if {r["sector"] for r in rows.values()} != sectors.keys():
-        raise _Missing("未覆盖同批原板块排名")
-    return sectors
+        raise _Missing("未覆盖同批原板块资金")
+    order = sorted(net, key=net.get, reverse=True)
+    return {name: (i, sectors[name]) for i, name in enumerate(order, 1)}
 
 
 def _composite(auction, rank, flows, change, role):
@@ -314,7 +324,7 @@ def _composite(auction, rank, flows, change, role):
 
 def _resonance(run, p, rows, boards, strong, roles, histories, stamp):
     source = parse_timestamp(stamp)
-    sectors = _flows(p["sectors"], rows)
+    sectors = _flows(p["sectors"], rows, run["trade_date"], source)
     ranked = []
     for quote in _ordered(p["source_order"], rows.keys()):
         _fields(quote, "entity_id prior")
@@ -370,7 +380,7 @@ def _adjust(run, top, histories):
 
 
 def auction_projection(run, packet, *, member, session=None, histories=None):
-    """Caller supplies authorised source order, sector rank, prior EMA records
+    """Caller supplies authorised source order, sector flows, prior EMA records
     and histories verified for calendar continuity, unadjusted basis and scope.
     """
     if packet is None:
