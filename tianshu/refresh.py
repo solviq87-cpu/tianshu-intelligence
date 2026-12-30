@@ -186,6 +186,7 @@ class _Round:
         _check(self.data["config"] == _fingerprint(policy), "同批不得替换已确认的调度参数或来源")
         self.basic = policy.get("basic", {})
         self.full_table = self.basic.get("format") == "akshare-spot-em"
+        self.bulk_attempted = False
         if self.basic:
             scope = _fingerprint([self.permit["master"]["securities"], self.phase])
             if self.data.get("basic_scope") != scope:
@@ -492,10 +493,19 @@ class _Round:
         if phase == "熔断":
             return
         focus_seconds = self.budget["focus_seconds"] if fetch is not None else None
-        if self.full_table and route == "primary" and "bulk_at" in self.data:
-            if now - parse_timestamp(self.data["bulk_at"]) < self.window:
+        if self.full_table and route == "primary":
+            if self.bulk_attempted or ("bulk_at" in self.data and
+                                       now - parse_timestamp(self.data["bulk_at"]) < self.window):
                 return
         by_id = {r["entity_id"]: r for r in self.view["rows"]}
+        hint_only = (self.basic and route == "primary" and lane != "market"
+                     and self.stats.get("timed_priority"))
+        if hint_only:
+            # A timed outage may leave an entire focus-only watchlist blank.
+            # Only missing displays qualify. Never replace or obscure a price.
+            hints = self.data["basic_rows"]
+            entities = [e for e in entities if by_id[e]["status"] == "缺失" and not by_id[e].get("previous_quote")
+                        and (e not in hints or now >= parse_timestamp(hints[e]["display_until"]))]
         if route == "fallback":
             primary_down = limited or _circuit(self.data["circuits"]["primary"], self.policy, now) == "熔断"
 
@@ -527,6 +537,9 @@ class _Round:
         basic = None
         if fetch is not None:
             arrivals, screens, failure, basic = self._pull(fetch, route, entities)
+            if self.full_table and route == "primary":
+                # One upstream export per round, even on timeout or malformed data.
+                self.bulk_attempted = True
             now = self.now()
         touched, errors, packets, receipts = [], {}, [], []
         proposed, corrections, staged = set(), set(), {}
@@ -592,7 +605,8 @@ class _Round:
                 break
         if not touched:
             return
-        if fetch is not None and route == "primary":
+        if (fetch is not None and not hint_only
+                and (route == "primary" or limited or self.stats.get("timed_priority") and lane != "market")):
             # A subsequent wait must resume after the last attempted group,
             # never after the planned end of the queue.
             self.data["after"] = self.data["after"] | {lane: touched[-1]}
@@ -656,6 +670,9 @@ class _Round:
                            at=now.isoformat() if reason else None)
             failures = self.data["failures"]
             for entity in touched:
+                if hint_only:
+                    # Display coverage cannot resolve or deepen a timed failure.
+                    continue
                 if entity in errors:
                     self.data["failed_by"][entity] = route
                     failures[entity] = dict(reason=errors[entity], at=now.isoformat(),
@@ -714,13 +731,33 @@ class _Round:
                           + self.stats["cancelled"])
         selected = {entity for batch in plan["batches"] for entity in batch["entities"]}
         deferred = None
+        # Bound a long sweep at batch boundaries. Resume the market cursor
+        # on the next tick, after rechecking new events and the focus lane.
+        deadline = None
+        if fetch is not None and schedule["limits"]["focus"]:
+            interval = timedelta(seconds=schedule["focus_seconds"])
+            for row in self.view["rows"]:
+                if row["status"] == "暂停" or not _priority(row):
+                    continue
+                due = now + interval
+                if row.get("price") and row["entity_id"] not in selected:
+                    upcoming = max(parse_timestamp(row["source_time"]) + interval,
+                                   parse_timestamp(row["received_time"]) + timedelta(seconds=5))
+                    if upcoming > now:
+                        due = min(due, upcoming)
+                deadline = min(deadline, due) if deadline else due
+        swept = False
         try:
             for batch in plan["batches"]:
+                if batch["lane"] == "market":
+                    if swept and deadline and self.now() >= deadline:
+                        break
+                    swept = True
                 entities = [e for e in batch["entities"] if e not in plan["cancelled"]]
                 limited = False
                 # If the main format has no source clock, a priority quote
                 # is always a gap. Do not wait for a whole table to fill it.
-                routes = ("fallback",) if timed and batch["lane"] != "market" else self.routes
+                routes = ("fallback", "primary") if timed and batch["lane"] != "market" else self.routes
                 for route in routes:
                     if route in inactive:
                         continue
@@ -735,15 +772,16 @@ class _Round:
                             raise
                         self.stats["primary_retry_at"] = _utc(wait.due)
                         limited = True
+            else:
+                self.data["after"] = plan["after"]
         except RequestPending as wait:
             deferred = wait
-        else:
-            self.data["after"] = plan["after"]
         covered = {entity for batch in self.stats["batches"] for entity in batch["entities"]}
         outstanding = set(plan["waiting"]) | (selected - covered)
         if self.full_table and self.data["basic_rows"]:
+            priority = {r["entity_id"] for r in self.view["rows"] if timed and _priority(r)}
             outstanding -= {e for e, v in self.data["basic_rows"].items()
-                            if parse_timestamp(v["display_until"]) > self.last}
+                            if e not in priority and parse_timestamp(v["display_until"]) > self.last}
         self.stats["waiting"] = sorted(outstanding)
         self._commit([], self.now())
         if deferred is not None:

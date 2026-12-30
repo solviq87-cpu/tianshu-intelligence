@@ -616,3 +616,44 @@ class ActiveRefreshTests(TestCase):
         self.clock.time -= timedelta(seconds=1)
         with self.assertRaisesRegex(ValueError, "回拨"):
             self.process(None)
+
+    def test_slow_market_sweep_hands_back_to_due_focus_then_continues_from_last_receipt(self):
+        data, permit, now = seed()
+        data.update(observations=[], focus=[C], suspected=[])
+        data["refresh"].update(batch_size=1, focus_seconds=5, limits=dict(market=3, focus=1, event=0))
+        ingest_session(self.db, data, permit, now)
+
+        def fetch(route, entities):
+            self.clock.time += timedelta(seconds=3)
+            return [self.quote(entities[0], stamp=self.clock.time.strftime("%H:%M:%S"))]
+
+        # Source clocks are two seconds behind receipt. Two three-second
+        # replies must not start a third request ahead of the next focus slot.
+        def lagged(route, entities):
+            ticks = fetch(route, entities)
+            ticks[0]["source_time"] = (self.clock.time - timedelta(seconds=2)).isoformat()
+            return ticks
+
+        first = self.process(lagged)
+        self.assertEqual(self.calls, [("primary", [C]), ("primary", [A])])
+        self.assertEqual((first["accepted"], first["waiting"]), (2, [B]))
+        self.clock.time += timedelta(seconds=2)
+        second = self.process(lagged)
+        self.assertEqual(self.calls[2:], [("primary", [C]), ("primary", [B])])
+        self.assertEqual((second["accepted"], second["waiting"]), (2, []))
+
+    def test_focus_already_due_in_one_second_interrupts_a_new_sweep(self):
+        data, permit, now = seed()
+        quote = self.quote(C, stamp="09:59:58")
+        quote["received_time"] = ts("09:59:58")
+        data.update(observations=[quote], focus=[C], suspected=[])
+        data["refresh"].update(batch_size=1, focus_seconds=5, limits=dict(market=3, focus=1, event=0))
+        ingest_session(self.db, data, permit, now)
+
+        def fetch(route, entities):
+            self.clock.time += timedelta(seconds=2)
+            return [self.quote(entities[0], stamp=self.clock.time.strftime("%H:%M:%S"))]
+
+        self.assertEqual(self.process(fetch)["waiting"], [B])
+        self.process(fetch)
+        self.assertEqual(self.calls, [("primary", [A]), ("primary", [C]), ("primary", [B])])

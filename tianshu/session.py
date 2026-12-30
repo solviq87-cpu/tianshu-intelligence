@@ -548,6 +548,9 @@ def _refresh(rows, policy, current, *, basic=None, timed=False):
             # An old source clock cannot spend the next focus slot twice.
             # A genuinely new event still has its own priority above.
             queues["focus"].append(entity)
+            if timed and policy["limits"]["focus"]:
+                # An untimed market hint cannot fulfil a queued focus slot.
+                continue
         # With an explicitly slower sweep, an expired base print stays
         # unavailable until its slot. Events and focus keep their own budget.
         if received and current - received < timedelta(minutes=minutes):

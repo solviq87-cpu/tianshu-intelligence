@@ -254,3 +254,40 @@ class BasicTests(TestCase):
             raw = dict(stock(A, name), 最新价=price, 涨跌额=delta, 涨跌幅=pct, 昨收=8, 今开=8,
                        最高="8.10", 最低="7.90", 成交额=8000)
             self.assertEqual(_ak_summary(raw, meta, A)["pct"], pct if pct.startswith("-") else "+"+pct)
+
+    def test_broken_whole_table_is_pulled_once_even_with_three_market_batches(self):
+        self.plan["intraday"]["focus"] = []
+        self.plan["intraday"]["refresh"].update(batch_size=1, limits=dict(event=1, focus=1, market=3))
+        self.replies["primary"] = {"wrong": "format"}
+        result = self.cycle()
+        self.assertEqual([k for k, _ in self.calls].count("primary"), 1)
+        self.assertEqual([q["entity_id"] for k, q in self.calls if k == "fallback"], [[A], [B], [C]])
+        self.assertEqual((result["state"], result["accepted"], result["basic_received"]), ("partial", 3, 0))
+
+    def test_all_focus_timed_out_still_gets_one_hint_without_clearing_timed_backoff(self):
+        self.plan["intraday"]["focus"] = [A, B, C]
+        self.plan["intraday"]["refresh"].update(batch_size=3, limits=dict(event=1, focus=3, market=3))
+        self.replies["fallback"] = 500
+        result = self.cycle()
+        self.assertEqual([k for k, _ in self.calls], ["context", "fallback", "primary"])
+        self.assertEqual((result["accepted"], result["basic_received"], result["formal"]), (0, 3, False))
+        view = self.view()
+        self.assertEqual((view["coverage"]["untimed"], view["coverage"]["timely"]), (3, 0))
+        self.assertEqual(len(view["refresh"]["backoff"]), 3)
+        self.calls.clear()
+        self.clock.time += timedelta(seconds=3)
+        self.replies["fallback"] = self.fill
+        self.assertEqual(self.cycle()["accepted"], 3)
+        self.assertEqual([k for k, _ in self.calls], ["fallback"])
+        self.assertEqual(self.view()["coverage"]["untimed"], 0)
+
+    def test_market_hint_does_not_clear_unserved_focus_from_the_queue(self):
+        self.plan["intraday"]["focus"] = [A, B]
+        self.plan["intraday"]["refresh"].update(batch_size=1, limits=dict(event=1, focus=1, market=1))
+        first = self.cycle()
+        self.assertEqual(first["waiting"], 1)
+        self.assertEqual(self.view()["last_refresh"]["waiting"], [B])
+        self.calls.clear()
+        self.clock.time += timedelta(seconds=1)
+        self.assertEqual(self.cycle()["accepted"], 1)
+        self.assertEqual([(k, q["entity_id"]) for k, q in self.calls], [("fallback", [B])])
