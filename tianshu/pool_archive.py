@@ -92,6 +92,12 @@ def _closing_facts(market, evidence):
                 bind(item["entity_id"], field, item[field])
     raw = market.get("system_picks", {}).get("payload", {}).get("raw_scan")
     if raw is not None:
+        gate = raw.get("flow_gate")
+        if gate is not None:
+            _check(isinstance(gate, dict), "大单门槛字段无效")
+            for item in sequence(gate.get("sectors")) or ():
+                _check(isinstance(item, dict), "板块资金字段无效")
+                bind(("sector", item.get("name")), "main_inflow_cny", item.get("main_inflow_cny"))
         for item in sequence(raw["universe"]) or ():
             for field in ("float_cap_cny", "main_inflow_cny", "main_pct"):
                 bind(item["entity_id"], field, item[field])

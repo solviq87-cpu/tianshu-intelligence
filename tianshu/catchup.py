@@ -118,4 +118,5 @@ def catchup_projection(run, packet, *, member):
             scores.append((score, row, why))
     scores.sort(key=lambda v: v[0], reverse=True)
     return projection(_NAME, [(row, why) for _, row, why in scores[:12]], member,
-                      "按封板数与高度取前八板块，各取资金与成交额排序前十，过市值门后按原规则分取前十二")
+                      "按封板数与高度取前八板块，各取资金与成交额排序前十，过市值门后按原规则分取前十二",
+                      source_order=[row["entity_id"] for _, row, _ in scores[:12]])

@@ -59,6 +59,37 @@ def project(run, market, histories):
 
 
 class RawScan(TestCase):
+    def test_union_screening_does_not_fall_back_to_all_stocks(self):
+        from tianshu.daily_patterns import analyze_patterns
+        run, market, histories = sample()
+        packet = market["system_picks"]
+        raw = packet["payload"]["raw_scan"]
+        raw["flow_gate"] = dict(threshold_pct=6, known_at=at("15:10"), evidence_ref="unit",
+                                sectors=listed([dict(name="合成", main_inflow_cny=123)]))
+        catch = market["catchup"] = deepcopy(packet)
+        del catch["payload"]["raw_scan"]
+        catch["payload"]["sectors"] = listed([])
+        for row, item in zip(run["rows"], raw["universe"]["items"]):
+            features = dict(float_cap_cny=item["float_cap_cny"], main_inflow_cny=item["main_inflow_cny"],
+                            main_inflow_3d_cny=sum(f["main_net_cny"] for f in item["funds"]),
+                            streak=0, sector_limit_count=0, sector_pct=2, auction_price=row["prior"],
+                            auction_minutes=[dict(time=t, price=row["prior"], volume=v)
+                                             for t, v in (("09:19", 100), ("09:23", 110), ("09:25", 200))],
+                            auction_amount_cny=500_000, breaks=0, seal_amount_cny=0, whale=True, whale_net_cny=200_000_000)
+            row["patterns"] = analyze_patterns(row, histories[row["entity_id"]], features,
+                                               as_of=run["as_of"], trade_date=run["trade_date"])
+        pools = project(run, market, histories)
+
+        actual = pools["十四条件"]
+        self.assertEqual((actual["state"], actual["scanned"]), ("ready", 3))
+        self.assertEqual([(r["signal_id"], r["hits"]) for r in actual["members"]],
+                         [("sig0", 6), ("sig1", 6), ("sig3", 6)])
+        raw["flow_gate"]["threshold_pct"] = 14
+        self.assertEqual([r["signal_id"] for r in project(run, market, histories)["十四条件"]["members"]], ["sig1"])
+        del market["catchup"]
+        actual = project(run, market, histories)["十四条件"]
+        self.assertEqual((actual["state"], actual["members"]), ("missing", []))
+
     def test_cold_publication_risk_veto_and_distinct_rankings(self):
         args = sample()
         before = deepcopy(args)
