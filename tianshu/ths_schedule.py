@@ -8,7 +8,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _source_id
 from .facts import _canonical, _check, _fingerprint, _text, _utc
 from . import ths, ths_market, ths_signals, ths_news, ths_dumps
-from .ths_dump_store import read_day
+from .ths_dump_store import needs_increment, read_day
 from .collection_state import RequestPending, _replace, private_read
 from .session import market_phase
 
@@ -232,15 +232,26 @@ def _stock(reader, ev, bar, tick, origin):
                                      reference_close_cny=tick["reference_close_cny"]))
 
 
-def collect_dump(reader, kind, *, decoder):
-    """Decoder binding requires separate approval and is not supplied by a profile."""
-    return ths_dumps.collect(reader, kind, decoder=decoder, authorize=_authorized)
+def collect_dump(reader, kind, *, decoder=ths_dumps.DEFAULT_DECODER, preview=False):
+    """Use the pinned reader unless a test supplies a decoder."""
+    return ths_dumps.collect(reader, kind, decoder=decoder, authorize=_authorized, preview=preview)
 
 
 def _dump_bars(reader, entities):
     key = "ths-dump-" + _fingerprint(entities)
 
     def load():
+        grant = reader.plan["financial_api"]["market_dumps"]
+        if grant.get("auto_increment") and needs_increment(reader):
+            def fetch():
+                result = collect_dump(reader, "daily-k-10d")
+                return "ths-increment", result, reader.checked_time(), _canonical(result).encode()
+
+            # Cache even a valid file that is one close behind. Do not spend
+            # additional tickets on the same day or use a stale closing bar.
+            receipt = reader.once("ths-increment", lambda item, at: item, load=fetch)
+            _check(receipt["kind"] == "daily-k-10d" and receipt["last"] == reader.day,
+                   "已收增量不含当日，不重复签出")
         at = reader.checked_time()
         rows = read_day(reader, reader.day, at)
         _check(set(entities) <= rows.keys(), "导出原件未覆盖本次证券或交易日")

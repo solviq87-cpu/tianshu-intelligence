@@ -9,15 +9,39 @@ from datetime import time
 from decimal import Context, Decimal, localcontext
 from fractions import Fraction
 from math import isfinite
+import re
+from urllib.parse import urlsplit
 
 from tools.verify_daily import _in_units, _quote_number
-from .facts import _check, _scheduled_closure
-from .ths import _stamp
+from .facts import _check, _scheduled_closure, _text
+from .ths import BASE, _stamp
 from .ths_market import _code, _local
 
 
+KINDS = ("daily-k", "daily-k-10d", "adjustment-factors")
 _ACTION = ("dividend_per_share", "per_share_bonus", "allotment_ratio", "allotment_price")
 _PRICES = ("open_price", "high_price", "low_price", "close_price")
+
+
+def validate(grant):
+    sizes = {"max_file_bytes", "max_rows", "max_bytes"}
+    _check(isinstance(grant, dict) and grant.keys() - {"auto_increment"} == sizes | {
+        "kinds", "evidence_ref", "download_host", "use_daily"}
+        and _text(grant["evidence_ref"]) and type(grant["use_daily"]) is bool
+        and isinstance(grant["kinds"], list) and grant["kinds"]
+        and all(k in KINDS for k in grant["kinds"])
+        and len(set(grant["kinds"])) == len(grant["kinds"])
+        and (not grant["use_daily"] or "daily-k" in grant["kinds"])
+        and all(type(grant[k]) is int and 0 < grant[k] < 2**63 for k in sizes),
+        "缺导出许可、指定文件种类或容量")
+    auto = grant.get("auto_increment", False)
+    host = grant["download_host"]
+    _check(type(auto) is bool and (not auto or grant["use_daily"] and host is not None
+           and "daily-k-10d" in grant["kinds"]), "自动增量须另获近十日、对象域及日线使用许可")
+    _check(host is None or isinstance(host, str)
+           and re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}", host)
+           and not host.endswith((".local", ".localhost", ".internal"))
+           and host != urlsplit(BASE).hostname, "下载域名须经独立核准")
 
 
 def _decimal(raw):
