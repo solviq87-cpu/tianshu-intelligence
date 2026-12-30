@@ -229,6 +229,8 @@ function renderDetails(){
       "入选价 "+price(r.price)+" 元 · 查看后续变化":"查看后续报价"} ${icon("down")}</summary>
       <div id="price-progress" role="status"></div></details>
     ${ongoingRisk(r)}<div class="verdict ${r.original_status||r.status}">${r.original_status?"原判 · "+labels[r.original_status]+"　":""}${esc(r.reasons.join("；"))}</div>
+    ${r.sector_warnings?.length?`<div class="verdict observe">板块风险待复核 · ${esc(r.sector_warnings.join(" · "))}。不自动派发机会。</div>`:""}
+    ${r.session_warning?`<div class="verdict observe">${esc(r.session_warning)}。不自动派发机会。</div>`:""}
     <div class="tabbar">${tabNames.map((name,i)=>`<button class="${tab===i?"active":""}" data-tab="${i}" aria-pressed="${tab===i}">${name}</button>`).join("")}</div>
     <div id="evidence"></div>
     <div class="tail"><span>行情时点 ${clock(r.source_time)}</span><span>私密通知 · ${esc(r.notification)}${r.delivery_state?" · 此前"+esc(r.delivery_state):""}</span></div>

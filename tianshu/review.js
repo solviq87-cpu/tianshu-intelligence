@@ -1,5 +1,29 @@
 "use strict";
 let reviewSelection;
+function frozenMarket(link, names){
+  if(!link)return "";
+  const m=link.market;
+  const pct=x=>x==null?"待核":esc(x)+"%";
+  const stock=k=>esc(names.get(k)||"身份待核");
+  const state=s=>s.mainline_conflict?"主线证据冲突":s.leadership==="active"?
+    "强势 "+s.leading_days+" 日":s.leadership==="fading"?"退潮":"主线待核";
+  const net=n=>n==null?"待核":esc(moneyShort(n));
+  const groups=link.sectors.map(s=>{
+    const roles=s.observed_roles.map(r=>stock(r.entity_id)+" · "+
+      (s.conflicts.includes(r.entity_id)?"梯队冲突待核":esc(r.role))).join("　");
+    return `<details class="check"><summary>${esc(s.name)} · ${state(s)}</summary>
+      <p>${esc(s.leadership_basis)} · 覆盖 ${s.count} / ${s.size} 只</p>
+      <p>同组上涨占比 ${pct(s.breadth_pct)} · 相对市场 ${s.relative_pct==null?"待核":esc(s.relative_pct)+" 个百分点"}</p>
+      <p>披露净流 ${net(s.net_cny)} · 较前日变化 ${net(s.flow_change_cny)}</p>
+      ${roles?"<p>"+roles+"</p>":""}</details>`;
+  }).join("");
+  return `<p>市场等权涨跌 ${pct(m.profit_pct)} · 昨涨停股当日平均涨跌 ${m.previous_sealed_count===0?"昨日无涨停":pct(m.previous_sealed_return_pct)}</p>
+    <small>按当时完整覆盖计算，与策略收益和实际成交分列。</small>
+    <p>封板 ${m.sealed??"待核"} · 触板未封 ${m.opened??"待核"} · 跌停 ${m.down_limit??"待核"} · 晋级率 ${pct(m.promotion_pct)}</p>
+    ${m.facts.map(s=>"<p>"+esc(s)+"</p>").join("")}
+    ${groups?'<details><summary>主线、资金与梯队 · '+link.sectors.length+' 组</summary>'+groups+'</details>':""}
+    ${link.focus.length?"<p>次日重点核价候选 · "+link.focus.map(stock).join("、")+"</p><small>仅在核准名册和已有额度内复查，不能据此入选。</small>":""}`;
+}
 function renderReview(area,reviews){
   if(!reviews.length){
     $("caption").textContent="没有可查的收盘留档。";
@@ -48,6 +72,7 @@ function renderReview(area,reviews){
         ${m?`<p>本批上涨 ${m.up} · 下跌 ${m.down} · 平盘 ${m.flat}</p>
         <p>市场情绪 ${r.sentiment===null?"缺证":esc(r.sentiment)+" 分"} · ${r.breadth?"全市场合格覆盖 "+r.breadth.qualified_observed+" / "+r.breadth.universe_size:"未提供全市场分母"}</p>
         ${regimeFacts(r.regime)}
+        ${frozenMarket(r.linkage,stockNames)}
         ${r.indexes.map(i=>`<p>${esc(i.name)}　${esc(i.pct)}%</p>`).join("")}
         <details><summary>板块表现 · ${m.sectors.length} 个</summary>
         ${m.sectors.map(s=>`<p>${esc(s.name)} · 本批等权 ${esc(s.mean_pct)}% · ${s.count} / ${s.size??"分母未知"}</p>`).join("")}</details>`:"无原始盘面复盘"}
@@ -68,6 +93,7 @@ function renderReview(area,reviews){
         <div class="section-head"><button class="text-link" data-review-stock="${i}">${esc(t.name||code(t))}　${esc(code(t))} →</button>
           <span>原判 ${t.price?price(t.price)+" 元":"价缺失"}　${badge(t.status)}</span></div>
         <p>${esc(t.reasons.join(" · "))}</p>
+        ${t.sector_warnings?.length?"<p>板块联动风险 · "+esc(t.sector_warnings.join(" · "))+"</p>":""}
         ${(t.screens||[]).map(s=>`<p>${esc(s.name)} · ${esc(s.phase)}　首次 ${esc(clock(s.first_at))}
           按 ${price(s.first_price)} 元筛出 · ${esc(s.state)}。收盘原判单独核对。</p>`).join("")}
         ${(t.intraday_signals||[]).map(s=>`<p>盘中信号 ${esc(s.signal_id.slice(0,10))} · 第 ${s.version} 版 · ${esc(s.state)}

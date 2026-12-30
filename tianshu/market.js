@@ -9,7 +9,7 @@ function moneyShort(s){
   if(s==null)return "缺失";
   const n=Number(s);
   if(!Number.isFinite(n))return String(s)+" 元";
-  return n>=1e8?(n/1e8).toFixed(2)+" 亿":n>=1e4?(n/1e4).toFixed(2)+" 万":price(n)+" 元";
+  return Math.abs(n)>=1e8?(n/1e8).toFixed(2)+" 亿":Math.abs(n)>=1e4?(n/1e4).toFixed(2)+" 万":price(n)+" 元";
 }
 const balance=(up,flat,down,total)=>'<svg class="balance" viewBox="0 0 100 2" preserveAspectRatio="none" aria-hidden="true">'+
     (total?'<rect width="100" height="2" fill="#178978"/><rect width="'+((up+flat)*100/total)+'" height="2" fill="#c3cdd7"/><rect width="'+(up*100/total)+'" height="2" fill="#d54c54"/>':'')+'</svg>';

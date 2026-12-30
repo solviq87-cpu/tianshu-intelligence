@@ -14,7 +14,7 @@ from .journal import daily_deadline, _checked_runs, _transaction, _utc
 from .events import apply_events, public_events
 from .tracking import public_tracking
 from .outbox import apply_delivery, public_outbox
-from .review import public_reviews
+from .review import apply_linkage, public_reviews
 from .study import public_studies
 from .shadow import public_shadows
 from .charts import PERIODS
@@ -129,6 +129,7 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
         else:
             runs = [r for r in _checked_runs(con) if (r["mode"] == "synthetic") == demo]
         apply_events(con, runs, now, demo)
+        apply_linkage(con, runs, active[0] if focus is not None else None)
         if not demo:
             apply_delivery(con, runs, now, db)
     for run in runs:

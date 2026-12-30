@@ -4,6 +4,7 @@ import json
 
 from tools.verify_daily import _exchange_close, _price
 from .facts import snapshotter
+from .journal import _checked_runs, _utc
 
 
 def _source(name):
@@ -93,3 +94,46 @@ def _project(run, subset):
                 events.append({"title": title, "published_at": item["published_at"],
                                "known_at": item["known_at"]})
         row["announcement_evidence"] = {"source": _source(notices.get("source")), "events": events}
+
+
+def _trim(run):
+    # Historical comparisons use bars, not recorded minute curves, book
+    # levels or the detailed breakdown of each strategy. Keep the original
+    # risk state, keys, source timestamps, prices, and adjustment chain.
+    run.pop("session_evidence", None)
+    run.pop("next_session", None)
+    run.pop("market_view", None)
+    for row in run["rows"]:
+        for field in ("minutes", "book", "rules", "reasons", "measurements"):
+            row.pop(field, None)
+
+
+def _sector_history(con, target, *, access_at=None):
+    # Follow the declared chain only. A split batch on one date is ambiguous.
+    # The rotation projection still checks the exchange calendar and cutoffs.
+    cutoff = _utc(target["as_of"])
+    access = _utc(access_at) if access_at is not None else cutoff
+    current = target
+    while day := (current.get("rotation_evidence") or {}).get("previous_trade_date"):
+        if day >= current["trade_date"]:
+            return
+        ids = con.execute("""SELECT id FROM runs WHERE mode=? AND trade_date=? AND as_of<=?""",
+                          (target["mode"], day, cutoff))
+        through = _utc(current.get("verified_at", current["as_of"]))
+        prior = None
+        for key, in ids:
+            candidate, = _checked_runs(con, key)
+            if _utc(candidate.get("verified_at", candidate["as_of"])) > through:
+                continue
+            if target["mode"] == "daily" and (not candidate.get("authorization_until")
+                                               or _utc(candidate["authorization_until"]) <= access):
+                return
+            if prior is not None:
+                return
+            prior = candidate
+        if prior is None:
+            return
+        current = prior
+        _trim(current)
+        project_evidence(current)
+        yield current

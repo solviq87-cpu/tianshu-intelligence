@@ -6,7 +6,8 @@ from .chart_evidence import chart_series
 from .events import apply_events
 from .market import overview
 from .rotation import rotation
-from .evidence import project_evidence
+from .evidence import _sector_history, _trim, project_evidence
+from .review import frozen_focus
 
 
 def _selected(con, now, demo, signal, snapshot):
@@ -24,20 +25,8 @@ def _selected(con, now, demo, signal, snapshot):
             continue
         for row in run["rows"]:
             if row["signal_id"] == signal and row["snapshot_id"] == snapshot:
-                return run, row["entity_id"]
+                return run_id, run, row["entity_id"]
     return None
-
-
-def _trim(run):
-    # Historical comparisons use bars, not recorded minute curves, book
-    # levels or the detailed breakdown of each strategy. Keep the original
-    # risk state, keys, source timestamps, prices, and adjustment chain.
-    run.pop("session_evidence", None)
-    run.pop("next_session", None)
-    run.pop("market_view", None)
-    for row in run["rows"]:
-        for field in ("minutes", "book", "rules", "reasons", "measurements"):
-            row.pop(field, None)
 
 
 def _stock_history(con, target, entity):
@@ -61,24 +50,6 @@ def _stock_history(con, target, entity):
         yield previous
 
 
-def _sector_history(con, target):
-    # Follow the declared chain only. A split batch on one date is ambiguous.
-    # The rotation projection still checks the exchange calendar and cutoffs.
-    cutoff = _utc(target["as_of"])
-    current = target
-    while day := (current.get("rotation_evidence") or {}).get("previous_trade_date"):
-        if day >= current["trade_date"]:
-            return
-        ids = con.execute("""SELECT id FROM runs
-                WHERE mode=? AND trade_date=? AND as_of<=? LIMIT 2""",
-                (target["mode"], day, cutoff)).fetchall()
-        if len(ids) != 1:
-            return
-        current, = _checked_runs(con, ids[0][0])
-        _trim(current)
-        yield current
-
-
 def read_chart(db, now, demo, signal, snapshot, *, period="day", basis="unadjusted", sectors=False):
     """Return the existing chart/rotation contract, or None for a missing pair."""
     if not db.exists():
@@ -89,9 +60,10 @@ def read_chart(db, now, demo, signal, snapshot, *, period="day", basis="unadjust
         selected = _selected(con, now, demo, signal, snapshot)
         if selected is None:
             return None
-        target, entity = selected
+        key, target, entity = selected
         runs = [target]
         if sectors:
+            approved = frozen_focus(con, key)
             _trim(target)
             runs.extend(_sector_history(con, target))
         else:
@@ -102,8 +74,8 @@ def read_chart(db, now, demo, signal, snapshot, *, period="day", basis="unadjust
     # returns runs, frozen inputs, source receipts or the underlying indexes.
     project_evidence(target)
     if sectors:
-        for prior in runs[1:]:
-            project_evidence(prior)
-        return rotation(target, runs)
+        result = rotation(target, runs)
+        result["focus"] = [e for e in result["focus"] if e in approved]
+        return result
     target["market_view"] = overview(target)
     return chart_series(runs, target, entity, period, basis)
