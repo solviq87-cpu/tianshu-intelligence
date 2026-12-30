@@ -26,7 +26,8 @@ from .shortline import SHORTLINE_FIELDS
 from .relay import RELAY_SCAN_FIELDS, prepare_relay
 from .preseal import PRESEAL_FIELDS
 from .catchup import CATCHUP_FIELDS
-from .system_picks import SYSTEM_PICKS_FIELDS
+from .candidate_scan import closing_funds
+from .system_picks import SYSTEM_PICKS_FIELDS, scan_receipt
 from .reserve import RESERVE_FIELDS
 from .auction import AUCTION_FIELDS
 from .session import MOMENTUM_FIELDS
@@ -67,9 +68,9 @@ def validate_market_packets(market, close, verified, known, replay):
                 sealed = current
 
 
-def _closing_facts(market, evidence):
+def _closing_facts(market, evidence, run):
     """Compare the same closing facts, never an earlier intraday observation."""
-    facts = {}
+    facts, inputs = {}, {}
 
     def bind(key, field, value):
         if value is not None:
@@ -106,9 +107,13 @@ def _closing_facts(market, evidence):
             for item in sequence(gate.get("sectors")) or ():
                 _check(isinstance(item, dict), "板块资金字段无效")
                 bind(("sector", item.get("name")), "main_inflow_cny", item.get("main_inflow_cny"))
-        for item in sequence(raw["universe"]) or ():
+        items = sequence(raw["universe"]) or ()
+        for item in items:
             for field in ("float_cap_cny", "main_inflow_cny", "main_pct"):
                 bind(item["entity_id"], field, item[field])
+        if (items and scan_receipt(run, market["system_picks"]) is not None
+                and identities([i["entity_id"] for i in items]) == evidence.keys()):
+            inputs = {i["entity_id"]: i for i in items}
     if "shortline" in market:
         p = market["shortline"]["payload"]
         for field in ("candidates", "preselection"):
@@ -124,6 +129,7 @@ def _closing_facts(market, evidence):
             for item in sequence(group["members"]) or ():
                 for k in ("float_cap_cny", "main_inflow_cny", "main_pct", "streak"):
                     bind(item["entity_id"], k, item.get(k))
+    return inputs
 
 
 def _verify_intraday(con, run, packet, session):
@@ -542,7 +548,7 @@ def capture_pools(con, run_id, run, session, instant):
         candidates = source.get("momentum", {}).get("payload", {}).get("candidates")
         raw_tie = isinstance(candidates, dict) and "raw_scan" in candidates
         raw_preseal = "snapshots" in source.get("preseal", {}).get("payload", {})
-        _closing_facts(source, evidence)
+        scan_inputs = _closing_facts(source, evidence, run)
         unavailable = False
         if "preseal" in source and run["mode"] == "daily":
             verified = reconcile_preseal(con, run, source["preseal"], available=bool(session))
@@ -588,6 +594,12 @@ def capture_pools(con, run_id, run, session, instant):
                 bars.append(list(record))
             reading = readings.get(entity)
             features = _features(ev, bar, reading, row, cutoff)
+            if raw_scan:
+                measured = (closing_funds(row, scan_inputs[entity], window, run["trade_date"], cutoff)
+                            if entity in scan_inputs else {})
+                features["scan_funds_missing"] = not measured
+                for field, value in measured.items():
+                    _check(Decimal(features.setdefault(field, value)) == value, "原始扫描与同股净入汇总或流通市值冲突")
             width, limits = industries.get(row["sector"], (None, None))
             if limits is not None:
                 # This is a price count, never an order book or an industry index.

@@ -269,6 +269,88 @@ class PoolInputTests(TestCase):
         with self.assertRaisesRegex(ValueError, "量比.*冲突"):
             analyze(data, ref, NOW, permit, db=self.db)
 
+    def test_trend_borrows_only_the_same_verified_three_day_scan_window(self):
+        days = [DAY]
+        partial = self.db.with_name("no-amount.sqlite")
+        for _ in range(94):
+            days.insert(0, _previous(days[0]))
+        for day in days:
+            data, ref, permit = record(day)
+            stock, = data["evidence"]
+            entity = stock["entity_id"]
+            bar = stock["bar"]["payload"]
+            bar.update(high=Decimal("10.04"), low=Decimal("9.96"))
+            if day != DAY:
+                if day == days[-3]:
+                    backup(self.db, partial)
+                    del stock["amount"]
+                    save(partial, analyze(data, ref, NOW, permit, db=partial), NOW)
+                    stock["amount"] = 10_000_000
+                elif day == days[-2]:
+                    save(partial, analyze(data, ref, NOW, permit, db=partial), NOW)
+                save(self.db, analyze(data, ref, NOW, permit, db=self.db), NOW)
+        price = Decimal("10.30")
+        data["observations"][0]["payload"]["close_cny_unadjusted"] = ref["closes"][entity] = price
+        bar.update(high=price, close=price)
+        market = data["market"]
+        source = market["breadth"]
+        source["payload"].update(qualified_up=1, qualified_flat=0)
+        base = {k: source["payload"][k] for k in ("trade_date", "batch_id", "upstream",
+                                                  "evidence_ref", "known_at", "entity_id")}
+        funds = [dict(trade_date=d, main_net_cny=100_000, big_net_cny=100_000, super_net_cny=0) for d in days[-3:]]
+        raw = dict(entity_id=entity, listed_on="2020-01-02", float_cap_cny=5_000_000_000,
+                   main_pct=1, main_inflow_cny=100_000, funds=funds)
+        market["system_picks"] = dict(source, payload=dict(
+            base, mode="historical", universe_count=1, observed_count=1,
+            current_seals=dict(count=0, items=[]),
+            raw_scan=dict(model_state="cold", universe=dict(count=1, items=[raw]))))
+
+        def check(name, origin=None):
+            db = self.db.with_name(name + ".sqlite")
+            backup(origin or self.db, db)
+            run = analyze(data, ref, NOW, permit, db=db)
+            save(db, run, NOW)
+            row, = run["rows"]
+            result = public_pools(db, NOW, False, row["signal_id"], row["snapshot_id"])
+            trend = next(r for r in result["rows"][0]["patterns"] if r["name"] == "趋势轨道")
+            pool = next(p for p in result["pools"] if p["name"] == "趋势轨道")
+            return trend, pool
+
+        with patch.dict(stock, pattern_inputs=stock_packet(
+                stock, sector=stock["sector"], values={"main_inflow_3d_cny": 300_001})):
+            with self.assertRaisesRegex(ValueError, "净入汇总"):
+                check("prior-claim")
+            self.assertEqual(len(list_runs(self.db.with_name("prior-claim.sqlite"), NOW)), 94)
+        with patch.dict(funds[0], trade_date=days[-4]), self.assertRaisesRegex(ValueError, "资金窗口"):
+            check("misdated")
+        with patch.dict(raw, listed_on=days[-42]), self.assertRaisesRegex(ValueError, "上市日期"):
+            check("before-listing")
+        with (patch.dict(raw, listed_on="2027-03-03"),
+              patch.dict(market["system_picks"]["payload"]["raw_scan"], model_state="learning"),
+              self.assertRaisesRegex(ValueError, "上市日期")):
+            check("future-listing")
+        with patch.dict(market["system_picks"]["payload"]["raw_scan"]["universe"], count=2):
+            trend, pool = check("missing")
+            self.assertIsNone(trend["hit"])
+            self.assertEqual(pool["state"], "missing")
+        with patch.dict(funds[0], main_net_cny=-500_000, big_net_cny=-500_000):
+            trend, pool = check("negative")
+            self.assertIs(trend["hit"], False, trend)
+            self.assertIn("三日主力净额 -300000 元", trend["reasons"][1])
+            self.assertFalse(pool["members"])
+            for label in ("main_inflow_cny", "main_inflow_3d_cny"):
+                with patch.dict(stock, pattern_inputs=stock_packet(
+                        stock, sector=stock["sector"], values={label: 100_000})):
+                    trend, pool = check(label, partial)
+                    self.assertIsNone(trend["hit"])
+                    self.assertEqual((pool["state"], pool["members"]), ("missing", []))
+        del bar["float_cap_cny"]
+        trend, pool = check("verified")
+        self.assertIs(trend["hit"], True, trend)
+        self.assertEqual(trend["flow_rank"], 30)
+        self.assertEqual([m["entity_id"] for m in pool["members"]], [entity])
+        self.assertFalse(pool["members"][0]["formal"])
+
     def test_early_flows_are_not_observations_and_rename_breaks_volume_chain(self):
         self.previous(5, at="15:09")
         data, ref, permit = research_record(DAY, last=True)

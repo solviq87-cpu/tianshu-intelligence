@@ -177,7 +177,7 @@ python3 -m tianshu serve --port 3001
 
 同库已有连续五个交易日的同股已核日线时，`run` 和自动收盘可用当日成交股数除以前五日日均股数。核对证券名称、用途、适用前收、逐日可知时点和股数，断档、口径变化或窗口内有除权事件时不跨越计算。输入同口径实报量比时必须相符。正式评分按精确值比较，工作台「行情证据」可查窗口，研究展示沿用原精度。攻防环境及分族倍率在市场和收盘复盘共用同一原判。必要市场或个股评分缺失仍列缺项，不用默认分。
 
-原研究项还可读取已获准的逐日收盘证据。行情原包的 `market.context` 中限唯一上证指数或上证综指，`market.rotation.flows` 中限同股、`estimated=true` 且 `basis=vendor-order-size-estimate` 的订单大小估算净额（元）。两类均要求 `upstream=eastmoney`，`evidence_ref` 为本机留存原件的 64 位小写十六进制摘要，当日 15:10 后至原判前已收齐。未取得转用及留档许可时不要接入。五日资金连续性、对上证的二十日和六十日相对涨幅只作研究，实零会中断连续流入，不能据此认定机构买卖。
+原研究项还可读取已获准的逐日收盘证据。行情原包的 `market.context` 须能唯一定位上证指数，认可原名“上证指数”“上证综指”或完整指数代码 `000001.SH`，`market.rotation.flows` 中限同股、`estimated=true` 且 `basis=vendor-order-size-estimate` 的订单大小估算净额（元）。两类均要求 `upstream=eastmoney`，`evidence_ref` 为本机留存原件的 64 位小写十六进制摘要，当日 15:10 后至原判前已收齐。未取得转用及留档许可时不要接入。五日资金连续性、对上证的二十日和六十日相对涨幅只作研究，实零会中断连续流入，不能据此认定机构买卖。
 
 授权文件还须包含独立于行情导出的当日日历 calendar 和名册 master，不得由待验行情反填。两者都要提供 source、trade_date 和首次可知时刻 known_at。来源分别与快照的 calendar_source 和 master_source 匹配。
 
@@ -285,7 +285,7 @@ python3 tools/release_preflight.py
 
 十四条件分两种范围。提供同批 `raw_scan.flow_gate`（当时的大单门槛、时点、凭据及完整板块净额）时，先按涨停、补涨、大单、趋势顺序去重取前 120，再按命中数、命中率和代码取前 12。原件缺失时不放宽范围。未请求四池联算时只核传入范围的逐股条件，不能当作原全市场终榜。见[原始条件](tests/test_fourteen_scope.py)。
 
-选股按原规则独立复核。获准的 `market.frontier` 用同批、同序完整名册和此前已完成的模型统计重算全市场扫描与形态前沿。统计须与单维及交叉分档、训练时点、标签时点相符。扫描使用盘中触及阈值的次日结果，形态校准使用次日收盘结果。两者不混用。`market.system_picks` 可核原归档，或用 [raw_scan 原始名册与三日资金](tests/test_scan_raw.py) 走同批 95 日价量初筛。明确冷启动用 cold，仅有已核涨幅模型用 up3-only。两者均不套用历史路径修正。重点跟踪沿发布候选聚焦顺序，个人关注另在盘中保留。`shortline` 核上一交易日、终选顺序与梯队。终选为空且已有预选时，只复核获准的同批早期原件，不从收盘倒推。初始无预选必须有明确依据。`preseal` 接[按时点原始快照](tests/test_preseal_raw.py)，与归档事件互斥。异动轨迹按连续四个可比收盘价计算三交易日涨幅，另列已核盘中事件。`catchup` 用同股同板块的封板、成分、资金、流通市值原件。均为 v0，缺完整范围不得排全榜。见[合成输入](tests/test_pool_input.py)与[模型计数结构](tests/test_frontier.py)。
+选股按原规则独立复核。获准的 `market.frontier` 用同批、同序完整名册和此前已完成的模型统计重算全市场扫描与形态前沿。统计须与单维及交叉分档、训练时点、标签时点相符。扫描使用盘中触及阈值的次日结果，形态校准使用次日收盘结果。两者不混用。`market.system_picks` 可核原归档，或用 [raw_scan 原始名册与三日资金](tests/test_scan_raw.py) 走同批 95 日价量初筛。选择原始扫描时，趋势轨道共用同股、同期的流通市值和三日主力净额。逐日核实交易日期、成交额和上市日，当天净入不能抵消三日净流出。缺少对应成交额时，趋势和依赖这组资金的同分排序均待核。明确冷启动用 cold，仅有已核涨幅模型用 up3-only。两者均不套用历史路径修正。重点跟踪沿发布候选聚焦顺序，个人关注另在盘中保留。`shortline` 核上一交易日、终选顺序与梯队。终选为空且已有预选时，只复核获准的同批早期原件，不从收盘倒推。初始无预选必须有明确依据。`preseal` 接[按时点原始快照](tests/test_preseal_raw.py)，与归档事件互斥。异动轨迹按连续四个可比收盘价计算三交易日涨幅，另列已核盘中事件。`catchup` 用同股同板块的封板、成分、资金、流通市值原件。均为 v0，缺完整范围不得排全榜。见[合成输入](tests/test_pool_input.py)与[模型计数结构](tests/test_frontier.py)。
 
 如另获模型训练许可，可在本地运行 `python3 -B -m tianshu train private/训练许可.json private/训练结果.json --db private/tianshu.sqlite`。训练许可须列 mode（historical 或 daily）、start_date 和 end_date（首尾交易日）、targets（全市场扫描或形态前沿的数组）、authorization_refs（所涉各日授权索引）、training_ref、evidence_ref、valid_until，并明确 training_permitted 和 local_analysis_and_archive。先核对实际协议和证据，再填字段。仅处理连续且完整的同用途原件。结果只写入新文件，包含许可、批次摘要和 models。在取得使用许可且时序符合时，后续批次可将 models 放入 frontier 的 payload。不会倒填历史，不会自动启用模型。许可、统计和样本均留在本人私有目录。
 

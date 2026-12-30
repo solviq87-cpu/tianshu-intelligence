@@ -496,17 +496,18 @@ def _trends(row, bars, f, strong):
                         f"站上平升 20 日线{'成立' if price > m20 and rising else '不足'}，"
                         "收盘须满 2 元且远离涨停", run_length=run)
 
-    flow = _number(f.get("main_inflow_3d_cny"))
-    if flow is None:
-        flow = _number(f.get("main_inflow_cny"))
-    if not two_days or flow is None or len(bars) < 60:
+    three_day = _number(f.get("main_inflow_3d_cny"))
+    flow = three_day if three_day is not None else _number(f.get("main_inflow_cny"))
+    if f.get("scan_funds_missing"):
+        trend = result("趋势轨道", None, "同批原始扫描的三日净额、成交额或名册未齐，不能用汇总代替")
+    elif not two_days or flow is None or len(bars) < 60:
         trend = result("趋势轨道", None, "缺两日换手、主力净额或 60 根日线")
     elif pending:
         trend = result("趋势轨道", None, "缺强势通道证据或 V 反所需成交额")
     else:
         medium = channel == "V反" or price > m20 and rising and drawdown <= 25
         trend = result("趋势轨道", bool(channel and enough and stable and medium and flow > 0),
-                       f"{channel or '无适用'}通道，主力净额 {_fmt(flow)} 元 > 0，"
+                       f"{channel or '无适用'}通道，{'三日' if three_day is not None else '当日'}主力净额 {_fmt(flow)} 元，须为正，"
                        f"60 日回撤 {_fmt(drawdown)}%，中期{'通过' if medium else '不符'}，"
                        f"波动{'通过' if stable else '超限'}")
     if junk:
@@ -514,8 +515,7 @@ def _trends(row, bars, f, strong):
     if restricted:
         trend, candle = (result(name, False, "原预筛排除该板块或简称") for name in ("趋势轨道", "小阳线"))
     if trend["hit"]:
-        amount = _number(f.get("main_inflow_3d_cny"))
-        tie = 0 if amount is None else int(amount/10000 + F(1, 2))
+        tie = 0 if three_day is None else int(three_day/10000 + F(1, 2))
         trend.update(_trend_score(bars, channel, m5, m20, drawdown, mild, consecutive), flow_rank=tie)
         trend["reasons"].append(f"趋势分 {trend['trend_score']}，KDJ {trend['kdj_points']:+}，量价 {trend['volume_points']:+}")
     for rule in (trend, candle):

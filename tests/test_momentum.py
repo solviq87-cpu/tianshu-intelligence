@@ -81,7 +81,7 @@ def tied_fixture():
             old = close - step * Decimal(".05")
             bars.insert(0, dict(entity_id=key, trade_date=day, as_of=day+"T15:30:00+08:00",
                                 open=old, prior=old, low=min(old, close), high=max(old, close)+Decimal(".05"),
-                                close=close, volume=20_000_000, limit_pct=10, turnover=6))
+                                close=close, volume=20_000_000, amount=close*20_000_000, limit_pct=10, turnover=6))
             close = old
         histories[key] = bars + histories[key][-1:]
         net = 2000000 if i else -2000000
@@ -190,6 +190,11 @@ class Momentum(TestCase):
             bars.pop()
         self.assertEqual(project(run, packet, history)[0], members)
         a, b = p["candidates"]["raw_scan"]["universe"]["items"]
+        # Both observations need the same verified three-day amount window.
+        with patch.dict(history[a["entity_id"]][-2], amount=None):
+            self.assertEqual(project(run, packet, history)[:2], ([], 2))
+            with patch.dict(a["funds"][-1], main_net_cny=1), self.assertRaisesRegex(ValueError, "当日主力"):
+                project(run, packet, history)
         a["funds"], b["funds"] = b["funds"], a["funds"]
         reversed_flow, gaps, _ = project(run, packet, history)
         self.assertEqual((gaps, [m["signal_id"] for m in reversed_flow]), (0, ["sig0"]))

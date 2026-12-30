@@ -8,7 +8,7 @@ this read-only research projection. No path adjustments or vendor access.
 
 from collections import defaultdict
 from datetime import date
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 from fractions import Fraction
 from math import floor
 import re
@@ -44,6 +44,13 @@ def _gain(row):
     return 100 * (_positive(row["price"]) / _positive(row["prior"]) - 1)
 
 
+def _listed(item, earliest):
+    listed = date.fromisoformat(_need(item["listed_on"], "缺上市日期"))
+    _check(listed.isoformat() == item["listed_on"] and item["listed_on"] <= earliest,
+           "上市日期晚于同股日线或格式不符")
+    return listed
+
+
 def prescreen(rows, receipts, day):
     """Union of four stable rankings. Preserve input order on tied ranks."""
     by_key = {row["entity_id"]: row for row in rows}
@@ -55,9 +62,8 @@ def prescreen(rows, receipts, day):
     for item in receipts:
         key = item["entity_id"]
         row = by_key[key]
-        listed = date.fromisoformat(_need(item["listed_on"], "缺上市日期"))
+        listed = _listed(item, day)
         age = (date.fromisoformat(day) - listed).days
-        _check(listed.isoformat() == item["listed_on"] and age >= 0, "上市日期不符")
         cap = _need(_positive(item["float_cap_cny"]), "缺原始流通市值")
         bar_cap = _positive((row.get("bar") or {}).get("float_cap_cny"))
         _check(bar_cap is None or bar_cap == cap, "初筛流通市值与日线冲突")
@@ -236,14 +242,7 @@ def _gate(bars, flow, leaders):
     return dict(dims=dims, stage=stage, gate_tenths=min(cap.get(stage, 1000), total), veto=stage in cap)
 
 
-def _window(row, item, history, day, cutoff, stats):
-    bars = _bars(history[-95:], row, day, cutoff)
-    if len(bars) != 95 or any(not b["volume"] or b["turnover"] is None or not b["limit_pct"]
-                              or not b["prior"] for b in bars):
-        raise MissingScan("缺同股完整95日不复权日线、换手或适用限幅")
-    for a, b in zip(bars, bars[1:]):
-        _check(a["trade_date"] == _previous(b["trade_date"]) and a["close"] == b["prior"],
-               "精选窗口价格或日历断档")
+def _funds(row, item, bars):
     flows = _need(item["funds"], "缺三日资金原件")
     _check(isinstance(flows, list) and len(flows) == 3, "资金窗口必须为相邻三日")
     flow = []
@@ -260,6 +259,45 @@ def _window(row, item, history, day, cutoff, stats):
     amount = _need(_positive(row.get("amount")), "缺本次成交额")
     _check(all(abs(n) <= amount for n in flow[-1]), "资金净额超出当日成交额")
     _check(abs(main) <= 100 and abs(main-flow[-1][0]*100/amount) <= Fraction(1, 200), "主力净占比与成交额冲突")
+    # Missing history must not mask a conflicting current receipt.
+    if any(b["amount"] is None for b in bars[-3:]):
+        raise MissingScan("缺三日资金对应的成交额")
+    return main, flow
+
+
+def closing_funds(row, item, history, day, cutoff):
+    """Check raw yuan against this stock's three closes, before any float conversion."""
+    if item.get("listed_on") is None:
+        return {}
+    _listed(item, history[0]["trade_date"] if history else day)
+    bars = _bars(history[-3:], row, day, cutoff)
+    if len(bars) != 3:
+        return {}
+    _check(item["entity_id"] == row["entity_id"] and
+           all(a["trade_date"] == _previous(b["trade_date"]) for a, b in zip(bars, bars[1:])),
+           "资金原件与连续交易日或证券不符")
+    try:
+        _funds(row, item, bars)
+    except MissingScan:
+        return {}
+    with localcontext(Context(prec=544)):
+        total = sum(Decimal(f["main_net_cny"]) for f in item["funds"])
+    values = dict(main_inflow_cny=Decimal(item["main_inflow_cny"]), main_inflow_3d_cny=total)
+    if _positive(item["float_cap_cny"]) is not None:
+        values["float_cap_cny"] = Decimal(item["float_cap_cny"])
+    return values
+
+
+def _window(row, item, history, day, cutoff, stats):
+    bars = _bars(history[-95:], row, day, cutoff)
+    if len(bars) != 95 or any(not b["volume"] or b["turnover"] is None or not b["limit_pct"]
+                              or not b["prior"] for b in bars):
+        raise MissingScan("缺同股完整95日不复权日线、换手或适用限幅")
+    _listed(item, bars[0]["trade_date"])
+    for a, b in zip(bars, bars[1:]):
+        _check(a["trade_date"] == _previous(b["trade_date"]) and a["close"] == b["prior"],
+               "精选窗口价格或日历断档")
+    main, flow = _funds(row, item, bars)
     profit, _ = _profit_info(bars, {})
     if stats is not None and not bars[-1]["amount"]:
         raise MissingScan("缺学习模型实测成交额")
