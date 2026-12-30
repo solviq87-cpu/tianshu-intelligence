@@ -58,7 +58,98 @@ def project(run, market, histories):
     return {p["name"]: p for p in pools}
 
 
+def preselected():
+    """Separate earlier publication with complete synthetic coverage and price evidence."""
+    run, market, history = sample()
+    raw = market["system_picks"]["payload"]["raw_scan"]
+    for stock in raw["universe"]["items"]:
+        stock["float_cap_cny"] = 3000000000
+    stages, entries = [], []
+    for i, row in enumerate(run["rows"]):
+        ref = f"synthetic-pre-{i}"
+        stages.append(dict(entity_id=row["entity_id"], evidence_ref=ref, stage="published" if i < 2 else "excluded"))
+        if i < 2:
+            entries.append(dict(entity_id=row["entity_id"], name=row["name"], quote_at=at("10:15"),
+                                price_cny=row["prior"], evidence_ref=ref))
+    original = market["system_picks"]
+    payload = {k: original["payload"][k] for k in ("mode", "trade_date", "batch_id", "entity_id", "upstream")}
+    payload.update(evidence_ref="synthetic-prior", known_at=at("10:17"), stages=listed(stages),
+                   preselection=listed(entries[::-1]))
+    raw["preselection_state"] = original | dict(source_time=at("10:15"), received_time=at("10:16"), payload=payload)
+    return run, market, history
+
+
 class RawScan(TestCase):
+    def test_preselection_survives_only_a_proven_empty_final_scan(self):
+        run, market, history = preselected()
+        before = deepcopy((run, market, history))
+        pools = project(run, market, history)
+        self.assertEqual((run, market, history), before)
+        self.assertEqual(pools["系统精选"]["members"], [])
+        self.assertEqual(pools["重点跟踪"]["members"], [])
+        short = pools["短线信号"]
+        self.assertEqual([r["signal_id"] for r in short["members"]], ["sig1", "sig0"])
+        self.assertIn("原预选", short["reason"])
+        self.assertIn("10:17", short["reason"])
+        run["rows"][1].update(status="blocked", reasons=["公告硬风险"])
+        short = project(run, market, history)["短线信号"]
+        self.assertEqual([r["signal_id"] for r in short["members"]], ["sig0"])
+        self.assertIn("公告硬风险", short["inactive"][0]["reasons"])
+        raw = market["system_picks"]["payload"]["raw_scan"]
+        raw["universe"]["items"][2]["float_cap_cny"] = 5_000_000_000
+        short = project(run, market, history)["短线信号"]
+        self.assertEqual([r["signal_id"] for r in short["members"]], ["sig2"])
+        self.assertNotIn("原预选", short["reason"])
+
+    def test_preselection_needs_earlier_provenance_and_never_takes_a_manual_rank(self):
+        for bad in ("date", "mode", "batch", "late", "upstream", "source", "price", "phase", "evidence", "rank", "mixed"):
+            run, market, history = preselected()
+            obs = market["system_picks"]["payload"]["raw_scan"]["preselection_state"]
+            p = obs["payload"]
+            item = p["preselection"]["items"][0]
+            if bad == "date":
+                p["trade_date"] = "2026-12-28"
+            elif bad == "mode":
+                p["mode"] = "daily"
+            elif bad == "batch":
+                p["batch_id"] = "another"
+            elif bad == "late":
+                p["known_at"] = at("15:20")
+            elif bad == "upstream":
+                p["upstream"] = "other"
+            elif bad == "source":
+                obs["source"] = "other"
+            elif bad == "price":
+                item["price_cny"] = 1
+            elif bad == "phase":
+                item["quote_at"] = at("01:00")
+            elif bad == "evidence":
+                item["evidence_ref"] = "forged"
+            elif bad == "rank":
+                item["rank"] = 1
+            else:
+                market["shortline"]["payload"]["preselection"] = listed([])
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                project(run, market, history)
+        run, market, history = preselected()
+        obs = market["system_picks"]["payload"]["raw_scan"]["preselection_state"]
+        obs["payload"]["stages"]["count"] += 1
+        pools = project(run, market, history)
+        self.assertEqual((pools["短线信号"]["state"], pools["系统精选"]["state"]), ("missing", "ready"))
+
+    def test_warning_names_and_unverified_scope_do_not_enter_system_picks(self):
+        run, market, history = sample()
+        run["rows"][0]["name"] = "ＸＤ＊ＳＴ合成"
+        pools = project(run, market, history)
+        for name in ("系统精选", "重点跟踪", "短线信号"):
+            self.assertNotIn("sig0", [r["signal_id"] for r in pools[name]["members"]])
+        run["rows"][1]["risk"][2][0] = "板块"
+        self.assertEqual(project(run, market, history)["系统精选"]["state"], "missing")
+        raw = market["system_picks"]["payload"]["raw_scan"]
+        raw["universe"]["items"][1]["funds"][1]["big_net_cny"] = -900000000
+        with self.assertRaisesRegex(ValueError, "成交额"):
+            project(run, market, history)
+
     def test_union_screening_does_not_fall_back_to_all_stocks(self):
         from tianshu.daily_patterns import analyze_patterns
         run, market, histories = sample()

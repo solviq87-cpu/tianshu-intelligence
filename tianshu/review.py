@@ -62,6 +62,8 @@ def _intraday(row, reading, cutoff):
     facts = dict(indicative=None, matched=None, streak=None, session_status=None)
     if not reading:
         return facts
+    if reading.get("intraday_signals"):
+        facts["intraday_signals"] = reading["intraday_signals"]
     if (row["name"] != reading["name"] or row["sector"] != reading["sector"]
             or Decimal(row["prior"]) != Decimal(reading["prior"])):
         return dict(facts, session_status="冲突")

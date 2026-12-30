@@ -12,6 +12,7 @@ from fractions import Fraction
 from math import floor
 import re
 
+from contracts.daily_eligibility import warning_name
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
 from .facts import _check, _previous, _text
@@ -158,7 +159,8 @@ def _strong(day, opening, live, capture, roles, *, closing=None):
         listed = _need(item["listed_date"], "缺上市日原件")
         _check(isinstance(listed, str) and date.fromisoformat(listed).isoformat() == listed and listed <= day,
                "上市日期与交易日冲突")
-        if _JUNK.search(reading["name"]) or (date.fromisoformat(day) - date.fromisoformat(listed)).days < 60:
+        if (warning_name(key, reading["name"]) or _JUNK.search(reading["name"])
+                or (date.fromisoformat(day) - date.fromisoformat(listed)).days < 60):
             continue
         gain = _rounded((float(price) - float(prior)) / float(prior) * 100, 2)
         valid.append((key, gain, item))
@@ -330,7 +332,7 @@ def _resonance(run, p, rows, boards, strong, roles, histories, stamp):
         _fields(quote, "entity_id prior")
         key = quote["entity_id"]
         row = rows[key]
-        if key not in boards or _JUNK.search(row["name"]):
+        if key not in boards or warning_name(key, row["name"]) or _JUNK.search(row["name"]):
             continue
         cap = _positive((row.get("bar") or {}).get("float_cap_cny"))
         if _need(cap, "缺收盘流通市值") < 4_000_000_000:
@@ -386,10 +388,9 @@ def auction_projection(run, packet, *, member, session=None, histories=None):
     if packet is None:
         return {}, {}
     try:
-        p, rows, _ = _need(market_receipt(run, packet, AUCTION_FIELDS), "全量竞价原件不完整")
-        breadth = run.get("breadth") or {}
-        if (not session or not histories or breadth.get("qualified_observed") != len(rows)
-                or breadth.get("universe_size") != len(rows)):
+        p, rows, _ = _need(market_receipt(run, packet, AUCTION_FIELDS, require_breadth=True),
+                           "全量竞价原件不完整")
+        if not session or not histories:
             raise _Missing("缺同批成交、连续历史或市场全量覆盖对账")
         stamp = packet["source_time"]
         source = parse_timestamp(stamp)

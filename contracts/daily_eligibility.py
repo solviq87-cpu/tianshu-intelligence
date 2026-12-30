@@ -104,13 +104,17 @@ def _complete(parts: tuple[Contribution, ...]) -> bool:
     return {p.name for p in parts} == _WEIGHTS.keys()
 
 
-def assess_daily(facts: DailyFacts, review: RiskReview | None,
-                 ensemble: Ensemble | None) -> Decision:
-    """Check a validated quote and same-snapshot evidence before signal creation."""
-    key = facts.key
-    if not _valid_key(key):
-        return Decision(key, "observe", ("证券身份、交易日或快照标识无效",))
+def warning_name(entity_id: str, name: str | None) -> bool:
+    """Dated stock names can contradict a negative ST flag."""
+    label = unicodedata.normalize("NFKC", name) if isinstance(name, str) else ""
+    label = "".join(label.split()).upper()
+    warning = re.match(r"(?:XD|XR|DR)?(?:S\*?ST|\*+ST|ST)", label)
+    return bool(warning or "退市" in label or (entity_id.startswith("SZ:") and label.endswith("退")))
 
+
+def risk_reasons(facts: DailyFacts, review: RiskReview | None) -> tuple[list[str], list[str]]:
+    """Shared stock and coverage gates, independent of which rule produced the hit."""
+    key = facts.key
     hard, missing = [], []
     if facts.quality != "available":
         missing.append("行情不可用或存在冲突")
@@ -118,13 +122,7 @@ def assess_daily(facts: DailyFacts, review: RiskReview | None,
         hard.append("停牌")
     elif facts.trade_status != "traded":
         missing.append("当日成交状态未确认")
-    # A stale negative flag must not erase an explicit warning in the dated name.
-    name = unicodedata.normalize("NFKC", facts.name) if isinstance(facts.name, str) else ""
-    name = "".join(name.split()).upper()
-    # Do not let a leading ex-rights / ex-dividend tag hide an explicit ST.
-    # Shenzhen uses a trailing 退 during delisting, Shanghai prefixes 退市.
-    warning = re.match(r"(?:XD|XR|DR)?(?:S\*?ST|\*+ST|ST)", name)
-    if warning or "退市" in name or (key.entity_id.startswith("SZ:") and name.endswith("退")):
+    if warning_name(key.entity_id, facts.name):
         hard.append("证券简称含风险警示或退市标记")
     elif facts.is_st is True:
         hard.append("风险警示证券")
@@ -156,6 +154,16 @@ def assess_daily(facts: DailyFacts, review: RiskReview | None,
             elif state != "clear":
                 missing.append(RISK_REASONS[name]["unknown"])
 
+    return hard, missing
+
+
+def assess_daily(facts: DailyFacts, review: RiskReview | None,
+                 ensemble: Ensemble | None) -> Decision:
+    """Check a validated quote and same-snapshot evidence before signal creation."""
+    key = facts.key
+    if not _valid_key(key):
+        return Decision(key, "observe", ("证券身份、交易日或快照标识无效",))
+    hard, missing = risk_reasons(facts, review)
     if not isinstance(ensemble, Ensemble) or ensemble.key != key:
         missing.append("组合证据缺失或快照不符")
     elif ensemble.version != "1.0.0" or not _complete(ensemble.components):

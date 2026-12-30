@@ -301,9 +301,8 @@ def wash_pool_projection(run, packet, *, member, samples, previous):
 
     if packet is None:
         return {}, {}, None
-    receipt = market_receipt(run, packet, WASH_POOL_FIELDS)
-    breadth = run.get("breadth") or {}
-    if receipt is None or not breadth.get("qualified_observed") == breadth.get("universe_size") == len(run["rows"]):
+    receipt = market_receipt(run, packet, WASH_POOL_FIELDS, require_breadth=True)
+    if receipt is None:
         return incomplete("缺全市场原始名册、同日封板或有效覆盖分母")
     p, rows, sealed = receipt
     records = _resume(run, p, previous)
@@ -340,6 +339,6 @@ def wash_pool_projection(run, packet, *, member, samples, previous):
     journal.update(records=records, previous_digest=p["continuity"]["previous_digest"],
                    source_digest=_fingerprint(packet), scanned=queue)
     journal["digest"] = _fingerprint(journal)
-    reason = (f"全市场 {len(rows)} 只，剔除原证券名称风险后均幅 {mean:+.2f}%，预筛 {len(initial)} 只，"
+    reason = (f"全市场成交 {len(rows)} 只，剔除原证券名称风险后均幅 {mean:+.2f}%，预筛 {len(initial)} 只，"
               f"含跨日跟踪共深判 {len(queue)} 只，符合 {len(hits)} 只，按分数及主力净流入取前十二")
     return (*projection(_NAME, kept, member, reason), journal)

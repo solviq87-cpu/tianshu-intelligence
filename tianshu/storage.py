@@ -12,6 +12,7 @@ _COLUMNS = {
     "captures": "mode trade_date batch_id as_of digest frozen",
     "capture_clock": "id seen",
     "session_screens": "mode trade_date batch_id as_of kind captured_at frozen digest",
+    "session_signals": "event signal_id version trade_date batch_id entity_id expires_at expired frozen cap cap_proof",
     "local_refresh": "trade_date batch_id digest frozen",
     "pool_batches": "run_id frozen digest",
     "pool_bars": "run_id mode entity_id trade_date as_of bar",

@@ -54,6 +54,8 @@ def save(db: Path, run: dict, now: datetime, *, closing=None) -> None:
         from .session_store import session_for_run
         from .pool_archive import capture_pools
         session = session_for_run(con, run)
+        from .session_selection import reconcile_signals
+        reconcile_signals(con, run, session, now)
         scored = capture_pools(con, run_id, run, session)
         from .shadow import capture_isolated
         capture_isolated(con, run_id, scored, instant)

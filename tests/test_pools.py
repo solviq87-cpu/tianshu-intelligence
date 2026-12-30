@@ -75,6 +75,8 @@ class DailyPools(TestCase):
         member = combined["members"][0]
         self.assertEqual(member["signal_id"], row["signal_id"])
         self.assertEqual(member["status"], "blocked")
+        self.assertFalse(member["active"])
+        self.assertFalse(member["formal"])
         self.assertIn("公告硬风险", member["reasons"])
         self.assertTrue(get(row, "量化", "换手加速"))
         self.assertTrue(get(row, "量化", "放量突破二十日高"))
@@ -195,6 +197,70 @@ class DailyPools(TestCase):
         bars[-25]["limit_pct"] = None
         self.assertIsNone(get(analyzed(bars, f), "形态", "强势趋势形态"))
         self.assertTrue(get(analyzed(bars, f), "趋势", "稳态上行"))
+
+    def test_missing_scan_scope_cannot_restore_the_whole_roster(self):
+        from tests.test_scan_raw import listed, project, sample
+        run, market, histories = sample()
+        raw = market["system_picks"]["payload"]["raw_scan"]
+        catchup = market["catchup"] = deepcopy(market["system_picks"])
+        del catchup["payload"]["raw_scan"]
+        catchup["payload"]["sectors"] = listed([])
+        run["rows"][0]["status"] = "observe"
+        for row, quote in zip(run["rows"], raw["universe"]["items"]):
+            features = dict(float_cap_cny=quote["float_cap_cny"], main_inflow_cny=quote["main_inflow_cny"],
+                            main_inflow_3d_cny=sum(f["main_net_cny"] for f in quote["funds"]),
+                            streak=0, sector_limit_count=0, sector_pct=2, auction_price=row["prior"],
+                            auction_amount_cny=500_000, whale=True, whale_net_cny=200_000_000)
+            row["patterns"] = analyze_patterns(row, histories[row["entity_id"]], features,
+                                               as_of=run["as_of"], trade_date=run["trade_date"])
+        standalone = views(run)
+        self.assertTrue(standalone["十四条件"]["members"])
+        # No flow_gate at all is also missing evidence. A technical match
+        # cannot be promoted to a member of the four-way union.
+        gated = project(run, market, histories)
+        self.assertEqual((gated["十四条件"]["state"], gated["十四条件"]["members"]), ("missing", []))
+        self.assertEqual(gated["系统精选"]["state"], "ready")
+        first = gated["系统精选"]["members"][0]
+        self.assertEqual((first["status"], first["active"], first["formal"]), ("observe", False, False))
+        raw["universe"]["count"] += 1
+        incomplete = project(run, market, histories)
+        self.assertEqual(incomplete["稳态上行"], standalone["稳态上行"])
+        for name in ("趋势轨道", "小阳线"):
+            self.assertTrue(gated[name]["members"])
+            self.assertEqual((incomplete[name]["state"], incomplete[name]["members"]), ("missing", []))
+        raw["universe"]["count"] -= 1
+        for quote in raw["universe"]["items"]:
+            quote["listed_on"] = DAY
+        excluded = project(run, market, histories)
+        for name in ("趋势轨道", "小阳线"):
+            self.assertEqual((excluded[name]["state"], excluded[name]["members"]), ("ready", []))
+
+    def test_session_hits_expire_at_the_batch_cutoff_without_formal_authority(self):
+        row = analyzed(candles())
+        events = [dict(source_time=SOURCE, kind=k, active=True, reason="合成记录", valid_until=CUT)
+                  for k in ("move", "focus_in")]
+        obs = dict(entity_id=ENTITY, events=events, focus=True, name=row["name"], sector=row["sector"],
+                   prior=row["prior"], price=row["price"], kind="close", status="观察", valid_until=CUT,
+                   relay=dict(confirmed_close=True, streak=1, breaks=0))
+        session = batch(obs) | {"as_of": SOURCE}
+        at_end = views(batch(row), session)
+        for name in ("涨停图谱", "异动轨迹", "重点跟踪"):
+            hit, = at_end[name]["members"]
+            self.assertFalse(hit["formal"])
+            self.assertFalse(hit["active"])
+        for name in ("异动轨迹", "重点跟踪"):
+            self.assertIn("已失效", at_end[name]["members"][0]["reasons"][0])
+        for status in ("eligible", "observe", "blocked"):
+            before = views(batch(row | {"status": status}) | {"as_of": SOURCE}, session)
+            for name in ("异动轨迹", "重点跟踪"):
+                hit, = before[name]["members"]
+                self.assertIs(hit["active"], status == "eligible")
+                self.assertFalse(hit["formal"])
+        obs["valid_until"] = DAY + "T15:45:00+08:00"
+        stale = views(batch(row) | {"as_of": obs["valid_until"]}, session)
+        for name in ("异动轨迹", "重点跟踪"):
+            self.assertFalse(stale[name]["members"][0]["active"])
+        self.assertTrue(all(e["active"] for e in events))
 
     def test_research_age_is_per_rule_and_not_a_signal(self):
         r = [packet("leader_rank", 1, "rank"),

@@ -1,6 +1,7 @@
 """End-to-end synthetic point-in-time pool packets, never a real universe."""
 from datetime import datetime
 from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -12,7 +13,7 @@ import json
 
 from tests.test_frontier import SCAN, SHAPE, DAY, training
 from tests.test_workbench import fixture
-from tianshu.archive import backup, save
+from tianshu.archive import backup, list_runs, save
 from tianshu.pipeline import analyze, _fingerprint
 from tianshu.pool_archive import _previous, public_pools
 
@@ -97,6 +98,37 @@ def published():
                for k in (first, other)]
     market["catchup"] = issue(sectors=entries(dict(name=stock["sector"], main_inflow_cny=1000000,
                                                    seals=entries(sealed), members=entries(*members))))
+    return data, ref, permit
+
+
+def mixed_scope():
+    """Eight verified trades including ST, plus two separately evidenced non-trades."""
+    data, ref, permit = published()
+    market = data["market"]
+    master = permit["master"]["securities"]
+    first = data["evidence"][0]["entity_id"]
+    stages = market["system_picks"]["payload"]["stages"]
+    for i in range(6):
+        key = f"SZ:stock:99008{i}"
+        q, stock = (deepcopy(data[k][0]) for k in ("observations", "evidence"))
+        q["entity_id"] = q["payload"]["entity_id"] = key
+        stock["entity_id"] = stock["bar"]["entity_id"] = stock["bar"]["payload"]["entity_id"] = key
+        stock.update(name=("ST合成" if i == 0 else f"合成{i}"), is_st=i == 0, sector="合成其他行业")
+        if i == 0:
+            stock["bar"]["payload"].update(high=Decimal("10.5"), upper_limit=Decimal("10.5"),
+                                           low=Decimal("9.5"), lower_limit=Decimal("9.5"), limit_pct=5)
+        master[key] = dict(master[first], name=stock["name"], is_st=stock["is_st"], sector=stock["sector"])
+        ref["closes"][key] = ref["reference_closes"][key] = 10
+        data["observations"].append(q)
+        data["evidence"].append(stock)
+        stages["items"].append(dict(entity_id=key, stage="excluded", evidence_ref=f"test-stage-{i}"))
+        stages["count"] += 1
+    master["SZ:stock:990086"] = dict(master[first], name="合成停牌", trade_status="suspended", tradable=False)
+    master["SZ:stock:990087"] = dict(master[first], name="合成无成交", trade_status="no_trade", tradable=False,
+                                     volume_shares=0, amount_cny=0, evidence_ref="test-zero")
+    market["breadth"]["payload"].update(universe_size=10, qualified_observed=8, qualified_flat=7)
+    for k in ("system_picks", "shortline", "preseal", "catchup"):
+        market[k]["payload"].update(universe_count=10, observed_count=8)
     return data, ref, permit
 
 
@@ -189,6 +221,58 @@ class PoolInputTests(TestCase):
         restored = self.db.with_suffix(".copy")
         backup(self.db, restored)
         self.assertEqual(view, public_pools(restored, NOW, False, row["signal_id"], row["snapshot_id"]))
+
+    def test_only_proven_non_trades_are_outside_the_scanned_rows(self):
+        inputs = mixed_scope()
+        view = project(self.db, inputs)
+        saved, = list_runs(self.db, NOW)
+        self.assertEqual((saved["breadth"]["qualified_observed"], saved["breadth"]["universe_size"]), (8, 10))
+        self.assertEqual([v["reason"] for v in saved["excluded"]], ["停牌", "全天无成交"])
+        self.assertEqual(next(r for r in saved["rows"] if r["name"] == "ST合成")["status"], "blocked")
+        pools = {p["name"]: p for p in view["pools"]}
+        self.assertEqual([r["entity_id"] for r in pools["系统精选"]["members"]],
+                         ["SZ:stock:990098", "SZ:stock:990099"])
+        self.assertEqual(pools["封板前哨"]["warned_count"], 1)
+        self.assertEqual(pools["补涨链"]["state"], "ready")
+        self.assertEqual(pools["短线信号"]["state"], "missing")  # No previous trading day evidence.
+        for issue in ("omit-st", "partial", "shrink", "overcount", "direction"):
+            data, ref, permit = deepcopy(inputs)
+            packet = data["market"]["system_picks"]["payload"]
+            if issue == "omit-st":
+                packet["stages"]["items"].pop(2)
+                packet["stages"]["count"] -= 1
+            elif issue == "partial":
+                packet["observed_count"] = 7
+            elif issue == "shrink":
+                packet["universe_count"] = 8
+            elif issue == "overcount":
+                packet["observed_count"] = 10
+            else:
+                data["market"]["breadth"]["payload"].update(qualified_flat=6, qualified_down=1)
+            result = project(self.db.with_suffix("." + issue), (data, ref, permit))
+            self.assertEqual(next(p for p in result["pools"] if p["name"] == "系统精选")["state"], "missing")
+        # Display labels cannot authorise a smaller scanned set at archive time.
+        data, ref, permit = inputs
+        for issue in ("duplicate", "replace-st", "request-failed", "unknown", "nonzero", "clear-st", "remove"):
+            run = analyze(data, ref, NOW, permit)
+            if issue == "duplicate":
+                run["excluded"][1] = run["excluded"][0]
+            elif issue == "replace-st":
+                run["excluded"][1].update(entity_id="SZ:stock:990080", name="ST合成")
+            elif issue == "request-failed":
+                run["excluded"][1].update(reason="请求失败")
+            elif issue == "clear-st":
+                next(r for r in run["rows"] if r["name"] == "ST合成")["status"] = "eligible"
+            elif issue == "remove":
+                del run["excluded"]
+                run["breadth"]["universe_size"] = 8
+            else:
+                evidence = json.loads(run["session_evidence"])
+                stock = evidence[1]["securities"]["SZ:stock:990087"]
+                stock.update({"trade_status": "unknown"} if issue == "unknown" else {"volume_shares": 1})
+                run["session_evidence"] = json.dumps(evidence)
+            with self.subTest(issue=issue), self.assertRaises(ValueError):
+                save(self.db.with_suffix("." + issue), run, NOW)
 
     def test_published_order_preseal_before_first_and_sector_membership(self):
         data, ref, permit = published()

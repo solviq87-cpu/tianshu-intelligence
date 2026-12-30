@@ -62,6 +62,15 @@ def project(run, packet, name=_SHORT, day=_PREVIOUS):
 
 
 class Shortline(TestCase):
+    def test_labeled_warning_stock_retains_the_original_slot_but_is_not_active(self):
+        run, packet = short()
+        run["rows"][1]["name"] = "ＤＲ*ST样本"
+        ids, gaps, details = project(run, packet)
+        self.assertEqual((ids, gaps), ([f"s{i}" for i in range(2, 11)], 0))
+        blocked, = details["inactive"]
+        self.assertEqual((blocked["signal_id"], blocked["active"]), ("s1", False))
+        self.assertEqual(run["rows"][1]["status"], "observe")
+
     def test_filter_before_ten_preserves_rank_and_does_not_fill_risk_vacancy(self):
         run, packet = short()
         run["rows"][1].update(status="blocked", reasons=["测试风险"])
@@ -142,7 +151,8 @@ class Preseal(TestCase):
         self.assertIn("无可计算比例", project(run, packet, _ALERT)[2]["reason"])
         for events in ([event(0, "auction", "09:25", "11:00")], [event(0, "seal", "09:40")],
                        [event(0, "surge", "15:21")], [event(1, "rush", "10:00")] * 2,
-                       [event(0, "manual", "10:00")], [event(2, "surge", "09:30")]):
+                       [event(0, "manual", "10:00")], [event(2, "surge", "09:30")],
+                       [event(0, "seal", "12:01")], [event(1, "rush", "15:03")]):
             packet["payload"]["events"] = listed(events)
             with self.subTest(events=events), self.assertRaises(ValueError):
                 project(run, packet, _ALERT)

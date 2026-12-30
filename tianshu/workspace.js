@@ -74,7 +74,7 @@ function renderLookup(area,saved){
     if(lookupScope==="session"){
       $("batch").parentElement.hidden=true;
       $("mode").textContent=tape?sessionMode(tape):"";
-      $("caption").textContent=tape?stamp(tape.as_of)+" · "+tape.phase+" · 仅观察，按回车展开首条":"仅查询本机盘中记录";
+      $("caption").textContent=tape?stamp(tape.as_of)+" · "+tape.phase+" · 按回车展开首条":"仅查询本机盘中记录";
       if(!tape){
         $("lookup-count").textContent=issue;
         box.replaceChildren();
@@ -129,7 +129,7 @@ function renderLookup(area,saved){
       issue=next?.unavailable||"尚无盘中留档，无法核对当前报价。";
       daily=tape?sessionDaily(tape):new Map();
       match();restoreScroll(saved);saved=null;
-      workspaceTimer=tape?.mode==="intraday"?setTimeout(refreshTape,conserve()?15000:5000):null;
+      workspaceTimer=tape?.mode==="intraday"?setTimeout(refreshTape,Math.min(conserve()?15000:5000,tape.refresh_after_ms??Infinity)):null;
     }catch{
       if(request.signal.aborted||!field.isConnected)return;
       workspaceTimer=null;
@@ -179,7 +179,7 @@ async function summarizeSession(batch){
     // Only the server can confirm which quotes and events are still valid.
     const live=data.mode==="intraday";
     recheckPulse=live&&(c.available>0||data.rows.some(r=>r.events.some(e=>e.active)));
-    node.innerHTML=`<p>${sessionMode(data)} · ${esc(stamp(data.as_of))} · ${esc(data.phase)} · 仅观察${live?" · 核对于 "+esc(clock(data.checked_at)):""}</p>
+    node.innerHTML=`<p>${sessionMode(data)} · ${esc(stamp(data.as_of))} · ${esc(data.phase)} · ${data.formal?"核对时有有效信号":"核对时暂无有效信号"}${live?" · 核对于 "+esc(clock(data.checked_at)):""}</p>
       ${separate?"<p>与所选日线不同批，单独核对。</p>":""}
       <p>可见报价 ${c.available} / ${c.total}　重点 ${c.focus}　${moves.length?"有异动原件 "+moves.length+" 只":"暂无有效异动原件"}</p>
       ${(data.screens||[]).map(s=>`<p>${screenLabel(s)}</p>`).join("")}

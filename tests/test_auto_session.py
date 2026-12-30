@@ -203,3 +203,40 @@ class SessionWorkerTests(TestCase):
         self.assertEqual(self.cycle()["session"]["state"], "closed")
         self.assertEqual(len(self.calls), 1)
         self.assertFalse(self.db.exists())
+
+    def test_incremental_trigger_uses_local_policy_and_actual_received_ticks(self):
+        from tests.test_session_selection import history
+        from tests.test_session_signals import confirmed, pending
+        history(self.db)
+        data, self.permit, _ = confirmed()
+        # No focus interval is due. Receiving the scan must not refetch either price.
+        data["focus"] = []
+        self.plan = live_profile(self.url, data, self.permit)
+        self.plan["intraday"]["signal_policy"] = self.permit["signal_policy"]
+        self.plan["intraday"]["refresh"].update(batch_size=2, limits=dict(market=2, focus=2, event=1))
+        self.plan["routes"]["moves"] = endpoint(self.url+"moves", "unit-quote", "unit-origin")
+        self.samples = data["clock_samples"]
+        first, other, move = [wire(x) for x in data["observations"]]
+        quotes = {A: first, B: other}
+        self.values["primary"] = lambda q: _canonical([quotes[k] for k in q["entity_id"]]).encode()
+        self.values["moves"] = [move]
+        self.clock = Clock("09:59:53")
+        self.assertFalse(self.cycle()["session"]["formal"])
+        self.assertEqual(pending(self.db, self.clock()), [])
+        screen = wire(data["screen"])
+        screen["payload"].pop("known_at")
+        for q in screen["payload"]["quotes"]["items"]:
+            q.pop("observation_id")
+            q.pop("received_time")
+        self.values["moves"] = _canonical([screen]).encode()
+        self.clock = Clock("10:00:01")
+        accepted = self.cycle()["session"]
+        self.assertTrue(accepted["formal"], accepted)
+        view = public_session(self.db, self.clock(), False)
+        row = view["rows"][0]
+        self.assertTrue(row["formal"])
+        only, = pending(self.db, self.clock())
+        self.assertEqual(row["intraday_signals"][0]["signal_id"], only["signal_id"])
+        self.assertEqual(only["state"], "待审核")
+        received = [k for name, query in self.calls if name == "primary" for k in query["entity_id"]]
+        self.assertCountEqual(received, [A, B])

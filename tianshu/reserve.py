@@ -11,6 +11,7 @@ from collections import defaultdict
 from fractions import Fraction
 import re
 
+from contracts.daily_eligibility import warning_name
 from contracts.observation import parse_timestamp
 from .facts import _check, _previous
 from .catchup import _components
@@ -216,6 +217,7 @@ def reserve_projection(run, packet, *, frontier, histories, member):
     ranked = []
     for n, height, quotes in boards:
         waiting = [q for q in quotes if not (n and q[-1]) and -1.5 <= q[1] <= 4
+                   and not warning_name(q[0], rows[q[0]]["name"])
                    and not re.search(r"^S|^\*ST|退", rows[q[0]]["name"], re.I)]
         waiting.sort(key=lambda q: -(q[2]*2 + q[1]))
         for quote in waiting[:6]:

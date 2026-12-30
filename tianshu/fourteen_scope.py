@@ -9,6 +9,7 @@ from fractions import Fraction
 from functools import reduce
 import re
 
+from contracts.daily_eligibility import warning_name
 from contracts.observation import parse_timestamp
 from .daily_patterns import _bars, _number, _positive
 from .facts import _check, _previous, _text
@@ -106,7 +107,7 @@ def _flows(inputs, rows, threshold):
                "大单主力净额与占比不符")
         _check(_positive((row.get("bar") or {}).get("float_cap_cny")) in (None, cap),
                "大单市值与日线不符")
-        if cap < 4_000_000_000 or re.search(r"^(?:S|\*ST)|退", row["name"], re.I):
+        if cap < 4_000_000_000 or warning_name(key, row["name"]) or re.search(r"^(?:S|\*ST)|退", row["name"], re.I):
             continue
         caps[key] = _rounded(float(cap)/1e8, 1)
         if (not key[-6:].startswith(("30", "68")) and 0 < 100*(price/prior-1) < 8
@@ -123,8 +124,6 @@ def scope(run, packet, histories, catchup, trend):
     if receipt is None:
         return None
     data, rows, sealed = receipt
-    if (run.get("breadth") or {}).get("qualified_observed", len(rows)) != len(rows):
-        return None
     for group in (catchup, trend):
         _check(isinstance(group, list) and identities(group) <= rows.keys(), "补涨或趋势身份与本批不符")
     raw = data["raw_scan"]

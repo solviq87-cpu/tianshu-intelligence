@@ -6,6 +6,8 @@ server.js 459, 901–926, 5852–5908, 27785–90 and _shortline.js 58–81, 105
 
 from datetime import date
 
+from contracts.daily_eligibility import warning_name
+from contracts.observation import parse_timestamp
 from .daily_patterns import _count
 from .facts import _check, _scheduled_closure
 from .pool_receipt import identities, market_receipt, missing, projection, sequence
@@ -45,13 +47,20 @@ def shortline_projection(run, packet, *, previous_day, member, scan=None):
     _check(rotation.get("previous_trade_date") in (None, previous_day), "原件与板块轮动相邻交易日冲突")
     previous = sequence(p["previous_seals"])
     prior = rotation.get("previous_streaks", {})
+    earlier = None
     if scan is not None:
         _check(p["candidates"] is None and p["preselection"] is None, "复算短线不可混入已有榜单")
         if "missing" in scan:
             return missing(_NAME, run, scan["missing"])
         _check(scan["sealed"] == sealed, "短线信号与系统精选的涨停池不同")
+        records = scan["published"]
+        if not records and scan.get("preselection") is not None:
+            earlier = scan["preselection"]
+            _check(parse_timestamp(earlier["known_at"]) < parse_timestamp(packet["source_time"]),
+                   "当批短线证据早于预选归档")
+            records = earlier["items"]
         original = []
-        for item in scan["published"]:
+        for item in records:
             key = item["entity_id"]
             if key in sealed and key not in prior and (previous is None or key in previous):
                 return missing(_NAME, run, "缺昨日连板高度")
@@ -70,7 +79,7 @@ def shortline_projection(run, packet, *, previous_day, member, scan=None):
     fallback = sequence(p["preselection"])
     if p["preselection"] is not None and fallback is None:
         return missing(_NAME, run, "原预选归档不完整")
-    names = original or fallback
+    names = original if original or earlier is not None else fallback
     if names is None and scan is not None and scan.get("initial_preselection"):
         return projection(_NAME, [], member, f"{basis}，{stage}。复算终选为空，已核实当日预选尚未形成", stage=stage)
     if names is None:
@@ -80,6 +89,8 @@ def shortline_projection(run, packet, *, previous_day, member, scan=None):
            "须提供有序证券与连板依据")
     _check(identities([i["entity_id"] for i in names]) <= rows.keys(), "候选不在同批全量行情")
     origin = "规则复算终选" if scan is not None else "终选" if original else "预选"
+    if earlier is not None:
+        origin = f"预选（{earlier['known_at']} 已归档，复算终选为空）"
     kept = []
     for rank, entry in enumerate(names, 1):
         key, n = entry["entity_id"], _count(entry["streak"])
@@ -91,6 +102,9 @@ def shortline_projection(run, packet, *, previous_day, member, scan=None):
             _check(n == prior[key] + 1, "原件与同批连板高度冲突")
         if stage == "亢奋期" and n >= 3:
             continue
-        kept.append((rows[key], [f"原{origin}第 {rank} 位，{n} 连板", basis, stage]))
+        row = rows[key]
+        if warning_name(key, row.get("name")) and row["status"] != "blocked":
+            row = dict(row, status="blocked", reasons=["证券简称含风险警示或退市标记", *row["reasons"]])
+        kept.append((row, [f"原{origin}第 {rank} 位，{n} 连板", basis, stage]))
     reason = f"{basis}，{stage}。仅亢奋期排除三连板及以上，按原{origin}顺序取前十"
     return projection(_NAME, kept[:10], member, reason, stage=stage)

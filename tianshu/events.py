@@ -190,6 +190,10 @@ def _append(con, data, event, signal, permit, now, on_change):
                     VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                 (mode, signal, key, previous, root, document, _utc(now), hold, record, _canonical(permit),
                  _fingerprint([mode, signal, root, _utc(now), hold, event, permit])))
+    if mode == "daily" and hold:
+        from .notice_queue import session_hold
+        session_hold(con, now, event["entity_id"], hold,
+                     _fingerprint([mode, signal, root, _utc(now), hold, event, permit]), permit["valid_until"])
     if mode == "daily" and on_change and (hold or prior):
         # The original first-known time stays on the event. Only the local
         # association with the signal becomes actionable at import time.

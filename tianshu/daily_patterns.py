@@ -565,11 +565,13 @@ class QuantRanks:
         self.sectors = {}
 
     def finish(self, run, relay):
-        breadth = run.get("breadth") or {}
+        from .pool_receipt import complete_traded_scope
         rows = run["rows"]
-        if not (breadth.get("qualified_observed") == breadth.get("universe_size") == len(rows)):
+        if not complete_traded_scope(run):
             return
-        if self.turnover and self.rates.keys() == {row["entity_id"] for row in rows}:
+        # Two-day turnover ranks require a rate for the entire universe.
+        # A non-trading day cannot stand in for a reported zero turnover.
+        if self.turnover and not run.get("excluded") and self.rates.keys() == {row["entity_id"] for row in rows}:
             ordered = sorted(self.rates.values(), reverse=True)
             boundary = ordered[min(100, len(ordered)) - 1]
             tied = len(ordered) > 100 and boundary == ordered[100]

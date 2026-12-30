@@ -9,8 +9,8 @@ from hashlib import sha256
 from contracts.daily_eligibility import DailyFacts, RiskReview, SnapshotKey, assess_daily, valid_score
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, daily_measures, normalized_id, verify_daily
-from .facts import (_LOW_COVERAGE, _bound_payload, _canonical, _check, _fingerprint,
-                    _scheduled_closure, _simulated_source, _text)
+from .facts import (_LOW_COVERAGE, _announcements, _risk, _bound_payload, _canonical, _check, _fingerprint,
+                    _scheduled_closure, _simulated_source, _text, traded_scope)
 from .strategy import evaluate, observed_breadth
 from .market import context_evidence, daily_bar
 from .charts import validate_minutes
@@ -32,50 +32,6 @@ def _proof(data, day, batch, cutoff):
     return known
 
 
-def _risk(record):
-    if not isinstance(record, dict):
-        return "unknown", "缺少风险依据"
-    _check(record.keys() <= {"covered", "blocked", "reason"}, "风险证据含未核验字段")
-    reason = record.get("reason")
-    if record.get("blocked") is True:
-        return "block", reason if _text(reason, allow_risk_marker=True) else "触发硬风险"
-    if record.get("covered") is True and record.get("blocked") is False and _text(reason):
-        return "clear", reason
-    return "unknown", "覆盖或审核依据不足"
-
-
-def _announcements(record, entity, cutoff):
-    if record is None:
-        return "unknown", "公告覆盖未知"
-    _check(isinstance(record, dict) and record.keys() <= {"covered", "source", "items"},
-           "公告汇总格式有误或含未核验字段")
-    if "items" not in record:
-        return "unknown", "公告覆盖未知"
-    _check(isinstance(record["items"], list), "公告明细必须为数组")
-    complete = record.get("covered") is True and _text(record.get("source"))
-    titles, blocked_titles = [], []
-    for item in record["items"]:
-        _check(isinstance(item, dict) and item.get("entity_id") == entity,
-               "公告与证券身份不符")
-        _check(item.keys() <= {"entity_id", "title", "published_at", "known_at", "blocked"},
-               "公告记录含未核验字段")
-        published = parse_timestamp(item.get("published_at"))
-        known = parse_timestamp(item.get("known_at"))
-        _check(published <= known <= cutoff, "公告发布时间或首次获知时间不符")
-        hard = item.get("blocked") is True
-        has_title = _text(item.get("title"), allow_risk_marker=hard)
-        complete &= has_title and type(item.get("blocked")) is bool
-        if hard:
-            blocked_titles.append(item["title"] if has_title else "存在已确认的公告风险")
-        if has_title:
-            titles.append(item["title"])
-    if blocked_titles:
-        return "block", "；".join(blocked_titles)
-    if not complete:
-        return "unknown", "公告覆盖或研判不完整"
-    return "clear", "；".join(titles) or "已核对覆盖范围，无相关公告"
-
-
 def _check_session(data, ref, permit, day, cutoff):
     """All external evidence must have been knowable at the original decision."""
     calendar, master = permit.get("calendar"), permit.get("master")
@@ -94,8 +50,8 @@ def _check_session(data, ref, permit, day, cutoff):
     _check(calendar.get("is_open") is True
            and parse_timestamp(calendar.get("session_close")) == parse_timestamp(ref["session_close"]),
            "独立日历不支持该交易日或收盘时刻")
-    securities = master.get("securities")
-    _check(isinstance(securities, dict) and securities.keys() == ref["closes"].keys(),
+    securities = traded_scope(master)
+    _check(securities.keys() == ref["closes"].keys(),
            "当日证券名册没有覆盖同一核对范围")
     for record in data["evidence"]:
         stock = securities[record["entity_id"]]
@@ -261,6 +217,9 @@ def _run(data, ref, now, permit):
     _check(len(records) == len(by_key) and by_key.keys() == ref["closes"].keys(),
            "证券证据重复、缺失或超出核对范围")
     _authorize(data, ref, permit, day.isoformat(), now, cutoff)
+    master = permit["master"]["securities"] if data["mode"] != "synthetic" else {}
+    excluded = [dict(entity_id=k, name=v["name"], reason="停牌" if v["trade_status"] == "suspended" else "全天无成交")
+                for k, v in sorted(master.items()) if k not in by_key]
     market = data["market"]
     _check(market.keys() <= {"trade_date", "batch_id", "known_at", "source", "scores", "risk",
                              "breadth", "context", "next_session", "rotation", *_POOL_PACKETS},
@@ -292,6 +251,9 @@ def _run(data, ref, now, permit):
     if "breadth" in market:
         market_scores, breadth = _market_breadth(
             market, market_scores, quotes, close_time, verified, market_time, "decision_at" in data)
+        _check(breadth["universe_size"] >= len(master)
+               and breadth["universe_size"] - breadth["qualified_observed"] >= len(excluded),
+               "独立市场分母或合格覆盖与已证未交易名册冲突")
         if breadth["score"] is None and market_state == "clear":
             market_state, market_reason = "unknown", _LOW_COVERAGE
     # Delivery order is not part of the identity of a batch.
@@ -382,6 +344,7 @@ def _run(data, ref, now, permit):
         "trade_date": day.isoformat(), "batch_id": batch, "source": ref["source"],
         "mode": data["mode"], "as_of": decision_at, "expires_at": data["expires_at"],
         **({"breadth": breadth} if breadth else {}),
+        **({"excluded": excluded} if excluded else {}),
         **({"context": context} if context else {}),
         **({"next_session": next_session} if next_session else {}),
         **({"verified_at": ref["as_of"]} if "decision_at" in data else {}),

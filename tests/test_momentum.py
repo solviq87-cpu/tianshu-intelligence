@@ -1,8 +1,13 @@
 """Synthetic, isolated intraday receipts. No external data or trading actions."""
 
 from copy import deepcopy
+from datetime import datetime
 from decimal import Decimal
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from tianshu.momentum import _tie_break, momentum_prefilter, momentum_projection
 from tianshu.pool_archive import _previous
@@ -61,6 +66,33 @@ def fixture(n=2):
     return run, packet, histories
 
 
+def tied_fixture():
+    """Same intraday quote metrics, distinct previous net flows. No supplied scores."""
+    run, packet, histories = fixture()
+    p = packet["payload"]
+    universe = []
+    for i, q in enumerate(p["quotes"]["items"]):
+        key = q["entity_id"]
+        q["float_cap_cny"] = 6000000000
+        day, close, bars = DAY, Decimal("10"), []
+        for j in range(94):
+            day = _previous(day)
+            step = 1 if j < 6 else -1 if j == 6 else 0
+            old = close - step * Decimal(".05")
+            bars.insert(0, dict(entity_id=key, trade_date=day, as_of=day+"T15:30:00+08:00",
+                                open=old, prior=old, low=min(old, close), high=max(old, close)+Decimal(".05"),
+                                close=close, volume=20_000_000, limit_pct=10, turnover=6))
+            close = old
+        histories[key] = bars + histories[key][-1:]
+        net = 2000000 if i else -2000000
+        funds = [dict(trade_date=d, main_net_cny=net if d != DAY else 0, big_net_cny=0, super_net_cny=0)
+                 for d in (bars[-2]["trade_date"], bars[-1]["trade_date"], DAY)]
+        universe.append(dict(entity_id=key, listed_on="2020-01-02", funds=funds))
+    p.update(stages=None, candidates=dict(raw_scan=dict(
+        model_state="cold", known_at=at("09:59:50"), evidence_ref="test-only", universe=listed(universe))))
+    return run, packet, histories
+
+
 def project(run, packet, histories, session=None):
     data, annotations = momentum_projection(run, packet, member=_member, histories=histories, session=session)
     return (*data[NAME], annotations[NAME])
@@ -76,6 +108,126 @@ def published(data):
 
 
 class Momentum(TestCase):
+    def test_synthetic_raw_scan_freezes_at_ingest_and_is_reused_at_close(self):
+        from tests.test_session_selection import close_inputs, screen_fixture, DAY as day, ts
+        from tianshu.archive import backup, save
+        from tianshu.pipeline import _canonical, _fingerprint, analyze
+        from tianshu.session_store import ingest_session, public_session
+
+        def daily(date, bar=None):
+            data, ref, _ = close_inputs(date)
+            data["mode"] = ref["source"] = "synthetic"
+            del ref["quote_origin"], ref["benchmark"]
+            for q, stock in zip(data["observations"], data["evidence"]):
+                q["source"] = "synthetic"
+                raw = stock["bar"]["payload"]
+                raw["open"] = 10
+                if not bar:
+                    continue
+                price, prior = bar["close"], bar["prior"]
+                q["payload"].update(close_cny_unadjusted=price, reference_close_cny=prior)
+                ref["closes"][q["entity_id"]], ref["reference_closes"][q["entity_id"]] = price, prior
+                raw.update(close=price, open=prior, high=bar["high"], low=bar["low"], volume=bar["volume"],
+                           upper_limit=round(prior*Decimal("1.1"), 2), lower_limit=round(prior*Decimal(".9"), 2))
+                stock.update(turnover_pct=bar["turnover"], amount=bar["volume"]*price)
+                data["market"]["breadth"]["payload"].update(qualified_flat=2*int(price == prior),
+                        qualified_up=2*int(price > prior), qualified_down=2*int(price < prior))
+            return data, ref, datetime.fromisoformat(ref["as_of"])
+
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        db = Path(folder.name) / "synthetic.sqlite"
+        _, tied, histories = tied_fixture()
+        dates = [day]
+        for _ in range(94):
+            dates.insert(0, _previous(dates[0]))
+        for date, bar in zip(dates[:-1], next(iter(histories.values()))):
+            data, ref, now = daily(date, bar)
+            save(db, analyze(data, ref, now), now)
+
+        snapshot, permit, now = screen_fixture()
+        snapshot, permit = json.loads(_canonical([snapshot, permit]).replace("unit-", "synthetic-"), parse_float=Decimal)
+        screen = snapshot["screen"]
+        p = screen["payload"]
+        snapshot["mode"] = permit["mode"] = p["mode"] = "synthetic"
+        permit["local_analysis_and_archive"] = False
+        source = tied["payload"]["candidates"]["raw_scan"]
+        source["known_at"] = ts("09:59:52")
+        for q, tick, stock in zip(p["quotes"]["items"], snapshot["observations"], source["universe"]["items"]):
+            q.update(float_cap_cny=6000000000, observation_id=_fingerprint(tick))
+            stock["entity_id"] = q["entity_id"]
+            for f, d in zip(stock["funds"], dates[-3:]):
+                f["trade_date"] = d
+        p.update(stages=None, candidates=dict(raw_scan=source), max_items=1)
+        self.assertTrue(ingest_session(db, snapshot, permit, now, demo=True))
+        view = public_session(db, now, True)
+        self.assertEqual(view["screens"][0]["order"], [snapshot["observations"][1]["entity_id"]])
+        (winner,) = [r["screens"][0] for r in view["rows"] if r.get("screens")]
+        self.assertEqual((winner["first_price"], winner["formal"]), ("10.4", False))
+        self.assertIn("同分排序值 44", winner["first_reasons"][2])
+        data, ref, now = daily(day)
+        del p["kind"], p["valid_until"]
+        for q in p["quotes"]["items"]:
+            del q["observation_id"]
+        p.update(current_seals=listed([]), known_at=ref["as_of"])
+        screen.update(source_time=ref["as_of"], received_time=ref["as_of"])
+        data["market"]["momentum"] = screen
+        with patch("tianshu.momentum.momentum_ranking", side_effect=AssertionError):
+            save(db, analyze(data, ref, now), now)
+        backup(db, db.with_suffix(".backup"))
+
+    def test_resolve_ties_from_same_batch_without_prefilled_candidates_or_close(self):
+        run, packet, history = tied_fixture()
+        p = packet["payload"]
+        p["max_items"] = 1
+        before = deepcopy((run, packet, history))
+        members, gaps, _ = project(run, packet, history)
+        self.assertEqual((run, packet, history), before)
+        self.assertEqual((gaps, [m["signal_id"] for m in members]), (0, ["sig1"]))
+        self.assertIn("同分排序值 44（同批原始量价资金复算，未收盘", members[0]["reasons"][2])
+        self.assertFalse(members[0]["formal"])
+        for bars in history.values():
+            bars.pop()
+        self.assertEqual(project(run, packet, history)[0], members)
+        a, b = p["candidates"]["raw_scan"]["universe"]["items"]
+        a["funds"], b["funds"] = b["funds"], a["funds"]
+        reversed_flow, gaps, _ = project(run, packet, history)
+        self.assertEqual((gaps, [m["signal_id"] for m in reversed_flow]), (0, ["sig0"]))
+        # A missing original does not prove a neutral observation.
+        history[a["entity_id"]].pop(0)
+        self.assertEqual(project(run, packet, history)[:2], ([], 2))
+        p["quotes"]["items"][1]["speed_pct"] = 1
+        self.assertEqual(project(run, packet, history)[1], 0)
+
+    def test_raw_tie_inputs_reject_future_data_mixed_order_and_conflicting_flows(self):
+        for bad in ("future", "unreceived", "mixed", "extras", "stages", "basis", "later", "funds", "amount", "stock"):
+            run, packet, history = tied_fixture()
+            p = packet["payload"]
+            raw = p["candidates"]["raw_scan"]
+            a, b = raw["universe"]["items"]
+            if bad == "future":
+                raw["known_at"] = at("10:00:01")
+            elif bad == "unreceived":
+                raw["known_at"] = at("09:59:45")
+            elif bad == "mixed":
+                p["candidates"].update(listed([]))
+            elif bad == "extras":
+                a["score"] = 100
+            elif bad == "stages":
+                p["stages"] = listed([])
+            elif bad == "basis":
+                history[a["entity_id"]][0]["price_basis"] = "adjusted"
+            elif bad == "later":
+                history[a["entity_id"]][0]["as_of"] = at("10:00:01")
+            elif bad == "funds":
+                a["funds"][-1]["main_net_cny"] = 1
+            elif bad == "amount":
+                a["funds"][-1]["super_net_cny"] = -200000001
+            else:
+                a["entity_id"] = b["entity_id"]
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                project(run, packet, history)
+
     def test_percent_is_scaled_before_clip_and_only_breaks_ties(self):
         self.assertEqual(_tie_break(None, 0, 0, 6, 3), 17)
         self.assertEqual(_tie_break((100, 100, 5), 0, 0, 6, 3), 92)
@@ -128,7 +280,8 @@ class Momentum(TestCase):
         self.assertTrue(momentum_prefilter(q | dict(pct=2, turnover_pct=15), "main", 35)["hit"])
         self.assertTrue(momentum_prefilter(q | dict(entity_id="SZ:stock:309999"), "gem", 35)["hit"])
         for patch in (dict(pct=8), dict(speed_pct=-1), dict(turnover_pct=1), dict(turnover_pct=16),
-                      dict(amount_cny=199999999), dict(name="*ST样本"), dict(entity_id="SH:stock:689999")):
+                      dict(amount_cny=199999999), dict(name="*ST样本"), dict(name="XR *ＳＴ 样本"),
+                      dict(entity_id="SH:stock:689999")):
             self.assertFalse(momentum_prefilter(q | patch, "all", 35)["hit"])
         q["float_cap_cny"] = 3_490_000_000
         members, gaps, details = project(run, packet, h)

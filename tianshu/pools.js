@@ -43,10 +43,13 @@ function renderPools(area,data){
     if(relayFacts.has(poolRow))facts.push(relayFacts.get(poolRow));
     if(proof.wash)facts.push({...proof.wash,group:"洗盘观察",name:"洗盘、中继与吸筹核对"});
     const groups=[...new Set(facts.map(x=>x.group))];
-    node.innerHTML=`<div class="section-head"><span>${badge(row.status)}　${esc(row.reasons.join(" · "))}</span>
+    node.innerHTML=`<div class="section-head"><span>日线原判 ${badge(row.status)}　${esc(row.reasons.join(" · "))}</span>
       <button class="text-link" data-open-stock="${esc(poolRow)}">查看原判与行情 →</button></div>
       <p class="muted">${proof.history_count?"本次连续窗口 "+proof.history_count+" 根，始于 "+esc(proof.first_date):"缺当日完整价格区间，未接续历史窗口"}
       ${data.session_at?" · 盘中批次 "+esc(clock(data.session_at)):" · 无同批盘中留档"}</p>
+      ${(proof.intraday_signals||[]).map(s=>`<p>盘中信号 ${esc(s.signal_id.slice(0,10))} · 第 ${s.version} 版 · ${esc(s.state)}
+        <br>${esc(s.name)} · ${esc(clock(s.first_at))} · 原判 ${price(s.first_price)} 元
+        <br>${esc(s.reasons.join(" · "))}</p>`).join("")}
       ${Object.entries(proof.frontier||{}).map(([name,entry])=>
         `<details class="proof-group"><summary class="section-head"><b>${esc(name)} · 原模型</b>
         <span>${({calculated:"已核算",excluded:"未通过",missing:"待补"})[entry.state]} ${icon("down")}</span></summary>
@@ -81,7 +84,7 @@ function renderPools(area,data){
       return `<button class="pool-item" data-pool-member="${esc(m.signal_id)}">
         <span><b>${esc(r.name)}</b><small>${esc(code(r))} · ${esc(r.sector)}</small></span>
         <span>${price(r.price)}　<span class="${changeClass(r)}">${esc(r.pct)}%</span></span>
-        ${badge(r.status)}<small>${esc(m.reasons.join(" · "))}</small></button>`;
+        ${badge(m.status||r.status)}<small>${esc(m.reasons.join(" · "))}</small></button>`;
     };
     $("pool-members").innerHTML=(members.map(entry).join("")||
       `<p class="empty">${pool.members.length?"当前搜索没有匹配结果":pool.state==="ready"?"本批 0 只命中":"暂无可确认的名单"}</p>`)
