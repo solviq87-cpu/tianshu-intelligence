@@ -123,6 +123,20 @@ class SessionWorkerTests(TestCase):
         self.assertEqual(view["screens"][0]["count"], 1)
         self.assertFalse(view["rows"][0]["screens"][0]["formal"])
 
+    def test_session_ends_between_quota_reservation_and_network(self):
+        from tianshu.collection import Reader
+        save = Reader.save
+
+        def delayed(reader):
+            save(reader)
+            self.clock.time += timedelta(seconds=2)
+
+        for start in ("11:29:59", "14:59:59"):
+            self.clock = Clock(start)
+            with patch.object(Reader, "save", delayed):
+                self.assertEqual(self.cycle()["session"]["state"], "rejected")
+        self.assertFalse(self.calls)
+
     def test_intraday_only_loop_crosses_lunch_and_never_calls_daily(self):
         del self.plan["daily_at"], self.plan["routes"]["daily"], self.plan["routes"]["reference"]
         self.clock = Clock("11:30:03")

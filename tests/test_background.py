@@ -1,0 +1,139 @@
+"""Only disposable local storage, injected wall clocks and loopback sources."""
+from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
+from unittest import TestCase, skipUnless
+from unittest.mock import patch
+
+from tests.test_auto_events import daily, Subscription
+from tests.test_collection import endpoint, feeds, inputs
+from tianshu.background import launch, request_stop, schedule_status
+from tianshu.collection import Reader
+from tianshu.maintenance import status
+from tianshu.scheduler import run
+
+
+@skipUnless(os.name == "posix" and hasattr(os, "fork"), "requires a POSIX local scheduler")
+class BackgroundTests(TestCase):
+    def setUp(self):
+        self.db = Path(self.enterContext(TemporaryDirectory())) / "local.sqlite"
+        self.plan, _, at = inputs("http://127.0.0.1:1/")
+        self.at = at - timedelta(hours=2)
+
+    def start(self):
+        def start(ready):
+            run(self.db, self.plan, clock=lambda: self.at, ready=ready,
+                current=lambda: not self.db.with_suffix(".revoked").exists())
+        child = launch(start)
+        self.addCleanup(self.reap, child)
+        return child
+
+    def reap(self, child):
+        try:
+            if not os.waitpid(child, os.WNOHANG)[0]:
+                self.db.with_suffix(".revoked").touch()
+                self.assertTrue(os.waitpid(child, 0)[0])
+        except ChildProcessError:
+            pass
+
+    def wait_for_exit(self, child, expected):
+        limit = monotonic() + 5
+        while monotonic() < limit:
+            pid, code = os.waitpid(child, os.WNOHANG)
+            if pid:
+                self.assertEqual(os.waitstatus_to_exitcode(code), expected)
+                return
+            sleep(.03)
+        self.fail("scheduler did not exit")
+
+    def test_single_detached_instance_stop_restart_and_revocation(self):
+        db = self.db
+        self.assertIsNone(schedule_status(db))
+        child = self.start()
+        self.assertEqual(os.getsid(child), child)
+        with self.assertRaises(ValueError):
+            self.start()
+        data = status(db, self.at, False)["schedule"]
+        self.assertEqual(data["state"], "running")
+        self.assertNotIn("token", json.dumps(data))
+        self.assertNotIn("schedule", status(db, self.at, True))
+        request_stop(db)
+        self.wait_for_exit(child, 0)
+        stopped = schedule_status(db)
+        self.assertEqual((stopped["state"], stopped["next_at"]), ("stopped", None))
+        with self.assertRaises(ValueError):
+            request_stop(db)
+        child = self.start()
+        self.assertEqual(schedule_status(db)["state"], "running")
+        db.with_suffix(".revoked").touch()
+        self.wait_for_exit(child, 1)
+        self.assertEqual(schedule_status(db)["state"], "failed")
+
+    def test_start_requires_valid_grant_and_lost_lock_is_not_live(self):
+        self.plan["automated_collection"] = False
+        with self.assertRaises(ValueError):
+            self.start()
+        self.assertIsNone(schedule_status(self.db))
+        self.plan["automated_collection"] = True
+        def crashed(ready):
+            def done():
+                ready()
+                os._exit(7)
+            run(self.db, self.plan, clock=lambda: self.at, ready=done)
+        self.wait_for_exit(launch(crashed), 7)
+        self.assertEqual(schedule_status(self.db)["state"], "unknown")
+        with self.assertRaises(ValueError):
+            request_stop(self.db)
+
+    def test_sunday_midnight_does_not_skip_monday(self):
+        self.at = datetime.fromisoformat("2026-07-05T23:59:59.999999+08:00")
+        self.plan.update(valid_from="2026-07-05T17:00:00+08:00", valid_until="2026-07-08T00:00:00+08:00")
+        seen, stop = [], Event()
+
+        def receive(item):
+            seen.append(item["state"])
+            self.at += timedelta(microseconds=2)
+            if len(seen) == 2:
+                stop.set()
+
+        with patch.object(stop, "wait", side_effect=AssertionError("skipped trading day")):
+            run(self.db, self.plan, clock=lambda: self.at, report=receive, stop=stop)
+        self.assertEqual(seen, ["closed", "waiting"])
+
+    def test_late_event_response_is_rejected_but_cadence_survives_midnight(self):
+        calls, replies = [], {}
+        url = self.enterContext(feeds(replies, calls))
+        daily(self.db, "2026-07-06")
+        src = Subscription()
+        self.at = src.now.replace(hour=23, minute=59, second=58)
+        plan, _, _ = inputs(url)
+        plan.update(events=src.plan["events"] | dict(start_at="00:00", end_at="23:59:59"),
+                    valid_from="2026-07-06T07:00:00+08:00", valid_until=src.plan["valid_until"])
+        plan["sources"].extend(src.plan["sources"])
+        plan["routes"]["events"] = endpoint(url+"events", "unit-notices", "unit-origin") | dict(min_interval_ms=30000)
+
+        def delayed(query):
+            self.at += timedelta(seconds=2)
+            return dict(batch_id="test-only", source="unit-notices", upstream="unit-origin", after=0, events=[])
+
+        replies["events"] = delayed
+        stop, seen = Event(), []
+
+        def receive(result):
+            seen.append(result["state"])
+            if len(seen) == 2:
+                stop.set()
+
+        with patch.object(stop, "wait", side_effect=AssertionError("missed rollover")):
+            run(self.db, plan, clock=lambda: self.at, report=receive, stop=stop)
+        self.assertEqual(seen, ["rollover", "waiting"])
+        self.assertEqual([k for k, _ in calls], ["events"])
+        reader = Reader(self.db, plan, lambda: self.at)
+        self.assertEqual(reader.state["jobs"]["events"]["state"], "rejected")
+        with self.assertRaises(ConnectionRefusedError):
+            reader.request("events", "daily")
+        self.assertEqual(len(calls), 1)

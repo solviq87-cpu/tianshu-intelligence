@@ -44,6 +44,37 @@ function tabTiming(samples){
     over_1s_ratio:ordered.length?ordered.filter(v=>v>1000).length/ordered.length:null};
 }
 
+function scheduleSummary(schedule){
+  if(!schedule)return "";
+  const stateLabel=(values,key)=>typeof key==="string"&&Object.hasOwn(values,key)?values[key]:"状态待核";
+  const time=value=>{
+    if(typeof value!=="string"||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
+        ||!Number.isFinite(Date.parse(value)))return "待核";
+    return esc(stamp(new Date(value).toISOString()).split(".")[0]);
+  };
+  const process=stateLabel({running:"运行中",stopping:"正在停止",stopped:"已停止",
+    failed:"运行失败",unknown:"状态待核"},schedule.state);
+  const common={waiting:"等待任务时点",closed:"休市",pause:"暂停",finished:"本轮结束",
+    capacity:"可用空间不足",conflict:"证据冲突，暂停处理",timeout:"请求超时",rate_limit:"请求限流",
+    unavailable:"来源不可用",rejected:"核验未通过",failed:"任务失败",partial:"缺证，待补齐"};
+  const labels={
+    session:["盘中观测",{prepared:"盘前准备完成",observed:"仅观察",partial:"部分缺证，仅观察"}],
+    close:["选股与复盘",{new:"已冻结",resume:"续跑后已冻结",complete:"已核对原冻结记录"}],
+    events:["公告",{events:"已核对本批回包，覆盖待核",partial:"缺少关联依据"}],
+    study:["学习日报",{new:"已留档",complete:"已核对原报告"}]
+  };
+  const jobs=Object.entries(labels).map(([key,[name,states]])=>{
+    const job=schedule.jobs?.[key];
+    if(!job)return "";
+    return `<p>${name} · ${stateLabel({...common,...states},job.state)}<br><small class="muted">${time(job.at)}</small></p>`;
+  }).join("");
+  const running=schedule.state==="running";
+  return `<h3>后台调度 · ${process}</h3>
+    <p class="muted">北京时间 · 最近核对 ${time(schedule.checked_at)}
+    ${running?"<br>下次检查 "+time(schedule.next_at):""}</p>
+    ${jobs?"<small>最近任务记录</small>"+jobs:`<p>${running?"等待任务":"暂无可核对的任务记录"}</p>`}`;
+}
+
 function operationSummary(report){
   const {batches:b,coverage:c,stages:s,capacity:disk}=report;
   const count=v=>v==null?"待测":String(v);
@@ -72,7 +103,7 @@ function operationSummary(report){
       disk.enough===true?`<p class="muted">达到指定容量 ${format(disk.required_bytes)}。</p>`:
       '<p class="muted">未指定可用容量下限。</p>'}`:"";
   const label=({historical:"历史回放",intraday:"当日盘中",synthetic:"合成样例"})[report.mode]||"未取得观测";
-  return batch+capacityText+`<h3>盘中接收 · ${label}</h3>
+  return scheduleSummary(report.schedule)+batch+capacityText+`<h3>盘中接收 · ${label}</h3>
     <p>${report.unavailable?esc(report.unavailable):c.roster==null?"无可核对的盘中观测":
       `名册 ${c.roster} 只，报价可见 ${count(c.available)}，失败 ${count(c.failed)}。观测时近十分钟内有效 ${count(c.received_10m)} 只，重点 ${count(c.focus_received)} / ${count(c.focus)}。`}</p>
     <p class="muted">${marketWindow(c.market)} ${report.clock_state?esc(report.clock_state)+"。":""}本人核对用时含人工操作，不推算实际送达延迟。</p>

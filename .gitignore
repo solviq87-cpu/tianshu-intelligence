@@ -18,6 +18,7 @@ logs/
 *.tsb
 *.writer.lock
 *.service.lock
+*.scheduler.lock
 *.sqlite-journal
 *.sqlite-wal
 *.sqlite-shm

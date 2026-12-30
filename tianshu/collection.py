@@ -46,6 +46,15 @@ def _replace(path, raw):
                 os.unlink(f.name)
 
 
+def runtime(db, *, create=True):
+    folder = db.parent / "runtime"
+    if create:
+        folder.mkdir(mode=0o700, exist_ok=True)
+    _check(folder.absolute() == folder.resolve() and folder.stat().st_uid == os.geteuid()
+           and not folder.stat().st_mode & 0o077, "采集运行目录须仅本人可用")
+    return folder
+
+
 def _endpoint(route, sources):
     _check(route.keys() == {"url", "source", "upstream", "daily_limit", "min_interval_ms"}
            and type(route["daily_limit"]) is int and route["daily_limit"] > 0
@@ -173,11 +182,7 @@ class Reader:
         now = clock()
         self.day = now.astimezone(CHINA).date().isoformat()
         self._valid(now)
-        folder = db.parent / "runtime"
-        folder.mkdir(mode=0o700, exist_ok=True)
-        _check(folder.absolute() == folder.resolve() and folder.stat().st_uid == os.geteuid()
-               and not folder.stat().st_mode & 0o077, "采集运行目录须仅本人可用")
-        self.path = folder / (db.name + ".collection")
+        self.path = runtime(db) / (db.name + ".collection")
         self.state = dict(day=self.day, config=_fingerprint(plan), budgets={}, receipts={}, jobs={})
         if self.path.exists() or self.path.is_symlink():
             record = decode(private_read(self.path))
@@ -192,6 +197,13 @@ class Reader:
                 # audit alongside that day's immutable response bodies.
                 if "event_cursor" in saved:
                     self.state["event_cursor"] = saved["event_cursor"]
+                # Midnight resets the daily quota, never a minimum request interval.
+                self.state["budgets"] = {key: dict(count=0, last=usage["last"])
+                                         for key, usage in saved["budgets"].items() if "last" in usage}
+                events = saved["jobs"].get("events", {})
+                if (saved["config"] == self.state["config"] and "next" in events
+                        and parse_timestamp(events["next"]) > now):
+                    self.state["jobs"]["events"] = events
                 archive = self.path.with_name(self.path.name + "." + saved["day"])
                 if archive.exists():
                     _check(decode(private_read(archive)) == record, "历史采集记录冲突")
@@ -232,6 +244,14 @@ class Reader:
         query = dict(trade_date=self.day, batch_id=plan["batch_id"], mode=mode, **filters)
         sent = self.clock()
         self._valid(sent)
+        if mode == "intraday":
+            from .session import market_phase
+            phase = market_phase(sent)
+            _check(phase == filters["phase"] and phase not in ("午休", "收盘及盘后")
+                   and (phase != "盘前" or kind == "context"), "发出前盘中阶段已变化")
+        if kind == "events":
+            from .auto_events import next_events
+            _check(next_events(plan, sent, {}) == sent, "发出前已过公告订阅时段")
         end = parse_timestamp(plan["valid_until"])
         if kind == "study":
             end = min(end, parse_timestamp(plan["study"]["grant"]["valid_until"]))

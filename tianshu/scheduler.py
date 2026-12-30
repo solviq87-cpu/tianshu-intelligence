@@ -1,4 +1,5 @@
 """Single local coordinator. The workbench and rule modules never fetch a feed."""
+from contextlib import nullcontext
 from datetime import datetime, time, timedelta, timezone
 import json
 from pathlib import Path
@@ -6,7 +7,7 @@ from threading import Event
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from . import owner_cli
+from . import background, owner_cli
 from .archive import _utc
 from .auto_close import EvidenceConflict, _window, auto_close
 from .auto_events import collect_events, next_events
@@ -140,10 +141,13 @@ def _execute(reader, key, action):
     return jobs[key]
 
 
-def _cycle(db, plan, clock, required_bytes, current, finished):
+def _cycle(db, plan, clock, required_bytes, current, finished, worker):
     if required_bytes is not None and not capacity(db, required_bytes)["enough"]:
+        _check(not worker or worker.started, "调度启动时可用空间不足")
         return {"state": "capacity"}
     reader = Reader(db, plan, clock, current)
+    if worker:
+        worker.start(clock())
     events = {}
     if "events" in plan:
         events["events"] = _execute(reader, "events", lambda: collect_events(reader, db, required_bytes))
@@ -152,7 +156,10 @@ def _cycle(db, plan, clock, required_bytes, current, finished):
 
 def _market(db, reader, required_bytes, finished):
     plan = reader.plan
-    local = reader.checked_time().astimezone(CHINA)
+    local = reader.clock().astimezone(CHINA)
+    if local.date().isoformat() != reader.day:
+        return {"state": "rollover"}
+    reader._valid(local)
     if _scheduled_closure(local.date()):
         return {"state": "closed"}
     live = "intraday" in plan and local.time() < time(15)
@@ -188,36 +195,47 @@ def _market(db, reader, required_bytes, finished):
     return summary
 
 
-def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, report=None, current=None):
+def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, report=None,
+        current=None, ready=None):
     """Run in a dedicated process independent of browsers. No OS installation."""
     clock = clock or (lambda: datetime.now(timezone.utc))
+    external_wait = stop is not None
     stop = stop or Event()
     db = Path(db)
+
+    def active():
+        return not (stop.is_set() or worker and worker.stopping()) and (not current or current())
+
     try:
         validate(plan)
         _close_at(plan)
         end = parse_timestamp(plan["valid_until"])
         start = parse_timestamp(plan["valid_from"])
-        with _exclusive(db, "scheduler", required_bytes):
+        with (_exclusive(db, "scheduler", required_bytes) as fd,
+              (nullcontext() if once else background.Worker(db, fd, ready)) as worker):
             last = previous = None
             finished = {}
-            while not stop.is_set():
+            while not stop.is_set() and not (worker and worker.stopping()):
                 now = clock()
+                if last and now >= end:
+                    break
                 _check(start <= now < end and (last is None or last <= now),
                        "授权未生效、已到期或本机时钟回拨")
                 if current:
                     _check(current(), "本人配置或许可已变化，自动采集已暂停")
-                result = _cycle(db, plan, clock, required_bytes, current, finished)
+                result = _cycle(db, plan, clock, required_bytes, active, finished, worker)
                 if report and result != previous:
                     report(result)
                 previous = result
-                if once or stop.is_set():
+                if once or stop.is_set() or worker.stopping():
                     return result
                 last = clock()
                 _check(last >= now, "本机时钟回拨")
                 if last >= end:
                     break
                 today = last.astimezone(CHINA).date()
+                if today != now.astimezone(CHINA).date():
+                    continue
                 midnight = datetime.combine(today + timedelta(days=1), time(), CHINA)
                 due = datetime.combine(today, _close_at(plan), CHINA)
                 if "session" in result or result.get("state") == "pause":
@@ -234,23 +252,51 @@ def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, rep
                     wake = midnight
                 if "events" in result:
                     wake = min(wake, next_events(plan, last, result["events"]))
-                stop.wait(max(0, (min(wake, midnight, end)-last).total_seconds()))
+                wake = min(wake, midnight, end)
+                worker.update(last, wake, result)
+                if external_wait:
+                    stop.wait(max(0, (wake-last).total_seconds()))
+                else:
+                    # Recheck wall time after system sleep, even on a long market break.
+                    while last < wake and active():
+                        stop.wait(min(1, (wake-last).total_seconds()))
+                        tick = clock()
+                        _check(tick >= last, "本机时钟回拨")
+                        last = tick
     except _INVALID as exc:
         raise ValueError("自动采集暂停，请核对许可、配置、时钟、单实例锁及恢复记录") from exc
 
 
 def arguments(commands):
     parser = commands.add_parser("schedule", help="核准后在独立进程定时采集并冻结选股、复盘")
-    parser.add_argument("profile", type=Path)
-    parser.add_argument("--once", action="store_true", help="只处理当前到期的一轮")
+    parser.add_argument("profile", type=Path, nargs="?")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="只处理当前到期的一轮")
+    mode.add_argument("--background", action="store_true", help="本人核准后脱离终端持续运行")
+    mode.add_argument("--stop", action="store_true", help="请求停止本库调度，无需原配置")
     return parser
 
 
 def execute(args):
+    if args.stop:
+        _check(args.profile is None, "停止时只需指定业务库")
+        owner_cli.verify(args.db)
+        background.request_stop(args.db)
+        print("已请求停止本库调度，请用 status 确认已停止。")
+        return
+    _check(args.profile, "需要本人核准的采集配置")
     raw = private_read(args.profile)
     owner_cli.verify(args.db)
 
     def emit(summary):
         print(json.dumps(summary, ensure_ascii=False), flush=True)
-    run(args.db, decode(raw), once=args.once, required_bytes=args.required_bytes,
-        report=emit, current=lambda: private_read(args.profile) == raw)
+
+    def start(ready=None):
+        run(args.db, decode(raw), once=args.once, required_bytes=args.required_bytes,
+            report=None if ready else emit, current=lambda: private_read(args.profile) == raw, ready=ready)
+
+    if args.background:
+        background.launch(start)
+        print("本库后台调度已启动。")
+    else:
+        start()
