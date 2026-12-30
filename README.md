@@ -43,6 +43,12 @@ python3 -B -m tianshu schedule private/collection.json --db private/tianshu.sqli
 - 来源按应用 JSON 合同返回数据。context 提供原授权格式中的 calendar 和 master，休市仅回 calendar。daily 提供 snapshot 和 quote_origin，支持原有日线快照内沪深收盘原表。独立 reference 提供原核对表的 session_close、as_of、closes、reference_closes、benchmark。各自须有真实原件、上游及接收证据。主源不能决定独立基准价格。远端不能声明本机获准。
 - 本机首次收齐时间用于当日判定。任一路缺证或冲突不出正式结果。通过后原规则、风险、选股、收盘复盘和具备依据的次日计划一同冻结。超时或限流按预算补缺，完整原件冲突暂停本批核实。当日重启沿用同一配置和原库。不要删除、替换或随业务库回滚同目录 runtime 下的私有额度和到件记录。按许可保管及到期处理原件、摘要和时刻。
 
+## 隔夜公告和更正
+
+仅获准持续读取关联事件时配置 routes.events 与 events。后者含起日 start_date、北京时间 start_at（含）、end_at（不含）、间隔 interval_seconds、官方来源 official_sources（空数组或仅列该路获准的官方来源）。原有日线批次名在同一来源订阅期内保持一致。阶段切换、午休和非交易日不代替公告时段。没有相应的当日或既往原判，程序不拉取该订阅。
+
+请求只含交易日期、批次名、用途、起日和已接收的连续偏移 after，不发送持仓、价格提醒、原判或个人标识。响应含 source、upstream、batch_id、after 和按增量顺序排列的 events。使用原事件合同，省略 received_time、known_at，由本机实收时填写。更正沿首次事件关联，跨日和中断恢复先核已存原件，再续取。空页、失败和缺失均不能证明公告无风险，订阅不替代日线原始公告覆盖证据。见[关联及恢复用例](tests/test_auto_events.py)。
+
 ## 收盘后的自动学习日报
 
 当日选股与复盘先独立冻结。缺少单独的研究许可时省略 study 和 routes.study，正常日线不等研究。本人核准后可在同一份采集配置填写 study 的 start_date、horizons、costs、evaluation 和独立 grant，格式与原 study 相同。grant 使用 daily、明确起止交易日、授权截止、实际来源、使用和留档依据。不得用虚拟成本替代实证。

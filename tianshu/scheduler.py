@@ -9,6 +9,7 @@ from tools.verify_daily import CHINA
 from . import owner_cli
 from .archive import _utc
 from .auto_close import EvidenceConflict, _window, auto_close
+from .auto_events import collect_events, next_events
 from .auto_session import collect_session, next_tick
 from .auto_study import collect_study
 from .session import market_phase
@@ -139,8 +140,19 @@ def _execute(reader, key, action):
     return jobs[key]
 
 
-def _cycle(db, plan, clock, required_bytes, current):
-    local = clock().astimezone(CHINA)
+def _cycle(db, plan, clock, required_bytes, current, finished):
+    if required_bytes is not None and not capacity(db, required_bytes)["enough"]:
+        return {"state": "capacity"}
+    reader = Reader(db, plan, clock, current)
+    events = {}
+    if "events" in plan:
+        events["events"] = _execute(reader, "events", lambda: collect_events(reader, db, required_bytes))
+    return events | _market(db, reader, required_bytes, finished)
+
+
+def _market(db, reader, required_bytes, finished):
+    plan = reader.plan
+    local = reader.checked_time().astimezone(CHINA)
     if _scheduled_closure(local.date()):
         return {"state": "closed"}
     live = "intraday" in plan and local.time() < time(15)
@@ -152,18 +164,27 @@ def _cycle(db, plan, clock, required_bytes, current):
         return {"state": "finished"}
     elif local.time() < _close_at(plan):
         return {"state": "waiting"}
-    if required_bytes is not None and not capacity(db, required_bytes)["enough"]:
-        return {"state": "capacity"}
-    reader = Reader(db, plan, clock, current)
     if live:
         name = "session-" + phase
         job = _execute(reader, name, lambda: collect_session(reader, db, _rights(reader, "intraday"),
                                                             _context, required_bytes))
         return {"session": dict(job, phase=phase)}
-    result = _execute(reader, "close", lambda: collect_close(reader, db, required_bytes))
-    summary = {"close": result}
-    if "study" in plan and result["state"] in ("new", "resume", "complete"):
-        summary["study"] = _execute(reader, "study", lambda: collect_study(reader, db, required_bytes))
+    # A later news check must not re-run the same day's research or decisions.
+    # On a fresh process, always confirm committed work against the actual archive.
+    if finished.get("day") != reader.day:
+        finished.clear()
+        finished["day"] = reader.day
+    summary = {}
+    for name, task in (("close", collect_close), ("study", collect_study)):
+        if name == "study" and ("study" not in plan or "close" not in finished):
+            break
+        if name not in finished:
+            job = _execute(reader, name, lambda: task(reader, db, required_bytes))
+            if job["state"] in ("new", "resume", "complete"):
+                finished[name] = job
+        else:
+            job = finished[name]
+        summary[name] = job
     return summary
 
 
@@ -179,13 +200,14 @@ def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, rep
         start = parse_timestamp(plan["valid_from"])
         with _exclusive(db, "scheduler", required_bytes):
             last = previous = None
+            finished = {}
             while not stop.is_set():
                 now = clock()
                 _check(start <= now < end and (last is None or last <= now),
                        "授权未生效、已到期或本机时钟回拨")
                 if current:
                     _check(current(), "本人配置或许可已变化，自动采集已暂停")
-                result = _cycle(db, plan, clock, required_bytes, current)
+                result = _cycle(db, plan, clock, required_bytes, current, finished)
                 if report and result != previous:
                     report(result)
                 previous = result
@@ -210,6 +232,8 @@ def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, rep
                     wake = parse_timestamp(result["close"]["next"])
                 else:
                     wake = midnight
+                if "events" in result:
+                    wake = min(wake, next_events(plan, last, result["events"]))
                 stop.wait(max(0, (min(wake, midnight, end)-last).total_seconds()))
     except _INVALID as exc:
         raise ValueError("自动采集暂停，请核对许可、配置、时钟、单实例锁及恢复记录") from exc
