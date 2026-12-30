@@ -66,20 +66,22 @@ def request(kind, entities, day, *, start=None, stage=None, batch=False):
     return BASE + "auction/snapshot", dict(params, stage=stage or "final")
 
 
-def _envelope(status, payload):
+def _envelope(status, payload, *, items=True):
     body = payload if isinstance(payload, dict) else {}
     code = body.get("code")
     if status == 429 or code == 4001:
         raise ServiceError("daily_limited" if body.get("message") == "daily_limited" else "rate_limited")
     if status in (401, 403) or (type(code) is int and 2000 <= code < 3000):
         raise ServiceError("denied")
+    if code == 4040:
+        raise ServiceError("not_ready")
     if type(code) is int and 1000 <= code < 4000:
         raise ServiceError("not_ready" if code == 3002 else "invalid")
     if (type(status) is int and 500 <= status < 600) or code in (5001, 5002, 5003):
         raise ServiceError("unavailable")
     if not (type(status) is int and status == 200 and type(code) is int and code == 0
             and _text(body.get("request_id")) and isinstance(body.get("message"), str)
-            and isinstance(body.get("data"), dict) and isinstance(body["data"].get("item"), list)):
+            and isinstance(body.get("data"), dict) and (not items or isinstance(body["data"].get("item"), list))):
         raise ServiceError("invalid")
     return body["data"]
 

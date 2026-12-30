@@ -1,13 +1,13 @@
 """Financial-API binding for the existing Reader and its one durable quota journal."""
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _source_id
-from .facts import _canonical, _check, _fingerprint, _utc
-from . import ths
+from .facts import _canonical, _check, _fingerprint, _text, _utc
+from . import ths, ths_market, ths_signals, ths_news
 from .collection_state import RequestPending, _replace, private_read
 from .session import market_phase
 
@@ -16,19 +16,50 @@ ENDPOINTS = dict(daily=ths.BASE + "prices/historical-batch", primary=ths.BASE + 
                  auction=ths.BASE + "auction/snapshot")
 
 
+_SUPPLY = {k: module for module in (ths_market, ths_signals, ths_news) for k in module.ENDPOINTS}
+ENDPOINTS.update({k: "https://" + HOST + m.ENDPOINTS[k] for k, m in _SUPPLY.items()})
+
+
+def _queries(opts, now):
+    """Resolve dates once for the local session. Never discover an unapproved page."""
+    day = now.astimezone(CHINA).date()
+    midnight = datetime.combine(day, time.min, CHINA)
+    dates = {"$day": day.isoformat(), "$midnight_ms": (midnight-ths._EPOCH)//ths._MS,
+             "$compact_day": day.strftime("%Y%m%d")}
+    result = {}
+    for entry in opts.get("supplements", []):
+        _check(isinstance(entry, dict) and entry.keys() == {"kind", "params", "evidence_ref"}
+               and isinstance(entry["params"], dict) and _text(entry["evidence_ref"])
+               and isinstance(entry["kind"], str) and entry["kind"] in _SUPPLY,
+               "补充路由、许可或参数不符")
+        kind = entry["kind"]
+        module = _SUPPLY[kind]
+        params = {k: dates.get(v, v) if isinstance(v, str) else v for k, v in entry["params"].items()}
+        kwargs = {"now": now} if module is ths_market else {}
+        query = module.request(kind, params, **kwargs)
+        key = "proof-" + _fingerprint([kind, query])
+        _check(key not in result, "重复补充请求")
+        result[key] = kind, query
+    return result
+
+
 def native_route(plan, name):
     return plan["routes"].get(name, {}).get("url") == ENDPOINTS[name]
 
 
 def validate_routes(plan):
     opts = plan["financial_api"]
-    _check(opts.keys() == {"key_file", "valid_seconds", "auction"}
+    _check(opts.keys() - {"supplements"} == {"key_file", "valid_seconds", "auction"}
            and isinstance(opts["key_file"], str) and Path(opts["key_file"]).is_absolute()
            and type(opts["valid_seconds"]) is int and 0 < opts["valid_seconds"] <= 86400
            and type(opts["auction"]) is bool, "须指定私有密钥文件、时效和竞价许可")
     daily = native_route(plan, "daily")
     live = native_route(plan, "primary")
     _check((daily or live) and (live or not opts["auction"]), "同花顺路由不符")
+    if "supplements" in opts:
+        _check(daily and isinstance(opts["supplements"], list) and opts["supplements"]
+               and len(opts["supplements"]) <= plan["routes"]["daily"]["daily_limit"],
+               "仅可逐项启用预算内的日线补证")
     if live:
         _check(plan["intraday"]["refresh"]["batch_size"] == 1,
                "快照仅有批次最新时刻，盘中按单股核实")
@@ -51,12 +82,18 @@ def credential(plan):
 
 def _fetch(reader, route, kind, entities, phase=None, **options):
     url, query = ths.request(kind, entities, reader.day, **options)
+    def parse(status, body, at):
+        return ths.parse(kind, entities, reader.day, status, body, at, **options)
+    return _authorized(reader, route, url, query, parse, phase)
+
+
+def _authorized(reader, route, url, query, parse, phase=None):
     mode = "intraday" if phase else "daily"
     status, body, received, raw = reader._read_route(route, mode, {"phase": phase},
                                                       native=(urlsplit(url), query))
     usage = reader.state["budgets"][HOST]
     try:
-        packet = ths.parse(kind, entities, reader.day, status, body, received, **options)
+        packet = parse(status, body, received)
     except ths.ServiceError as error:
         if error.reason in ("daily_limited", "denied", "invalid"):
             usage["paused"] = error.reason
@@ -71,6 +108,32 @@ def _fetch(reader, route, kind, entities, phase=None, **options):
     if phase:
         _check(market_phase(received) == phase, "盘中阶段已变化")
     return packet, received, raw
+
+
+def _supplement(reader, key, kind, query):
+    # Supplementary news may contain HTML, full text or enriched content
+    # outside the approved fields. Retain only mapped facts and a hash.
+    module = _SUPPLY[kind]
+
+    def parse(status, body, at):
+        data = ths._envelope(status, body, items=False)
+        return module.parse(kind, query, data, at)
+
+    def load():
+        result, received, raw = _authorized(reader, "daily", ENDPOINTS[kind], query, parse)
+        receipt = dict(kind=kind, result=result, at=_utc(received), request=key,
+                       digest=sha256(raw).hexdigest())
+        encoded = _canonical(receipt).encode()
+        _check(b"presigned_url" not in encoded.lower() and b"x-amz-signature" not in encoded.lower(),
+               "拒绝保存下载凭据")
+        return key, receipt, received, encoded
+
+    def verify(receipt, at):
+        _check(receipt["kind"] == kind and receipt["at"] == _utc(at) and receipt["request"] == key,
+               "补证路由或收件时刻不符")
+        return module, kind, receipt["result"]
+
+    return reader.once(key, verify, load=load)
 
 
 def session_prices(reader, entities, phase):
@@ -166,6 +229,7 @@ def _stock(reader, ev, bar, tick, origin):
 
 def daily_quote(reader, securities):
     """Use one approved data leg, without ever using it as its own benchmark."""
+    queries = _queries(reader.plan["financial_api"], reader.checked_time())
     entities = sorted(securities)
     bars, ticks = {}, {}
     try:
@@ -181,6 +245,8 @@ def daily_quote(reader, securities):
             return reader._read_route("daily_fallback", "daily", {})
         raise
 
+    proofs = [_supplement(reader, key, kind, query) for key, (kind, query) in queries.items()]
+
     def inputs(data, at):
         snapshot = data["snapshot"]
         _check(data.keys() == {"snapshot"} and "observations" not in snapshot
@@ -188,9 +254,11 @@ def daily_quote(reader, securities):
                and len(snapshot["evidence"]) == len(entities)
                and {e["entity_id"] for e in snapshot["evidence"]} == set(entities),
                "补充依据名册或来源异常")
-        origin = _fingerprint({k: v for k, v in reader.state["receipts"].items() if k.startswith("ths-")})
+        origin = _fingerprint({k: v for k, v in reader.state["receipts"].items() if k.startswith(("ths-", "proof-"))})
         snapshot["observations"] = [_stock(reader, ev, bars[ev["entity_id"]], ticks[ev["entity_id"]], origin)
                                     for ev in snapshot["evidence"]]
+        for module, kind, result in proofs:
+            module.reconcile(kind, result, snapshot)
         return dict(snapshot=snapshot, quote_origin=dict(upstream=HOST, evidence_ref=origin)), at
     quote, received = reader.once("daily_inputs", inputs)
     return "daily", quote, received, _canonical(quote).encode()
