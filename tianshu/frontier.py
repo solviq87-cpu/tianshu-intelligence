@@ -21,7 +21,7 @@ import re
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, normalized_id
 from .facts import _previous
-from .daily_patterns import _bars, _near_limit
+from .daily_patterns import _bars, _kd_series, _near_limit
 from .pool_filters import scan_order
 
 
@@ -190,11 +190,8 @@ def _run(closes, strict):
 
 def _oscillators(c, low, high):
     k = d = 50.0
-    for i in range(8, len(c)):
-        floor, top = min(low[i-8:i+1]), max(high[i-8:i+1])
-        if top > floor:
-            k = (2/3)*k + (1/3)*((c[i]-floor)/(top-floor)*100)
-            d = (2/3)*d + (1/3)*k
+    for k, d in _kd_series(c, low, high):
+        pass
     series = c[-81:]
     fast = slow = series[0]
     signal = 0.0

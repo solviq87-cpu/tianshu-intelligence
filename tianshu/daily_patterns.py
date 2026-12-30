@@ -12,7 +12,7 @@ from datetime import date
 from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from fractions import Fraction as F
 from itertools import groupby, takewhile
-from math import fsum
+from math import floor, fsum
 import re
 
 from contracts.observation import parse_timestamp
@@ -368,6 +368,54 @@ def _fourteen(row, bars, f, ma, left, session, profit_info):
     return rules
 
 
+def _kd_series(c, low, high):
+    """Shared nine-bar oscillator for the original trend and shape rules."""
+    k = d = 50.0
+    for i in range(8, len(c)):
+        floor, top = min(low[i-8:i+1]), max(high[i-8:i+1])
+        if top > floor:
+            k = (2/3)*k + (1/3)*((c[i]-floor)/(top-floor)*100)
+            d = (2/3)*d + (1/3)*k
+            yield k, d
+
+
+def _trend_score(bars, channel, m5, m20, drawdown, small, steady):
+    """Rank valid trend candidates only. V6_BO analysis.js 709–789, 1222–69, 1311–41."""
+    c, low, high = ([float(b[k]) for b in bars] for k in ("close", "low", "high"))
+    price = bars[-1]["close"]
+    m60 = _mean(bars[-60:], "close")
+    recent = list(_kd_series(c, low, high))[-5:]
+    kd = 0
+    if recent:
+        k, d = recent[-1]
+        change = -4 if k <= d else 0
+        for (pk, pd), (ck, cd) in reversed(list(zip(recent, recent[1:]))):
+            if pk <= pd and ck > cd or pk >= pd and ck < cd:
+                change = 6 if ck > cd else -6
+                break
+        kd = change - 8 * (_one_decimal(k) >= 85)
+    volume = 0
+    if _all(bars, 20, "volume") and bars[-1]["volume"]:
+        bar = bars[-1]
+        ratio = bar["volume"] / _mean(bars[-20:], "volume")
+        upper = 1 - max(price, bar["open"]) / bar["high"]
+        lift = m5 > _mean(bars[-10:-5], "close") * F(201, 200)
+        if ratio >= F(3, 2) and upper >= F(1, 50) and price < bar["high"] * F(199, 200):
+            volume = -4
+        elif lift and ratio >= F(13, 10) and price >= (bar["high"] + bar["low"]) / 2:
+            volume = 6
+        elif lift and ratio < F(9, 10):
+            volume = 4
+    move = 100 * (price / bars[-21]["close"] - 1)
+    # Every successful channel has positive flow and stands above the 20-day average.
+    points = (30 + 7 + 8 + (10 if price > m60 else -10) + 12 * (m5 > m20 > m60)
+              + min(15, max(-12, move * F(2, 3))) + max(-6, (25-drawdown) * F(4, 5))
+              + 8 * (price >= _high(bars[-20:]) * F(199, 200))
+              + (10 if steady else 6 if small else 0) + {"强势": 14, "V反": 10}.get(channel, 0))
+    return dict(trend_score=max(0, min(100, floor(points + kd + volume + F(1, 2)))),
+                kdj_points=kd, volume_points=volume, channel=channel)
+
+
 def _trends(row, bars, f, strong):
     cap = _positive(f.get("float_cap_cny"))
     names = ("趋势轨道", "稳态上行", "小阳线")
@@ -382,7 +430,11 @@ def _trends(row, bars, f, strong):
                            for a, b in zip(bars[-21:-1], bars[-20:])) / 20)
     swings = sum(abs(v) >= 5 for v in pct)
     calm = amp <= Decimal("5.5") and swings < 4 and not (max(pct) >= 7 and min(pct) <= -7)
-    enough = cap >= 5_000_000_000
+    cap_yi = _one_decimal(cap / 100_000_000)
+    enough = cap_yi >= 50
+    junk = bool(re.search(r"^S|^\*ST|退", row["name"], re.I))
+    restricted = (junk or "N" in row["name"] or "C " in row["name"]
+                  or row["entity_id"][-6:].startswith(("30", "68")))
     base = f"流通市值 {_fmt(cap)} 元须满 50 亿，20 日均振幅 {amp}%，大幅波动 {swings} 天"
     two_days = row.get("turnover") is not None and bars[-2]["turnover"] is not None
 
@@ -393,12 +445,20 @@ def _trends(row, bars, f, strong):
     longest = max((len(list(group)) for up, group in groupby(pct[-8:], lambda p: p > 0) if up), default=0)
     summed = _one_decimal(sum(pct[-8:]))
     bank = "银行" in row["sector"] or "银行" in row["name"]
-    soft = (enough and not bank and calm and small >= 5 and longest >= 4
-            and min(pct[-8:]) >= -3 and max(pct[-8:]) <= 6 and 2 <= summed <= 15)
+    mild = small >= 5 and min(pct[-8:]) >= -3 and max(pct[-8:]) <= 6 and 2 <= summed <= 15
+    consecutive = mild and longest >= 4
+    m5 = _mean(bars[-5:], "close")
+    gentle = (m5 > _mean(bars[-6:-1], "close") * F(1001, 1000)
+              and abs(price - m5) <= m5 * F(3, 100)
+              and all(-6 <= b["pct"] <= 7 and abs(b["close"] - m5) <= m5 * F(6, 100)
+                      for b in bars[-5:]))
+    # Small candles have no flow requirement but share the actual channel's volatility check.
+    stable = min(pct) > -7 if not gentle and strong["hit"] else calm
+    soft = enough and not bank and stable and consecutive
     candle = result("小阳线", soft if two_days else None,
                     f"近 8 根小阳 {small} ≥ 5，最长连涨 {longest} ≥ 4，涨幅之和 {summed}%（2–15%），"
                     f"单日须在 −3% 至 6%，{'银行排除' if bank else '非银行'}"
-                    + ("" if two_days else "，缺两日换手"), run_length=longest)
+                    + ("" if two_days else "，缺两日换手"), run_length=longest, cap_yi=str(cap_yi))
 
     run = len(list(takewhile(lambda i: bars[-i]["close"] > bars[-i-1]["close"], range(1, len(bars)))))
     cumulative = _one_decimal(100 * (price / bars[-run-1]["close"] - 1))
@@ -419,11 +479,6 @@ def _trends(row, bars, f, strong):
     if not two_days or flow is None or len(bars) < 60:
         trend = result("趋势轨道", None, "缺两日换手、主力净额或 60 根日线")
     else:
-        m5 = _mean(bars[-5:], "close")
-        gentle = (m5 > _mean(bars[-6:-1], "close") * F(1001, 1000)
-                  and abs(price - m5) <= m5 * F(3, 100)
-                  and all(-6 <= b["pct"] <= 7 and abs(b["close"] - m5) <= m5 * F(6, 100)
-                          for b in bars[-5:]))
         drawdown = 100 * (1 - price / _high(bars[-60:]))
         channel = "温和" if gentle else "强势" if strong["hit"] else None
         if not channel and (strong["hit"] is None or not _all(bars, 6, "amount")):
@@ -443,6 +498,18 @@ def _trends(row, bars, f, strong):
                            f"{channel or '无适用'}通道，主力净额 {_fmt(flow)} 元 > 0，"
                            f"60 日回撤 {_fmt(drawdown)}%，中期{'通过' if medium else '不符'}，"
                            f"波动{'通过' if stable else '超限'}")
+    if junk:
+        steady = result("稳态上行", False, "风险简称排除")
+    if restricted:
+        trend, candle = (result(name, False, "原预筛排除该板块或简称") for name in ("趋势轨道", "小阳线"))
+    if trend["hit"]:
+        amount = _number(f.get("main_inflow_3d_cny"))
+        tie = 0 if amount is None else int(amount/10000 + F(1, 2))
+        trend.update(_trend_score(bars, channel, m5, m20, drawdown, mild, consecutive), flow_rank=tie)
+        trend["reasons"].append(f"趋势分 {trend['trend_score']}，KDJ {trend['kdj_points']:+}，量价 {trend['volume_points']:+}")
+    for rule in (trend, candle):
+        if rule["hit"]:
+            rule["two_day_turnover"] = _fmt((_number(row["turnover"])+bars[-2]["turnover"])/2)
     return [trend, steady, candle]
 
 
@@ -611,4 +678,15 @@ def _quant(row, bars, f, profit_info, ranks):
             f"成交量较前五日均值 {_fmt(ratio)} > 1.3 倍")
     else:
         add("放量突破二十日高", None, "缺 21 根日线或前五日有效均量")
+    if not excluded and cap and any(r["hit"] is not False for r in rules):
+        # Only compare a contiguous unadjusted history with its own last close.
+        # This adjustment is applied after the two cross-sectional predicates settle.
+        from .volume_profile import _profile, _volumes
+        part = bars[-60:]
+        if len(part) >= 30 and all(b["volume"] for b in part) and _all(part, 20, "pct"):
+            volumes = [float(b["volume"]) for b in part]
+            profile = _profile([float(b["close"]) for b in part], volumes)
+            health = _volumes(volumes, [float(b["pct"]) for b in part[-20:]])[-1]
+            rules[0]["score_adjustments"] = dict(profile=2 * profile,
+                                                 volume={"bad": -4, "warn": -2}.get(health, 0))
     return rules

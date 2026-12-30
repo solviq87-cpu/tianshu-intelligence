@@ -29,7 +29,7 @@ from .research_rules import research_evidence
 
 
 _FIELDS = {
-    "sector_limit_count", "sector_pct", "profit_pct", "seal_amount_cny", "streak", "breaks",
+    "sector_limit_count", "sector_pct", "profit_pct", "seal_amount_cny", "streak", "breaks", "quant_prior",
     "auction_amount_cny", "auction_price", "auction_minutes", "whale", "whale_net_cny",
     "lhb_net_cny", "main_inflow_cny", "main_inflow_3d_cny", "float_cap_cny", "total_cap_cny",
 }
@@ -198,6 +198,9 @@ def validate_inputs(evidence, close, verified, known, replay):
         for key, value in fields.items():
             if key == "whale":
                 _check(type(value) is bool, "席位结论必须有明确的原始判断")
+            elif key == "quant_prior":
+                _check(isinstance(value, dict) and value.get("entity_id") == entity
+                       and _utc(value["known_at"]) <= _utc(claim["known_at"]), "量化平滑前态时点或证券不符")
             elif key == "auction_minutes":
                 _check(isinstance(value, list), "竞价记录须为时序数组")
                 for point in value:
@@ -356,6 +359,7 @@ def capture_pools(con, run_id, run, session):
                     session = dict(session, frozen_momentum=verified)
         rows, receipts, details, bars = [], [], [], []
         ranks = QuantRanks()
+        quant_priors = {}
         for row in run["rows"]:
             entity = row["entity_id"]
             ev = evidence[entity]
@@ -373,6 +377,8 @@ def capture_pools(con, run_id, run, session):
             reading = readings.get(entity)
             features = _features(ev, bar, reading)
             movements[entity] = closing_move(row, window, features.get("float_cap_cny"), ev)
+            if "quant_prior" in features:
+                quant_priors[entity] = features["quant_prior"]
             for proof in features["research"]:
                 item = proof["payload"]
                 if item["field"] == "daily_return_pct":
@@ -392,6 +398,12 @@ def capture_pools(con, run_id, run, session):
                 samples[entity] = window[-120:], features
             if frontier:
                 details[-1]["frontier"] = frontier_row(frontier, row, window, details[-1]["scan"])
+                model = details[-1]["frontier"].get("全市场扫描", {})
+                if model.get("state") == "calculated":
+                    for fact in patterns:
+                        if fact["group"] == "趋势" and fact["name"] == "稳态上行" and fact["hit"]:
+                            fact["zt_pct"] = model["predicted_pct"]
+                            fact["reasons"].append(f"同日模型封板频率 {fact['zt_pct']}%，仅作同连涨天数排序")
         scored = run | {"rows": rows}
         relay = prepare_relay(scored, source["relay"], session=session, histories=histories) if "relay" in source else None
         ranks.finish(scored, relay)
@@ -399,7 +411,7 @@ def capture_pools(con, run_id, run, session):
             scored, source.get("wash_pool"), member=_member, samples=samples,
             previous=_wash_previous(con, run) if "wash_pool" in source else None)
         pools = project_pools(scored, session=session, relay_reviews=receipts, market=source,
-                              wash=(wash, annotations), prepared_relay=relay,
+                              wash=(wash, annotations), prepared_relay=relay, quant_priors=quant_priors,
                               frontier=frontier, histories=histories,
                               previous_day=_prior_day(con, run, source.get("shortline")))
         merge_movements(scored, pools, movements)
