@@ -85,6 +85,13 @@ def research_record(day, *, net=100, at="15:15", last=False):
     return data, ref, permit
 
 
+def stock_packet(stock, **fields):
+    bar = stock["bar"]
+    proof = {k: bar["payload"][k] for k in (
+        "entity_id", "trade_date", "batch_id", "known_at", "upstream", "evidence_ref")}
+    return dict(bar, payload=dict(proof, **fields))
+
+
 def published():
     data, ref, permit = record()
     first = data["evidence"][0]["entity_id"]
@@ -265,6 +272,134 @@ class PoolInputTests(TestCase):
         rules = {r["name"]: r for r in pool["rows"][0]["patterns"]}
         self.assertIsNone(rules["资金持续性"]["hit"])
         self.assertIsNone(rules["相对强弱RS"]["hit"])
+
+    def test_short_window_uses_the_same_volume_and_return_in_both_paths(self):
+        self.previous(5)
+        data, ref, permit = research_record(DAY, last=True)
+        stock, = data["evidence"]
+        stock["amount"] = 10_000_000
+        stock["bar"]["payload"]["volume"] = 1_000_000
+
+        def packet(field, value, unit):
+            return stock_packet(stock, field=field, value=value, unit=unit,
+                                observed_at=ref["session_close"], recorded_at=ref["as_of"])
+
+        for ratio, change in ((2, 6), (1, 5)):
+            stock["research"] = [packet("volume_ratio", ratio, "ratio"),
+                                 packet("daily_return_pct", change, "percent")]
+            run = analyze(data, ref, NOW, permit, db=self.db)
+            self.assertEqual(run["rows"][0]["derived"]["volume_ratio"]["value"], "1")
+            with self.subTest(ratio=ratio, change=change), self.assertRaisesRegex(ValueError, "冲突"):
+                save(self.db, run, NOW)
+        del stock["research"]
+        run = analyze(data, ref, NOW, permit, db=self.db)
+        save(self.db, run, NOW)
+        row, = run["rows"]
+        pool = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
+        result = next(r for r in pool["rows"][0]["patterns"] if r["name"] == "量价齐升")
+        self.assertIs(result["hit"], False)
+        self.assertIn("（6，满足）", result["reasons"][0])
+        self.assertIn("（1.0000，未满足）", result["reasons"][1])
+
+    def test_reported_ratio_and_measurement_cannot_disagree_with_research_without_history(self):
+        for key in ("volume_ratio", "measurements"):
+            data, ref, permit = research_record(DAY, last=True)
+            stock, = data["evidence"]
+            stock[key] = 1 if key == "volume_ratio" else {"volume_ratio": stock_packet(stock, volume_ratio=1)}
+            stock["research"] = [stock_packet(stock, field="volume_ratio", unit="ratio", value=2,
+                                              observed_at=ref["session_close"], recorded_at=ref["as_of"])]
+            run = analyze(data, ref, NOW, permit, db=self.db)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "量比.*冲突"):
+                save(self.db, run, NOW)
+            stock.pop("research")
+            run = analyze(data, ref, NOW, permit, db=self.db)
+            archive = self.db.with_name(key + ".sqlite")
+            save(archive, run, NOW)
+            row, = run["rows"]
+            pool = public_pools(archive, NOW, False, row["signal_id"], row["snapshot_id"])
+            result = next(r for r in pool["rows"][0]["patterns"] if r["name"] == "量价齐升")
+            self.assertIs(result["hit"], False)
+
+    def test_reference_chain_must_agree_with_the_verified_adjustment_dates(self):
+        for position in (0, 2):
+            days = [DAY]
+            for _ in range(5):
+                days.append(_previous(days[-1]))
+            db = self.db.with_name(str(position) + ".sqlite")
+            for day in reversed(days):
+                data, ref, permit = research_record(day, last=day == DAY)
+                if day == days[position]:
+                    stock, = data["evidence"]
+                    stock["adjustment"] = stock_packet(
+                        stock, method="cumulative_ratio", factor=1, base_date=days[-1],
+                        previous_trade_date=days[position+2], covered_through=day, reference_close_cny=10, action="none")
+                run = analyze(data, ref, NOW, permit, db=db)
+                save(db, run, NOW)
+            self.assertNotIn("derived", run["rows"][0])
+            self.assertEqual(run["rows"][0]["status"], "observe")
+
+    def test_permissions_limit_new_daily_calculations_and_their_use_not_original_reviews(self):
+        days = [DAY]
+        for _ in range(5):
+            days.append(_previous(days[-1]))
+        for day in reversed(days[1:]):
+            data, ref, permit = research_record(day)
+            data["mode"] = permit["mode"] = "daily"
+            permit["valid_until"] = DAY + "T15:16:00+08:00"
+            now = datetime.fromisoformat(ref["as_of"])
+            save(self.db, analyze(data, ref, now, permit, db=self.db), now)
+        data, ref, permit = research_record(DAY, last=True)
+        data["mode"] = permit["mode"] = "daily"
+        fresh = analyze(data, ref, datetime.fromisoformat(ref["as_of"]), permit, db=self.db)
+        boundary = datetime.fromisoformat(DAY + "T15:16:00+08:00")
+        self.assertEqual(fresh["rows"][0]["status"], "eligible")
+        self.assertEqual(datetime.fromisoformat(fresh["expires_at"]), boundary)
+        with self.assertRaisesRegex(ValueError, "量比原件"):
+            save(self.db, fresh, boundary)
+        stale = analyze(data, ref, boundary, permit, db=self.db)
+        self.assertNotIn("derived", stale["rows"][0])
+        self.assertEqual(stale["rows"][0]["status"], "observe")
+        save(self.db, stale, boundary)
+        row, = stale["rows"]
+        pool = public_pools(self.db, boundary, False, row["signal_id"], row["snapshot_id"])
+        flow = next(p for p in pool["rows"][0]["patterns"] if p["name"] == "资金持续性")
+        self.assertIsNone(flow["hit"])
+        self.assertEqual(verify_archive(self.db)["runs"], 6)
+
+    def test_research_rounds_shares_only_after_verifying_a_short_window(self):
+        self.previous(5)
+        data, ref, permit = research_record(DAY, last=True)
+        stock, = data["evidence"]
+        stock["amount"] = 14_999_900
+        stock["bar"]["payload"]["volume"] = 1_499_990
+        stock["factors"].update(trendScore=60, relativeStrengthScore=75)
+        stock["research"] = [stock_packet(stock, field="volume_ratio", value=Decimal("1.49999"),
+                                          unit="ratio", observed_at=ref["session_close"], recorded_at=ref["as_of"])]
+        run = analyze(data, ref, NOW, permit, db=self.db)
+        save(self.db, run, NOW)
+        row, = run["rows"]
+        self.assertEqual(row["derived"]["volume_ratio"]["value"], "1.49999")
+        self.assertFalse(next(r for r in row["rules"] if r["name"] == "突破")["hit"])
+        pool = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
+        result = next(r for r in pool["rows"][0]["patterns"] if r["name"] == "量价齐升")
+        self.assertIs(result["hit"], True)
+        self.assertIn("（1.5000，满足）", result["reasons"][1])
+
+    def test_corporate_action_in_the_share_window_withholds_both_ratios(self):
+        self.previous(5)
+        data, ref, permit = research_record(DAY, last=True)
+        stock, = data["evidence"]
+        stock["adjustment"] = stock_packet(
+            stock, method="cumulative_ratio", factor=1, base_date=DAY, previous_trade_date=_previous(DAY),
+            covered_through=DAY, reference_close_cny=10, action="dividend")
+        run = analyze(data, ref, NOW, permit, db=self.db)
+        save(self.db, run, NOW)
+        row, = run["rows"]
+        self.assertNotIn("derived", row)
+        pool = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
+        result = next(r for r in pool["rows"][0]["patterns"] if r["name"] == "量价齐升")
+        self.assertIsNone(result["hit"])
+        self.assertIn("缺少证据", result["reasons"][1])
 
     def test_only_explicit_complete_training_window_writes_a_new_private_result(self):
         grant = training_inputs(self.db)

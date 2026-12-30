@@ -362,6 +362,8 @@ def _run(data, ref, now, permit, history):
             stock = dict(entity_id=entity, name=ev["name"], prior=str(prior), price=str(price),
                          turnover=turnover, amount=valid_amount, snapshot_id=None, **chart)
             ratio, derived = history(scope, stock, bar, ratio)
+            if derived and data["mode"] == "daily":
+                expires = min(expires, parse_timestamp(derived["volume_ratio"]["valid_until"]))
         key = SnapshotKey(entity, day, batch, snapshot(original, ev, derived))
         facts = DailyFacts(key, obs["quality"], quote["trade_status"], ev.get("is_st"),
                            ev.get("tradable"), turnover, amount, unit, factors.get("riskScore"), name=ev["name"])
@@ -417,6 +419,8 @@ def _run(data, ref, now, permit, history):
         run["authorization_until"] = permit["valid_until"]
         if parse_timestamp(permit["valid_until"]) < expires:
             run["expires_at"] = permit["valid_until"]
+        elif expires < parse_timestamp(data["expires_at"]):
+            run["expires_at"] = expires.isoformat()
     if "rotation" in market:
         packet = market["rotation"]
         payload = _bound_payload(packet, market, "CN:market:A", ROTATION_FIELDS, close_time,
@@ -430,7 +434,7 @@ def analyze(data: dict, reference: dict, now: datetime, permit=None, *, db=None)
     """Reject an invalid batch before opening the archive transaction."""
     try:
         from .pool_archive import decision_history
-        with localcontext(Context(prec=34)), decision_history(db) as history:
+        with localcontext(Context(prec=34)), decision_history(db, now) as history:
             return _run(data, reference, now, permit, history)
     except (KeyError, TypeError, ArithmeticError, AttributeError, RecursionError) as exc:
         raise ValueError("输入字段、单位或数值格式不正确，整批未写入") from exc

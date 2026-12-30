@@ -78,6 +78,7 @@ def _bars(history, row, day, cutoff):
                 or any(item[k] is not None and item[k] < 0 for k in ("amount", "turnover", "volume"))):
             raise ValueError("规则窗口价量不符")
         item["trade_date"] = stamp
+        item["action"] = record.get("action", "none")
         item["pct"] = 100 * (item["close"] / item["prior"] - 1) if item["prior"] else None
         bars.append(item)
     if bars and (bars[-1]["trade_date"] != day or bars[-1]["close"] != _positive(row["price"])
@@ -549,6 +550,7 @@ def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=N
     patterns.extend((_result("均线粘合突破", ma[1], ma[2]), _result("倍量过左峰", *left), strong))
     trends = _trends(row, bars, f, strong)
     assessments = research(row, bars, f.get("research", []), trade_date, cutoff,
+                           raw_ratio=f.get("observed_volume_ratio"),
                            main_inflows=main_inflows, shanghai_closes=shanghai_closes)
     return rules + patterns + trends + assessments + _quant(row, bars, f, profit_info, ranks)
 

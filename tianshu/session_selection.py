@@ -31,8 +31,9 @@ _NAMES = {"opening": "开盘强势", "momentum": "盘中动量", "preseal": "封
 class _Prior:
     """Read only the names that require an adjustment, verifying each source batch once."""
 
-    def __init__(self, con, p, rows):
+    def __init__(self, con, p, rows, checked_at):
         self.con, self.rows, self.sources = con, rows, {}
+        self.checked_at = checked_at
         raw = isinstance(p.get("candidates"), dict) and "raw_scan" in p["candidates"]
         self.limit = 1 if p["kind"] == "opening" else 94 if raw else 59
         self.run = dict(mode="daily" if p["mode"] == "intraday" else p["mode"],
@@ -42,7 +43,8 @@ class _Prior:
     def get(self, key, default=None):
         if not self.has_data:
             return default
-        return prior_bars(self.con, self.run, self.rows[key], limit=self.limit, sources=self.sources)
+        return prior_bars(self.con, self.run, self.rows[key], limit=self.limit, sources=self.sources,
+                          access_at=self.checked_at)
 
 
 def _preseal(con, p, view, rows, histories, quotes, frozen):
@@ -98,7 +100,7 @@ def _rank(con, p, permit, view, rows, filters, frozen):
     if len(eligible_rows) != len(rows):
         frozen["excluded_suspended"] = len(rows) - len(eligible_rows)
         rows = eligible_rows
-    histories = _Prior(con, p, rows)
+    histories = _Prior(con, p, rows, frozen["checked_at"])
     if p["kind"] == "opening":
         return opening_ranking(p, rows, histories)
     # Bind each aggregate quote to an actual receipt. A later tick cannot
@@ -145,16 +147,23 @@ def _key(snapshot):
             packet["kind"], _utc(packet["captured_at"]))
 
 
-def _risk_stops(con, p, rows, frozen, risk, records):
-    """An older or same-print clearance cannot cancel a hard veto before the first signal."""
+def _risk_history(con, p, cutoff=None):
+    """Share the latest carried vetoes with the scheduler as well as the next screen."""
+    if not _screens_exist(con):
+        return {}, {}
     previous = con.execute("""SELECT s.*,c.digest FROM session_screens s JOIN captures c
             USING(mode,trade_date,batch_id,as_of) WHERE s.mode=? AND s.trade_date=?
-            ORDER BY s.as_of DESC,s.rowid DESC LIMIT 1""", (p["mode"], p["trade_date"])).fetchone()
-    stops, gaps = {}, {}
+            AND (? IS NULL OR s.as_of<=?) ORDER BY s.as_of DESC,s.rowid DESC LIMIT 1""",
+            (p["mode"], p["trade_date"], cutoff, cutoff)).fetchone()
     if previous:
         earlier = _read_screen(previous[:6], previous[8], *previous[6:8])
-        stops = earlier.get("risk_stops", {})
-        gaps = earlier.get("risk_gaps", {})
+        return earlier.get("risk_stops", {}), earlier.get("risk_gaps", {})
+    return {}, {}
+
+
+def _risk_stops(con, p, rows, frozen, risk, records):
+    """An older or same-print clearance cannot cancel a hard veto before the first signal."""
+    stops, gaps = _risk_history(con, p)
     veto = frozen.get("veto", {})
     clear = []
     if risk:

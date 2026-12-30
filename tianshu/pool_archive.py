@@ -320,11 +320,12 @@ def _bar_source(con, run_id, *, research=False):
     _check(bool(record), "日线来源批次缺失")
     source, = _checked_runs(con, run_id)
     _read(con, run_id, source, *record)
-    stocks = {r["entity_id"]: (r.get("name"), r["snapshot_id"]) for r in source["rows"]}
+    stocks = {r["entity_id"]: (r.get("name"), r["snapshot_id"], r.get("adjustment", {}).get("previous_trade_date"))
+              for r in source["rows"]}
     if source.get("session_evidence"):
         _, master = json.loads(source["session_evidence"])
         _check(all(not name or master["securities"][entity]["name"] == name
-                   for entity, (name, _) in stocks.items()), "历史判定名称与当时证券名册冲突")
+                   for entity, (name, _, _) in stocks.items()), "历史判定名称与当时证券名册冲突")
     observations = None
     if research and source.get("frozen_inputs"):
         _, data = json.loads(source["frozen_inputs"], parse_float=Decimal)
@@ -338,10 +339,10 @@ def _bar_source(con, run_id, *, research=False):
                 _check(snapshot(quotes[key], evidence[key], row.get("derived")) == row["snapshot_id"],
                        "历史资金或指数与当日原判不符")
     return (source["mode"], source["trade_date"], _utc(source["as_of"]),
-            _utc(source.get("verified_at", source["as_of"])), stocks, observations)
+            _utc(source.get("verified_at", source["as_of"])), stocks, observations, source.get("authorization_until"))
 
 
-def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None):
+def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at=None):
     """Take only the contiguous suffix matching the current identity and reference chain."""
     result = []
     # Share compact identity indexes within one closing batch or live scan.
@@ -350,25 +351,31 @@ def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None):
         sources = {}
     day, price, entity = run["trade_date"], row["prior"], row["entity_id"]
     through = _utc(run.get("verified_at", run["as_of"]))
+    access = _utc(access_at) if access_at is not None else through
+    declared = row.get("adjustment", {}).get("previous_trade_date")
     records = con.execute("""SELECT trade_date,bar,run_id,as_of FROM pool_bars WHERE mode=? AND entity_id=?
                              AND trade_date<? AND as_of<=? ORDER BY trade_date DESC LIMIT ?""",
                           (run["mode"], entity, day, _utc(run["as_of"]), limit))
     for previous, frozen, run_id, as_of in records:
-        if previous != _previous(day):
+        if previous != _previous(day) or declared is not None and previous != declared:
             break
         prior = json.loads(frozen)
         if Decimal(prior["close"]) != Decimal(price):
             break
         if run_id not in sources:
             sources[run_id] = _bar_source(con, run_id, research=samples is not None and len(result) < 60)
-        mode, date_key, stamp, verified_at, stocks, study = sources[run_id]
+        mode, date_key, stamp, verified_at, stocks, study, until = sources[run_id]
         _check((mode, date_key, stamp) == (run["mode"], previous, as_of)
                and (prior["entity_id"], prior["trade_date"], _utc(prior["as_of"])) == (entity, previous, as_of)
                and entity in stocks and stocks[entity][1] == prior["snapshot_id"], "历史行情与原判证券或快照不符")
-        if verified_at > through or not stocks[entity][0] or stocks[entity][0] != row.get("name"):
+        if (verified_at > through or not stocks[entity][0] or stocks[entity][0] != row.get("name")
+                or mode == "daily" and (not until or _utc(until) <= access)):
             break
         if samples is not None and len(samples) < 61:
             samples.append(study or (None, {}))
+        declared = stocks[entity][2]
+        if mode == "daily":
+            prior["authorization_until"] = _utc(until)
         result.append(prior)
         day, price = previous, prior["prior"]
     return list(reversed(result))
@@ -387,11 +394,13 @@ def _volume(run, row, history):
         displayed = str(Decimal(ratio.numerator) / ratio.denominator)
     evidence = dict(value=displayed, first_date=window[0]["trade_date"],
                     history_digest=_fingerprint([b["snapshot_id"] for b in window[:-1]]))
+    if run["mode"] == "daily":
+        evidence["valid_until"] = min(b["authorization_until"] for b in window[:-1])
     return ratio, evidence
 
 
 @contextmanager
-def decision_history(db):
+def decision_history(db, now):
     """One read-only snapshot per batch. Recheck dependencies in the write transaction."""
     if db is None or not Path(db).exists() or not Path(db).stat().st_size:
         yield None
@@ -404,7 +413,7 @@ def decision_history(db):
         sources = {}
 
         def calculate(run, row, bar, supplied):
-            history = prior_bars(con, run, row, sources=sources, limit=5)
+            history = prior_bars(con, run, row, sources=sources, limit=5, access_at=now)
             ratio, basis = _volume(run, row, history + [_bar(run, row, bar)])
             if basis is None:
                 return supplied, None
@@ -456,7 +465,7 @@ def _proof(run, frozen, bars):
                          [r["snapshot_id"] for r in run["rows"]], frozen, sorted(bars)])
 
 
-def capture_pools(con, run_id, run, session):
+def capture_pools(con, run_id, run, session, instant):
     """All projections are stored in the same transaction as the source signal."""
     if not run.get("frozen_inputs"):
         return run
@@ -505,7 +514,8 @@ def capture_pools(con, run_id, run, session):
             bar = _bar_for(row, quotes[entity])
             current = _bar(run, row, bar)
             comparisons = [study] if study[0] or study[1] else None
-            window = prior_bars(con, run, row, sources=sources, samples=comparisons) + [current] if current else []
+            window = prior_bars(con, run, row, sources=sources, samples=comparisons,
+                                access_at=instant) + [current] if current else []
             if "derived" in row:
                 _, proof = _volume(run, row, window)
                 _check(proof is not None and row["derived"] == {"volume_ratio": proof},
@@ -518,6 +528,12 @@ def capture_pools(con, run_id, run, session):
                 bars.append(list(record))
             reading = readings.get(entity)
             features = _features(ev, bar, reading)
+            if "derived" not in row:
+                volume = ev.get("volume_ratio")
+                if volume is None and "volume_ratio" in row.get("measurements", {}):
+                    volume = Decimal(row["measurements"]["volume_ratio"]["value"])
+                if volume is not None:
+                    features["observed_volume_ratio"] = volume
             movements[entity] = closing_move(row, window, features.get("float_cap_cny"), ev)
             if "quant_prior" in features:
                 quant_priors[entity] = features["quant_prior"]

@@ -186,14 +186,21 @@ def _indicator(x):
 
 
 def _technical(bars):
+    # Daily change and the last six share counts do not depend on MACD warm-up.
+    # Bind them even in a young archive, before accepting external observations.
+    result = {}
+    if bars and bars[-1].get("pct") is not None:
+        result["daily_return_pct"] = bars[-1]["pct"]
+    if len(bars) >= 6 and all(b["volume"] and b.get("action", "none") == "none" for b in bars[-6:]):
+        result["volume_ratio"] = _indicator(observed_volume_ratio(bars, research=True))
     if len(bars) < 27 or len(bars) > 5000 or not all(b["volume"] is not None for b in bars):
-        return {}
+        return result
     data = [float(b["close"]) for b in bars]
     now, before = bars[-1], bars[-2]
     price = now["close"]
     ma = {n: _indicator(sum(data[-n:]) / n) for n in (5, 10, 20)}
     if min(ma.values()) <= 0:
-        return {}
+        return result
     fast = slow = data[0]
     signal = hist = 0
     for value in data:
@@ -207,7 +214,7 @@ def _technical(bars):
     rsi = 100 - 100 / (1 + up / down) if down else (100.0 if up else 50.0)
     m = sum(data[-20:]) / 20
     band = m + 2 * (sum((v - m)**2 for v in data[-20:]) / 20)**0.5
-    result = {
+    result.update({
         "ma5_over_10": Fraction(ma[5]) / Fraction(ma[10]),
         "ma10_over_20": Fraction(ma[10]) / Fraction(ma[20]),
         "close_over_20": price / Fraction(ma[20]), "close_over_10": price / Fraction(ma[10]),
@@ -216,12 +223,9 @@ def _technical(bars):
         "close_over_upper_band": price / Fraction(band),
         "rsi14": _indicator(rsi),
         "drawdown_20_pct": 100 * (price / max(b["close"] for b in bars[-20:]) - 1),
-        "daily_return_pct": 100 * (price / before["close"] - 1),
         "prior_daily_return_pct": 100 * (before["close"] / bars[-3]["close"] - 1),
-    }
-    ratio = observed_volume_ratio(bars, research=True)
-    if ratio is not None:
-        result["volume_ratio"] = _indicator(ratio)
+    })
+    result.setdefault("daily_return_pct", 100 * (price / before["close"] - 1))
     if now["high"] > now["low"]:
         result["close_location"] = (price - now["low"]) / (now["high"] - now["low"])
     for n in (5, 20, 60):
@@ -316,7 +320,7 @@ def _check(rule, value):
     return Decimal(op) <= value <= n
 
 
-def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_closes=None):
+def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_closes=None, raw_ratio=None):
     """Return experimental checks only. Missing evidence supersedes a partial score."""
     data = research_evidence(proofs, row["entity_id"], day, cutoff)
     observed = parse_timestamp(row["source_time"])
@@ -326,13 +330,20 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
             and (data["limit_streak"][0] > 0) != data["sealed_at_close"][0]):
         raise ValueError("研究连板与封板证据冲突")
     computed = _technical(bars)
+    if raw_ratio is not None:
+        if ("volume_ratio" in computed and observed_volume_ratio(bars) != raw_ratio
+                or "volume_ratio" in data and data["volume_ratio"][0] != raw_ratio
+                and data["volume_ratio"][0] != computed.get("volume_ratio")):
+            raise ValueError("研究量比与同股日线原件冲突")
+        computed.setdefault("volume_ratio", raw_ratio)
     computed.update(_prior_setup(bars))
     comparisons = _market_comparisons(bars, main_inflows, shanghai_closes)
     computed.update(comparisons)
     if row.get("turnover") is not None:
         computed["turnover_pct"] = Decimal(row["turnover"])
     for field, value in computed.items():
-        if field in data and value != data[field][0]:
+        if (field in data and value != data[field][0]
+                and not (field == "volume_ratio" and observed_volume_ratio(bars) == data[field][0])):
             raise ValueError("研究分项与冻结行情计算值冲突")
         data[field] = (value, observed)
     results = []
