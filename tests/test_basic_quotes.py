@@ -97,6 +97,24 @@ class BasicTests(TestCase):
     def view(self):
         return public_session(self.db, self.clock(), False)
 
+    def test_scheduled_whole_market_never_reloads_per_group_or_focus_on_failure(self):
+        budget = self.plan["intraday"]["refresh"]
+        del budget["market_minutes"]
+        budget.update(market_at=["10:00", "10:04"], batch_size=1, focus_seconds=30)
+        del self.routes["fallback"]
+        self.replies["primary"] = []
+        for stamp, count in (("09:59:59", 0), ("10:00:01", 1), ("10:00:35", 1),
+                             ("10:03:58", 1), ("10:04:02", 2), ("10:05:12", 2)):
+            self.clock = Clock(stamp)
+            if count == 2:
+                self.replies["primary"] = self.table
+            job = self.cycle()
+            self.assertEqual([k for k, _ in self.calls].count("primary"), count, stamp)
+            self.assertFalse(job["formal"])
+            if stamp == "10:04:02":
+                self.assertEqual(job["basic_received"], 3)
+        self.assertFalse(any(r.get("basic") or r["price"] for r in self.view()["rows"]))
+
     def test_whole_table_once_priority_uses_only_independent_source_and_never_sets_a_clock(self):
         first = self.cycle()
         self.assertEqual((first["accepted"], first["basic_received"], first["formal"]), (1, 3, False))
@@ -385,6 +403,20 @@ class HintTests(TestCase):
         self.plan["intraday"]["tick_seconds"] = 5
         self.plan["intraday"]["refresh"]["focus_seconds"] = 5
 
+    def test_fresh_move_gets_the_optional_gap_before_breadth_but_cannot_skip_cooldown(self):
+        from tests.test_collection import endpoint
+        self.routes["moves"] = endpoint(self.routes["primary"]["url"].removesuffix("primary") + "moves",
+                                        "unit-quote", "unit-origin")
+        move = wire(packet(A, "10:00:00", "move", "合成异动"))
+        move["source"], move["payload"]["upstream"] = "unit-quote", "unit-origin"
+        self.replies.update(moves=[move], primary=[])
+        _, view = self.tick()
+        self.assertEqual([q["code"] for k, q in self.calls if k == "v1/quote"], [["sh609999"]])
+        self.assertFalse(view["rows"][0]["price"] or view["rows"][0]["timely"])
+        self.tick(10)
+        self.tick(22)
+        self.assertEqual([k for k, _ in self.calls if k.startswith("v1/")], ["v1/quote", "v1/changedist"])
+
     def test_public_client_uses_only_anonymous_system_route_and_keeps_target_tls(self):
         from tianshu.collection import _public_connection
         url = urlsplit("https://api.ashareapi.com/v1/quote")
@@ -497,6 +529,18 @@ class HintTests(TestCase):
                 Reader(db, self.plan, self.clock).request("quote_hint", "intraday",
                                                            phase="上午连续竞价", entity_id=[B])
             self.assertTrue(pending.exception.limited)
+
+    def test_hold_on_an_unreadable_success_envelope_is_still_binding(self):
+        from tianshu.collection import Reader, RequestPending
+        self.replies["v1/changedist"] = (200, "180", b'{"ok":')
+        reader = Reader(self.db, self.plan, self.clock)
+        with self.assertRaises(ConnectionRefusedError):
+            reader.request("breadth_hint", "intraday", phase="上午连续竞价")
+        self.clock.time += timedelta(seconds=179)
+        with self.assertRaises(RequestPending) as pending:
+            Reader(self.db, self.plan, self.clock).request("quote_hint", "intraday",
+                                                           phase="上午连续竞价", entity_id=[B])
+        self.assertTrue(pending.exception.limited)
 
     def test_isolated_replays_share_quota_but_never_set_quote_clocks_or_market_counts(self):
         job, view = self.tick()

@@ -390,6 +390,49 @@ class NativeSchedule(TestCase):
             self.assertEqual(reader.state["auction"][A]["stage"], stage)
         self.assertEqual(len(self.calls), 2)
 
+    def test_native_daily_sweep_does_not_repeat_a_short_lived_snapshot(self):
+        from tianshu.facts import _utc
+        from tianshu.ths_schedule import session_prices
+        data, rights, _ = seed()
+        data["refresh"].update(batch_size=1, market_at=["10:00", "14:00"])
+        self.plan = live_profile("https://example.invalid/", data, rights)
+        self.enable("primary")
+        start = Clock("10:00:00").time
+        self.at = start + timedelta(seconds=5)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        reader.state["market_sweep"] = dict(at=_utc(start))
+        session_prices(reader, [A], "上午连续竞价", sweep_at=start)
+        self.at += timedelta(seconds=60)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        with self.assertRaisesRegex(ValueError, "本轮已预留"):
+            session_prices(reader, [A], "上午连续竞价", sweep_at=start)
+        self.assertEqual(self.calls, ["snapshot"])
+
+    def test_native_wait_between_two_stocks_does_not_hide_a_new_move(self):
+        from tests.test_auto_session import wire
+        from tests.test_session import C, packet
+        from tianshu.session_store import public_session
+        data, rights, _ = seed()
+        data.update(focus=[])
+        data["refresh"].update(batch_size=1, market_at=["10:00", "14:00"])
+        data["refresh"]["limits"]["market"] = 3
+        self.plan = live_profile("https://example.invalid/", data, rights)
+        self.enable("primary")
+        del self.plan["routes"]["fallback"]
+        self.plan["routes"]["moves"] = endpoint("https://example.invalid/moves", "unit-quote", "unit-origin")
+        self.bodies.update(context={k: rights[k] for k in ("calendar", "master")}, moves=[])
+        clock = Clock("10:00:01")
+        self.at = clock.time
+        self.assertEqual(run(self.db, self.plan, clock=clock, once=True)["session"]["state"], "waiting")
+        move = wire(packet(C, "10:00:01.100", "move", "合成异动"))
+        move["source"], move["payload"]["upstream"] = "unit-quote", "unit-origin"
+        self.bodies["moves"] = [move]
+        clock.time += timedelta(milliseconds=600)
+        self.at = clock.time
+        run(self.db, self.plan, clock=clock, once=True)
+        self.assertEqual([r["price"] for r in public_session(self.db, clock(), False)["rows"]], ["102", None, "102"])
+        self.assertEqual(self.calls, ["context", "moves", "snapshot", "moves", "snapshot"])
+
     def test_single_timed_snapshot_uses_the_shared_trade_totals_and_phase_end(self):
         from tianshu.ths_schedule import session_prices
         from contracts.observation import parse_timestamp

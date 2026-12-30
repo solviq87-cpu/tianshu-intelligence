@@ -326,10 +326,11 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
             client.request("GET", url.path + ("?" + urlencode(query, doseq=True) if query else ""), headers=headers)
         with client.getresponse() as res:
             delay = res.getheader("Retry-After")
-            if hint and res.status in (429, 502, 503, 504):
+            if hint and (delay or res.status in (429, 502, 503, 504)):
                 retry = 0
                 with suppress(ValueError, HTTPException, OSError, RecursionError):
                     retry = _hint_retry(decode(_response_body(res, limit, content_type, True)))
+                # Even an unreadable or truncated body cannot cancel a hold.
                 if res.status == 429 or delay or retry != 0:
                     raise _Limited(delay, retry=retry)
             if res.status in (502, 503, 504) and delay:
@@ -352,8 +353,8 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
             if hint:
                 # Degraded HTTP 200 responses can also carry cooldowns.
                 retry = _hint_retry(decode(raw))
-                if delay or retry != 0:
-                    raise _Limited(delay, retry=retry)
+                if retry != 0:
+                    raise _Limited(None, retry=retry)
             return raw if api_key is None else (res.status, raw)
     except _Limited:
         # A missed delivery deadline invalidates the data, never the hold.
@@ -461,10 +462,11 @@ class Reader:
         self.state["at"] = at
         _replace(self.path, _canonical(dict(state=self.state, digest=_fingerprint(self.state))).encode())
 
-    def request(self, kind, mode, *, _hint_deadline=None, **filters):
-        return self._read_route(kind, mode, filters, hint_deadline=_hint_deadline)[1:]
+    def request(self, kind, mode, *, _hint_deadline=None, _sweep_at=None, **filters):
+        return self._read_route(kind, mode, filters, hint_deadline=_hint_deadline, sweep_at=_sweep_at)[1:]
 
-    def _read_route(self, kind, mode, filters, *, native=None, switch=True, slot=None, hint_deadline=None):
+    def _read_route(self, kind, mode, filters, *, native=None, switch=True, slot=None, hint_deadline=None,
+                    sweep_at=None):
         plan = self.plan
         backup = kind + "_fallback"
         can_switch = (switch and native is None and mode == "daily" and kind in ("daily", "reference")
@@ -527,8 +529,24 @@ class Reader:
         if native is not None:
             from .ths_schedule import credential
             secret = credential(plan)
+        if hint or sweep_at is not None:
+            previous_usage = used.copy()
+        if sweep_at is not None:
+            from .session import _market_slot
+            sweep = self.state["market_sweep"]
+            _check(mode == "intraday" and kind in ("primary", "fallback")
+                   and _market_slot(plan["intraday"]["refresh"], now) == sweep_at
+                   and sweep["at"] == _utc(sweep_at), "当前不在已核准的全市场轮次内")
+            keys = ["*"] if route.get("format") == "akshare-spot-em" else filters["entity_id"]
+            assigned = sweep.setdefault(kind, {})
+            _check(keys and assigned.keys().isdisjoint(keys), "本轮已预留该组行情请求")
+            # The quota journal survives both process restart and DB rollback.
+            # A reservation is a spending limit, never a coverage receipt.
+            # False means an attempt only. A validated receipt can later
+            # suppress also the other route, even after a business rollback.
+            assigned.update(dict.fromkeys(keys, False))
         if hint:
-            previous_usage, previous_due = used.copy(), after.get(symbol)
+            previous_due = after.get(symbol)
             self.state["hint_pending"] = symbol
         used.update(count=used["count"] + 1, last=_utc(now))
         if route["min_interval_ms"]:
@@ -539,6 +557,14 @@ class Reader:
         if native is None and not hint:
             query = dict(trade_date=self.day, batch_id=plan["batch_id"], mode=mode, **filters)
         sent = self.clock()
+        if sweep_at is not None and _market_slot(plan["intraday"]["refresh"], sent) != sweep_at:
+            # A busy disk must not let a missed sweep buy a second batch in
+            # the following slot. No request was started.
+            self.state["budgets"][key] = previous_usage
+            for entity in keys:
+                del assigned[entity]
+            self.save()
+            raise RequestPending(sent)
         if hint_deadline is not None and sent + timedelta(seconds=1) > hint_deadline:
             # The private journal write consumed the window. We know that
             # no connection has been attempted. Restore both reservations.

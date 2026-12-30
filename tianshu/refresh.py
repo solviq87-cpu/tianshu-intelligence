@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 import json
 import os
 import stat
@@ -14,8 +15,8 @@ from tools.verify_daily import CHINA, _reject_constant, _source_id, _unique_obje
 from .collection_state import BASIC, HINT_WINDOW, RequestPending
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, _text
-from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source, _priority,
-                      _analyze, _timeline, _trial, market_phase, validate_screen)
+from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source, _priority, _market_slot,
+                      _analyze, _pending_move, _timeline, _trial, market_phase, validate_screen)
 from .session_proof import market_minutes
 from .session_receipt import _decode, _Resume, _refresh_state as _state, last_refresh
 from .session_store import _exists, _other_quotes, _persist, _tracked
@@ -359,6 +360,12 @@ class _Round:
             if not events:
                 return
             packets = [e[3] for e in events]
+            if self.stats.get("active"):
+                # Only a newly ingested live move opens an extra gap. Neither
+                # replay nor a pre-existing display event may increase usage.
+                for packet in packets:
+                    if packet["payload"]["kind"] == "move":
+                        self.data.setdefault("move_checks", {})[packet["entity_id"]] = None
             self.data["seen"].update((key, at.isoformat()) for _, at, _, _, key in events)
             self.stats["accepted"] += len(packets)
             self._commit_locked(con, packets, now)
@@ -511,8 +518,23 @@ class _Round:
         if phase == "熔断":
             return
         focus_seconds = self.budget["focus_seconds"] if fetch is not None else None
+        scheduled = self.sweep is not None and (lane == "market" or self.full_table and route == "primary")
+        if scheduled:
+            # One whole-table export consumes a full sweep even when a
+            # single missing focus quote prompted it. A failed export must
+            # not cause another export for each group of unresolved names.
+            slot = _market_slot(self.budget, now)
+            if not slot or self.sweep.get("at") != _utc(slot) or not self.budget["limits"]["market"]:
+                return
+            assigned = self.sweep.get(route, {})
+            if "*" in assigned:
+                return
+            entities = [e for e in entities if e not in assigned]
+            if not entities:
+                return
+            fetch = partial(fetch, sweep_at=slot)
         if self.full_table and route == "primary":
-            if self.bulk_attempted or ("bulk_at" in self.data and
+            if self.bulk_attempted or (not scheduled and "bulk_at" in self.data and
                                        now - parse_timestamp(self.data["bulk_at"]) < self.window):
                 return
             # A table with no usable rows is one failed item, even when the
@@ -534,7 +556,21 @@ class _Round:
 
             def missing(entity):
                 row = by_id[entity]
+                if (lane == "event" and row["status"] == "观察" and entity in self.data.get("move_checks", {})
+                        and _pending_move(row)):
+                    return True
                 failed = primary_down or self.data["failed_by"].get(entity) == "primary"
+                if scheduled:
+                    primary = self.sweep.get("primary", {})
+                    if primary.get(entity):
+                        return False
+                    # Includes a crash after reservation and before receipt.
+                    failed = failed or entity in primary or "*" in primary
+                if scheduled and failed and row["status"] in ("观察", "缺失", "过期", "阶段不符"):
+                    # A still-visible print from the previous sweep cannot
+                    # conceal today's new batch missing this name.
+                    if not row["received_time"] or parse_timestamp(row["received_time"]) < slot:
+                        return True
                 # A time-free table can cover a base display only. Focus and
                 # event lanes still require a separately authorized timed feed.
                 if self.basic and lane == "market" and not failed:
@@ -628,7 +664,8 @@ class _Round:
                     packets.append(packet)
                     staged[id(packet)] = key, at.isoformat()
             # A replay with a new receipt cannot fill a gap or prove recovery.
-            if fetch is not None and len(packets) == before and (phase == "试探" or _gap(row, now, self.window, focus_seconds)):
+            if fetch is not None and len(packets) == before and (
+                    scheduled or phase == "试探" or _gap(row, now, self.window, focus_seconds)):
                 errors.setdefault(entity, "conflict")
             if phase == "试探" and len(touched) >= self.policy["probe_size"]:
                 break
@@ -716,6 +753,19 @@ class _Round:
                     failures.pop(entity, None)
                     self.data["failed_by"].pop(entity, None)
             self.stats["accepted"] += len(packets)
+            if lane == "event" and fetch is not None and (route == "fallback" or "fallback" not in self.routes):
+                # One priority attempt per live move. A lagging or empty
+                # reply stays unconfirmed; the ordinary focus clock resumes.
+                checks = self.data.get("move_checks", {})
+                for entity in checks.keys() & set(touched):
+                    checks[entity] = _utc(now)
+            if scheduled and (basic is not None or packets):
+                # This journal protects spending, never availability. Only
+                # a validated, current batch can suppress the other route.
+                delivered = (kept.keys() if basic is not None else
+                             {p["entity_id"] for p in packets if id(p) not in corrections
+                              and parse_timestamp(p["received_time"]) - parse_timestamp(p["source_time"]) < self.window})
+                self.sweep[route].update(dict.fromkeys(delivered - errors.keys(), True))
             self.stats["batches"].append(dict(lane=lane, route=route, source=self.routes[route]["source"],
                 entities=touched, status=reason or "ok", accepted=len(packets), probe=phase == "试探",
                 **({"basic_received": len(kept)} if basic is not None else {}),
@@ -753,7 +803,7 @@ class _Round:
         except (OSError, *_MALFORMED):
             self.stats["hint_unavailable"] = True
 
-    def run(self, inbox=None, *, fetch=None, events=(), inactive=(), hint=None):
+    def run(self, inbox=None, *, fetch=None, events=(), inactive=(), hint=None, sweep=None):
         if self.resume.originals is None:
             self.resume.originals = {_original(p) for p in self.snapshot["observations"]
                                      if p["payload"] and p["quality"] == "available"}
@@ -780,8 +830,20 @@ class _Round:
         pending = {e: until for e, until in self.budget.get("in_flight", {}).items()
                    if e not in retired or parse_timestamp(until) > parse_timestamp(retired[e])}
         schedule = self.budget | dict(after=self.data["after"], failures=failures, in_flight=pending)
+        self.sweep = sweep
+        if sweep is not None:
+            slot = _market_slot(self.budget, now)
+            if slot and sweep.get("at") != _utc(slot):
+                sweep.clear()
+                sweep.update(at=_utc(slot), backup="fallback" in self.routes)
+            if self.full_table and "fallback" not in self.routes:
+                sweep["bulk_only"] = True
+            # Read-only projection in the workspace. The quota journal is
+            # the authority and reserves each batch before network I/O.
+            self.data["market_sweep"] = sweep
         timed = bool(self.basic and "fallback" in self.routes and "fallback" not in inactive)
-        plan = _refresh(self.view["rows"], schedule, now, basic=self.data.get("basic_rows"), timed=timed)
+        plan = _refresh(self.view["rows"], schedule, now, basic=self.data.get("basic_rows"),
+                        timed=timed, progress=self.data)
         if timed:
             self.stats["timed_priority"] = True
         if fetch is None:
@@ -858,7 +920,7 @@ def _original(packet):
             _fingerprint(p["trade_detail"]) if "trade_detail" in p else None)
 
 
-def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=(), _resume=None, _hint=None):
+def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=(), _resume=None, _hint=None, _sweep=None):
     """Run once under the caller's writer lock. The adapter owns I/O and hard timeouts.
 
     fetch(route, entities) returns actual v0 receipts. A primary event subscription
@@ -873,7 +935,7 @@ def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=(), _re
         _check(not any(_source_id(v) in independent for pair in origins for v in pair.values()),
                "行情来源不得复用独立校时或核对名册的上游")
         try:
-            return cycle.run(fetch=fetch, events=events, inactive=inactive, hint=_hint)
+            return cycle.run(fetch=fetch, events=events, inactive=inactive, hint=_hint, sweep=_sweep)
         finally:
             cycle.resume.discard_trials()
     except RequestPending:

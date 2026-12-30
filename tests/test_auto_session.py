@@ -70,6 +70,180 @@ class SessionWorkerTests(TestCase):
     def cycle(self):
         return run(self.db, self.plan, clock=self.clock, once=True)
 
+    def test_fixed_sweeps_skip_missed_slots_and_only_fill_gaps_once_across_restarts(self):
+        self.plan["intraday"]["focus"] = []
+        self.plan["intraday"]["refresh"].update(market_at=["10:00", "10:20", "13:15"], focus_seconds=30)
+        for stamp, due in (("09:59:58", False), ("10:00:02", True), ("10:15:02", False),
+                           ("10:20:01", True), ("11:14:00", False), ("13:02:00", False),
+                           ("13:15:01", True), ("13:36:00", False)):
+            with self.subTest(stamp=stamp):
+                self.clock = Clock(stamp)
+                self.calls.clear()
+                self.assertEqual(self.cycle()["session"]["accepted"], 3 if due else 0)
+                self.assertEqual([(k, q["entity_id"]) for k, q in self.calls if k != "context"],
+                                 [("primary", [A, B, C]), ("fallback", [C])] if due else [])
+                view = public_session(self.db, self.clock(), False)
+                self.assertEqual(view["refresh"]["batches"], [])
+                if due:
+                    self.assertEqual([r["price"] for r in view["rows"]], ["105", "105", "102"])
+
+    def test_slow_focus_does_not_extend_expired_quotes_or_delay_a_new_move(self):
+        self.plan["routes"]["moves"] = endpoint(self.url+"moves", "unit-quote", "unit-origin")
+        self.plan["intraday"]["refresh"].update(market_at=["10:20", "13:15"], focus_seconds=60)
+        self.values["moves"] = []
+        def short(query):
+            answer = self.primary(query)
+            for tick in answer:
+                tick["payload"]["valid_until"] = ts("10:00:11")
+            return answer
+        self.values["primary"] = short
+        self.assertEqual(self.cycle()["session"]["accepted"], 1)
+        self.clock = Clock("10:00:20")
+        self.assertEqual(self.cycle()["session"]["accepted"], 0)
+        row = public_session(self.db, self.clock(), False)["rows"][1]
+        self.assertEqual((row["status"], row["price"], row["fresh"]), ("过期", None, False))
+        self.values["primary"] = self.primary
+        move = wire(packet(A, "10:00:23", "move", "合成异动"))
+        move["source"] = "unit-quote"
+        move["payload"]["upstream"] = "unit-origin"
+        self.values["moves"] = [move]
+        self.clock = Clock("10:00:24")
+        self.assertEqual(self.cycle()["session"]["accepted"], 2)
+        self.clock = Clock("10:01:03")
+        self.assertEqual(self.cycle()["session"]["accepted"], 1)
+        self.assertEqual([q["entity_id"] for k, q in self.calls if k=="primary"], [[B], [A], [B]])
+
+    def test_expiry_and_database_rollback_do_not_spend_the_same_sweep_twice(self):
+        from shutil import copyfile
+        from tianshu.archive import backup
+        self.plan["intraday"]["focus"] = []
+        self.plan["intraday"]["refresh"]["market_at"] = ["10:00", "13:15"]
+        self.clock = Clock("09:59:50")
+        self.cycle()
+        saved = self.db.with_suffix(".before")
+        backup(self.db, saved)
+        self.clock = Clock("10:00:02")
+        def short(query):
+            reply = [self.quote(e, 105) for e in query["entity_id"]]
+            for tick in reply:
+                tick["payload"]["valid_until"] = ts("10:00:11")
+            return reply
+        self.values["primary"] = short
+        self.assertEqual(self.cycle()["session"]["accepted"], 3)
+        self.clock = Clock("10:00:15")
+        self.assertEqual(self.cycle()["session"]["accepted"], 0)
+        self.assertEqual([r["status"] for r in public_session(self.db, self.clock(), False)["rows"]], ["过期"] * 3)
+        copyfile(saved, self.db)
+        self.clock = Clock("10:00:20")
+        self.assertEqual(self.cycle()["session"]["accepted"], 0)
+        self.assertEqual([k for k, _ in self.calls if k != "context"], ["primary"])
+        self.assertEqual([r["status"] for r in public_session(self.db, self.clock(), False)["rows"]], ["缺失"] * 3)
+
+    def test_crossing_a_sweep_during_journal_write_defers_without_spending_quota(self):
+        from tianshu.collection import Reader
+        self.plan["intraday"]["focus"] = []
+        self.plan["intraday"]["refresh"]["market_at"] = ["10:00", "10:01"]
+        self.clock = Clock("10:00:59")
+        save = Reader.save
+        def delay(reader):
+            if reader.state["budgets"].get("unit-origin", {}).get("count") == 1:
+                self.clock.time += timedelta(seconds=1)
+            save(reader)
+        with patch.object(Reader, "save", delay):
+            self.assertEqual(self.cycle()["session"]["state"], "waiting")
+        self.assertEqual([k for k, _ in self.calls], ["context"])
+        self.assertEqual(Reader(self.db, self.plan, self.clock).state["budgets"]["unit-origin"]["count"], 0)
+        self.clock = Clock("10:01:04")
+        self.assertEqual(self.cycle()["session"]["accepted"], 3)
+        self.assertEqual([k for k, _ in self.calls], ["context", "primary", "fallback"])
+
+    def test_a_previous_sweep_cannot_mask_gaps_in_the_new_one(self):
+        self.plan["intraday"]["focus"] = []
+        self.plan["intraday"]["refresh"]["market_at"] = ["10:00", "10:02"]
+        self.assertEqual(self.cycle()["session"]["accepted"], 3)
+        self.clock = Clock("10:02:01")
+        self.values["primary"] = []
+        self.assertEqual(self.cycle()["session"]["accepted"], 3)
+        self.assertEqual([q["entity_id"] for k, q in self.calls if k=="fallback"], [[C], [A, B, C]])
+
+    def test_slow_checks_wake_for_the_last_sweep_before_lunch(self):
+        opts = self.plan["intraday"]
+        opts.update(focus=[], tick_seconds=120)
+        opts["refresh"].update(focus_seconds=120, market_at=["11:29", "14:56"])
+        self.clock = Clock("11:28:30")
+        stop = Event()
+        calls = []
+        def advance(seconds):
+            self.clock.time += timedelta(seconds=seconds)
+            if self.clock.time >= Clock("11:30:00").time:
+                stop.set()
+        def prices(query):
+            calls.append(self.clock.time.strftime("%H:%M:%S"))
+            return self.primary(query)
+        self.values["primary"] = prices
+        with patch.object(stop, "wait", advance):
+            run(self.db, self.plan, stop=stop, clock=self.clock)
+        self.assertEqual(calls, ["11:29:00"])
+
+    def test_stale_on_arrival_can_fill_after_a_wait_but_no_second_primary(self):
+        self.plan["intraday"]["focus"] = []
+        self.plan["intraday"]["refresh"]["market_at"] = ["10:00", "10:15"]
+        self.plan["routes"]["fallback"]["min_interval_ms"] = 916000
+        self.assertEqual(self.cycle()["session"]["accepted"], 3)
+        self.values["primary"] = [self.quote(e, 105, stamp="10:01:01") for e in (A, B, C)]
+        self.clock = Clock("10:15:02")
+        self.assertEqual(self.cycle()["session"]["state"], "waiting")
+        self.clock = Clock("10:15:20")
+        self.assertEqual(self.cycle()["session"]["accepted"], 3)
+        self.assertEqual([k for k, _ in self.calls if k != "context"],
+                         ["primary", "fallback", "primary", "fallback"])
+
+    def test_no_ambiguous_or_out_of_phase_sweep_times(self):
+        from tianshu.auto_session import validate_settings
+        budget = self.plan["intraday"]["refresh"]
+        for slots in (None, "10:20", ["10:20"], ["09:15", "13:15"], ["10:20", "14:57"],
+                      ["10:20", "11:30"], ["13:15", "10:20"], ["10:20", "10:20"],
+                      ["9:30", "13:15"], ["09:30", "10:00", "13:00", "14:00"]):
+            budget.update(market_at=slots)
+            with self.subTest(slots=slots), self.assertRaises(ValueError):
+                validate_settings(self.plan)
+        budget.update(market_at=["10:00", "13:30"], market_minutes=30)
+        with self.assertRaises(ValueError):
+            validate_settings(self.plan)
+
+    def test_pre_move_quote_is_not_confirmation_after_primary_returns_empty(self):
+        self.plan["routes"]["moves"] = endpoint(self.url+"moves", "unit-quote", "unit-origin")
+        self.plan["intraday"]["refresh"].update(market_at=["10:00", "13:15"], focus_seconds=60)
+        self.values["moves"] = []
+        self.assertEqual(self.cycle()["session"]["accepted"], 3)
+        self.calls.clear()
+        self.clock = Clock("10:00:05")
+        move = wire(packet(B, "10:00:03", "move", "合成异动"))
+        move["source"], move["payload"]["upstream"] = "unit-quote", "unit-origin"
+        self.values.update(moves=[move], primary=[])
+        self.assertEqual(self.cycle()["session"]["accepted"], 2)
+        self.assertEqual([(k, q["entity_id"]) for k, q in self.calls if k != "moves"],
+                         [("primary", [B]), ("fallback", [B])])
+        row = public_session(self.db, self.clock(), False)["rows"][1]
+        self.assertEqual((row["source"], row["price"]), ("unit-fill", "102"))
+
+    def test_lagging_fill_does_not_requeue_the_same_move_or_suppress_a_new_one(self):
+        self.plan["routes"]["moves"] = endpoint(self.url+"moves", "unit-quote", "unit-origin")
+        self.plan["intraday"]["refresh"].update(market_at=["10:20", "13:15"], focus_seconds=60)
+        self.plan["intraday"]["focus"] = []
+        self.values["primary"] = []
+        for moment, event, price_at, count in (("10:00:05", "10:00:04", "10:00:03", 1),
+                                                ("10:00:06", "10:00:04", "10:00:03", 1),
+                                                ("10:00:08", "10:00:07", "10:00:08", 2)):
+            self.clock = Clock(moment)
+            move = wire(packet(B, event, "move", "合成异动"))
+            move["source"], move["payload"]["upstream"] = "unit-quote", "unit-origin"
+            self.values.update(moves=[move], fallback=[self.quote(B, 102, True, stamp=price_at)])
+            self.cycle()
+            self.assertEqual([k for k, _ in self.calls].count("fallback"), count)
+            row = public_session(self.db, self.clock(), False)["rows"][1]
+            self.assertEqual(parse_timestamp(row["source_time"]), parse_timestamp(ts(price_at)))
+
     def test_wake_without_an_initial_file_priority_merge_only_missing_and_lunch(self):
         self.plan["routes"]["moves"] = endpoint(self.url+"moves", "unit-quote", "unit-origin")
         self.clock = Clock("09:05:00")

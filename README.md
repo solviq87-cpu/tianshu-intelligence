@@ -126,7 +126,9 @@ routes.study 按已登记来源取回 trade_date、batch_id、source、upstream�
 
 使用同一个 schedule 进程。没有盘中许可就不配置 intraday。仅获准盘中时省略 daily_at、routes.daily 与 routes.reference，收盘后不发日线请求。无需先运行 session 或 refresh，原有命令仍可作离线核对。
 
-- 在 `intraday` 填写盘前北京时间 prepare_at、定时检查 tick_seconds、名册复核 context_seconds、异常退避基数 base_seconds、熔断次数 trip_after、探测上限 probe_size、起始重点证券数组 focus 和原 refresh 分组预算（limits、batch_size、focus_seconds）。重点间隔 5 至 10 秒，检查间隔不得更长。基础市场轮转沿用 10 分钟，可按获准额度在 `intraday.refresh.market_minutes` 明确选 10、20、30 或 60，首次小规模试用可选 30。长周期只改变普通轮转。时效按每股原件独立核对，过期立即退出有效覆盖，工作台同时列出设定周期和近 10 分钟的收齐情况。按实际授权填各路额度和统一超时，可另提供获准的独立 clock_policy。
+- 在 `intraday` 填写盘前北京时间 prepare_at、定时检查 tick_seconds、名册复核 context_seconds、异常退避基数 base_seconds、熔断次数 trip_after、探测上限 probe_size、起始重点证券数组 focus 和 refresh 分组预算（limits、batch_size、focus_seconds）。重点间隔至少 5 秒，短于基础观察窗口。检查间隔不得更长。可按实测延时、剩余额度和筛选需要调慢，例如设 60 秒。新异动优先补缺。过期立即退出有效覆盖，正式信号仍须逐股核对源端 15 秒及独立校时。按实际授权填各路额度和统一超时，可另提供获准的独立 clock_policy。
+- 基础市场轮转在 `intraday.refresh` 二选一。原 `market_minutes` 缺省 10 分钟，可选 10、20、30、60。按日限次时改填 `"market_at": ["09:45", "14:30"]` 或 `"market_at": ["09:45", "10:45", "14:30"]`。仅示意北京时间，两至三个时刻需递增、不重复，限定在连续竞价内。调度只执行当前时段最近一轮，分批续取，午后不追补上午。这里的近十分钟覆盖仍按原件计算。
+- 每轮逐股预留主路，整表接口每轮只预留一次，独立备用仅补缺。请求失败或重启不重买这次请求。已收后过期不会再补一轮。重点、事件和其他任务仍计入各自上游总额度。轮次、HTTP 次数、供应商的按股或按条计费不同，配置前需分别核对。限次不会激活任何付费服务。
 - routes 的 primary 为主源，fallback 为可选独立补缺源，moves 为可单独核准来源与上游的异动与市场筛选订阅。context 按 mode=intraday、phase 返回适用交易阶段的 calendar 和 master，可附 market_roster、clock_samples。无独立证据时不确认全市场覆盖或即时资格。程序在阶段切换时重新确认日历名册，午休停止取价。
 - 报价 GET 按证券重复传 entity_id 参数。响应为 v0 数组，去掉 received_time 由本机在完整接收后填入，保留原 source_time。先接异动，按原队列分批，重点和市场重叠时合并。订阅只接异动、重点变化或独立筛选原件，不能代收普通报价。筛选只能关联发布前已实收的同股报价，不能补造缺失价格、时间、全量分母或正式信号。例见 [闭环测试](tests/test_auto_session.py)。真实许可、规模与逐笔时效须另验。
 
@@ -139,11 +141,12 @@ routes.study 按已登记来源取回 trade_date、batch_id、source、upstream�
 
 ### AShareAPI 的低频观察
 
-现有 `schedule` 支持[免费报价](https://ashareapi.com/docs/endpoints/quote/)及[涨跌分布](https://ashareapi.com/docs/endpoints/changedist/)的[自动取数与本机隔离回放](tests/test_basic_quotes.py)。两路可选，默认关闭。只允许官方 `https://api.ashareapi.com/v1/quote`、`https://api.ashareapi.com/v1/changedist` 或指定端口的 127.0.0.1 回环原件；须核实个人自动分析、持续取数、留档权限及同一 IP 其他用量后，才在本人 private 采集配置中显式添加路由并启用。无需密钥，不提供提额或转发服务。直连只在现有盘中调度的重点股及本轮刷新截止前有空闲预算时尝试，最长 5 秒；不足时跳过，不能保证每轮有观察结果。
+现有 `schedule` 支持[免费报价](https://ashareapi.com/docs/endpoints/quote/)及[涨跌分布](https://ashareapi.com/docs/endpoints/changedist/)的[自动取数与本机隔离回放](tests/test_basic_quotes.py)。两路可选，默认关闭。只允许官方 `https://api.ashareapi.com/v1/quote`、`https://api.ashareapi.com/v1/changedist` 或指定端口的 127.0.0.1 回环原件。须核实个人自动分析、持续取数、留档权限及同一 IP 其他用量后，才在本人 private 采集配置中显式添加路由并启用。无需密钥，不提供提额或转发服务。直连只在现有盘中调度的重点股及本轮刷新截止前有空闲预算时尝试，最长 5 秒。不足时跳过，不能保证每轮有观察结果。
+- 官方请求会遵循系统 HTTPS 网络设置。仅支持直连或无需凭据的 HTTP CONNECT 代理，保留目标域名证书校验，不随请求发送代理身份。实际可用时间受本轮、下次重点刷新、公告、轮次、交易阶段及授权截止的共同限制。写盘预留 250 毫秒，余量不足 1 秒跳过。每秒检查的配置没有此空闲窗口，不宜为了取观察数据拖慢正常采集。
 
 - `quote_hint` 采用 `ashareapi-quote`。只在已核名册内对仍缺价的重点股补观察，单次一个市场前缀代码。最新一条必须是当日，量为手、额为元、换手为百分数，以名册适用前收计算观察涨幅。不代替有时点报价，不给估值、独立核价、策略或风险提供价格。
 - `breadth_hint` 采用 `ashareapi-changedist`。只读顶层 `structured` 汇总，缺源日期明确标示。涨跌停家数含风险警示股，不等于封板池，也不作为市场分母。过期、降级、字段矛盾、错股、错日不展示。
-- 两者沿用原 Reader 的同上游预算及冷却。依[指南](https://ashareapi.com/docs/guides/free-a-share-data/)及端点问答对脚本采用更严格的限制。合计间隔至少 31 秒、每次按最多 30 条预留、每日最多 66 次，同一证券或汇总至少隔 5 分钟，重启不重置。此上限仅约束同一私有库，不代表获得 2,000 条独占额度。
+- 两者沿用原 Reader 的同上游预算及冷却。依[指南](https://ashareapi.com/docs/guides/free-a-share-data/)及端点问答对脚本采用更严格的限制。合计间隔至少 31 秒、每次按最多 30 条预留、每日最多 66 次，同一证券或汇总至少隔 5 分钟，重启不重置。此上限仅约束同一私有库，不代表获得 2,000 条独占额度。 服务端提示限流或降级时还须遵守其等待时间。网络耗时与行情距源时长分开判断，响应快不能证明行情新。
 
 ## 使用获准的私有快照
 

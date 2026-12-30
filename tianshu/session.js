@@ -229,6 +229,7 @@ function renderSession(area,data,elapsed){
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>
     ${sessionRows(data.rows,open,daily,true)}</div>
     <div class="panel data-panel"><div class="section-head"><h2>刷新安排</h2><small>按本批预算核算，页面本身不采集行情</small></div>
+    ${plan.market_at?`<p>基础轮转按北京时间 ${plan.market_at.map(esc).join("、")} 安排。重点间隔设为 ${esc(plan.focus_seconds)} 秒。实际覆盖与时效以逐股回包为准。</p>`:""}
     ${plan.batches.map(s=>`<p class="check">${lanes[s.lane]}　${s.entities.map(ticker).join("、")}</p>`).join("")||'<p class="muted">当前没有可执行的刷新批次</p>'}
     ${plan.waiting.length?'<p>在途或等待　'+plan.waiting.map(ticker).join("、")+'</p>':""}
     ${plan.cancelled.length?'<p>已超时　'+plan.cancelled.map(ticker).join("、")+'</p>':""}
