@@ -141,3 +141,35 @@ class OutcomeTests(unittest.TestCase):
         self.spec["conditions"][0]["known_at"] = "2026-07-15T15:10:00+08:00"
         with self.assertRaises(ValueError):
             self.result()
+
+    def test_session_stop_uses_last_required_clock_and_never_changes_a_prior_entry(self):
+        row = self.runs[1]["rows"][0]
+        day = self.runs[1]["trade_date"]
+        stamp = day + "T14:59:58+08:00"
+        stop = row["risk_stop"] = dict(entity_id=row["entity_id"], trade_date=day, source_time=stamp,
+                                       known_at=stamp, checked_at=day+"T15:00:00+08:00")
+        exact = self.result()["rows"][1]
+        self.assertEqual((exact["entry_interrupted"], exact["execution"]), (True, "blocked"))
+        stop["checked_at"] = day + "T15:00:00.001+08:00"
+        once, held = self.result()["rows"][:2]
+        self.assertFalse(once["invalidated"])
+        self.assertEqual((held["invalidated"], held["entry_interrupted"], held["execution"]),
+                         (True, False, "simulated"))
+        self.assertIn("盘中硬风险", held["invalidation_reason"])
+        stop["entity_id"] = "SZ:stock:990098"
+        with self.assertRaisesRegex(ValueError, "后验证券"):
+            self.result()
+
+    def test_expired_first_commit_is_not_an_available_daily_entry(self):
+        for run in self.runs:
+            run["mode"] = "daily"
+        self.spec["mode"] = "daily"
+        run = self.runs[0]
+        run["expires_at"] = "2026-07-10T16:00:00+08:00"
+        run["captured_at"] = "2026-07-10T15:59:59.999+08:00"
+        self.assertEqual(self.result()["rows"][1]["execution"], "simulated")
+        run["captured_at"] = run["expires_at"]
+        two = self.result()["rows"][1]
+        self.assertEqual((two["execution"], two["net_pct"], two["observed_pct"]),
+                         ("blocked", None, "5.00000000"))
+        self.assertTrue(two["late_capture"])

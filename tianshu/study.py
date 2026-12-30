@@ -106,8 +106,14 @@ def _samples(con, spec, through, instant):
             closed = next(close_records(con, key), None)
             if closed:
                 _, report = closed
-                if report.get("captured_at") and _utc(report["captured_at"]) > instant:
-                    continue
+                if report.get("captured_at"):
+                    captured = _utc(report["captured_at"])
+                    if captured > instant:
+                        continue
+                    # Only the research copy receives the first local commit
+                    # time. A late write cannot train an earlier test window.
+                    if captured > _utc(run.get("verified_at", run["as_of"])):
+                        run["captured_at"] = evidence["captured_at"] = captured
                 stopped = {r["signal_id"]: r["risk_stop"] for r in report["rows"] if r.get("risk_stop")}
                 if stopped:
                     evidence["stop_digest"] = _fingerprint(stopped)
@@ -144,11 +150,16 @@ def _validate_inputs(con, inputs):
         if original["pool_digest"]:
             pool = con.execute("SELECT digest FROM pool_batches WHERE run_id=?", (row[0],)).fetchone()
             _check(pool and pool[0] == original["pool_digest"], "研究引用的选股分项已缺失或更改")
-        if "stop_digest" in original:
+        if "stop_digest" in original or "captured_at" in original:
             closed = next(close_records(con, row[0]), None)
-            _check(closed and _fingerprint({r["signal_id"]: r["risk_stop"] for r in closed[1]["rows"]
-                                           if r.get("risk_stop")}) == original["stop_digest"],
-                   "研究引用的盘中否决已缺失或更改")
+            _check(closed, "研究引用的收盘留档已缺失")
+            report = closed[1]
+            if "captured_at" in original:
+                _check(_utc(report["captured_at"]) == original["captured_at"], "研究引用的本机留档时点已更改")
+            if "stop_digest" in original:
+                _check(_fingerprint({r["signal_id"]: r["risk_stop"] for r in report["rows"]
+                                    if r.get("risk_stop")}) == original["stop_digest"],
+                       "研究引用的盘中否决已缺失或更改")
 
 
 def save_study(db, spec, grant, now, *, before_commit=None):

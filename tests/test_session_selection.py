@@ -191,6 +191,34 @@ class SelectionTests(TestCase):
         self.assertEqual(by_key[B]["execution"], "simulated")
         backup(self.db, self.db.with_suffix(".audit"))
 
+    def test_intraday_hard_stop_before_next_close_blocks_only_that_stock(self):
+        from tests.test_session_signals import confirmed
+        from tests.test_study import study_fixture
+        from tianshu.study import save_study, public_studies
+        start, last = "2026-07-06", "2026-07-08"
+        first = save_close(self.db, start)
+        data, permit, now = confirmed()
+        data["screen"]["payload"]["confirmation"]["securities"][A]["riskScore"] = 85
+        ingest_session(self.db, data, permit, now)
+        end = save_close(self.db)
+        self.assertEqual(public_runs(self.db, end, False)[0]["rows"][0]["status"], "blocked")
+        decision = save_close(self.db, last)
+        _, spec, grant = study_fixture()
+        spec.update(mode="daily", start_date=start, end_date=start, horizons=[2], conditions=[])
+        spec["calendar"].update(known_at=first.isoformat(), days={d: True for d in (start, DAY, last)})
+        grant.update(mode="daily", start_date=start, through_date=last, valid_until="2026-07-10T16:00:00+08:00")
+        for day, at in ((DAY, end), (last, decision)):
+            for entity in (A, B):
+                spec["conditions"].append(dict(source="unit-local", evidence_ref="unit-checked", entity_id=entity,
+                    trade_date=day, known_at=at.isoformat(), corporate_action=False, limit="none",
+                    trade_status="traded", buyable=True, sellable=True))
+        key, _, _ = save_study(self.db, spec, grant, decision)
+        rows = {r["entity_id"]: r for r in public_studies(self.db, decision, False, key)["outcomes"]["rows"]}
+        self.assertEqual((rows[A]["entry_interrupted"], rows[A]["invalidated"], rows[A]["invalidation_date"],
+                          rows[A]["execution"], rows[A]["net_pct"]), (True, True, DAY, "blocked", None))
+        self.assertEqual(rows[A]["observed_pct"], rows[B]["observed_pct"])
+        self.assertEqual(rows[B]["execution"], "simulated")
+
     def test_unscreened_quote_shows_only_known_unresolved_daily_holds(self):
         for name in ("合成0", "同码异名"):
             with self.subTest(name=name):
