@@ -380,8 +380,7 @@ def _run(data, ref, now, permit):
         packet = market["context"]
         payload = _bound_payload(packet, market, "CN:market:A", ("indexes", "membership_at", "sector_sizes"),
                                  close_time, verified, market_time, "decision_at" in data)
-        context = context_evidence(payload, Counter(e["sector"] for e in records),
-                                   parse_timestamp(payload["known_at"]))
+        context = context_evidence(payload, Counter(e["sector"] for e in records), close_time)
         context.update({k: packet[k] for k in ("source", "source_time", "received_time")})
         context["known_at"] = payload["known_at"]
     if "breadth" in market:
@@ -432,6 +431,11 @@ def _run(data, ref, now, permit):
         if "bar" in ev:
             bar = _bar(ev, price, valid_amount, bar, close_time, verified, known, "decision_at" in data)
             chart["bar"] = bar
+        # Both native and supplemental limits must bracket the day's exchange
+        # reference, even when no percentage rule accompanies the bar.
+        _check(("upper_limit" not in bar or Decimal(bar["upper_limit"]) >= prior)
+               and ("lower_limit" not in bar or Decimal(bar["lower_limit"]) <= prior),
+               "日线限价与当日适用前收冲突")
         chart.update(validate_chart_evidence(ev, close_time, verified, known, "decision_at" in data,
                                              prior=prior, bar=bar))
         if any(k in ev for k in ("pattern_inputs", "research", "relay_review", "wash")):

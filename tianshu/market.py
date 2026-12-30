@@ -52,12 +52,12 @@ def _change(price, prior):
     return Fraction(Decimal(price)) / Fraction(Decimal(prior)) - 1
 
 
-def context_evidence(payload, sector_counts, known):
+def context_evidence(payload, sector_counts, close_time):
     """Validate a frozen sector denominator and index comparison if provided."""
     sectors = payload["sector_sizes"]
     if not isinstance(sectors, dict) or not isinstance(payload["indexes"], list):
         raise ValueError("缺少板块范围或指数对照")
-    if parse_timestamp(payload["membership_at"]) > known:
+    if parse_timestamp(payload["membership_at"]) > close_time:
         raise ValueError("禁止用未来板块成分")
     for name, count in sectors.items():
         if (name not in sector_counts or type(count) is not int
