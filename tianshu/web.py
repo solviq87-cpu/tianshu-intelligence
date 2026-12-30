@@ -67,6 +67,12 @@ def _heads(db, now):
                                 (instant,)).fetchone()
             if event:
                 heads["event"] = _fingerprint(list(event))
+        if _exists(con, "tracking_changes"):
+            change = con.execute("""SELECT rowid,digest FROM tracking_changes
+                WHERE mode!='synthetic' AND recorded_at<=? ORDER BY rowid DESC LIMIT 1""",
+                                 (instant,)).fetchone()
+            if change:
+                heads["tracking"] = _fingerprint(list(change))
         if _exists(con, "study_reports"):
             report = con.execute("""SELECT id FROM study_reports WHERE recorded_at<=?
                                   ORDER BY recorded_at DESC,rowid DESC LIMIT 1""", (instant,)).fetchone()
