@@ -20,11 +20,10 @@ import re
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, STOCK, normalized_id
+from .facts import _previous, _scheduled_closure
 from .daily_patterns import _bars, _near_limit
 from .frontier import (_AXES, _SCAN, _SHAPE, _bins, _check, _compile, _fixed,
                        _mean, _odds, _probability, _run)
-from .pipeline import _scheduled_closure
-from .pool_archive import _previous
 
 
 def _histories(runs, cutoff):

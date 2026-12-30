@@ -7,7 +7,7 @@ server.js 459, 901–926, 5852–5908, 27785–90 and _shortline.js 58–81, 105
 from datetime import date
 
 from .daily_patterns import _count
-from .pipeline import _check, _scheduled_closure
+from .facts import _check, _scheduled_closure
 from .pool_receipt import identities, market_receipt, missing, projection, sequence
 
 

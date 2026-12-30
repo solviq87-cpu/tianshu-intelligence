@@ -1,202 +1,21 @@
 """Owner-only local review ledger. This module never contacts a provider."""
 
-from hashlib import sha256
-import json
 from math import ceil
 import re
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, normalized_id
-from .archive import _checked_runs, _transaction, _utc
-from .events import change_reference, check_events, event_holds
-from .notice_log import _exists as has_steps, append_step, traces, public_steps
+from .journal import _checked_runs, _transaction, _utc
+from .events import check_events, event_holds
+from .notice_log import _exists as has_steps, _identity, expire_changes, linked_change, public_steps
+from .notice_queue import (_LABELS, _entries, _present, capture_reviews, check_outbox,
+                           create_queue, record_change)
 from .notice_binding import TOPICS, action_id, active_binding, claimed_actions
 from . import notice_topics
 
-_LABELS = {"selection": "首次入选", "risk": "风险变化", "review": "风险待核实",
-           "correction": "关联更正", "withdrawal": "关联撤回", "recovery": "风险解除"}
-_TABLES = {"notice_events", "notice_jobs", "notice_status"}
 _TRANSITIONS = {"派发中": {"accepted": "网关受理", "failed": "失败", "unknown": "状态未知"},
                 "网关受理": {"receipt": "实收证据已核", "failed": "失败", "unknown": "状态未知"},
                 "状态未知": {"receipt": "实收证据已核", "accepted": "网关受理", "failed": "失败"}}
-
-
-def _present(con):
-    tables = {name for name, in con.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('notice_events','notice_jobs','notice_status')")}
-    if tables and tables != _TABLES:
-        raise ValueError("通知版本或待审队列缺失")
-    return bool(tables)
-
-
-def _identity(ref):
-    return sha256(ref.encode()).hexdigest()
-
-
-def linked_change(con, signal, digest, known):
-    """Look up the one source bound to this version, including an earlier day's chain."""
-    if not con.execute("SELECT 1 FROM sqlite_master WHERE name='news_events'").fetchone():
-        return None
-    for origin, root, raw, grant in con.execute("""SELECT e.signal_id,e.root_id,e.record,e.authorization FROM news_events e
-             JOIN signals s ON e.mode=s.mode AND e.signal_id=s.signal_id
-             JOIN signals t ON t.mode=s.mode AND t.entity_id=s.entity_id AND t.trade_date>=s.trade_date
-             WHERE e.mode='daily' AND t.signal_id=? AND e.imported_at=?""", (signal, known)):
-        event = json.loads(raw)
-        if _identity(change_reference(signal, origin, event)) == digest:
-            return dict(signal_id=origin, root_id=root, event_id=event["event_id"],
-                        published_at=_utc(event["published_at"]), valid_until=_utc(json.loads(grant)["valid_until"]))
-    return None
-
-
-def expire_changes(con, instant, deadlines=None):
-    """Only expire an unclaimed version, never the daily review or later revisions."""
-    query = """SELECT e.id,s.signal_id,e.digest,e.known_at FROM notice_events e
-        JOIN reviews v ON v.signal=e.signal JOIN signals s ON s.id=v.signal
-        LEFT JOIN notice_status d ON d.event=e.id
-        WHERE e.version>1 AND v.expired=0 AND e.known_at<=?
-        AND (d.state IS NULL OR d.state='已入队')
-        AND NOT EXISTS (SELECT 1 FROM notice_events n WHERE n.signal=e.signal AND n.version>e.version)"""
-    if has_steps(con):
-        query += " AND NOT EXISTS (SELECT 1 FROM notice_steps t WHERE t.event=e.id AND t.stage='expired')"
-    for event, key, digest, known in con.execute(query, (instant,)).fetchall():
-        origin = linked_change(con, key, digest, known)
-        if origin and origin["valid_until"] <= instant:
-            append_step(con, event, "expired", instant, {"expires_at": origin["valid_until"]})
-        elif origin and deadlines is not None:
-            # Reuse the verified link. This deadline concerns the notification,
-            # never the eligibility of the underlying daily decision.
-            deadlines[key] = parse_timestamp(origin["valid_until"])
-
-
-def _add(con, signal, version, kind, digest, known, queued_at=None):
-    event = con.execute(
-        "INSERT INTO notice_events(signal,version,kind,digest,known_at) VALUES(?,?,?,?,?)",
-        (signal, version, kind, digest, known)).lastrowid
-    # Logical owner only. No provider, address or assumed permission.
-    con.execute("INSERT INTO notice_jobs(event,target) VALUES(?, 'owner')", (event,))
-    if queued_at is not None:
-        append_step(con, event, "queued", queued_at, {})
-    return event
-
-
-def create_queue(con):
-    con.execute("""CREATE TABLE notice_events(
-        id INTEGER PRIMARY KEY, signal INTEGER REFERENCES signals(id),
-        version INTEGER NOT NULL CHECK(version>=1), kind TEXT NOT NULL,
-        digest TEXT NOT NULL, known_at TEXT NOT NULL,
-        UNIQUE(signal,version), UNIQUE(signal,digest))""")
-    con.execute("""CREATE TABLE notice_jobs(
-        event INTEGER PRIMARY KEY REFERENCES notice_events(id),
-        target TEXT NOT NULL CHECK(target='owner'))""")
-    con.execute("""CREATE TABLE notice_status(
-        event INTEGER PRIMARY KEY REFERENCES notice_events(id), channel TEXT NOT NULL,
-        state TEXT NOT NULL, updated TEXT NOT NULL, attempt_day TEXT, proof TEXT UNIQUE)""")
-
-
-def capture_reviews(con, instant, run_id=None):
-    """Call after inserting this run's review rows, before committing archive.save."""
-    if not con.in_transaction:
-        raise ValueError("待审入队须与信号留档使用同一事务")
-    inserted = run_id
-    if not _present(con):
-        # A pre-extension database already has durable reviews. Import their
-        # original decision times without changing any persisted expiry state.
-        create_queue(con)
-        run_id = None
-    elif run_id is None:
-        return
-    query = """SELECT s.id,s.signal_id,r.as_of,s.run_id FROM signals s
-        JOIN reviews v ON v.signal=s.id JOIN runs r ON r.id=s.run_id
-        WHERE s.mode='daily' AND r.mode='daily'"""
-    params = ()
-    if run_id is not None:
-        query += " AND r.id=?"
-        params = (run_id,)
-    for signal, key, at, original in con.execute(query, params):
-        if at > _utc(instant) and run_id is not None:
-            raise ValueError("不能提前创建待审通知")
-        _add(con, signal, 1, "selection", _identity(key), at, instant if inserted == original else None)
-
-
-def record_change(con, signal_id, kind, event_ref, known_at, now):
-    """Hook for an already validated, material change in the same SQL transaction.
-
-    Each version retains the original signal, including withdrawals/corrections.
-    Incomplete reviews suppress the opportunity but do not generate a new alert.
-    """
-    if kind not in _LABELS or kind == "selection":
-        raise ValueError("通知变更类型无效")
-    normalized_id(event_ref)
-    capture_reviews(con, now)
-    row = con.execute("""SELECT s.id,v.expired,v.expires_at,r.as_of
-        FROM signals s JOIN reviews v ON v.signal=s.id JOIN runs r ON r.id=s.run_id
-        WHERE s.signal_id=? AND s.mode='daily' AND r.mode='daily'""", (signal_id,)).fetchone()
-    if not row:
-        return None
-    signal, expired, end, start = row
-    known = _utc(parse_timestamp(known_at) if isinstance(known_at, str) else known_at)
-    instant = _utc(now)
-    digest = _identity(event_ref)
-    prior = con.execute("SELECT version,kind FROM notice_events WHERE signal=? AND digest=?",
-                        (signal, digest)).fetchone()
-    if prior:
-        if prior[1] != kind:
-            raise ValueError("同一风险版本的通知类型冲突")
-        return prior[0]
-    if expired or instant >= end:
-        return None
-    last = con.execute("""SELECT version,known_at FROM notice_events
-                          WHERE signal=? ORDER BY version DESC LIMIT 1""", (signal,)).fetchone()
-    if not last or not start <= last[1] <= known <= instant:
-        raise ValueError("通知变更早于上一状态或晚于当前时刻")
-    version = last[0] + 1
-    _add(con, signal, version, kind, digest, known, instant)
-    return version
-
-
-def _entries(con):
-    return con.execute("""SELECT s.id,s.signal_id,s.entity_id,s.trade_date,r.as_of,v.expires_at,v.expired,
-                                 e.id,e.version,e.kind,e.digest,e.known_at,j.target
-        FROM reviews v JOIN signals s ON s.id=v.signal JOIN runs r ON r.id=s.run_id
-        LEFT JOIN notice_events e ON e.signal=v.signal LEFT JOIN notice_jobs j ON j.event=e.id
-        ORDER BY s.id,e.version""")
-
-
-def check_outbox(con):
-    """Validate any extension on the candidate backup. Legacy reviews remain valid."""
-    if not _present(con):
-        return
-    if con.execute("""SELECT 1 FROM notice_events e LEFT JOIN reviews v ON v.signal=e.signal
-                      WHERE e.signal IS NOT NULL AND v.signal IS NULL LIMIT 1""").fetchone():
-        raise ValueError("通知缺少关联待审记录")
-    last = {}
-    for signal, key, _, _, start, end, _, _, version, kind, digest, known, target in _entries(con):
-        old_version, old_at = last.get(signal, (0, start))
-        if (target != "owner" or version != old_version + 1 or kind not in _LABELS
-                or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
-                or not isinstance(known, str) or _utc(known) != known or not old_at <= known < end
-                or (version == 1 and (kind != "selection" or digest != _identity(key) or known != start))
-                or (version > 1 and kind == "selection")):
-            raise ValueError("通知与原信号、版本或待审记录不一致")
-        last[signal] = version, known
-    states = {"已入队", "派发中", "网关受理", "状态未知", "失败", "实收证据已核"}
-    query = """SELECT d.state,d.channel,d.updated,d.attempt_day,d.proof,e.known_at,r.expires_at,s.trade_date
-            FROM notice_status d JOIN notice_events e ON d.event=e.id
-            JOIN signals s ON e.signal=s.id JOIN reviews r ON s.id=r.signal"""
-    if notice_topics._exists(con):
-        query += """ UNION ALL SELECT d.state,d.channel,d.updated,d.attempt_day,d.proof,e.known_at,
-                        t.expires_at,t.trade_date FROM notice_status d JOIN notice_events e ON d.event=e.id
-                        JOIN notice_topics t ON t.event=e.id"""
-    for state, channel, stamp, day, proof, start, end, trade_day in con.execute(query):
-        if (state not in states or not re.fullmatch("owner:[a-f0-9]{64}", channel)
-                or _utc(stamp) != stamp or stamp < start
-                or (state == "已入队" and (day is not None or stamp >= end))
-                or (state != "已入队" and day != trade_day)
-                or (proof is not None) != (state == "实收证据已核")
-                or proof is not None and not re.fullmatch("[a-f0-9]{64}", proof)):
-            raise ValueError("通知占用、回执或设备关联有误")
-    notice_topics.check_topics(con)
-    return traces(con)
 
 
 def apply_delivery(con, runs, now, db):

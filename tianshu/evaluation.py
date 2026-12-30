@@ -8,7 +8,7 @@ from statistics import mean
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from .pipeline import _check, _fingerprint
+from .facts import _check, _fingerprint
 
 VERSION = "1.0.0"
 _PARAMS = {"train_days", "test_days", "min_samples", "min_folds", "correlation_pct", "shift_points"}

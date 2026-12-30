@@ -10,11 +10,12 @@ import stat
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _reject_constant, _source_id, _unique_object
-from .archive import _transaction, _utc
-from .pipeline import _canonical, _check, _fingerprint, _text
+from .journal import _transaction, _utc
+from .facts import _canonical, _check, _fingerprint, _text
 from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source,
-                      analyze_session, market_phase)
-from .session_store import _decode, _exists, _other_quotes, ingest_session
+                      analyze_session, market_phase, validate_screen)
+from .session_receipt import _decode, _refresh_state as _state, last_refresh
+from .session_store import _exists, _other_quotes, ingest_session
 
 _FAILURES = {"timeout", "rate_limit", "zero_fields", "conflict"}
 _ROUTES = ("primary", "fallback")
@@ -48,17 +49,6 @@ def _routes(policy, permit):
         used.update(identities)
         routes[name] = route
     return routes
-
-
-def _state(con, scope):
-    if not con.execute("SELECT 1 FROM sqlite_master WHERE name='local_refresh'").fetchone():
-        return None, None
-    record = con.execute("SELECT digest,frozen FROM local_refresh WHERE trade_date=? AND batch_id=?", scope).fetchone()
-    if not record:
-        return None, None
-    digest, frozen = record
-    _check(digest == _fingerprint([*scope, frozen]), "本地调度留档损坏")
-    return json.loads(frozen), digest
 
 
 def check_refresh(con):
@@ -296,8 +286,6 @@ class _Round:
 
     def _screen(self, packet):
         """Bind the original market scan to already received quotes, never future ones."""
-        from .session_selection import validate_screen
-
         now = self.now()
         previous = self.view
         try:
@@ -583,17 +571,4 @@ def public_refresh(db, now, demo):
         record = _latest(con)
         if record:
             return last_refresh(con, record, _decode(record)[1], now)
-    return None
-
-
-def last_refresh(con, record, permit, now):
-    """Join the scheduler only to this exact live capture, within the same read."""
-    if record[0] != "intraday":
-        return None
-    data, _ = _state(con, record[1:3])
-    if (data and data["capture"] == record[4] and parse_timestamp(data["checked_at"]) <= now
-            and now < parse_timestamp(permit["valid_until"])
-            and permit["calendar"]["phase"] == market_phase(now)
-            and record[1] == now.astimezone(CHINA).date().isoformat()):
-        return data["summary"]
     return None

@@ -5,45 +5,17 @@ Neither leaderboard establishes independent triggers, complete risk or eligibili
 """
 
 from decimal import Decimal
-import json
 
-from contracts.observation import parse_timestamp, validate_observation
-from tools.verify_daily import CHINA
-from .archive import _utc
+from contracts.observation import parse_timestamp
+from .facts import _canonical, _check, _fingerprint, _utc
 from .auction import _Missing, _ordered, opening_ranking
 from .daily_patterns import _count
-from .momentum import MOMENTUM_FIELDS, momentum_ranking
-from .pipeline import _canonical, _check, _fingerprint, _text
+from .momentum import momentum_ranking
 from .pool_archive import _POOL_VERSION, _exists as has_bars, prior_bars
-from .session import _source, market_phase
+from .session import market_phase, validate_screen as validate_screen
+from .session_receipt import _read_screen, _screens_exist, reconcile_screen as reconcile_screen
 
-_COMMON = {"trade_date", "batch_id", "entity_id", "upstream", "evidence_ref", "known_at",
-           "mode", "kind", "captured_at", "valid_until", "universe_count", "observed_count"}
-_FIELDS = {"opening": {"opening", "prior_seals"}, "momentum": set(MOMENTUM_FIELDS)}
 _NAMES = {"opening": "开盘强势", "momentum": "盘中动量"}
-
-
-def validate_screen(snapshot, sources, cutoff):
-    packet = snapshot["screen"]
-    validate_observation(packet)
-    p = packet["payload"]
-    _check(packet["quality"] == "available" and packet["entity_id"] == "CN:market:A"
-           and p["kind"] in _FIELDS and p.keys() == _COMMON | _FIELDS[p["kind"]]
-           and p["entity_id"] == packet["entity_id"] and _text(p["evidence_ref"])
-           and all(p[k] == snapshot[k] for k in ("mode", "trade_date", "batch_id")),
-           "盘中筛选原件须同用途、同日同批，不能含收盘或其他字段")
-    for origin in (packet["source"], p["upstream"]):
-        _source(origin, sources, p["mode"])
-    at, known, end = (parse_timestamp(p[k]) for k in ("captured_at", "known_at", "valid_until"))
-    _check(at == parse_timestamp(packet["source_time"]) and at.astimezone(CHINA).date().isoformat() == p["trade_date"]
-           and parse_timestamp(packet["received_time"]) <= known <= cutoff and known < end,
-           "盘中筛选源、实收、知悉或有效时点不符")
-    if p["kind"] == "opening":
-        _check(market_phase(at) == "开盘撮合", "指示价和连续竞价不能替代开盘撮合")
-    else:
-        _check(market_phase(at) in ("上午连续竞价", "下午连续竞价")
-               and p["board"] in ("all", "main", "gem") and 0 < _count(p["max_items"]) <= 50,
-               "动量筛选时段、板块或名次数量不符")
 
 
 class _Prior:
@@ -97,10 +69,6 @@ def _rank(con, p, permit, view, rows, filters):
     data = dict(p, quotes=dict(count=len(quotes), items=quotes))
     ranked, _ = momentum_ranking(data, rows, rows, histories, filters)
     return [(row["entity_id"], reasons) for row, reasons in ranked]
-
-
-def _exists(con):
-    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_screens'").fetchone()
 
 
 def _key(snapshot):
@@ -159,13 +127,8 @@ def capture_screen(con, snapshot, permit, view, now, digest):
                 (*key, frozen, _fingerprint([*key, digest, frozen])))
 
 
-def _read_screen(key, digest, frozen, proof):
-    _check(frozen and proof == _fingerprint([*key, digest, frozen]), "盘中筛选留档缺失或与原回包不符")
-    return json.loads(frozen)
-
-
 def check_screens(con, decode):
-    present = _exists(con)
+    present = _screens_exist(con)
     for record in con.execute("SELECT * FROM captures"):
         snapshot, _ = decode(record)
         screen = None
@@ -176,32 +139,6 @@ def check_screens(con, decode):
         if screen:
             _check(screen[:6] == _key(snapshot), "筛选未对应原批")
             _read_screen(screen[:6], record[4], *screen[6:])
-
-
-def reconcile_screen(con, session, packet, kind, cutoff):
-    """Require a matching close receipt to agree with the original scan."""
-    if not session or not _exists(con):
-        return None
-    data = packet["payload"]
-    mode = "intraday" if session["mode"] == "daily" else session["mode"]
-    record = con.execute("""SELECT s.*,c.digest,c.frozen FROM session_screens s JOIN captures c
-            USING(mode,trade_date,batch_id,as_of) WHERE s.mode=? AND s.trade_date=? AND s.batch_id=?
-            AND s.as_of<=? AND s.kind=? AND s.captured_at=?""",
-            (mode, session["trade_date"], session["batch_id"], _utc(session["as_of"]),
-             kind, _utc(parse_timestamp(data["captured_at"])))).fetchone()
-    if not record:
-        return None
-    screen = _read_screen(record[:6], record[8], *record[6:8])
-    _check(_utc(screen["checked_at"]) <= _utc(cutoff), "原筛选在收盘判定时尚未留存")
-    from .session_store import _decode
-    original, _ = _decode((*record[:4], *record[8:]))
-    p = original["screen"]["payload"]
-    if kind == "momentum" and p["quotes"]:
-        for quote in p["quotes"]["items"]:
-            quote.pop("observation_id", None)
-    _check(all(data[k] == p[k] for k in _FIELDS[kind] | {"universe_count", "observed_count"}),
-           "盘中筛选与收盘同刻对账原件不符")
-    return screen
 
 
 def _holds(con, view, now):
@@ -252,7 +189,7 @@ def apply_screens(con, view, now):
     for row in view["rows"]:
         if hold := holds.get(row["entity_id"]):
             row["event_hold"] = hold
-    if not _exists(con):
+    if not _screens_exist(con):
         return
     scope = view["mode"], view["trade_date"], view["batch_id"]
     groups = {}

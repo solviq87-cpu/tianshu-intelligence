@@ -1,9 +1,9 @@
 """Local crossings between consecutive published observations of one watch."""
 import json
 
-from .archive import _checked_runs, _utc
-from .pipeline import _canonical, _check, _fingerprint
-from .tracking import _declarations, _present, crossings
+from .journal import _checked_runs, _utc
+from .facts import _canonical, _check, _fingerprint
+from .positions import _declarations, _present, crossings
 
 
 def _create(con):

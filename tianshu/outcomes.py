@@ -7,7 +7,7 @@ from fractions import Fraction
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, STOCK, normalized_id
-from .pipeline import _scheduled_closure, _text
+from .facts import _scheduled_closure, _text
 from .chart_evidence import _chain
 
 _CONDITION = {"entity_id", "trade_date", "source", "evidence_ref", "known_at", "trade_status",

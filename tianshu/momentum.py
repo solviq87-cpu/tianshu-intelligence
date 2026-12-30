@@ -18,17 +18,16 @@ import re
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _quote_number
+from .facts import _check, _previous, _text
 from .auction import _Missing, _adjust, _need, _ordered, _points, smooth_score
 from .daily_patterns import _count, _number, _positive
-from .pipeline import _check, _text
 from .pool_receipt import identities, market_receipt, missing, projection, sequence
 from .reserve import _reported_pct
-from .session import market_phase
+from .session import MOMENTUM_FIELDS, market_phase
 from .system_picks import _published
 from .wash import _rounded
 
 
-MOMENTUM_FIELDS = ("captured_at", "board", "max_items", "quotes", "sectors", "scan_seals", "stages", "candidates")
 _NAME = "盘中动量"
 _MAIN = re.compile(r"(?:SH:stock:60|SZ:stock:00)[0-9]{4}")
 _GEM = re.compile(r"SZ:stock:30[0-9]{4}")
@@ -198,7 +197,6 @@ def _rank(item, cap_yi, heat, candidate, stamp):
 
 
 def _adjust_at_capture(data, top, rows, quotes, histories):
-    from .pool_archive import _previous
 
     day, stamp = data["trade_date"], data["captured_at"]
     selected, windows = [], {}

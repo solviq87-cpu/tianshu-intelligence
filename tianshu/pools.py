@@ -11,6 +11,7 @@ from fractions import Fraction
 from contracts.observation import parse_timestamp
 from .daily_patterns import analyze_patterns
 from .pool_filters import relay_projections
+from .pool_receipt import _member
 
 __all__ = ["project_pools", "analyze_patterns"]
 
@@ -41,11 +42,6 @@ _DEPENDENCIES = {
     "补涨链": "缺同日龙头与补涨候选的联动证据",
     "涨停图谱": "仅收录具备完整收盘封板凭据的股票，单纯触板不计",
 }
-
-
-def _member(row, reasons):
-    return dict(entity_id=row["entity_id"], signal_id=row["signal_id"], status=row["status"],
-                reasons=list(reasons) + (row["reasons"] if row["status"] != "eligible" else []))
 
 
 def _decisions(rows, group, n):

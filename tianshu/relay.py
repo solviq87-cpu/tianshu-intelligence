@@ -14,10 +14,10 @@ from operator import add
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
+from .facts import _check, _fingerprint, _previous, _text
 from .auction import _JUNK
 from .daily_patterns import _bars, _count, _fmt, _number, _positive
 from .frontier import _SCAN, _bins, _predict_scan
-from .pipeline import _check, _fingerprint, _text
 from .pool_filters import _board
 from .pool_receipt import identities, market_receipt, sequence, sector_roles
 from .wash import _rounded
@@ -211,7 +211,6 @@ def _shift(proof, row, bars, frontier, model_id, cutoff):
 
 
 def _window(run, row, history):
-    from .pool_archive import _previous
     if not history or len(history) < 25:
         return None
     end = history[-1]

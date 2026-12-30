@@ -8,7 +8,7 @@ import unicodedata
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _price
-from .pipeline import _check, _fingerprint, _scheduled_closure, _simulated_source, _text
+from .facts import _check, _fingerprint, _scheduled_closure, _simulated_source, _text
 from .session_proof import corroborate
 
 # Ordinary Shanghai / Shenzhen A shares only. The dated calendar must
@@ -24,6 +24,11 @@ _ALLOWED = {"indicative": {"开盘竞价可撤单", "开盘竞价不可撤单", 
             "close": {"收盘及盘后"}}
 _EVENTS = {"move", "focus_in", "focus_out"}
 _LANES = ("event", "focus", "market")
+
+MOMENTUM_FIELDS = ("captured_at", "board", "max_items", "quotes", "sectors", "scan_seals", "stages", "candidates")
+_SCREEN_COMMON = {"trade_date", "batch_id", "entity_id", "upstream", "evidence_ref", "known_at",
+                  "mode", "kind", "captured_at", "valid_until", "universe_count", "observed_count"}
+_SCREEN_FIELDS = {"opening": {"opening", "prior_seals"}, "momentum": set(MOMENTUM_FIELDS)}
 
 
 def market_phase(at):
@@ -44,6 +49,31 @@ def _source(name, sources, mode):
     _check(_text(name) and name in sources and all(c.isalnum() or c in " ._-()（）·" for c in name),
            "来源不在授权内或含请求信息")
     _check(_simulated_source(name) == (mode == "synthetic"), "行情来源与演示用途不符")
+
+
+def validate_screen(snapshot, sources, cutoff):
+    packet = snapshot["screen"]
+    validate_observation(packet)
+    p = packet["payload"]
+    _check(packet["quality"] == "available" and packet["entity_id"] == "CN:market:A"
+           and p["kind"] in _SCREEN_FIELDS and p.keys() == _SCREEN_COMMON | _SCREEN_FIELDS[p["kind"]]
+           and p["entity_id"] == packet["entity_id"] and _text(p["evidence_ref"])
+           and all(p[k] == snapshot[k] for k in ("mode", "trade_date", "batch_id")),
+           "盘中筛选原件须同用途、同日同批，不能含收盘或其他字段")
+    for origin in (packet["source"], p["upstream"]):
+        _source(origin, sources, p["mode"])
+    at, known, end = (parse_timestamp(p[k]) for k in ("captured_at", "known_at", "valid_until"))
+    _check(at == parse_timestamp(packet["source_time"]) and at.astimezone(CHINA).date().isoformat() == p["trade_date"]
+           and parse_timestamp(packet["received_time"]) <= known <= cutoff and known < end,
+           "盘中筛选源、实收、知悉或有效时点不符")
+    if p["kind"] == "opening":
+        _check(market_phase(at) == "开盘撮合", "指示价和连续竞价不能替代开盘撮合")
+    else:
+        size = p["max_items"]
+        _check(_natural(size), "数量和连板数须为非负整数")
+        _check(market_phase(at) in ("上午连续竞价", "下午连续竞价")
+               and p["board"] in ("all", "main", "gem") and 0 < size <= 50,
+               "动量筛选时段、板块或名次数量不符")
 
 
 def _scope(snapshot, permit, now):
@@ -442,7 +472,6 @@ def analyze_session(snapshot, permit, now, *, decision_time=None, history=None):
                                  "focus", "suspected", "refresh", "clock_samples", "screen"}, "盘中批次含未核验字段")
         mode, day, batch, cutoff, sources, stocks = _scope(snapshot, permit, now)
         if "screen" in snapshot:
-            from .session_selection import validate_screen
             validate_screen(snapshot, sources, cutoff)
         current = now if mode == "intraday" else cutoff
         if decision_time is not None:

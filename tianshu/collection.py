@@ -6,55 +6,21 @@ from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 from itertools import combinations
 import json
-import os
-from pathlib import Path
 from posixpath import normpath
 import socket
-import stat
-from tempfile import NamedTemporaryFile
 from threading import Timer
 from time import monotonic
 from urllib.parse import urlsplit, urlencode
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _reject_constant, _source_id, _unique_object
-from .archive import _utc
-from .pipeline import _canonical, _check, _fingerprint, _simulated_source, _text
+from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _utc
+from .collection_state import RequestPending, _replace, private_read, runtime
 
 
 def decode(raw):
     return json.loads(raw.decode("utf-8"), parse_float=Decimal, parse_constant=_reject_constant,
                       object_pairs_hook=_unique_object)
-
-
-def private_read(path):
-    path = Path(path).absolute()
-    info = path.lstat()
-    _check(path == path.resolve() and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-           and info.st_uid == os.geteuid() and not info.st_mode & 0o077
-           and not path.parent.stat().st_mode & 0o022, "采集配置和恢复记录须由本人私有保管")
-    return path.read_bytes()
-
-
-def _replace(path, raw):
-    with NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        try:
-            f.write(raw)
-            f.flush()
-            os.fsync(f.fileno())
-            os.replace(f.name, path)
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(f.name)
-
-
-def runtime(db, *, create=True):
-    folder = db.parent / "runtime"
-    if create:
-        folder.mkdir(mode=0o700, exist_ok=True)
-    _check(folder.absolute() == folder.resolve() and folder.stat().st_uid == os.geteuid()
-           and not folder.stat().st_mode & 0o077, "采集运行目录须仅本人可用")
-    return folder
 
 
 def _endpoint(route, sources):
@@ -140,13 +106,6 @@ def _independent(left, right):
 
     _check(not names(left) & names(right) and endpoint(left) != endpoint(right),
            "两路不可共用来源、上游或同一请求入口")
-
-
-class RequestPending(ConnectionRefusedError):
-    """A scheduled wait for the next permitted request, not a failed batch."""
-    def __init__(self, due):
-        super().__init__()
-        self.due = due
 
 
 def _download(url, query, timeout, limit, *, api_key=None):

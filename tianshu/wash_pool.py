@@ -14,8 +14,8 @@ import re
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _quote_number
+from .facts import _check, _fingerprint, _previous, _text
 from .daily_patterns import _bars, _number, _positive
-from .pipeline import _check, _fingerprint, _text
 from .pool_receipt import identities, market_receipt, missing, projection, sequence
 from .wash import _avg, _rounded, wash_evidence
 
@@ -34,7 +34,6 @@ def _close(day):
 def _resume(run, p, previous):
     # Only the caller can prove absence of any prior journal (False), or
     # supply the previous journal after checking it against its original run.
-    from .pool_archive import _previous
     link = p["continuity"]
     if previous is None or link is None:
         return None
@@ -235,7 +234,6 @@ def _repair(bars, limits, prior):
 
 
 def _judge(run, row, sample, prior, ranks, mean, sealed):
-    from .pool_archive import _previous
     raw, features = sample
     proof = features.get("wash")
     if not proof or row["sector"] not in ranks or len(raw) < 40:

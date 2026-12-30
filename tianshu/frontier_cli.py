@@ -9,10 +9,10 @@ from tempfile import TemporaryDirectory
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import normalized_id
-from .archive import _checked_runs, _utc
+from .journal import _checked_runs, _utc
 from .frontier import _AXES, _check
 from .frontier_training import train_frontier
-from .pipeline import _canonical, _fingerprint
+from .facts import _canonical, _fingerprint
 from .storage import layout
 
 

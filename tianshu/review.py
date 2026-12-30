@@ -9,14 +9,14 @@ import json
 from contracts.daily_eligibility import valid_score
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from .archive import _checked_runs, _transaction, _utc, daily_deadline
+from .facts import _CLOSURES, _fingerprint, _scheduled_closure
+from .journal import _checked_runs, _transaction, _utc, daily_deadline
 from .market import overview
 from .events import event_holds
 
 
 def project_next_session(packet, by_key):
     """Consume a market v0 packet after pipeline source, batch and time checks."""
-    from .pipeline import _CLOSURES, _scheduled_closure
 
     payload = packet["payload"]
     calendar, securities = payload["calendar"], payload["securities"]
@@ -114,7 +114,6 @@ def _plan(row, facts, future, timely, hold):
 
 
 def _snapshot(run, instant, session, holds=None):
-    from .pipeline import _fingerprint
 
     if not run.get("frozen_inputs"):
         return _empty(run, "证据不足", instant)

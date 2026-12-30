@@ -11,7 +11,7 @@ import re
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
 from .daily_patterns import _fmt, _number, _positive
-from .pipeline import _check, _text
+from .facts import _check, _text
 from .pool_receipt import identities, market_receipt, missing, projection, sequence
 from .shortline import SHORTLINE_FIELDS
 

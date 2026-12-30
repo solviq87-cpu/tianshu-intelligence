@@ -10,7 +10,7 @@ import secrets
 import sqlite3
 import stat
 
-from .archive import _utc
+from .facts import _utc
 
 _ACTIONS = {"shadow_approve", "shadow_reject", "shadow_rollback", "tracking",
             "notice_bind", "notice_unbind", "notice_send", "notice_receipt"}

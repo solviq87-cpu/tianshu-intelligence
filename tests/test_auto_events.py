@@ -11,7 +11,7 @@ from tests.test_workbench import fixture
 from tianshu.archive import _utc, backup, save
 from tianshu.auto_events import collect_events, next_events
 from tianshu.events import public_events
-from tianshu.notice_topics import capture_official
+from tianshu.notice_queue import capture_official
 from tianshu.operations import _read
 from tianshu.pipeline import analyze
 from tianshu.web import public_runs
@@ -152,7 +152,7 @@ class AutomaticEvents(TestCase):
                 capture_official(*args)
                 reader.now = stop
 
-            with self.subTest(field), patch("tianshu.notice_topics.capture_official", late):
+            with self.subTest(field), patch("tianshu.notice_queue.capture_official", late):
                 with self.assertRaises(ValueError):
                     self.collect(self.first)
                 self.assertFalse(public_events(self.db, start, False))

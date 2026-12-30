@@ -8,7 +8,7 @@ from collections import defaultdict
 
 from contracts.observation import parse_timestamp
 from .daily_patterns import _positive
-from .pipeline import _check
+from .facts import _check
 from .pool_receipt import market_receipt, missing, projection, sequence
 
 

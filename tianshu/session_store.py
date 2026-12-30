@@ -2,26 +2,17 @@
 
 from contextlib import nullcontext
 from decimal import Decimal
-import json
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from .archive import _transaction, _utc
-from .pipeline import _canonical, _check, _fingerprint
+from .journal import _transaction, _utc
+from .facts import _canonical, _check, _fingerprint
 from .session import _EVENTS, _reading, analyze_session
+from .session_receipt import _decode, last_refresh
 
 
 def _exists(con):
     return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='captures'").fetchone()
-
-
-def _decode(record):
-    mode, day, batch, cutoff, digest, frozen = record
-    data, permit = json.loads(frozen, parse_float=Decimal)
-    _check(_fingerprint([data, permit]) == digest and
-           (data["mode"], data["trade_date"], data["batch_id"], _utc(data["as_of"])) ==
-           (mode, day, batch, cutoff), "盘中留档索引或原件摘要不符")
-    return data, permit
 
 
 def check_sessions(con):
@@ -88,7 +79,7 @@ def ingest_session(db, snapshot, permit, now, *, demo=False, on_commit=None, gua
            "盘中样例与私有观测必须分开")
     view = analyze_session(snapshot, permit, now)
     if guarded:
-        from .operations import batch_guard
+        from .batch import batch_guard
         with batch_guard(db, "session", snapshot, now, permit=permit, required_bytes=required_bytes):
             return _persist(db, snapshot, permit, view, now, on_commit)
     return _persist(db, snapshot, permit, view, now, on_commit)
@@ -278,7 +269,6 @@ def session_at(con, now, demo):
             return {"unavailable": "本机时间发生回拨，请校准时钟再读取盘中观测。"}
         if data["trade_date"] != now.astimezone(CHINA).date().isoformat():
             return {"unavailable": "上一交易日盘中观测已过期，请导入当日原件。"}
-    from .refresh import last_refresh
     last = last_refresh(con, record, rights, now)
     if now >= parse_timestamp(rights["valid_until"]):
         return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}

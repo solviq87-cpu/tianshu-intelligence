@@ -8,7 +8,7 @@ from .delivery import confirm_receipt, dispatch, preview, receipt_target
 from .notice_binding import TOPICS, active_binding, binding_terms, replace_binding
 from .notice_topics import TOPIC_ID
 from .owner_cli import _terminal, now, read_secret, verify
-from .pipeline import _check, _fingerprint
+from .facts import _check, _fingerprint
 
 
 def arguments(commands):

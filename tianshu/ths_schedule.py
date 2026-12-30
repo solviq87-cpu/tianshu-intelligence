@@ -6,10 +6,9 @@ from urllib.parse import urlsplit
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _source_id
+from .facts import _canonical, _check, _fingerprint, _utc
 from . import ths
-from .archive import _utc
-from .collection import RequestPending, _replace, private_read
-from .pipeline import _canonical, _check, _fingerprint
+from .collection_state import RequestPending, _replace, private_read
 from .session import market_phase
 
 HOST = urlsplit(ths.BASE).hostname

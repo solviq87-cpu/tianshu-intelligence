@@ -1,7 +1,7 @@
 """Read one already-authorised local chart. No network, cache or signal writes."""
 
 from contracts.observation import parse_timestamp
-from .archive import _checked_runs, _transaction, _utc
+from .journal import _checked_runs, _transaction, _utc
 from .chart_evidence import chart_series
 from .events import apply_events
 from .market import overview

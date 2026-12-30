@@ -3,9 +3,8 @@ from datetime import datetime, time, timedelta
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from .archive import _utc
+from .facts import _check, _fingerprint, _utc
 from .operations import _read, writer
-from .pipeline import _check, _fingerprint
 from .refresh import _latest, refresh_source
 from .session import market_phase, _PHASES
 from .session_store import _decode, ingest_session

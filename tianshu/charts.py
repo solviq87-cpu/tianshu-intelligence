@@ -7,6 +7,7 @@ from itertools import groupby
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, STOCK, normalized_id
+from .facts import _scheduled_closure
 
 MINUTE_PERIODS = {"intraday": 1, "5m": 5, "15m": 15, "30m": 30, "60m": 60}
 PERIODS = ("day", "week", "month", "quarter", "year", *MINUTE_PERIODS)
@@ -120,7 +121,6 @@ def _window(day, period):
 
 def _possible_sessions(start, end):
     """Exclude only weekends and published closures already checked at intake."""
-    from .pipeline import _scheduled_closure
 
     for ordinal in range(start.toordinal(), end.toordinal() + 1):
         day = date.fromordinal(ordinal)

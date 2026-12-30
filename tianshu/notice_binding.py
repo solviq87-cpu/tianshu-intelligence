@@ -6,9 +6,8 @@ import secrets
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
+from .facts import _canonical, _check, _fingerprint, _text, _utc
 from . import owner
-from .archive import _utc
-from .pipeline import _canonical, _check, _fingerprint, _text
 
 
 TOPICS = {"official": "官方重要公告", "closing": "收盘复盘", "plan": "次日观察", "learning": "学习日报"}
