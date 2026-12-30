@@ -132,7 +132,7 @@ def _validate_inputs(con, inputs):
             _check(pool and pool[0] == original["pool_digest"], "研究引用的选股分项已缺失或更改")
 
 
-def save_study(db, spec, grant, now):
+def save_study(db, spec, grant, now, *, before_commit=None):
     """Freeze assumptions, input identities and results together. Identical repetitions reuse a report."""
     try:
         through = _authorize(spec, grant, now)
@@ -147,6 +147,9 @@ def save_study(db, spec, grant, now):
         frozen, key = _canonical(report), _fingerprint(report)
         with _transaction(db, now) as (con, instant):
             _validate_inputs(con, inputs)
+            # A scheduled analysis can outlast its grant while evaluating folds.
+            if before_commit is not None:
+                before_commit()
             con.execute("""CREATE TABLE IF NOT EXISTS study_reports(
                 id TEXT PRIMARY KEY, mode TEXT NOT NULL, recorded_at TEXT NOT NULL,
                 frozen TEXT NOT NULL, digest TEXT NOT NULL)""")
