@@ -547,12 +547,21 @@ def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=N
     ma, left = _averages(bars), _left_peak(bars)
     profit_info = _profit_info(bars, f)
     rules = _fourteen(row, bars, f, ma, left, session_row or {}, profit_info)
-    patterns = []
-    for n, name, fn in ((7, "N字反转", _n_shape), (16, "箱体收盘突破", _box), (80, "老鸭头再金叉", _duck)):
-        present = len(bars) >= n and all(b["volume"] and b["prior"] for b in bars[-n:])
-        patterns.append(fn(bars) if present else _result(name, None, f"缺 {n} 根有效价量及前收"))
-    strong = _strong(bars)
-    patterns.extend((_result("均线粘合突破", ma[1], ma[2]), _result("倍量过左峰", *left), strong))
+    # Each unadjusted shape requires its own uninterrupted window. A
+    # distribution can change the basis even if the quoted prior rounds back.
+    def shape(n, name, evaluate):
+        window = bars[-n:]
+        if len(window) < n or not all(b["volume"] and b["prior"] for b in window):
+            return _result(name, None, f"缺 {n} 根有效价量及前收")
+        if any(b["action"] != "none" for b in window):
+            return _result(name, None, f"近 {n} 根含权益变动，暂停跨口径形态比较")
+        return evaluate(window)
+
+    strong = shape(60, "强势趋势形态", _strong)
+    patterns = [shape(7, "N字反转", _n_shape), shape(16, "箱体收盘突破", _box),
+                shape(80, "老鸭头再金叉", _duck),
+                shape(60, "均线粘合突破", lambda _: _result("均线粘合突破", *ma[1:])),
+                shape(61, "倍量过左峰", lambda _: _result("倍量过左峰", *left)), strong]
     trends = _trends(row, bars, f, strong)
     assessments = research(row, bars, f.get("research", []), trade_date, cutoff,
                            closing_board=f.get("closing_board"),

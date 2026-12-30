@@ -150,6 +150,25 @@ class DailyStrategyTests(unittest.TestCase):
                 self.assertEqual(ensemble.components[4].adjusted, Decimal(expected))
                 self.assertFalse(ensemble.components[4].hit)
 
+    def test_exact_attack_boundary_does_not_lose_a_hundredth_to_float_rounding(self):
+        from tests.test_workbench import AS_OF, fixture
+        from tianshu.pipeline import analyze
+        market = dict(breadthScore=40, indexTrendScore=86, marketVolumeScore=97,
+                      riskScore=4, volatilityScore=50, sentimentScore=98)
+        profile = market_regime(market)
+        self.assertEqual((profile["regime"], profile["attack"], profile["defense"]), ("进攻", "66.00", "31.80"))
+        for case, expected, total in ((market, "eligible", "45.51"), (self.market, "no_match", "39.20")):
+            data, ref, permit = fixture()
+            data["market"]["scores"] = case
+            data["evidence"][0]["factors"] = self.factors | dict(
+                momentumScore=60, closeStrengthScore=54, turnoverQualityScore=49, volumeScore=54,
+                positionScore=49, fundFlowScore=54, liquidityScore=49, riskScore=46,
+                oversoldScore=59, reversalScore=54)
+            row, = analyze(data, ref, AS_OF, permit)["rows"]
+            self.assertEqual([r["score"] for r in row["rules"]], [70, 30, 30, 0, 0])
+            self.assertEqual(row["status"], expected)
+            self.assertIn(total, row["reasons"][0])
+
     def test_breadth_and_raw_price_volume_alone_never_complete_a_strategy_pack(self):
         gaps = []
         ensemble, rows = evaluate(self.key, 4, 5, {}, {"breadthScore": 65},
@@ -202,6 +221,28 @@ class DailyStrategyTests(unittest.TestCase):
 
 
 class ObservedResearchTests(unittest.TestCase):
+    def test_reported_coverage_can_exceed_but_never_undercut_a_streak(self):
+        from tests.test_pool_input import record, research_packet
+        inputs = record(self.day)[0]
+        stock, = inputs["evidence"]
+        stock["entity_id"] = self.row["entity_id"]
+        stock["bar"]["entity_id"] = stock["bar"]["payload"]["entity_id"] = self.row["entity_id"]
+
+        def packets(streak, coverage, net):
+            return [research_packet(stock, name, value, unit) for name, value, unit in (
+                ("positive_flow_days", streak, "trading-days"), ("flow_coverage_days", coverage, "trading-days"),
+                ("net_flow_5", net, "CNY"))]
+
+        for facts in ((6, 5, 1), (5, 5, 0), (100, 99, 1)):
+            with self.subTest(facts=facts), self.assertRaisesRegex(ValueError, "冲突"):
+                self.check_rule("资金持续性", proofs=packets(*facts))
+        self.assertTrue(self.check_rule("资金持续性", proofs=packets(6, 6, 5))["hit"])
+        out = self.check_rule("资金持续性", proofs=packets(6, 6, 5), flows=[1]*6)
+        self.assertTrue(out["hit"])
+        self.assertNotIn("（6，", "".join(out["reasons"]))
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            self.check_rule("资金持续性", proofs=packets(6, 6, 5), flows=[1, 0, 1, 1, 1, 2])
+
     """Synthetic daily inputs. No promotion to the official five strategies."""
 
     def setUp(self):

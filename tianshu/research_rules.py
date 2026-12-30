@@ -176,6 +176,11 @@ def research_evidence(packets, entity_id, trade_date, as_of):
                 <= parse_timestamp(p["recorded_at"]) <= as_of):
             raise ValueError("研究原始、来源、可知、记录或判定时点冲突")
         evidence[field] = (p["value"], observed)
+    if "positive_flow_days" in evidence:
+        streak = evidence["positive_flow_days"][0]
+        if ("flow_coverage_days" in evidence and streak > evidence["flow_coverage_days"][0]
+                or streak >= 5 and "net_flow_5" in evidence and evidence["net_flow_5"][0] <= 0):
+            raise ValueError("连续净流入日数与有效覆盖或五日净额冲突")
     return evidence
 
 
@@ -369,6 +374,12 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
         computed.setdefault("volume_ratio", raw_ratio)
     computed.update(_prior_setup(bars))
     comparisons = _market_comparisons(bars, main_inflows, shanghai_closes)
+    if "flow_coverage_days" in comparisons:
+        # Compare only the five days we actually observed. Do not claim a
+        # sixth day because an external study covers a longer interval.
+        for field in ("positive_flow_days", "flow_coverage_days"):
+            if field in data:
+                data[field] = (min(data[field][0], 5), data[field][1])
     computed.update(comparisons)
     if industry_counts is not None:
         up, size = industry_counts

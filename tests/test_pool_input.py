@@ -438,6 +438,8 @@ class PoolInputTests(TestCase):
                 self.assertIs(rules["均线多头"]["hit"], None if split else True)
                 self.assertIs(rules["超跌修复"]["hit"], None if split else False)
                 self.assertIs(rules["平台突破"]["hit"], None if split else True)
+                self.assertIs(rules["箱体收盘突破"]["hit"], None if split else False)
+                self.assertIs(rules["N字反转"]["hit"], None if split else False)
                 self.assertEqual("缺少证据" in rules["平台突破"]["reasons"][0], split)
 
     def test_industry_width_is_complete_dated_and_independent_of_the_concept(self):

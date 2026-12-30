@@ -89,6 +89,21 @@ class DailyPools(TestCase):
         json.dumps(pools, allow_nan=False)
         json.dumps(run, allow_nan=False)
 
+    def test_each_shape_uses_only_its_required_uninterrupted_window(self):
+        sizes = {"N字反转": 7, "箱体收盘突破": 16, "老鸭头再金叉": 80,
+                 "均线粘合突破": 60, "倍量过左峰": 61, "强势趋势形态": 60}
+        for patch in (dict(action="dividend"), dict(volume=0), dict(prior=None)):
+            for age in (0, 7, 15, 16, 59, 60, 61, 79, 80):
+                if age == 0 and "prior" in patch:
+                    continue  # The current reference close is mandatory at import.
+                with self.subTest(patch=patch, age=age):
+                    bars = candles(81)
+                    bars[-1].update(close="10.60", high="10.70", volume=20000)
+                    bars[-1-age].update(patch)
+                    row = analyzed(bars)
+                    for name, length in sizes.items():
+                        self.assertEqual(get(row, "形态", name) is None, age < length, name)
+
     def test_modeled_inventory_is_not_a_turnover_rank(self):
         # Uniform days: 7.25 of 15.5 triangular weight below the middle cent.
         model = next(p for p in analyzed(candles())["patterns"] if p["name"] == "筹码密集突破")
