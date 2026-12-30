@@ -45,6 +45,18 @@ def study_fixture():
     return batches, spec, grant
 
 
+def add_adjustment(data, ref, permit, previous, *, action="none", factor=1):
+    permit["sources"].extend(["unit-bars", "unit-index"])
+    stock, = data["evidence"]
+    entity = stock["entity_id"]
+    stock["adjustment"] = dict(schema_version=0, quality="available", source="unit-bars", entity_id=entity,
+        source_time=ref["session_close"], received_time=ref["as_of"], payload=dict(
+            entity_id=entity, batch_id=ref["batch_id"], trade_date=stock["trade_date"], upstream="unit-index",
+            evidence_ref="test-data", known_at=ref["as_of"], method="cumulative_ratio", factor=factor,
+            base_date="2020-01-02", previous_trade_date=previous, covered_through=stock["trade_date"],
+            reference_close_cny=ref["reference_closes"][entity], action=action))
+
+
 class StudyTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -54,6 +66,152 @@ class StudyTests(unittest.TestCase):
         self.now = datetime.fromisoformat("2020-01-06T16:00:00+08:00")
         for data, ref, permit in batches:
             save(self.db, analyze(data, ref, self.now, permit), self.now)
+
+    def test_roll_forward_only_uses_labels_available_before_the_holdout(self):
+        from copy import deepcopy
+        from tests.test_evaluation import experiment, NOW
+        seeds, spec = experiment()
+        spec["mode"] = "daily"
+        names = {"0": "SZ:stock:990099", "1": "SZ:stock:990088"}
+        spec["conditions"] = [dict(c, entity_id=names[c["entity_id"][-1]]) for c in spec["conditions"]
+                              if c["entity_id"][-1] in names]
+        grant = dict(mode="daily", start_date=spec["start_date"], through_date=max(spec["calendar"]["days"]),
+                     sources=["unit-local"], evidence_ref="scope-test", valid_until="2020-02-01T15:00:00+08:00",
+                     local_analysis_and_archive=True)
+        for deferred in (False, True):
+            db = self.db.with_name(f"timing-{deferred}.sqlite")
+            for i, seed in enumerate(seeds):
+                data, ref, permit = fixture("daily", day=seed["trade_date"])
+                q, = data["observations"]
+                stock, = data["evidence"]
+                second, other = deepcopy(stock), deepcopy(q)
+                second.update(entity_id=names["1"], name="合成乙")
+                second["factors"]["trendScore"] = 0
+                other["entity_id"] = other["payload"]["entity_id"] = names["1"]
+                data["evidence"].append(second)
+                data["observations"].append(other)
+                master = permit["master"]["securities"]
+                master[names["1"]] = dict(master[names["0"]], name="合成乙")
+                for quote, prior, price in ((q, 99+i, 100+i), (other, 100, 100)):
+                    quote["payload"].update(reference_close_cny=prior, close_cny_unadjusted=price)
+                    ref["closes"][quote["entity_id"]] = price
+                    ref["reference_closes"][quote["entity_id"]] = prior
+                now = datetime.fromisoformat(ref["as_of"])
+                run = analyze(data, ref, now, permit)
+                if deferred and i == 3:
+                    held = run
+                    continue
+                save(db, run, now)
+                if deferred and i == 4:
+                    save(db, held, now.replace(minute=22))
+            key, _, _ = save_study(db, spec, grant, NOW)
+            report = public_studies(db, NOW, False, key)
+            factor = next(x for x in report["evaluation"]["factors"] if x["name"] == "趋势")
+            self.assertEqual(factor["folds"][0]["late"], 2 if deferred else 0)
+            self.assertEqual(factor["state"], "不可判定" if deferred else "可比较")
+            if deferred:
+                late = [r for r in report["outcomes"]["rows"] if r["trade_date"] == held["trade_date"]]
+                self.assertEqual([r["execution"] for r in late], ["blocked", "blocked"])
+                self.assertTrue(all(r["net_pct"] is None for r in late))
+                self.assertTrue(all("留档" in r["reason"] for r in late))
+                self.assertEqual(save_study(db, spec, grant, NOW)[:2], (key, False))
+                backup(db, db.with_suffix(".backup"))
+
+    def test_contradictory_adjustment_cannot_yield_a_mature_no_action_label(self):
+        for n, change in enumerate((dict(factor=2), dict(previous_trade_date="2020-01-02"), {})):
+            db = self.db.with_name(f"adjustment-{n}.sqlite")
+            batches, spec, grant = study_fixture()
+            previous = "2019-12-31"
+            for data, ref, permit in batches:
+                add_adjustment(data, ref, permit, previous)
+                previous = data["market"]["trade_date"]
+                if previous == "2020-01-06":
+                    data["evidence"][0]["adjustment"]["payload"].update(change)
+                save(db, analyze(data, ref, self.now, permit), self.now)
+            key, _, _ = save_study(db, spec, grant, self.now)
+            results = public_studies(db, self.now, False, key)["outcomes"]["rows"]
+            self.assertEqual(results[0]["state"], "mature")
+            two = results[1]
+            if change:
+                self.assertEqual((two["state"], two["observed_pct"], two["net_pct"]), ("unknown", None, None))
+                self.assertIn("复权", two["reason"])
+            else:
+                self.assertEqual((two["state"], two["net_pct"]), ("mature", "4.77970252"))
+
+    def test_adjacent_reports_separate_new_decisions_maturity_and_executable_samples(self):
+        def publish(spec):
+            key, _, _ = save_study(self.db, spec, self.grant, self.now)
+            return public_studies(self.db, self.now, False, key)
+
+        # The same timestamp must retain insertion order, including after backup.
+        first = publish(self.spec | {"conditions": self.spec["conditions"][:-1]})
+        self.assertIn("尚无上期", first["changes"]["reason"])
+        complete = publish(self.spec)
+        delta = complete["changes"]
+        self.assertEqual((delta["added_signals"], delta["newly_mature"], delta["included"],
+                          delta["excluded"]), (0, 1, 1, 0))
+        extended = self.spec | {"end_date": "2020-01-06"}
+        delta = publish(extended)["changes"]
+        self.assertEqual((delta["added_signals"], delta["newly_mature"], delta["included"]),
+                         (2, 1, 0))  # Two decisions, not six horizon labels.
+        buy, sell = self.spec["conditions"]
+        changed = extended | {"conditions": [buy | {"buyable": False}, sell]}
+        revised = publish(changed)
+        delta = revised["changes"]
+        self.assertEqual((delta["added_signals"], delta["newly_mature"], delta["no_longer_mature"],
+                          delta["included"], delta["excluded"]), (0, 0, 0, 0, 1))
+        removed, = delta["exclusions"]
+        self.assertEqual((removed["trade_date"], removed["horizon"], removed["count"]),
+                         ("2020-01-02", 2, 1))
+        self.assertIn("不可成交", removed["reason"])
+        self.assertNotIn("private-", json.dumps(revised))
+        self.assertEqual(publish(changed), revised)
+        self.assertEqual(publish(self.spec), complete)
+        self.assertEqual(publish(extended)["changes"]["added_signals"], 2)
+        restored = self.db.with_suffix(".restored")
+        backup(self.db, restored)
+        for view in (first, complete, revised):
+            self.assertEqual(public_studies(restored, self.now, False, view["id"]), view)
+
+    def test_comparison_never_pools_different_costs_or_settings_and_preserves_failures(self):
+        def publish():
+            key, _, _ = save_study(self.db, self.spec, self.grant, self.now)
+            return public_studies(self.db, self.now, False, key)
+
+        publish()
+        self.spec["conditions"].pop()
+        delta = publish()["changes"]
+        self.assertEqual((delta["no_longer_mature"], delta["excluded"]), (1, 1))
+        self.assertIn("缺少当日除权", delta["exclusions"][0]["reason"])
+        for target, key, value in ((self.spec["costs"], "buy_bps", 4),
+                                   (self.spec["evaluation"], "min_folds", 3),
+                                   (self.spec, "horizons", [2])):
+            target[key] = value
+            result = publish()
+            self.assertEqual(set(result["changes"]), {"reason"})
+            self.assertTrue(result["evaluation"]["factors"][0]["failures"])
+            self.assertFalse(result["evaluation"]["weights_changed"])
+
+    def test_condition_sources_swapped_between_days_are_not_comparable(self):
+        self.grant["sources"].append("unit-auxiliary")
+        a, b = self.spec["conditions"]
+        b["source"] = "unit-auxiliary"
+        save_study(self.db, self.spec, self.grant, self.now)
+        a["source"], b["source"] = b["source"], a["source"]
+        current, _, _ = save_study(self.db, self.spec, self.grant, self.now)
+        self.assertIn("来源", public_studies(self.db, self.now, False, current)["changes"]["reason"])
+
+    def test_invalid_predecessor_cannot_change_an_independent_current_report(self):
+        first, _, _ = save_study(self.db, self.spec, self.grant, self.now)
+        self.spec["conditions"].pop()
+        current, _, _ = save_study(self.db, self.spec, self.grant, self.now)
+        with sqlite3.connect(self.db) as con:
+            con.execute("UPDATE study_reports SET digest='invalid' WHERE id=?", (first,))
+        result = public_studies(self.db, self.now, False, current)
+        self.assertIn("完整性", result["changes"]["reason"])
+        self.assertEqual(result["outcomes"]["counts"]["mature"], 1)
+        with self.assertRaises(ValueError):
+            public_studies(self.db, self.now, False, first)
 
     def test_frozen_input_join_reuse_event_cutoff_and_backup(self):
         before = list_runs(self.db, self.now)

@@ -193,6 +193,37 @@ class WatchTests(TestCase):
         self.assertEqual(self.alerts(), [])
         self.assertFalse(public_tracking(self.db, self.now, False)["intraday"]["rows"][0]["timely"])
 
+    def test_old_watch_cannot_cross_after_a_split_even_on_the_next_session(self):
+        self.db = self.db.with_name("split-watch.sqlite")
+        prior, current = (sample(day, price, code=A[-6:]) for day, price in ((-3, 200), (0, 100)))
+        for run in (prior, current):
+            run["rows"][0]["name"] = self.change["name"]
+        earlier, at = (datetime.fromisoformat(r["as_of"]) for r in (prior, current))
+        current["rows"][0].update(prior="100", adjustment=dict(previous_trade_date=prior["trade_date"],
+                                                               factor="2", action="split"))
+        save(self.db, prior, earlier)
+        old = tracking_fixture(prior)
+        old["watch"].update(above=108, below=100)
+        save_tracking(self.db, old, earlier)
+        save(self.db, current, at)
+        ingest_session(self.db, self.snapshot, self.permit, self.now)
+        self.step(100)
+        self.assertFalse(self.alerts())
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertEqual(con.execute("SELECT kind FROM watch_ticks ORDER BY rowid DESC LIMIT 1").fetchone(),
+                             ("gap",))
+        post = self.change | dict(change_id="renew", known_at=self.now.isoformat())
+        del post["position"]
+        save_tracking(self.db, post, self.now)
+        self.step(103)
+        self.step(100)
+        restored = self.db.with_name("split-restored.sqlite")
+        backup(self.db, restored)
+        self.assertEqual([x["kind"] for x in self.alerts(restored)], ["below"])
+        view = public_tracking(restored, self.now, False)
+        self.assertIsNone(view["items"][0]["pnl"])
+        self.assertFalse(view["intraday"]["complete"])
+
     def test_watch_renewal_cannot_rebind_an_old_position_to_a_new_name(self):
         prior, current = (sample(day, 100, code=A[-6:]) for day in (-3, 0))
         current["rows"][0]["name"] = self.change["name"]

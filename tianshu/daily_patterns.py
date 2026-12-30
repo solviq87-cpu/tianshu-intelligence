@@ -17,6 +17,7 @@ import re
 
 from contracts.observation import parse_timestamp
 from .facts import _count, complete_traded_scope
+from .market import limit_result
 from .research_rules import research
 
 
@@ -78,6 +79,7 @@ def _bars(history, row, day, cutoff):
                 or any(item[k] is not None and item[k] < 0 for k in ("amount", "turnover", "volume"))):
             raise ValueError("规则窗口价量不符")
         item["trade_date"] = stamp
+        item["action"] = record.get("action", "none")
         item["pct"] = 100 * (item["close"] / item["prior"] - 1) if item["prior"] else None
         bars.append(item)
     if bars and (bars[-1]["trade_date"] != day or bars[-1]["close"] != _positive(row["price"])
@@ -278,16 +280,16 @@ def _fourteen(row, bars, f, ma, left, session, profit_info):
         raise ValueError("流通市值超过总市值")
     price, prior = _positive(row["price"]), _positive(row["prior"])
     amount, seal = _number(row.get("amount")), _number(f.get("seal_amount_cny"))
+    board = f.get("closing_board")
+    if board is not None:
+        seal, ratio = board["seal"], board["ratio"]
+    else:
+        ratio = seal / amount if amount and seal is not None else None
     auction = _number(f.get("auction_amount_cny"))
     if any(v is not None and v < 0 for v in (amount, seal, auction)):
         raise ValueError("原始金额不能为负")
-    relay = session.get("relay") or {}
     matched = (session.get("auction") or {}).get("matched") or {}
-    proof = relay if relay.get("confirmed_close") is True else {}
-    for key in ("breaks", "streak"):
-        if key in proof and f.get(key) is not None and f[key] != proof[key]:
-            raise ValueError("连板与十四条件的盘后证据冲突")
-    streak, breaks = (_count(proof.get(k, f.get(k))) for k in ("streak", "breaks"))
+    streak, breaks = (_count(f.get(k)) for k in ("streak", "breaks"))
     opening = _positive(f.get("auction_price"))
     if matched:
         confirmed = _positive(matched["price"])
@@ -325,8 +327,15 @@ def _fourteen(row, bars, f, ma, left, session, profit_info):
     if move is not None and move < -100:
         raise ValueError("板块涨幅无效")
     sufficient = (hot is not None and hot >= 2) or (move is not None and move >= F(3, 2))
-    add("板块效应", sufficient if sufficient or None not in (hot, move) else None,
-        f"板块涨停 {_fmt(hot)} 只 ≥ 2 或涨幅 {_fmt(move)}% ≥ 1.5%")
+    observed = f.get("industry_limits")
+    if f.get("sector_count_conflict"):
+        add("板块效应", None, f"同日行业收盘涨停 {observed[0]} 只与原报 {hot} 只冲突，须复核")
+    else:
+        count = (f"行业 {observed[1]} 只中收盘涨停 {hot} 只" if observed
+                 else "板块涨停数缺证" if hot is None else f"板块涨停 {hot} 只")
+        change = "板块涨幅缺证" if move is None else f"板块涨幅 {_fmt(move)}%"
+        add("板块效应", sufficient if sufficient or None not in (hot, move) else None,
+            f"{count}（须 ≥ 2 只）或{change}（须 ≥ 1.5%）")
     if auction is not None and cap and opening:
         turn = 100 * auction / cap
         gap = 100 * (opening / prior - 1)
@@ -336,15 +345,16 @@ def _fourteen(row, bars, f, ma, left, session, profit_info):
         add("竞价换手与涨幅", None, "缺撮合开盘价、竞价成交额或流通市值")
     add("竞价红绿柱", *colors)
     yesterday = bars[-2]["amount"] if len(bars) >= 2 else None
-    if cap and yesterday and amount and seal is not None and auction is not None:
-        a, b, c, d = 10000 * auction / cap, 100 * seal / cap, seal / amount, 100 * auction / yesterday
+    if cap and yesterday and ratio is not None and auction is not None:
+        a, b, c, d = 10000 * auction / cap, 100 * seal / cap, ratio, 100 * auction / yesterday
         add("竞流、封流、封成、竞昨", a > 200 and b > 3 and c > 1 and d > 8,
             f"竞流 {_fmt(a)}‱ > 200‱，封流 {_fmt(b)}% > 3%，封成 {_fmt(c)} > 1，竞昨 {_fmt(d)}% > 8%")
     else:
         add("竞流、封流、封成、竞昨", None, "缺竞价额、封单额、流通市值或今昨成交额")
-    if None not in (streak, breaks, seal) and amount:
-        add("首板封单", streak == 1 and breaks == 0 and seal / amount >= F(3, 10),
-            f"连板 {streak} = 1，开板 {breaks} = 0，封单/成交 {_fmt(seal / amount)} ≥ 0.3")
+    if None not in (streak, breaks, ratio):
+        basis = "收盘封单/竞价成交" if board is not None else "封单/成交"
+        add("首板封单", streak == 1 and breaks == 0 and ratio >= F(3, 10),
+            f"连板 {streak} = 1，开板 {breaks} = 0，{basis} {_fmt(ratio)} ≥ 0.3")
     else:
         add("首板封单", None, "缺连板数、开板数、封单额或成交额")
     profit, label = profit_info
@@ -487,17 +497,18 @@ def _trends(row, bars, f, strong):
                         f"站上平升 20 日线{'成立' if price > m20 and rising else '不足'}，"
                         "收盘须满 2 元且远离涨停", run_length=run)
 
-    flow = _number(f.get("main_inflow_3d_cny"))
-    if flow is None:
-        flow = _number(f.get("main_inflow_cny"))
-    if not two_days or flow is None or len(bars) < 60:
+    three_day = _number(f.get("main_inflow_3d_cny"))
+    flow = three_day if three_day is not None else _number(f.get("main_inflow_cny"))
+    if f.get("scan_funds_missing"):
+        trend = result("趋势轨道", None, "同批原始扫描的三日净额、成交额或名册未齐，不能用汇总代替")
+    elif not two_days or flow is None or len(bars) < 60:
         trend = result("趋势轨道", None, "缺两日换手、主力净额或 60 根日线")
     elif pending:
         trend = result("趋势轨道", None, "缺强势通道证据或 V 反所需成交额")
     else:
         medium = channel == "V反" or price > m20 and rising and drawdown <= 25
         trend = result("趋势轨道", bool(channel and enough and stable and medium and flow > 0),
-                       f"{channel or '无适用'}通道，主力净额 {_fmt(flow)} 元 > 0，"
+                       f"{channel or '无适用'}通道，{'三日' if three_day is not None else '当日'}主力净额 {_fmt(flow)} 元，须为正，"
                        f"60 日回撤 {_fmt(drawdown)}%，中期{'通过' if medium else '不符'}，"
                        f"波动{'通过' if stable else '超限'}")
     if junk:
@@ -505,8 +516,7 @@ def _trends(row, bars, f, strong):
     if restricted:
         trend, candle = (result(name, False, "原预筛排除该板块或简称") for name in ("趋势轨道", "小阳线"))
     if trend["hit"]:
-        amount = _number(f.get("main_inflow_3d_cny"))
-        tie = 0 if amount is None else int(amount/10000 + F(1, 2))
+        tie = 0 if three_day is None else int(three_day/10000 + F(1, 2))
         trend.update(_trend_score(bars, channel, m5, m20, drawdown, mild, consecutive), flow_rank=tie)
         trend["reasons"].append(f"趋势分 {trend['trend_score']}，KDJ {trend['kdj_points']:+}，量价 {trend['volume_points']:+}")
     for rule in (trend, candle):
@@ -515,7 +525,23 @@ def _trends(row, bars, f, strong):
     return [trend, steady, candle]
 
 
-def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=None, ranks=None):
+def _price_streak(history):
+    """Count exact closes at verified limit prices. A missing boundary is not a reset."""
+    streak = 0
+    for record in reversed(history):
+        state = limit_result(record)
+        if state is None:
+            return None
+        if state != "收盘涨停":
+            return streak
+        if _positive(record["high"]) != _positive(record["close"]):
+            return None
+        streak += 1
+    return None
+
+
+def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=None, ranks=None,
+                     main_inflows=None, shanghai_closes=None, industry_counts=None):
     """Once per frozen daily row. No delivery, qualification or score changes."""
     cutoff = parse_timestamp(as_of) if isinstance(as_of, str) else as_of
     f = features or {}
@@ -530,9 +556,6 @@ def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=N
         if not isinstance(proof, dict):
             raise ValueError("附加研究材料缺少逐项证据")
         streak = f.get("streak")
-        relay = (session_row or {}).get("relay") or {}
-        if relay.get("confirmed_close") is True:
-            streak = relay["streak"]
         if (streak is not None and (proof.get("field") == "limit_streak" and proof.get("value") != streak
                 or proof.get("field") == "sealed_at_close" and proof.get("value") is not (streak > 0))):
             raise ValueError("研究连板、收盘封板与原始依据冲突")
@@ -540,14 +563,28 @@ def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=N
     ma, left = _averages(bars), _left_peak(bars)
     profit_info = _profit_info(bars, f)
     rules = _fourteen(row, bars, f, ma, left, session_row or {}, profit_info)
-    patterns = []
-    for n, name, fn in ((7, "N字反转", _n_shape), (16, "箱体收盘突破", _box), (80, "老鸭头再金叉", _duck)):
-        present = len(bars) >= n and all(b["volume"] and b["prior"] for b in bars[-n:])
-        patterns.append(fn(bars) if present else _result(name, None, f"缺 {n} 根有效价量及前收"))
-    strong = _strong(bars)
-    patterns.extend((_result("均线粘合突破", ma[1], ma[2]), _result("倍量过左峰", *left), strong))
+    # Each unadjusted shape requires its own uninterrupted window. A
+    # distribution can change the basis even if the quoted prior rounds back.
+    def shape(n, name, evaluate):
+        window = bars[-n:]
+        if len(window) < n or not all(b["volume"] and b["prior"] for b in window):
+            return _result(name, None, f"缺 {n} 根有效价量及前收")
+        if any(b["action"] != "none" for b in window):
+            return _result(name, None, f"近 {n} 根含权益变动，暂停跨口径形态比较")
+        return evaluate(window)
+
+    strong = shape(60, "强势趋势形态", _strong)
+    patterns = [shape(7, "N字反转", _n_shape), shape(16, "箱体收盘突破", _box),
+                shape(80, "老鸭头再金叉", _duck),
+                shape(60, "均线粘合突破", lambda _: _result("均线粘合突破", *ma[1:])),
+                shape(61, "倍量过左峰", lambda _: _result("倍量过左峰", *left)), strong]
     trends = _trends(row, bars, f, strong)
-    assessments = research(row, bars, f.get("research", []), trade_date, cutoff)
+    assessments = research(row, bars, f.get("research", []), trade_date, cutoff,
+                           frames=(session_row or {}).get("_research_frames"),
+                           price_streak=_price_streak(history) if len(bars) >= 27 else None,
+                           closing_board=f.get("closing_board"),
+                           raw_ratio=f.get("observed_volume_ratio"), industry_counts=industry_counts,
+                           main_inflows=main_inflows, shanghai_closes=shanghai_closes)
     return rules + patterns + trends + assessments + _quant(row, bars, f, profit_info, ranks)
 
 
@@ -663,10 +700,13 @@ def _quant(row, bars, f, profit_info, ranks):
         candidate = (cap < 50_000_000_000 and turn > 3 and today > F(5, 2)
                      and today >= F(199, 200) * m60 and expanding)
         reported = _count(f.get("sector_limit_count"))
-        rule = add("板块放量守六十日线", None if candidate and reported != 0 else False,
+        conflict = f.get("sector_count_conflict")
+        rule = add("板块放量守六十日线", None if candidate and (conflict or reported != 0) else False,
                    f"市值 {_fmt(cap)} 元须低于 500 亿，换手 {_fmt(turn)}% > 3%，收盘须高于 2.5 元并守住"
                    f"六十日线 {_fmt(m60)} × 0.995，近三日量{'增' if expanding else '未增'}")
-        if candidate and rule:
+        if candidate and rule and conflict:
+            rule["reasons"].append("同板涨停数与同日行业收盘原件冲突")
+        elif candidate and rule:
             rule["reasons"].append("同板涨停 0 只，至少 1 只" if reported == 0 else "缺同板涨停或原主线热度前五依据")
             if ranks is not None:
                 ranks.sectors[key] = (row["sector"], reported, rule)

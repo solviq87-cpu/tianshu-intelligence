@@ -21,7 +21,7 @@ def snapshots():
         del payload[key]
     scans = []
     for i, row in enumerate(run["rows"]):
-        row.update(price="11" if i in (0, 3) else "10.8", amount="500000000")
+        row.update(price="11" if i in (0, 3) else "10.8", amount="525000000")
         row["bar"].update(open="10", high="11", low="10", volume="50000000", limit_pct=10)
         if i == 1:
             history = histories[row["entity_id"]]

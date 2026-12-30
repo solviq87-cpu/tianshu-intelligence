@@ -6,6 +6,28 @@ function poolQuery(batch){
 const poolGroups=[["精选与扫描",0,5],["盘中与短线",5,11],["趋势与形态",11,17],["连板接力",17,22]];
 const poolStates={ready:"本批已判",partial:"部分可判",missing:"待补证据",not_run:"未运行"};
 let poolChoice=1, poolSearch="",poolRow;
+function extendedEvidence(e){
+  if(!e)return "";
+  const n=e.values.length;
+  return `<details class="proof-group"><summary class="section-head"><b>扩展因子 · 仅研究</b>
+    <span>${n} / ${n+e.missing.length} 项有据 ${icon("down")}</span></summary>
+    <p>取原判前十五分钟内实报，按有效分项的权重计算。缺项不补分，不改变正式评分、资格和顺序。</p>
+    ${e.average===null?"":`<p>有效分项加权均分 ${esc(e.average)}</p>`}
+    <p>${e.comparison!==null?`外供研究组合分 ${esc(e.baseline)} 占八成，扩展分占两成，研究对照 ${esc(e.comparison)}`:
+       n<6?"有效项不足六项，暂停组合对照。":"缺同一时点的研究组合原分，暂停组合对照。"}</p>
+    ${e.values.map(v=>`<div class="check"><b>${esc(v.name)}</b><span>${esc(v.score)} 分 · 权重 ${esc(v.weight)}</span></div>`).join("")}
+    ${e.missing.length?`<p class="muted">缺证或过期 · ${esc(e.missing.join("、"))}</p>`:""}</details>`;
+}
+function dailyMeasurements(m){
+  if(!m)return "";
+  if(m.reason)return `<p class="muted">20 日研究量值 · ${esc(m.reason)}</p>`;
+  return `<details class="proof-group"><summary class="section-head"><b>20 日研究量值</b>
+    <span>${m.values.filter(i=>i.value!==null).length} 项可计算 ${icon("down")}</span></summary>
+    <p>${esc(m.first_date)} 至 ${esc(m.last_date)} · 同口径日线的 20 次变化。方向未验证，不参与选股或调权。</p>
+    ${m.values.map(i=>`<div class="check"><b>${esc(i.name)}</b>
+      <span>${i.value===null?esc(i.reason):esc(i.value)+" · "+esc(i.unit)}</span></div>`).join("")}
+    <p class="muted">成交量增减不代表资金净流向。非流动性按实际人民币成交额计算。</p></details>`;
+}
 function renderPools(area,data){
   const batch=run;
   if(!data){
@@ -43,8 +65,12 @@ function renderPools(area,data){
     if(relayFacts.has(poolRow))facts.push(relayFacts.get(poolRow));
     if(proof.wash)facts.push({...proof.wash,group:"洗盘观察",name:"洗盘、中继与吸筹核对"});
     const groups=[...new Set(facts.map(x=>x.group))];
-    node.innerHTML=`<div class="section-head"><span>日线原判 ${badge(row.status)}　${esc(row.reasons.join(" · "))}</span>
+    node.innerHTML=`<div class="section-head"><span>日线原判 ${badge(row.original_status||row.status)}　${esc(row.reasons.join(" · "))}</span>
       <button class="text-link" data-open-stock="${esc(poolRow)}">查看原判与行情 →</button></div>
+      ${row.original_status?`<p>后续核对 ${badge(row.status)}</p>`:""}
+      ${row.event_hold?`<p class="warning">${row.event_hold==="block"?"后续情报触发风险拦截":"后续情报待复核，机会已暂停"}</p>`:""}
+      ${row.session_warning?`<p class="warning">${esc(row.session_warning)}</p>`:""}
+      ${row.sector_warnings?.length?`<p class="warning">板块风险待复核 · ${esc(row.sector_warnings.join(" · "))}</p>`:""}
       <p class="muted">${proof.history_count?"本次连续窗口 "+proof.history_count+" 根，始于 "+esc(proof.first_date):"缺当日完整价格区间，未接续历史窗口"}
       ${data.session_at?" · 盘中批次 "+esc(clock(data.session_at)):" · 无同批盘中留档"}</p>
       ${(proof.intraday_signals||[]).map(s=>`<p>盘中信号 ${esc(s.signal_id.slice(0,10))} · 第 ${s.version} 版 · ${esc(s.state)}
@@ -56,13 +82,15 @@ function renderPools(area,data){
         <p>${esc(entry.reasons.join(" · "))}</p>
         ${entry.up3_pct!=null?`<small>次日收涨至少 3% 的独立估计 ${esc(entry.up3_pct)}%</small>`:""}
         <p class="muted">逐股估计不授予入选资格，名单须另核同批全量结果。</p></details>`).join("")}
+      ${extendedEvidence(proof.extended)}
+      ${dailyMeasurements(proof.research_values)}
       ${groups.map(group=>{
         const tests=facts.filter(t=>t.group===group),known=tests.filter(t=>t.hit!==null).length;
         const n=tests.filter(t=>t.hit).length;
         return `<details class="proof-group"><summary class="section-head"><b>${esc(group)}</b><span>${
-          known===tests.length?n+" 项满足":known?n+" 项已满足，"+(tests.length-known)+" 项缺证":"待补证据"} ${icon("down")}</span></summary>
+          tests.every(t=>t.risk_blocked)?"原判风险拦截":known===tests.length?n+" 项满足":known?n+" 项已满足，"+(tests.length-known)+" 项缺证":"待补证据"} ${icon("down")}</span></summary>
           ${tests.map(t=>`<div class="check"><b>${esc(t.name)}</b><span class="${t.hit?"hit":"muted"}">${
-            t.hit===null?"待补":t.hit?"满足":"未满足"}</span><p>${esc(t.reasons.join(" · "))}</p></div>`).join("")}</details>`;
+            t.risk_blocked?"风险拦截":t.hit===null?"待补":t.hit?"满足":"未满足"}</span><p>${esc(t.reasons.join(" · "))}</p></div>`).join("")}</details>`;
       }).join("")}`;
   }
   function choose(){
@@ -79,16 +107,18 @@ function renderPools(area,data){
     const rows=batch.rows.filter(visible);
     const members=pool.members.filter(m=>visible(records.get(m.signal_id)));
     const inactive=(pool.inactive||[]).filter(m=>visible(records.get(m.signal_id)));
+    const personal=(pool.session_focus||[]).filter(m=>visible(records.get(m.signal_id)));
     const entry=m=>{
       const r=records.get(m.signal_id);
       return `<button class="pool-item" data-pool-member="${esc(m.signal_id)}">
         <span><b>${esc(r.name)}</b><small>${esc(code(r))} · ${esc(r.sector)}</small></span>
         <span>${price(r.price)}　<span class="${changeClass(r)}">${esc(r.pct)}%</span></span>
-        ${badge(m.status||r.status)}<small>${esc(m.reasons.join(" · "))}</small></button>`;
+        ${badge(r.risk_stop||r.event_hold?r.status:m.status||r.status)}<small>${esc(m.reasons.join(" · "))}</small></button>`;
     };
     $("pool-members").innerHTML=(members.map(entry).join("")||
       `<p class="empty">${pool.members.length?"当前搜索没有匹配结果":pool.state==="ready"?"本批 0 只命中":"暂无可确认的名单"}</p>`)
-      +(inactive.length?`<details><summary>未生效或已失效的原记录</summary>${inactive.map(entry).join("")}</details>`:"");
+      +(inactive.length?`<details><summary>${pool.name==="重点跟踪"&&!pool.session_focus?"退出或失效的重点记录":"未生效或已失效的原记录"}</summary>${inactive.map(entry).join("")}</details>`:"")
+      +(personal.length?`<details><summary>盘中重点记录（不计入扫描名单）</summary>${personal.map(entry).join("")}</details>`:"");
     if(!rows.includes(records.get(poolRow)))poolRow=members[0]?.signal_id||rows[0]?.signal_id;
     $("pool-stock").replaceChildren(...rows.map(r=>new Option(r.name+" · "+code(r),r.signal_id)));
     if(poolRow)$("pool-stock").value=poolRow;

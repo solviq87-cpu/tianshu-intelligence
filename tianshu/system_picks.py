@@ -115,13 +115,19 @@ def _earlier_preselection(run, packet, rows, original):
     return dict(items=items, known_at=data["known_at"])
 
 
-def compute_scan(run, packet, histories, *, frontier=None):
+def scan_receipt(run, packet):
     receipt = market_receipt(run, packet, ("raw_scan",), require_breadth=True)
+    if receipt and any(parse_timestamp(row["source_time"]) > parse_timestamp(packet["source_time"])
+                       for row in receipt[1].values()):
+        raise ValueError("初筛原始行情晚于扫描时点")
+    return receipt
+
+
+def compute_scan(run, packet, histories, *, frontier=None):
+    receipt = scan_receipt(run, packet)
     if receipt is None:
         return {"missing": "缺原始扫描的同批完整市场对账"}
     data, rows, sealed = receipt
-    if any(parse_timestamp(row["source_time"]) > parse_timestamp(packet["source_time"]) for row in rows.values()):
-        raise ValueError("初筛原始行情晚于扫描时点")
     raw = data["raw_scan"]
     prior = raw.get("preselection_state") if isinstance(raw, dict) else None
     if isinstance(prior, dict):

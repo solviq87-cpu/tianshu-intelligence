@@ -92,6 +92,41 @@ class FrozenPools(unittest.TestCase):
         with self.assertRaises(ValueError):
             backup(copy, self.db.with_suffix(".corrupt"))
 
+    def test_confirmed_board_supplies_both_rules_without_a_second_seal_score(self):
+        for shares, first, research in ((15_000, True, True), (14_999, False, True),
+                                        (2_500, False, True), (2_499, False, False), (None, None, None)):
+            with self.subTest(shares=shares):
+                db = self.db.with_suffix(f".{shares}")
+                data, ref, grant, session, rights = pool_fixture()
+                stock, = data["evidence"]
+                del stock["relay_review"], stock["pattern_inputs"]
+                close = session["observations"][-1]["payload"]
+                if shares is None:
+                    # A price at the upper limit alone proves no queue or first board.
+                    del close["board"]
+                else:
+                    close["board"].update(previous_streak=0, seal_shares=shares)
+                ingest_session(db, session, rights, self.now)
+                if shares == 15_000:
+                    false_ratio = deepcopy(stock["research"][0])
+                    false_ratio["payload"].update(field="seal_turnover_ratio", unit="ratio", value=1)
+                    stock["research"].append(false_ratio)
+                    with self.assertRaisesRegex(ValueError, "冲突"):
+                        save(db, analyze(data, ref, self.now, grant), self.now)
+                    self.assertFalse(list_runs(db, self.now))
+                    stock["research"].pop()
+                run = analyze(data, ref, self.now, grant)
+                save(db, run, self.now)
+                row, = run["rows"]
+                view = public_pools(db, self.now, False, row["signal_id"], row["snapshot_id"])
+                rules = {p["name"]: p for p in view["rows"][0]["patterns"]}
+                self.assertIs(rules["首板封单"]["hit"], first)
+                self.assertIs(rules["首板"]["hit"], research)
+                if shares:
+                    self.assertIn("竞价成交", rules["首板封单"]["reasons"][0])
+                    self.assertIn("竞价成交", rules["首板"]["reasons"][-1])
+                self.assertFalse(any(p["formal"] for group in view["pools"] for p in group["members"]))
+
     def test_wrong_identity_and_cross_source_disagreement_are_atomic(self):
         data, ref, grant, session, rights = pool_fixture()
         ingest_session(self.db, session, rights, self.now)

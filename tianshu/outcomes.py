@@ -9,6 +9,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, STOCK, normalized_id
 from .facts import _scheduled_closure, _text
 from .chart_evidence import _chain
+from .market import _change, _percent, limit_result
 
 _CONDITION = {"entity_id", "trade_date", "source", "evidence_ref", "known_at", "trade_status",
               "corporate_action", "limit", "buyable", "sellable"}
@@ -18,6 +19,53 @@ _COSTS = {"buy_bps", "sell_bps", "slippage_bps", "stress_bps"}
 def _check(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def closing_path(row, first, decision, *, board=None):
+    """Describe the interval after the original check, never the day's earlier low.
+
+    These are prices of observed trades, not an execution or a prediction.
+    A partial minute crossing the decision cannot certify an exact adverse move.
+    """
+    at = parse_timestamp(first.get("first_checked_at", first["first_at"])).astimezone(CHINA)
+    close = decision.astimezone(CHINA).replace(hour=15, minute=0, second=0, microsecond=0)
+    source = parse_timestamp(first["first_source_time"])
+    received = parse_timestamp(first.get("first_received_time", first["first_at"]))
+    bar = row.get("bar", {})
+    price, final = Decimal(first["first_price"]), Decimal(row["price"])
+    if not (source.astimezone(CHINA).date() == at.date() == close.date()
+            and source <= received <= at < close <= decision and price > 0
+            and bar.get("high") and bar.get("low") and Decimal(bar["low"]) <= price <= Decimal(bar["high"])):
+        return None
+    if first["phase"] == "开盘撮合" and (not bar.get("open") or Decimal(bar["open"]) != price):
+        return None
+    upper = limit_result(bar)
+    direction = "转弱" if final < price else "持平" if final == price else "走强"
+    if upper in ("未触板", "触板未封") and final > price:
+        direction = "未封板走强"
+    result = dict(checked_at=at.isoformat(), close_change_pct=_percent(_change(final, price)),
+                  direction=direction, first_seal_after=None, mae_pct=None)
+    if board and board.get("first_at"):
+        result["first_seal_after"] = parse_timestamp(board["first_at"]) > at
+    minute = timedelta(minutes=1)
+    expected, boundary = 0, False
+    for start, end in ((time(9, 30), time(11, 30)), (time(13), time(15))):
+        first_at = max(at, datetime.combine(at.date(), start, CHINA))
+        remaining = datetime.combine(at.date(), end, CHINA) - first_at
+        if remaining > timedelta():
+            slots, partial = divmod(remaining, minute)
+            expected += slots
+            boundary |= bool(partial)
+    # validate_minutes already checks date, slot, ordering, uniqueness and units.
+    prices = [Decimal(b["low"]) for b in row.get("minutes", {}).get("bars", ())
+              if at <= parse_timestamp(b["end"]) - minute]
+    result.update(minutes=len(prices), expected_minutes=expected, partial_first=boundary)
+    if prices:
+        worst = _percent(_change(min(price, final, *prices), price))
+        result["observed_adverse_pct"] = worst
+        if len(prices) == expected and not boundary:
+            result["mae_pct"] = worst
+    return result
 
 
 def _date(value):
@@ -114,7 +162,9 @@ def _index(runs, mode, now):
             continue
         as_of = parse_timestamp(run["as_of"])
         verified = parse_timestamp(run.get("verified_at", run["as_of"]))
-        if max(as_of, verified) > now:
+        available = max(verified, parse_timestamp(run["captured_at"])) if (
+            mode == "daily" and run.get("captured_at")) else verified
+        if max(as_of, available) > now:
             continue
         day = run["trade_date"]
         _check(as_of.astimezone(CHINA).date() == _date(day) and verified >= as_of, "冻结批次日期或核验时点不符")
@@ -129,11 +179,12 @@ def _index(runs, mode, now):
                    "留档证券、日线时点或信号状态不符")
             _check(identities.setdefault(signal, key) == key, "同一信号关联了不同证券或交易日")
             if key in quotes:
-                old_run, old, _ = quotes[key]
+                old_run, old, prior_available = quotes[key]
                 _check(old == row and old_run["as_of"] == run["as_of"] and old_run["version"] == run["version"]
-                       and old_run.get("verified_at") == run.get("verified_at"), "同股同日冻结证据不一致")
+                       and old_run.get("verified_at") == run.get("verified_at") and prior_available == available,
+                       "同股同日冻结证据不一致")
                 continue
-            quotes[key] = run, row, verified
+            quotes[key] = run, row, available
     return quotes
 
 
@@ -175,6 +226,8 @@ def _limit(condition, quote):
 def _execution(result, quotes, conditions, costs):
     if result["status"] != "eligible":
         return "not_selected", "原判未入选，不模拟交易"
+    if result.get("late_capture"):
+        return "blocked", "原判留档时已过有效期或未赶上模拟买入"
     if result["entry_interrupted"]:
         return "blocked", "原信号在模拟买入前已遇风险或暂停复核"
     if result["delisted"]:
@@ -239,7 +292,7 @@ def _window_risk(row, start, until, known):
 
 
 def _label(origin, horizon, calendar, quotes, conditions, costs):
-    run, row, verified = origin
+    run, row, available = origin
     entity, start = row["entity_id"], run["trade_date"]
     calendar_time, cutoff, trading_days, segments = calendar
     first = bisect_right(trading_days, start)
@@ -259,7 +312,18 @@ def _label(origin, horizon, calendar, quotes, conditions, costs):
                   observed_pct=None, gross_pct=None, mae_pct=None, close_mae_pct=None,
                   invalidated=None, invalidation_date=None, invalidation_reason=None, delisted=False,
                   net_pct=None, stress_pct=None, adjusted=False, entry_interrupted=False)
-    known = max(verified, calendar_time)
+    known = max(available, calendar_time)
+    if dates:
+        until = datetime.combine(_date(dates[-1]), time(15), CHINA)
+        entry_cutoff = datetime.combine(_date(dates[0]), time(15), CHINA)
+        if run["mode"] == "daily" and (available >= entry_cutoff or
+                run.get("expires_at") and available >= parse_timestamp(run["expires_at"])):
+            result.update(late_capture=True, entry_interrupted=True)
+    if row.get("risk_stop"):
+        # A frozen opportunity can have a perfectly observable later price
+        # without ever having been available for a simulated entry.
+        result.update(entry_interrupted=True, invalidation_date=start,
+                      invalidation_reason="收盘时仍有未解除的盘中硬风险")
     original, _ = _prices(row)
     previous = original
     prices, lows, issues = [], [], []
@@ -300,12 +364,22 @@ def _label(origin, horizon, calendar, quotes, conditions, costs):
             result["state"] = "unknown"
             issues.append("证券名称缺失或变化，身份延续待核")
             continue
-        chain.append((subsequent, later))
         price, low = _prices(later)
         action = condition and condition["corporate_action"] is True
-        if later.get("adjustment") and (later["adjustment"]["action"] != "none") != bool(action):
-            coherent = False
-            issues.append("权益事件与冻结复权依据冲突")
+        adjustment = later.get("adjustment")
+        previous_run, previous_row = chain[-1]
+        chain.append((subsequent, later))
+        if adjustment:
+            if (adjustment["action"] != "none") != bool(action):
+                coherent = False
+                issues.append("权益事件与冻结复权依据冲突")
+            # With no action the raw prices suffice. Explicit evidence to
+            # the contrary still invalidates a same-series comparison.
+            old = previous_row.get("adjustment")
+            if adjustment["previous_trade_date"] != previous_run["trade_date"] or (
+                    not action and old and old["series"] == adjustment["series"] and _chain(chain[-2:])):
+                coherent = False
+                issues.append("复权原件的相邻交易日或同序列因子冲突")
         if not action and Fraction(Decimal(later["prior"])) != previous:
             coherent = False
             issues.append("参考前收未衔接，不拼接跨口径价格")
@@ -317,6 +391,15 @@ def _label(origin, horizon, calendar, quotes, conditions, costs):
             result["entry_price"] = later["price"]
         if day == result["exit_date"]:
             result["exit_price"] = later["price"]
+        stop = later.get("risk_stop")
+        if stop:
+            _check(stop["entity_id"] == entity and stop["trade_date"] == day, "盘中否决与后验证券或日期不符")
+            seen = max(parse_timestamp(stop[k]) for k in ("source_time", "known_at", "checked_at"))
+            known = max(known, seen)
+            if seen <= until:
+                result["entry_interrupted"] |= seen <= entry_cutoff
+                if not result["invalidation_date"]:
+                    result.update(invalidation_date=day, invalidation_reason="后续盘中硬风险未解除")
         if later["status"] == "blocked" and not result["invalidation_date"]:
             result.update(invalidation_date=day, invalidation_reason="后续冻结判定出现硬风险拦截")
         if later["status"] == "observe":
@@ -333,13 +416,11 @@ def _label(origin, horizon, calendar, quotes, conditions, costs):
                 lows = [p * f for p, f in zip(lows, ratios)]
             result["adjusted"] = True
     if dates:
-        until = datetime.combine(_date(dates[-1]), time(15), CHINA)
-        entry_cutoff = datetime.combine(_date(dates[0]), time(15), CHINA)
         start_time = parse_timestamp(run["as_of"])
         interruption, known = _window_risk(row, start_time, until, known)
         if interruption:
             when, hold = interruption
-            result["entry_interrupted"] = when <= entry_cutoff
+            result["entry_interrupted"] |= when <= entry_cutoff
             day = when.astimezone(CHINA).date().isoformat()
             if not result["invalidation_date"] or day < result["invalidation_date"]:
                 if when == start_time:

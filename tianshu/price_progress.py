@@ -12,7 +12,7 @@ from .facts import _check, _previous
 from .journal import _checked_runs, _transaction, _utc
 from .chart_reader import _selected
 from .evidence import _source, project_evidence
-from .market import _percent
+from .market import _percent, basis_changed
 from .session_store import session_at
 
 
@@ -35,8 +35,8 @@ def _step(original, previous, day, item, gap):
         return "相邻交易日记录不全"
     if Decimal(previous["price"]) != Decimal(item["prior"]):
         return "适用参考前收与上一收盘不连续"
-    if (item.get("adjustment") or {}).get("action", "none") != "none":
-        return "期间有权益变动，原价不可直接比较"
+    if basis_changed(item.get("adjustment"), previous.get("adjustment")):
+        return "期间有权益变动或复权因子不连续，原价不可直接比较"
     return None
 
 
@@ -90,7 +90,7 @@ def read_progress(db, now, demo, signal, snapshot):
         target = _selected(con, now, demo, signal, snapshot)
         if not target:
             return None
-        run, entity = target
+        _, run, entity = target
         original = _point(entity, run, now)
         if not original:
             return None
@@ -98,7 +98,7 @@ def read_progress(db, now, demo, signal, snapshot):
         picked = original["price"] if original["status"] == "eligible" else None
         result = dict(mode=mode, trade_date=day, signal_id=signal, snapshot_id=snapshot, entity_id=entity,
                       picked=picked, close=None, observation=None, session_note=None)
-        previous = dict(trade_date=day, price=original["price"])
+        previous = dict(trade_date=day, price=original["price"], adjustment=original.get("adjustment"))
         gap = None
         for key, in con.execute("""SELECT r.id FROM runs r JOIN signals s ON r.id=s.run_id
                 WHERE r.mode=? AND s.entity_id=? AND r.trade_date>? AND r.as_of<=?
@@ -114,7 +114,7 @@ def read_progress(db, now, demo, signal, snapshot):
                 result["session_note"] = gap
                 return result
             result["close"] = _quote(after, row, later["source"], picked, gap)
-            previous = result["close"]
+            previous = dict(result["close"], adjustment=row.get("adjustment"))
         if mode == "daily" and not demo:
             _observe(result, session_at(con, now, False), now, original, previous, gap)
         return result

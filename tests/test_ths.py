@@ -97,6 +97,12 @@ class FinancialApiTests(TestCase):
         more = ths.parse("snapshot", [A, B], DAY, 200, sample, AT)
         self.assertIsNone(more["items"][0]["source_time"])
         self.assertEqual(more["missing"], [B])
+        for count in (True, 0, 8):
+            with self.subTest(total=count), self.assertRaises(ValueError):
+                ths.parse("snapshot", [A], DAY, 200, dict(sample, data=dict(sample["data"], total=count)), AT)
+        multiple = ths.parse("snapshot", [A, B], DAY, 200, fixture("snapshot", [A, B], AT), AT)
+        self.assertEqual(multiple["ready_time"], AT.isoformat())
+        self.assertEqual([row["source_time"] for row in multiple["items"]], [None, None])
         for bad in (AT + timedelta(seconds=1), AT - timedelta(days=1)):
             with self.assertRaises(ValueError):
                 ths.parse("snapshot", [A], DAY, 200, fixture("snapshot", [A], bad), AT)

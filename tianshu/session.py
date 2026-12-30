@@ -3,17 +3,20 @@
 from functools import lru_cache
 from typing import NamedTuple
 from datetime import datetime, time, timedelta
-from decimal import Context, Decimal, localcontext
+from decimal import Decimal
 from hashlib import sha256
 from itertools import groupby
 import re
 
-from contracts.daily_eligibility import warning_name
+from contracts.daily_eligibility import DailyFacts, SnapshotKey, risk_reasons, warning_name
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _price, _source_id
 from .facts import _canonical, _check, _fingerprint, _scheduled_closure, _simulated_source, _text, _utc
-from .market import _change, _percent, trade_detail, comparable
-from .session_proof import corroborate, market_minutes, validate_policy
+from .market import _change, _percent, trade_detail, comparable, opening_result
+from .session_proof import corroborate, evidence_cap, market_minutes, validate_policy
+
+RISK_STOP_REASONS = frozenset(("市场硬风险", "板块硬风险", "公告硬风险", "个股风险分达到85",
+                               "既有硬风险缺后续实报与更新依据"))
 
 # Ordinary Shanghai / Shenzhen A shares only. The dated calendar must
 # independently confirm an ordinary session and the phase at the cutoff.
@@ -295,9 +298,7 @@ def _auction(prices, prior):
                    "同日实际开盘撮合价冲突")
         auction[kind] = dict(info)
     if "matched" in auction:
-        opening = Decimal(auction["matched"]["price"])
-        with localcontext(Context(prec=34)):
-            auction.update(low_open=opening < prior, gap_pct=f"{(opening - prior) * 100 / prior:+.2f}")
+        auction.update(opening_result(auction["matched"]["price"], prior))
     return auction
 
 
@@ -487,10 +488,68 @@ def _row(entity, stock, readings, current, focus, suspected, history, timelines=
     return row
 
 
-def _priority(row):
-    # Scheduling only. Never turn a position or an event into a new pool hit.
+def _already_tracked(row):
     return row["focus"] or row.get("priority") or any(
         e["kind"] == "move" and e["active"] for e in row["events"])
+
+
+def _priority(row, now=None):
+    # A request for more evidence has no pool or signal authority.
+    watch = row.get("level_watch")
+    return _already_tracked(row) or bool(watch and not row.get("event_hold") and
+                                         (now is None or now < parse_timestamp(watch["expires_at"])))
+
+
+def _watch_levels(snapshot, permit, rows, groups, market, current):
+    """Use only the original stock's approved levels and exact continuous trade."""
+    policy = permit.get("signal_policy")
+    if (not policy or permit["mode"] != "intraday"
+            or not (snapshot.get("refresh") or {}).get("limits", {}).get("focus")
+            or market_phase(current) not in _ALLOWED["trade"]
+            or not market or not market["valid"] or market["absent"] or market["outside"]):
+        return
+    known = max(parse_timestamp(v["known_at"]) for v in
+                (policy, permit["master"], permit["market_roster"], permit["calendar"]))
+    until = min(parse_timestamp(policy["valid_until"]), phase_end(current))
+    if current >= until:
+        return
+    levels = policy["levels"]
+    # A publication replaces a local follow-up only for its own rule.
+    # Missing fields on another screen cannot erase the observed trade.
+    # The shared risk overlay and one-attempt ledger still apply by stock.
+    published = snapshot.get("screen", {}).get("payload", {}).get("kind")
+    for row in rows:
+        if (not row["timely"] or row["kind"] != "trade" or row["status"] != "观察" or row["reasons"]
+                or _already_tracked(row) or any(e["kind"] == "focus_out" and e["active"] for e in row["events"])):
+            continue
+        key = row["entity_id"]
+        limits = [(kind, levels[kind][key]) for kind in ("momentum", "preseal")
+                  if kind != published and key in levels.get(kind, {})]
+        if not limits:
+            continue
+        at = parse_timestamp(row["source_time"])
+        stock = permit["master"]["securities"][key]
+        if at < known or not (stock.get("limit_up_cny") and stock.get("limit_down_cny")):
+            continue
+        # trade_detail on the public projection can include veto-only facts
+        # from another batch. Only this receipt can prove a positive match.
+        detail = next((r[5].get("trade_detail") for r in reversed(groups[key])
+                       if r[5]["observation_id"] == row["observation_id"]), None)
+        if not detail or detail["volume_unit"] != "share" or detail["amount_unit"] != "CNY":
+            continue
+        reached = [dict(kind=kind, price_cny=str(point["price_cny"]), minimum_shares=point["volume_shares"])
+                   for kind, point in limits if Decimal(row["price"]) >= point["price_cny"]
+                   and detail["volume"] >= point["volume_shares"]]
+        if not reached:
+            continue
+        identity = SnapshotKey(key, at.astimezone(CHINA).date(), permit["batch_id"], row["observation_id"])
+        facts = DailyFacts(identity, "available", "traded", stock["is_st"], stock["tradable"],
+                           detail.get("turnover_pct"), detail["amount"], detail["amount_unit"], None, row["name"])
+        hard, _ = risk_reasons(facts, None)
+        end = min(until, at + timedelta(seconds=15, microseconds=1))
+        end = evidence_cap(snapshot, permit, _utc(end), row)
+        if not hard and current < end:
+            row["level_watch"] = dict(levels=reached, volume_shares=detail["volume"], expires_at=_utc(end))
 
 
 def _pending_move(row, received=None):
@@ -573,6 +632,8 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
             waiting.add(entity)
             plan["backoff"].append(dict(entity_id=entity, reason=failure["reason"], at=failure["at"]))
     queues = {lane: [] for lane in _LANES}
+    supplemental, leaders = set(), set()
+    attempted_levels = (progress or {}).get("level_checks", {})
     for row in rows:
         entity = row["entity_id"]
         if row["status"] == "暂停" or entity in waiting:
@@ -587,9 +648,17 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
         if not bulk_only and _pending_move(row, checked):
             queues["event"].append(entity)
         cooling = not timed and received and current - received < interval
-        priority = not bulk_only and _priority(row)
+        priority = not bulk_only and _priority(row, current)
+        if priority and row.get("sector_watch"):
+            leaders.add(entity)
+        if priority and row.get("level_watch") and not _already_tracked(row):
+            tried = attempted_levels.get(entity)
+            priority = not tried or parse_timestamp(tried) < parse_timestamp(row["source_time"])
+            if priority:
+                supplemental.add(entity)
         receipt = parse_timestamp(row["received_time"]) if (fixed or priority) and row["received_time"] else None
-        if (priority and receipt and (fixed or policy["focus_seconds"] > 10) and current - receipt < interval
+        if (priority and receipt and (fixed or entity in supplemental or policy["focus_seconds"] > 10)
+                and current - receipt < interval
                 and market_phase(receipt) == market_phase(current)):
             # A shorter validity period must blank the price, never quietly
             # accelerate a deliberately slower focus lane. Moves stay first.
@@ -631,6 +700,9 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
         cursor = after.get(lane)
         if cursor:
             candidates = [e for e in candidates if e > cursor] + [e for e in candidates if e <= cursor]
+        if lane == "focus" and (supplemental or leaders):
+            # Fill only the remaining slots. Keep each group's round-robin order.
+            candidates.sort(key=lambda e: 2 if e in supplemental else int(e in leaders))
         selected = candidates[:policy["limits"][lane]]
         size = policy["batch_size"]
         for i in range(0, len(selected), size):
@@ -760,6 +832,7 @@ def _analyze(snapshot, permit, now, *, decision_time=None, history=None, cache=N
         rows = [_row(e, stocks[e], index.groups[e], current, e in focus, e in suspected, history.get(e), timelines)
                 for e in sorted(stocks)]
         proof, market = corroborate(snapshot, permit, cutoff, current, rows, market_phase, _source, index.providers)
+        _watch_levels(snapshot, permit, rows, index.groups, market, current)
         coverage = dict(total=len(rows), market=market,
                         timely=sum(r["timely"] for r in rows) if proof["valid"] else None, available=sum(r["price"] is not None for r in rows),
                         missing=sum(r["status"] == "缺失" for r in rows),

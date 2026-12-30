@@ -132,6 +132,24 @@ class Disclosures(TestCase):
         self.assertEqual(research_evidence([checked], ENTITY, "2020-01-02", NOW)["roe_pct"][0], Decimal("12.34"))
         with self.assertRaises(ValueError):
             verify_disclosure(indicator, statement | dict(disclosed_on=None), packet)
+        from tianshu.ths_news import reconcile_batch
+        snapshot = dict(evidence=[dict(entity_id=ENTITY, research=[packet])])
+        reports = dict(kind="income-statements", items=[statement])
+        readings = dict(kind="financial-indicators", items=[indicator])
+        other = dict(statement, report="2019-3")
+        ambiguous = [dict(reports, items=[other, statement]), readings]
+        with self.assertRaisesRegex(ValueError, "多个报告期"):
+            reconcile_batch(ambiguous, snapshot, "unit-research")
+        # An unrelated source and a report with no observed date make
+        # no claim about the named observation. No value is supplied.
+        reconcile_batch(ambiguous, snapshot, "unit-other")
+        packet["payload"]["value"] = 27
+        reconcile_batch([dict(reports, items=[dict(statement, disclosed_on=None)]), readings],
+                        snapshot, "unit-research")
+        self.assertEqual(packet["payload"]["value"], 27)
+        packet["payload"]["known_at"] = (NOW - timedelta(seconds=1)).isoformat()
+        with self.assertRaisesRegex(ValueError, "获知时间"):
+            reconcile_batch([reports, readings], snapshot, "unit-research")
 
     def test_negative_and_absent_pe_no_historical_timestamp(self):
         codes = dict(thscodes=CODE + ",600000.SH")

@@ -1,16 +1,19 @@
 """Local intraday snapshots. Only the inspected projection can leave this module."""
 
 from contextlib import nullcontext
+from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
 from threading import Lock
+from typing import NamedTuple
 import json
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close, _independent_exchange
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, traded_scope
-from .session import _EVENTS, _reading, analyze_session, _analyze, _priority, _refresh
+from .movement import focus_timeline
+from .session import _EVENTS, _reading, analyze_session, _already_tracked, _analyze, _priority, _refresh
 from .session_receipt import _decode, _freeze, _Resume, last_refresh
 
 
@@ -282,6 +285,67 @@ def capture_closing(con, db, run, now, *, packet, received, upstream, permit):
     _persist(db, data, rights, view, now, None, connection=con)
 
 
+def _research_frames(con, run, view):
+    """Bind original intraday snapshots for closing research, never for a live order.
+
+    Use one fixed observation point per phase (the last capture in the
+    window), not the day's best result. Recheck identity, clock and other
+    batches at that point. A later receipt cannot complete the old frame.
+    """
+    day, batch, mode = view["trade_date"], view["batch_id"], view["mode"]
+    through = parse_timestamp(run["as_of"])
+    current = {r["entity_id"]: r for r in view["rows"]}
+    for kind, first, end in (("matched", "09:25:00", "09:26:15"), ("trade", "14:45:00", "14:57:00")):
+        start = parse_timestamp(day + "T" + first + "+08:00")
+        stop = parse_timestamp(day + "T" + end + "+08:00")
+        record = con.execute("""SELECT * FROM captures WHERE mode=? AND trade_date=? AND batch_id=?
+                                AND as_of>=? AND as_of<? AND as_of<=? ORDER BY as_of DESC LIMIT 1""",
+                             (mode, day, batch, _utc(start), _utc(stop), _utc(through))).fetchone()
+        if not record:
+            continue
+        snapshot, permit = _decode(record)
+        at = parse_timestamp(snapshot["as_of"])
+        if (parse_timestamp(permit["valid_until"]) <= through
+                or permit["calendar"]["rules_version"] != view["rules_version"]):
+            continue
+        frame = analyze_session(snapshot, permit, at, history=_other_quotes(con, snapshot, permit, at))
+        eligible = {}
+        for row in frame["rows"]:
+            closed = current.get(row["entity_id"])
+            if (not closed or row["status"] != "观察" or row.get("kind") != kind or not row["fresh"]
+                    or mode == "intraday" and not row["timely"]
+                    or (row["name"], row["sector"]) != (closed["name"], closed["sector"])
+                    or Decimal(row["prior"]) != Decimal(closed["prior"])):
+                continue
+            source = parse_timestamp(row["source_time"])
+            if source < start or (kind == "matched" and source.astimezone(CHINA).minute != 25):
+                continue
+            if kind == "matched":
+                original = closed["auction"].get("matched")
+                if not original or Decimal(original["price"]) != Decimal(row["price"]):
+                    continue
+            eligible[row["entity_id"]] = row
+        if not eligible:
+            continue
+        # Only the selected receipt can supply a positive price range. Other
+        # batches may veto it but cannot supply any missing field.
+        for packet in reversed(snapshot["observations"]):
+            key = packet["entity_id"]
+            row = eligible.get(key)
+            if not row or packet["source_time"] != row["source_time"] or _fingerprint(packet) != row["observation_id"]:
+                continue
+            del eligible[key]
+            observation = dict(at=at, source=parse_timestamp(row["source_time"]), price=Decimal(row["price"]))
+            if kind == "trade":
+                detail = packet["payload"].get("trade_detail") or {}
+                if not detail.get("high_cny") or not detail.get("low_cny"):
+                    continue
+                observation.update(high=detail["high_cny"], low=detail["low_cny"])
+            current[key].setdefault("_research_frames", {})[kind] = observation
+            if not eligible:
+                break
+
+
 def session_for_run(con, run):
     """The most recent matching decision-time capture, never a later correction."""
     if not _exists(con):
@@ -329,6 +393,8 @@ def session_for_run(con, run):
                 item["_auction_cny"] = str(amount)
     from .session_selection import apply_screens
     apply_screens(con, view, cutoff)
+    if run.get("frozen_inputs"):
+        _research_frames(con, run, view)
     view["mode"] = run["mode"]
     return view
 
@@ -409,6 +475,50 @@ def _tracked(con, now, stocks):
     return {key for key, history in changes.items() if _active(_state(history, at, stocks[key]["name"]))}
 
 
+class _Priorities(NamedTuple):
+    tracked: set
+    sectors: set
+    risks: dict
+    holds: dict
+    sector_until: datetime | None
+
+
+def _priorities(con, now, permit, *, viewer=False):
+    """Only the current licensed roster can receive an existing focus slot."""
+    from .review import market_watch
+    from .session_selection import _holds, _risk_history
+    stocks = permit["master"]["securities"]
+    risks, _ = _risk_history(con, permit, _utc(now))
+    holds = {} if viewer else _holds(con, permit, now)
+    sectors, until = market_watch(con, now, stocks, with_deadline=True)
+    return _Priorities(_tracked(con, now, stocks), sectors, risks, holds, until)
+
+
+def _apply_priorities(rows, priorities, now):
+    tracked, sectors, risks, holds, until = priorities
+    changed = False
+    for row in rows:
+        entity = row["entity_id"]
+        if row.pop("sector_watch", False):
+            # Recheck only an inferred priority. Manual focus, positions and
+            # active moves keep their own right to refresh a risky security.
+            row.pop("priority", None)
+            changed = True
+        paused = (entity in risks or entity in holds or row.get("event_hold")
+                  or row["status"] in ("暂停", "冲突", "风险拦截")
+                  or any(e["kind"] == "focus_out" and e["active"] for e in row["events"]))
+        if entity in tracked:
+            row["priority"] = True
+        elif not paused and entity in sectors and until and now < until and not _already_tracked(row):
+            row["sector_watch"] = row["priority"] = True
+        # The screen may already have stripped a deferred check. Rebuild the
+        # displayed plan too, including after a manual capture with no log.
+        if row.get("priority") or paused and (row.get("level_watch") or row.get("risk_stop")):
+            row.pop("level_watch", None)
+            changed = True
+    return changed
+
+
 def session_at(con, now, demo, *, cache=None):
     """Use the caller's transaction for a consistent current projection."""
     record = _current(con, now, demo)
@@ -432,12 +542,9 @@ def session_at(con, now, demo, *, cache=None):
     result["last_refresh"] = last
     from .session_selection import apply_screens
     apply_screens(con, result, now if data["mode"] == "intraday" else parse_timestamp(result["as_of"]))
-    tracked = _tracked(con, now, rights["master"]["securities"]) if data["mode"] == "intraday" else ()
-    if tracked:
-        for row in result["rows"]:
-            if row["entity_id"] in tracked:
-                row["priority"] = True
-    if tracked or basic or schedule:
+    changed = data["mode"] == "intraday" and _apply_priorities(
+        result["rows"], _priorities(con, now, rights, viewer=True), now)
+    if changed or basic or schedule:
         budget = data.get("refresh")
         result["refresh"] = _refresh(result["rows"], budget | schedule if budget else budget,
                                      now, basic=basic, timed=bool(last and last.get("timed_priority")), progress=progress)
@@ -463,8 +570,12 @@ def session_at(con, now, demo, *, cache=None):
         result["coverage"]["untimed"] = visible
     result["session_scope"] = session_scope(result)
     result.pop("batch_id")
+    checked = parse_timestamp(result["checked_at"])
     for row in result["rows"]:
         row.pop("trade_detail", None)
+        if row["events"]:
+            for event, state in focus_timeline(row["events"], checked):
+                event["focus_state"] = state
         for detail in (row, *row["events"], row["auction"].get("indicative", {}), row["auction"].get("matched", {})):
             detail.pop("observation_id", None)
     return result

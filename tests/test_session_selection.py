@@ -120,6 +120,187 @@ class SelectionTests(TestCase):
         self.addCleanup(tmp.cleanup)
         self.db = Path(tmp.name) / "screens.sqlite"
 
+    def test_research_uses_original_open_and_late_tape_not_a_relabelled_close(self):
+        from tests.test_pool_input import research_packet
+        from tianshu.pool_archive import public_pools
+        from tianshu.research_rules import RESEARCH_FIELDS
+
+        def replay(case):
+            db = self.db.with_name(case + ".sqlite")
+            data, ref, permit = close_inputs()
+            now = datetime.fromisoformat(ref["as_of"])
+            stock = data["evidence"][0]
+            stock["research"] = []
+            fields = dict(auction_final=True, auction_return_pct=2, prior_limit_streak=1,
+                          prior_weak_close=True, open_support_confirmed=True,
+                          auction_turnover_ratio=Decimal("0.05"))
+            for key, value in fields.items():
+                p = research_packet(stock, key, value, RESEARCH_FIELDS[key])
+                when = "15:07:45" if case == "after-close" else "09:25:51"
+                observed = "15:07:45" if case == "after-close" else "09:25:50"
+                p.update(source_time=ts(observed), received_time=ts(when))
+                p["payload"].update(known_at=ts(when), observed_at=ts(observed), recorded_at=ts(when))
+                if key == "auction_turnover_ratio":
+                    if case == "missing":
+                        continue
+                    if case == "delayed":
+                        p["payload"]["recorded_at"] = ts("09:26:00.001")
+                    if case == "below":
+                        p["payload"]["value"] = Decimal("0.04999")
+                stock["research"].append(p)
+            if case == "after-close":
+                data["observations"][0]["payload"]["close_cny_unadjusted"] = ref["closes"][A] = 11
+                data["market"]["breadth"]["payload"].update(qualified_up=1, qualified_flat=1)
+                for key, value in (("minutes_to_close", 8), ("close_location", 1), ("daily_return_pct", 10)):
+                    p = research_packet(stock, key, value, RESEARCH_FIELDS[key])
+                    p["source_time"] = p["payload"]["observed_at"] = ts("15:07:45")
+                    stock["research"].append(p)
+                del stock["bar"]
+            elif case != "no-tape":
+                snapshot, grant, start = screen_fixture(True)
+                del snapshot["screen"]
+                ingest_session(db, snapshot, grant, start)
+                source = {"early": "14:44:59.999", "stale": "14:51:59", "indicative": "14:57:01"}.get(
+                    case, "14:52:00")
+                read = {"early": "14:45:01", "stale": "14:52:14", "indicative": "14:57:02"}.get(
+                    case, "14:52:06")
+                checked = datetime.fromisoformat(ts(read))
+                snapshot["as_of"] = ts(read)
+                grant["calendar"]["phase"] = market_phase(checked)
+                snapshot["clock_samples"].append(snapshot["clock_samples"][0] | dict(
+                    local_time=ts("14:44:10"), reference_time=ts("14:44:10.001"), known_at=ts("14:44:11"),
+                    valid_until=ts("15:10:00"), evidence_ref="private-late-clock"))
+                price = Decimal("10.29" if case == "position" else "10.30")
+                tick = packet(A, source, "indicative" if case == "indicative" else "trade", price, receipt=read)
+                tick["source"] = "unit-quote"
+                tick["payload"].update(reference_close_cny=10, upstream="unit-origin")
+                if case not in ("indicative", "bare"):
+                    tick["payload"]["trade_detail"] = dict(name="合成0", volume=100_000, volume_unit="share",
+                        amount=1_020_000, amount_unit="CNY", high_cny=Decimal("10.4"), low_cny=Decimal("9.9"))
+                snapshot["observations"].append(tick)
+                ingest_session(db, snapshot, grant, checked)
+            run = analyze(data, ref, now, permit)
+            save(db, run, now)
+            row = run["rows"][0]
+            notes = public_pools(db, now, False, row["signal_id"], row["snapshot_id"])["rows"][0]
+            return row["status"], {r["name"]: r for r in notes["patterns"] if r["group"] == "研究"}
+
+        before, rules = replay("valid")
+        for name in ("一进二", "竞价确认", "弱转强", "尾盘确认"):
+            self.assertTrue(rules[name]["hit"], rules[name])
+            self.assertIn("14:52:00" if name == "尾盘确认" else "09:25:50", rules[name]["reasons"][0])
+        for case in ("after-close", "no-tape", "missing", "delayed", "below", "early", "stale", "bare",
+                     "indicative", "position"):
+            with self.subTest(case=case):
+                status, rules = replay(case)
+                self.assertEqual(status, before)
+                absent = case in ("after-close", "no-tape")
+                self.assertIs(rules["弱转强"]["hit"], None if absent else True)
+                for name in ("一进二", "竞价确认"):
+                    self.assertIs(rules[name]["hit"], None if absent or case in ("missing", "delayed")
+                                  else case != "below")
+                self.assertIs(rules["尾盘确认"]["hit"], None if absent or case in (
+                    "early", "stale", "bare", "indicative") else case != "position")
+
+    def test_unranked_hard_veto_keeps_the_quote_and_halts_an_original_opportunity(self):
+        from tests.test_session_signals import confirmed
+        from tianshu.outbox import public_outbox
+        history(self.db)
+        data, permit, now = confirmed()
+        screen = data["screen"]["payload"]
+        screen["confirmation"]["market_risk"].update(blocked=True, reason="合成市场风险")
+        screen["quotes"]["items"][0]["speed_pct"] = -1
+        ingest_session(self.db, data, permit, now)
+        view = public_session(self.db, now, False)
+        first, other = view["rows"]
+        self.assertFalse(first.get("screens"))
+        self.assertEqual(first["price"], "10.4")
+        for row in (first, other):
+            self.assertIn("市场硬风险", row["risk_stop"]["reasons"])
+            self.assertFalse(row["formal"])
+        end = save_close(self.db)
+        original, current = list_runs(self.db, end)[0], public_runs(self.db, end, False)[0]
+        row = current["rows"][0]
+        self.assertEqual(original["rows"][0]["status"], "eligible")
+        self.assertEqual((row["original_status"], row["status"], row["notification"]),
+                         ("eligible", "blocked", "风险拦截"))
+        report = public_reviews(self.db, end, False)[0]["rows"][0]
+        self.assertEqual(report["status"], "eligible")
+        self.assertIn("市场硬风险", report["plan"])
+        notice = next(n for n in public_outbox(self.db, end, False)["items"] if n["signal_id"] == row["signal_id"])
+        self.assertEqual(notice["state"], "风险拦截")
+
+    def test_a_distinct_daily_batch_cannot_treat_an_unresolved_stop_as_clearance(self):
+        from tests.test_session_signals import confirmed
+        history(self.db)
+        data, permit, now = confirmed()
+        screen = data["screen"]["payload"]
+        screen["confirmation"]["securities"][A]["riskScore"] = 85
+        ingest_session(self.db, data, permit, now)
+        d, r, p = json.loads(_canonical(list(close_inputs())).replace(BATCH, "other-closing-batch"),
+                             parse_float=Decimal)
+        end = datetime.fromisoformat(r["as_of"])
+        save(self.db, analyze(d, r, end, p), end)
+        report = public_reviews(self.db, end, False)[0]
+        self.assertIsNone(report["session_at"])
+        first, second = report["rows"]
+        self.assertNotIn("screens", first)
+        self.assertNotIn("intraday_signals", first)
+        self.assertIn("既有硬风险", first["plan"])
+        self.assertNotIn("risk_stop", second)
+        live, other = public_runs(self.db, end, False)[0]["rows"]
+        self.assertEqual((live["status"], other["status"]), ("blocked", "eligible"))
+        from tests.test_study import study_fixture
+        from tianshu.study import save_study, public_studies
+        _, study, grant = study_fixture()
+        days = [DAY, "2026-07-08", "2026-07-09"]
+        study.update(mode="daily", start_date=DAY, end_date=DAY, horizons=[2], conditions=[])
+        study["calendar"].update(known_at=end.isoformat(), days={d: True for d in days})
+        grant.update(mode="daily", start_date=DAY, through_date=days[-1], valid_until="2026-07-10T16:00:00+08:00")
+        for day in days[1:]:
+            decision = save_close(self.db, day)
+            for entity in (A, B):
+                study["conditions"].append(dict(source="unit-local", evidence_ref="unit-checked",
+                    entity_id=entity, trade_date=day, known_at=decision.isoformat(), corporate_action=False,
+                    limit="none", trade_status="traded", buyable=True, sellable=True))
+        key, _, _ = save_study(self.db, study, grant, decision)
+        result = public_studies(self.db, decision, False, key)["outcomes"]["rows"]
+        by_key = {r["entity_id"]: r for r in result}
+        self.assertEqual((by_key[A]["status"], by_key[A]["state"], by_key[A]["execution"]),
+                         ("eligible", "mature", "blocked"))
+        self.assertIsNone(by_key[A]["net_pct"])
+        self.assertIn("盘中硬风险", by_key[A]["invalidation_reason"])
+        self.assertEqual(by_key[B]["execution"], "simulated")
+        backup(self.db, self.db.with_suffix(".audit"))
+
+    def test_intraday_hard_stop_before_next_close_blocks_only_that_stock(self):
+        from tests.test_session_signals import confirmed
+        from tests.test_study import study_fixture
+        from tianshu.study import save_study, public_studies
+        start, last = "2026-07-06", "2026-07-08"
+        first = save_close(self.db, start)
+        data, permit, now = confirmed()
+        data["screen"]["payload"]["confirmation"]["securities"][A]["riskScore"] = 85
+        ingest_session(self.db, data, permit, now)
+        end = save_close(self.db)
+        self.assertEqual(public_runs(self.db, end, False)[0]["rows"][0]["status"], "blocked")
+        decision = save_close(self.db, last)
+        _, spec, grant = study_fixture()
+        spec.update(mode="daily", start_date=start, end_date=start, horizons=[2], conditions=[])
+        spec["calendar"].update(known_at=first.isoformat(), days={d: True for d in (start, DAY, last)})
+        grant.update(mode="daily", start_date=start, through_date=last, valid_until="2026-07-10T16:00:00+08:00")
+        for day, at in ((DAY, end), (last, decision)):
+            for entity in (A, B):
+                spec["conditions"].append(dict(source="unit-local", evidence_ref="unit-checked", entity_id=entity,
+                    trade_date=day, known_at=at.isoformat(), corporate_action=False, limit="none",
+                    trade_status="traded", buyable=True, sellable=True))
+        key, _, _ = save_study(self.db, spec, grant, decision)
+        rows = {r["entity_id"]: r for r in public_studies(self.db, decision, False, key)["outcomes"]["rows"]}
+        self.assertEqual((rows[A]["entry_interrupted"], rows[A]["invalidated"], rows[A]["invalidation_date"],
+                          rows[A]["execution"], rows[A]["net_pct"]), (True, True, DAY, "blocked", None))
+        self.assertEqual(rows[A]["observed_pct"], rows[B]["observed_pct"])
+        self.assertEqual(rows[B]["execution"], "simulated")
+
     def test_unscreened_quote_shows_only_known_unresolved_daily_holds(self):
         for name in ("合成0", "同码异名"):
             with self.subTest(name=name):
@@ -216,6 +397,9 @@ class SelectionTests(TestCase):
         review = public_reviews(self.db, now, False)[0]["rows"][0]
         self.assertEqual([s["first_price"] for s in review["screens"]], ["10.2", "10.4"])
         self.assertEqual(review["price"], "10")
+        paths = [s["after"] for s in review["screens"]]
+        self.assertEqual([p["close_change_pct"] for p in paths], ["-1.96", "-3.85"])
+        self.assertTrue(all(p["direction"] == "转弱" and p["mae_pct"] is None for p in paths))
         backup(self.db, self.db.with_suffix(".copy"))
 
     def test_incomplete_is_not_a_zero_and_an_identical_publication_cannot_be_renewed(self):

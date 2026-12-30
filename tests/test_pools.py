@@ -57,6 +57,113 @@ def packet(field, value, unit, observed=SOURCE):
 
 
 class DailyPools(TestCase):
+    def test_raw_public_factors_separate_zero_readings_from_undefined_values(self):
+        from tianshu.daily_patterns import _bars
+        from tianshu.research_rules import public_observations
+        from contracts.observation import parse_timestamp
+
+        def values(entries):
+            row = analyzed(entries)
+            bars = _bars(entries, row, DAY, parse_timestamp(CUT))
+            return {v["key"]: v["value"] for v in public_observations(bars)["values"]}
+
+        entries = candles(21)
+        entries[0]["amount"] = None
+        flat = values(entries)
+        self.assertEqual(flat.pop("amihud_illiq20_rmb"), "0")
+        self.assertEqual(set(flat.values()), {None})
+        for i, item in enumerate(entries):
+            item.update(close="10.1" if i % 2 else "10", volume=2**i)
+        # Constant volume relatives differ from a constant level.
+        changed = values(entries)
+        self.assertIsNone(changed["qlib_cord20"])
+        self.assertEqual(changed["qlib_vsumd20"], "1")
+        self.assertEqual(changed["qlib_sumd20"], "0")
+        for i, item in enumerate(entries):
+            item["volume"] = 10_000 + 100*(i % 2)
+        alternate = values(entries)
+        self.assertEqual(alternate["qlib_vsumd20"], "0")
+        self.assertEqual(D(alternate["qlib_cord20"]), 1)
+        entries[2]["volume"] = 0
+        for incomplete in (entries, entries[1:]):
+            normalized = _bars(incomplete, analyzed(incomplete), DAY, parse_timestamp(CUT))
+            self.assertIn("reason", public_observations(normalized))
+
+    def test_three_playbooks_and_their_similar_36_rules_have_distinct_boundaries(self):
+        def replay(prices, size):
+            bars = candles(len(prices))
+            previous = D(prices[0]) / 100
+            for bar, cents in zip(bars, prices):
+                price = D(cents) / 100
+                bar.update(close=price, prior=previous, open=previous, high=max(price, previous) + D(".10"),
+                           low=min(price, previous) - D(".10"))
+                previous = price
+            bars[-1].update(volume=size, amount=price * size)
+            return analyzed(bars)
+
+        row = replay([1000]*20 + [1020], 16000)
+        self.assertTrue(get(row, "研究", "平台突破"))
+        self.assertIsNone(get(row, "研究战法", "平台放量突破"))
+        row = replay([1000]*26 + [1005], 15000)
+        self.assertFalse(get(row, "研究", "平台突破"))
+        self.assertTrue(get(row, "研究战法", "平台放量突破"))
+        row = replay([1000]*22 + [1080]*4 + [1075], 3700)
+        self.assertFalse(get(row, "研究", "趋势回踩"))
+        self.assertTrue(get(row, "研究战法", "多头趋势缩量回踩"))
+        row = replay([1000]*26 + [1005], 10000)
+        self.assertTrue(get(row, "研究", "趋势回踩"))
+        self.assertFalse(get(row, "研究战法", "多头趋势缩量回踩"))
+        row = replay([1000]*19 + [1010, 1000, 1020, 1010, 1030, 1020, 1040, 1030], 10000)
+        self.assertFalse(get(row, "研究", "MACD转强"))
+        self.assertTrue(get(row, "研究战法", "动量加速"))
+
+    def test_playbook_scores_are_measured_by_close_with_original_ladder_and_thresholds(self):
+        def supplied(key, value, at="14:57:50"):
+            instant = DAY + "T" + at + "+08:00"
+            p = packet(key, value, "score", instant)
+            p.update(source_time=instant, received_time=instant)
+            p["payload"].update(known_at=instant, recorded_at=instant)
+            return p
+
+        for name, level, fields in (
+            ("低波动与质量共振", 0, dict(lowVolatilityScore=70, roeQualityScore=65)),
+            ("首板质量", 1, dict(sealQualityScore=70)),
+            ("一进二承接", 1, dict(auctionQualityScore=65, sectorHeatScore=65)),
+            ("二进三强弱", 2, dict(auctionQualityScore=70, promotionScore=70)),
+            ("炸板回封", None, dict(resealScore=70, sealQualityScore=70)),
+            ("板块龙头共振", None, dict(leaderStrengthScore=75, sectorHeatScore=70)),
+            ("资金持续性", None, dict(moneyPersistenceScore=70, fundFlowScore=65)),
+        ):
+            bars = candles(27) if level is not None else []
+            for age, bar in enumerate(reversed(bars)):
+                bar.update(upper_limit=11)
+                if age < level:
+                    bar.update(close=11, high=11)
+                if age + 1 < level:
+                    bar.update(prior=11, open=11, low=D("10.9"), upper_limit=D("12.1"),
+                               close=D("12.1"), high=D("12.1"))
+            proofs = [supplied(k, v) for k, v in fields.items()]
+            def hit(ps, history=bars):
+                return get(analyzed(history, {"research": ps}), "研究战法", name)
+            with self.subTest(name=name):
+                self.assertTrue(hit(proofs))
+                blocked = analyzed(bars, {"research": proofs}, status="blocked")
+                fact = next(p for p in blocked["patterns"] if p["group"] == "研究战法" and p["name"] == name)
+                self.assertIsNone(fact["hit"])
+                self.assertTrue(fact["risk_blocked"] and fact["observed_hit"])
+                if level is not None:
+                    self.assertIsNone(hit(proofs, bars[1:]))
+                if level:
+                    self.assertIsNone(hit(proofs, bars[:-1] + [bars[-1] | dict(upper_limit=None)]))
+                    self.assertFalse(hit(proofs, bars[:-1] + [bars[-1] | dict(upper_limit=13)]))
+                for i, (key, value) in enumerate(fields.items()):
+                    missing = proofs[:i] + proofs[i+1:]
+                    self.assertIsNone(hit(missing))
+                    self.assertFalse(hit(missing + [supplied(key, D(value) - D(".01"))]))
+                    self.assertIsNone(hit(missing + [supplied(key, value, "15:00:00.001")]))
+                    with self.assertRaisesRegex(ValueError, "范围"):
+                        hit(missing + [supplied(key, 101)])
+
     def test_single_daily_projection_reports_eligibility_separately(self):
         bars = candles()
         bars[0]["turnover"] = None  # No complete window for modeled inventory.
@@ -85,9 +192,26 @@ class DailyPools(TestCase):
         self.assertTrue(get(row, "形态", "均线粘合突破"))
         self.assertTrue(get(row, "形态", "箱体收盘突破"))
         self.assertFalse(get(row, "形态", "强势趋势形态"))
-        self.assertEqual(len(row["patterns"]), 65)
+        self.assertEqual(sum(r["group"] != "研究战法" for r in row["patterns"]), 65)
+        self.assertEqual(sum(r["group"] == "研究" for r in row["patterns"]), 36)
+        self.assertEqual(sum(r["group"] == "研究战法" for r in row["patterns"]), 10)
         json.dumps(pools, allow_nan=False)
         json.dumps(run, allow_nan=False)
+
+    def test_each_shape_uses_only_its_required_uninterrupted_window(self):
+        sizes = {"N字反转": 7, "箱体收盘突破": 16, "老鸭头再金叉": 80,
+                 "均线粘合突破": 60, "倍量过左峰": 61, "强势趋势形态": 60}
+        for patch in (dict(action="dividend"), dict(volume=0), dict(prior=None)):
+            for age in (0, 7, 15, 16, 59, 60, 61, 79, 80):
+                if age == 0 and "prior" in patch:
+                    continue  # The current reference close is mandatory at import.
+                with self.subTest(patch=patch, age=age):
+                    bars = candles(81)
+                    bars[-1].update(close="10.60", high="10.70", volume=20000)
+                    bars[-1-age].update(patch)
+                    row = analyzed(bars)
+                    for name, length in sizes.items():
+                        self.assertEqual(get(row, "形态", name) is None, age < length, name)
 
     def test_modeled_inventory_is_not_a_turnover_rank(self):
         # Uniform days: 7.25 of 15.5 triangular weight below the middle cent.
@@ -261,6 +385,31 @@ class DailyPools(TestCase):
         for name in ("异动轨迹", "重点跟踪"):
             self.assertFalse(stale[name]["members"][0]["active"])
         self.assertTrue(all(e["active"] for e in events))
+
+    def test_research_windows_neither_wait_for_macd_nor_bridge_incomplete_bars(self):
+        bars = candles(27)
+        bars[-1].update(close="10.4", high="10.5")
+        for n in (9, 10, 14, 15, 19, 20, 26, 27):
+            with self.subTest(days=n):
+                row = analyzed(bars[-n:])
+                self.assertIs(get(row, "研究", "均线多头"), True if n >= 20 else None)
+                self.assertIs(get(row, "研究", "MACD转强"), True if n == 27 else None)
+                results = {r["name"]: r["reasons"] for r in row["patterns"] if r["group"] == "研究"}
+                self.assertEqual("缺少证据" in results["均线多头"][0], n < 10)
+                self.assertEqual("缺少证据" in results["超跌修复"][1], n < 15)
+                self.assertFalse(views(batch(row))["全部命中"]["members"])
+        for missing in (None, 0):
+            with self.subTest(volume=missing):
+                bars[-20]["volume"] = missing
+                row = analyzed(bars)
+                self.assertIsNone(get(row, "研究", "均线多头"))
+                self.assertIsNone(get(row, "研究", "MACD转强"))
+                bars[-20]["volume"] = 10000
+                bars[-21]["volume"] = missing
+                row = analyzed(bars)
+                self.assertTrue(get(row, "研究", "均线多头"))
+                self.assertIsNone(get(row, "研究", "MACD转强"))
+                bars[-21]["volume"] = 10000
 
     def test_research_age_is_per_rule_and_not_a_signal(self):
         r = [packet("leader_rank", 1, "rank"),

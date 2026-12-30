@@ -6,20 +6,21 @@ from pathlib import Path
 import secrets
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 
 from tests.test_events import event_fixture, revision
 from tests.test_feishu import APP, SECRET, TOKEN, USER
 from tests.test_workbench import AS_OF, fixture
-from tianshu import delivery, feishu, owner
+from tianshu import delivery, feishu, notice_cli, owner
 from tianshu.archive import backup, save
 from tianshu.events import ingest_events
 from tianshu.maintenance import status
-from tianshu.notice_binding import active_binding, binding_terms, replace_binding
+from tianshu.notice_binding import active_binding, binding_terms, replace_binding, window_terms
 from tianshu.outbox import public_outbox
 from tianshu.pipeline import analyze, _fingerprint
-from tianshu.web import public_runs
+from tianshu.web import _heads, public_runs
 
 
 def terms(now):
@@ -117,12 +118,55 @@ class DeliveryTests(TestCase):
         with self.assertRaises(ValueError):
             backup(copy, copy.with_suffix(".bad"))
 
+    def test_paired_refresh_tracks_dispatch_and_revocation_without_a_new_quote(self):
+        initial = _heads(self.db, self.now)
+        self.assertNotIn("notice", initial)
+        unbound = Path(self.enterContext(TemporaryDirectory())) / "local.sqlite"
+        backup(self.db, unbound)
+        self.assertEqual(_heads(unbound, self.now), initial)
+        self.assertFalse((unbound.parent / "credentials").exists())
+        self.assertFalse((unbound.parent / "runtime").exists())
+        self.bind()
+        bound_at = self.now
+        # A read before the binding must neither disclose nor revoke it.
+        self.assertEqual(_heads(self.db, AS_OF), initial)
+        binding = active_binding(self.db, self.now)
+        updates = []
+
+        def check(expected):
+            heads = _heads(self.db, self.now)
+            cursor = heads.pop("notice")
+            self.assertEqual(heads, initial)
+            self.assertRegex(cursor, r"^[a-f0-9]{64}$")
+            self.assertNotIn(cursor, (binding["revision"], binding["owner_ref"], binding["approval"]))
+            self.assertNotIn(cursor, updates)
+            updates.append(cursor)
+            self.assertEqual(self.view()["items"][0]["state"], expected)
+            self.assertEqual(public_runs(self.db, self.now, False)[0]["rows"][0]["notification"], expected)
+            self.assertEqual(_heads(self.db, self.now)["notice"], cursor)
+
+        check("待审核")
+        self.auth.side_effect = lambda *args: check("已入队") or TOKEN
+        self.send.side_effect = lambda *args: check("派发中") or self.send.return_value
+        self.assertEqual(self.dispatch(self.approve()), "网关受理")
+        check("网关受理")
+        self.receipt(self.witness())
+        check("实收证据已核")
+        self.assertEqual(_heads(self.db, bound_at), dict(initial, notice=updates[0]))
+        replace_binding(self.db, None, None, None, self.confirm("unbind", binding["revision"]), self.now)
+        check("实收证据已核")
+        self.assertFalse(self.view()["enabled"])
+        self.auth.assert_called_once()
+        self.send.assert_called_once()
+
     def test_owner_audit_stops_repeat_after_restoring_a_preclaim_business_copy(self):
         self.bind()
         earlier = self.db.with_name("prior.sqlite")
         backup(self.db, earlier)
+        before = _heads(self.db, self.now)
         self.assertEqual(self.dispatch(self.approve()), "网关受理")
         earlier.replace(self.db)  # isolated temporary business file only, same owner vault
+        self.assertNotEqual(_heads(self.db, self.now)["notice"], before["notice"])
         self.assertEqual(self.view()["items"][0]["state"], "已占用，结果待核")
         self.assertEqual(public_runs(self.db, self.now, False)[0]["rows"][0]["notification"], "已占用，结果待核")
         with self.assertRaisesRegex(ValueError, "已占用"):
@@ -286,3 +330,414 @@ class DeliveryTests(TestCase):
             self.receipt(self.witness())
         self.assertEqual(self.view()["items"][1]["last_state"], "状态未知")
         self.send.assert_called_once()
+
+
+class WindowTests(TestCase):
+    """Only in-memory feeds, a fictitious operator and the blocked gateway above."""
+    def setUp(self):
+        from tests.test_collection import inputs
+        from tests.test_review import with_next
+        c = self.c = DeliveryTests()
+        self.addCleanup(c.doCleanups)
+        c.setUp()
+        self.plan, self.replies, self.at = inputs("https://example.invalid/")
+        data, ref, permit, c.now = with_next()
+        permit["valid_until"] = self.plan["valid_until"]
+        self.run = analyze(data, ref, c.now, permit)
+        c.now -= timedelta(minutes=8)
+        self.path = c.db.with_suffix(".window")
+        self.spec = dict(automatic_delivery_allowed=True, private_delivery_allowed=True, no_added_cost=True,
+                         kinds=["selection"], limit=1, evidence_ref="unit-private-window",
+                         valid_until=(self.at + timedelta(minutes=10)).isoformat())
+        self.write()
+        self.terminal = self.enterContext(patch.object(notice_cli, "_terminal"))
+        self.enterContext(patch.object(notice_cli, "_destination", return_value=(APP, USER)))
+        self.enterContext(patch.object(notice_cli, "now", side_effect=lambda: c.now))
+        self.enterContext(patch.object(notice_cli, "read_secret", side_effect=lambda text:
+                                     SECRET if "密钥" in text else c.password))
+        self.answer = self.enterContext(patch("builtins.input", return_value="仅授权本批本日零费用自动发给本人"))
+        self.output = self.enterContext(patch.object(notice_cli, "print", create=True))
+        self.stopped, self.checked = Event(), Event()
+        drain = notice_cli._drain
+
+        def monitor(*args):
+            try:
+                drain(*args)
+            finally:
+                self.stopped.set()
+
+        def single(*args, **kwargs):
+            try:
+                return delivery._deliver(*args, **kwargs)
+            finally:
+                self.checked.set()
+
+        self.enterContext(patch.object(notice_cli, "_drain", monitor))
+        self.enterContext(patch.object(notice_cli, "_deliver", single))
+
+    def write(self):
+        self.path.write_text(json.dumps(self.spec), encoding="utf-8")
+        self.path.chmod(0o600)
+
+    def start(self, active=lambda: True, *, fresh=None):
+        self.stopped.clear()
+        self.checked.clear()
+        self.write()
+        return notice_cli.authorize_window(self.c.db, self.path, self.plan, lambda: self.c.now, active, fresh=fresh)
+
+    def archive(self):
+        self.c.now = self.at
+        save(self.c.db, self.run, self.at)
+        self.c.selection = self.run["trade_date"], self.run["rows"][0]["entity_id"], 1
+
+    def events(self):
+        from tests.test_auto_events import Subscription
+        reader = Subscription()
+        self.plan["events"] = reader.plan["events"]
+        self.plan["routes"]["events"] = reader.plan["routes"]["events"]
+        self.plan["sources"].extend(reader.plan["sources"])
+        reader.plan = self.plan
+        return reader
+
+    def assert_local(self, create, count):
+        reviewed, done = [], Event()
+
+        def check(*args, **kwargs):
+            reviewed.append(delivery._deliver(*args, **kwargs))
+            if len(reviewed) == count:
+                done.set()
+            return reviewed[-1]
+
+        with patch.object(notice_cli, "_deliver", check), self.start() as notify:
+            create()
+            notify()
+            self.assertTrue(done.wait(5))
+        self.assertEqual(reviewed, [None] * count)
+        self.c.auth.assert_not_called()
+        self.c.send.assert_not_called()
+
+    def test_foreground_scheduler_to_same_queue_and_receipt_with_one_scope(self):
+        from tianshu.scheduler import run
+        c, stop = self.c, Event()
+        c.now = self.at
+        c.bind(topics=["closing"], daily_limit=2)
+        self.spec.update(kinds=["selection", "closing"], limit=2)
+        self.write()
+        requested = []
+
+        def download(url, *_):
+            key = url.path[1:]
+            requested.append(key)
+            received = c.clock().isoformat()
+            if key == "daily":
+                data = self.replies[key]["snapshot"]
+                data["observations"][0]["received_time"] = data["evidence"][0]["known_at"] = received
+            elif key == "reference":
+                self.replies[key]["as_of"] = received
+                self.replies[key]["benchmark"].update(received_time=received, known_at=received)
+            return json.dumps(self.replies[key]).encode()
+
+        def observe(result):
+            self.assertEqual(result["close"]["state"], "new")
+            self.assertTrue(self.stopped.wait(5))
+            stop.set()
+
+        with patch("tianshu.collection._download", download):
+            run(c.db, self.plan, notice_auto=self.path, current=lambda: True,
+                clock=lambda: c.now, report=observe, stop=stop)
+        self.assertEqual(requested, ["context", "daily", "reference"])
+        self.answer.assert_called_once()
+        self.assertEqual(c.send.call_count, 2)
+        self.assertIn("首次入选", c.send.call_args_list[0].args[2])
+        self.assertIn("收盘复盘", c.send.call_args_list[1].args[2])
+        items = [i for i in c.view()["items"] if i["trade_date"] == self.run["trade_date"]]
+        self.assertEqual([i["state"] for i in items], ["网关受理", "网关受理"])
+        for item in items:
+            times = item["timings"]
+            self.assertLess(times["window"], times["queued"])
+            self.assertNotIn("receipt", times)
+        topic = next(i for i in items if i.get("topic") == "closing")
+        c.selection = topic["trade_date"], topic["topic_id"], topic["version"]
+        c.receipt(c.witness())
+        self.assertEqual(next(i for i in c.view()["items"] if i.get("topic"))["state"], "实收证据已核")
+        log = owner.audit(c.db, c.password, c.now)
+        self.assertEqual(sum(r["operation"] == "consume_confirmation" and r["action"] == "notice_auto"
+                             for r in log), 1)
+        self.assertEqual(sum(r["operation"] == "notice_claim" and r["action"] == "notice_auto"
+                             for r in log), 2)
+        backup(c.db, c.db.with_suffix(".verified"))
+        for value in (SECRET, USER, TOKEN, APP, c.password, c.witness(), self.spec["evidence_ref"]):
+            self.assertNotIn(value, json.dumps(items) + str(self.output.call_args_list))
+            for file in c.db.parent.rglob("*"):
+                if file.is_file() and file != self.path:
+                    self.assertNotIn(value.encode(), file.read_bytes())
+
+    def test_scope_requires_valid_binding_policy_and_single_use_owner_confirmation(self):
+        c = self.c
+        with self.assertRaises(ValueError), self.start():
+            pass
+        c.bind()
+        binding = active_binding(c.db, c.now)
+        for change in (dict(kinds=[]), dict(kinds=["selection", "selection"]), dict(kinds=["review"]),
+                       dict(kinds=["closing"]), dict(kinds=["intraday"]), dict(limit=0), dict(limit=3),
+                       dict(limit=True), dict(secret=None), dict(no_added_cost=False),
+                       dict(automatic_delivery_allowed=False), dict(private_delivery_allowed=False),
+                       dict(evidence_ref=""), dict(valid_until=c.now.isoformat()),
+                       dict(valid_until=(self.at + timedelta(days=1)).isoformat())):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                window_terms(self.spec | change, binding, self.plan, c.now)
+        self.answer.return_value = "仅绑定本人新私聊"
+        with self.assertRaises(ValueError), self.start():
+            pass
+        code = c.confirm("send", "a" * 64)
+        with patch.object(notice_cli, "_consent", return_value=code), self.assertRaises(ValueError), self.start():
+            pass
+        c.auth.assert_not_called()
+        c.send.assert_not_called()
+
+    def test_no_implicit_grant_for_backlog_or_unsubscribed_types_and_new_risk_supersedes_selection(self):
+        from tests.test_auto_events import wire
+        from tianshu.auto_events import collect_events
+        c = self.c
+        c.bind(topics=["closing"])
+        self.archive()
+        reader = self.events()
+        self.spec.update(kinds=["selection", "closing", "risk"])
+        with self.start() as notify:
+            c.now += timedelta(seconds=3)
+            reader.now = c.now
+            reader.items = [wire(event_fixture(self.run)[0]["events"][0])]
+            self.assertEqual(collect_events(reader, c.db, 0)["accepted"], 1)
+            notify()
+            notify()
+            self.assertTrue(self.stopped.wait(5))
+        c.send.assert_called_once()
+        self.assertIn("风险变化", c.send.call_args.args[2])
+        current = c.view()["items"]
+        self.assertEqual(current[0]["state"], "网关受理")
+        self.assertEqual(next(i for i in current if i.get("topic"))["state"], "待审核")
+        self.assertEqual(next(i for i in current if i["kind"] == "首次入选")["state"], "已被更新")
+
+    def test_old_quote_cannot_be_reauthorised_by_later_decision_or_summary(self):
+        c = self.c
+        c.bind(topics=["closing", "plan"], daily_limit=3)
+        self.spec.update(kinds=["selection", "closing", "plan"], limit=3)
+        c.now = self.at - timedelta(minutes=1)
+        self.assertLess(datetime.fromisoformat(self.run["rows"][0]["received_time"]), c.now)
+        self.assert_local(self.archive, 3)
+        self.assertEqual([i["state"] for i in c.view()["items"] if i["trade_date"] == self.run["trade_date"]],
+                         ["待审核"] * 3)
+
+    def test_a_later_price_cannot_extend_the_earlier_independent_receipt(self):
+        from tests.test_review import with_next
+        self.c.bind()
+        self.c.now = self.at - timedelta(minutes=1)
+        data, ref, permit, _ = with_next()
+        permit["valid_until"] = self.plan["valid_until"]
+        data["observations"][0]["received_time"] = self.at.isoformat()
+        ref["benchmark"]["received_time"] = (self.at - timedelta(minutes=2)).isoformat()
+        self.run = analyze(data, ref, self.at, permit)
+        self.assert_local(self.archive, 1)
+
+    def test_previously_received_news_still_blocks_locally_without_automatic_forwarding(self):
+        c = self.c
+        c.bind(topics=["official"])
+        self.archive()
+        self.events()
+        batch, permit = event_fixture(self.run)
+        route = self.plan["routes"]["events"]
+        permit.update(evidence_ref=self.plan["evidence_ref"], valid_until=self.plan["valid_until"],
+                      sources=[route["source"], route["upstream"]])
+        batch["events"].append(dict(batch["events"][0], impact="catalyst", event_id="other",
+                                    title="另一个合成公告", url="https://issuer.example.invalid/notices/02",
+                                    evidence_ref="unit-other-notice"))
+        self.spec.update(kinds=["risk", "official"], limit=2)
+        c.now += timedelta(seconds=10)
+
+        def import_late():
+            c.now += timedelta(seconds=3)
+            self.assertEqual(ingest_events(c.db, batch, permit, c.now), 2)
+
+        self.assert_local(import_late, 2)
+        row, = public_runs(c.db, c.now, False, focus="latest")[0]["rows"]
+        self.assertEqual((row["status"], row["event_hold"]), ("blocked", "block"))
+
+    def test_silence_cannot_start_transport(self):
+        c = self.c
+        c.bind(quiet_hours=[["15:00", "08:00"]])
+        with self.start() as notify:
+            self.archive()
+            notify()
+            self.assertTrue(self.checked.wait(5))
+        c.auth.assert_not_called()
+        c.send.assert_not_called()
+        self.assertEqual(c.view()["items"][0]["state"], "待审核")
+
+    def during_vault_read(self, stage, change):
+        """Interleave one change after the review has released its write lock."""
+        review, policy = delivery._review, delivery.private_policy
+        waiting, changed = Event(), Event()
+
+        def checked(*args, **kwargs):
+            result = review(*args, **kwargs)
+            if kwargs.get(stage):
+                waiting.set()
+            return result
+
+        def delayed(*args):
+            result = policy(*args)
+            if waiting.is_set():
+                waiting.clear()
+                change()
+                changed.set()
+            return result
+
+        with (patch.object(delivery, "_review", checked), patch.object(delivery, "private_policy", delayed),
+              self.start() as notify):
+            self.archive()
+            self.c.now += timedelta(seconds=59, milliseconds=999)
+            notify()
+            self.assertTrue(self.stopped.wait(5))
+        self.assertTrue(changed.is_set())
+        self.c.send.assert_not_called()
+
+    def test_silence_starts_during_pre_authentication_check(self):
+        c = self.c
+        c.bind(quiet_hours=[["15:09", "15:10"]])
+        self.during_vault_read("fresh", lambda: setattr(c, "now", self.at + timedelta(minutes=1)))
+        c.auth.assert_not_called()
+        self.assertNotIn("reserved", c.view()["items"][0]["timings"])
+
+    def test_silence_starts_during_post_claim_check(self):
+        c = self.c
+        c.bind(quiet_hours=[["17:00", "18:00"], ["15:09", "08:00"]])
+        self.during_vault_read("claimed", lambda: setattr(c, "now", c.now + timedelta(milliseconds=2)))
+        c.auth.assert_called_once()
+        item = c.view()["items"][0]
+        self.assertIn("reserved", item["timings"])
+        self.assertNotIn("started", item["timings"])
+
+    def test_new_risk_during_post_claim_check_stays_local_and_prevents_dispatch(self):
+        c = self.c
+        c.bind()
+        self.during_vault_read("claimed", lambda: ingest_events(c.db, *event_fixture(self.run), c.now))
+        c.auth.assert_called_once()
+        risk, old = c.view()["items"][:2]
+        self.assertEqual((risk["kind"], risk["state"], old["state"]), ("风险变化", "待审核", "已被更新"))
+        self.assertIn("reserved", old["timings"])
+        self.assertNotIn("started", old["timings"])
+
+    def test_different_collector_permit_does_not_inherit_automatic_consent(self):
+        c = self.c
+        c.bind()
+        self.plan["evidence_ref"] = "different-private-scope"
+        with self.start() as notify:
+            self.archive()
+            notify()
+            self.assertTrue(self.checked.wait(5))
+        c.auth.assert_not_called()
+        c.send.assert_not_called()
+
+    def test_manual_claim_consumes_shared_quota_and_stops_scope(self):
+        c = self.c
+        c.bind(topics=["closing"], daily_limit=1)
+        self.spec.update(kinds=["closing"])
+        with self.start() as notify:
+            self.archive()
+            self.assertEqual(c.dispatch(c.approve()), "网关受理")
+            notify()
+            self.assertTrue(self.stopped.wait(5))
+        c.auth.assert_called_once()
+        c.send.assert_called_once()
+        self.assertEqual(next(i for i in c.view()["items"] if i.get("topic"))["state"], "待审核")
+
+    def test_announcement_due_during_authentication_stops_before_claim(self):
+        c = self.c
+        c.bind()
+        with self.start(fresh=lambda: not c.auth.called) as notify:
+            self.archive()
+            notify()
+            self.assertTrue(self.stopped.wait(5))
+        c.auth.assert_called_once()
+        c.send.assert_not_called()
+        self.assertNotIn("reserved", c.view()["items"][0]["timings"])
+
+    def test_loss_of_scope_after_authentication_or_after_claim_never_sends(self):
+        c = self.c
+        c.bind()
+        before = delivery.append_step
+
+        def change(*args):
+            before(*args)
+            if args[2] == "reserved":
+                # Even restoring precisely the previous bytes cannot renew this window.
+                replacement = self.path.with_suffix(".changed")
+                replacement.write_bytes(self.path.read_bytes())
+                replacement.chmod(0o600)
+                replacement.replace(self.path)
+
+        with patch.object(delivery, "append_step", change), self.start() as notify:
+            self.archive()
+            notify()
+            self.assertTrue(self.stopped.wait(5))
+        c.auth.assert_called_once()
+        c.send.assert_not_called()
+        self.assertEqual(c.view()["items"][0]["state"], "派发中")
+        with self.assertRaises(ValueError):
+            c.approve()
+
+    def test_unbind_during_identity_check_is_final(self):
+        c = self.c
+        c.bind()
+
+        def revoke(*_):
+            key = active_binding(c.db, c.now)["revision"]
+            replace_binding(c.db, None, None, None, c.confirm("unbind", key), c.now)
+            c.bind()
+            return TOKEN
+
+        c.auth.side_effect = revoke
+        with self.start() as notify:
+            self.archive()
+            notify()
+            self.assertTrue(self.stopped.wait(5))
+        c.auth.assert_called_once()
+        c.send.assert_not_called()
+
+    def test_scope_stops_on_expiry_clock_rollback_profile_change_and_terminal_loss(self):
+        c = self.c
+        c.bind()
+        active = True
+        for reason in ("expired", "rollback", "changed", "detached"):
+            with self.subTest(reason=reason):
+                c.now = self.at
+                active = True
+                with self.start(lambda: active) as notify:
+                    if reason == "expired":
+                        c.now = datetime.fromisoformat(self.spec["valid_until"])
+                    elif reason == "rollback":
+                        c.now -= timedelta(seconds=1)
+                    elif reason == "changed":
+                        active = False
+                    else:
+                        self.terminal.side_effect = ValueError("终端断开")
+                    notify()
+                    self.assertTrue(self.stopped.wait(5))
+        c.auth.assert_not_called()
+        c.send.assert_not_called()
+
+    def test_unknown_result_halts_remaining_work_without_claiming_receipt(self):
+        c = self.c
+        c.bind(topics=["closing"])
+        self.spec.update(kinds=["selection", "closing"], limit=2)
+        c.send.return_value = dict(operation="unknown", code=None, response_digest=None, message_ref=None)
+        with self.start() as notify:
+            self.archive()
+            notify()
+            self.assertTrue(self.stopped.wait(5))
+            notify()
+        c.send.assert_called_once()
+        self.assertEqual({i["state"] for i in c.view()["items"] if i["trade_date"] == self.run["trade_date"]},
+                         {"状态未知", "待审核"})
+        with self.assertRaises(ValueError):
+            c.approve()

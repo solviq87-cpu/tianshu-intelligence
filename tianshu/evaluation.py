@@ -80,6 +80,8 @@ def _join(runs, outcomes, spec):
             originals[signal] = (day, run["version"], as_of, row, _features(row))
             stamps.append([signal, row["snapshot_id"], run["version"], run["as_of"], row["status"],
                            row.get("rules", []), row.get("patterns", [])])
+            if row.get("research_values"):
+                stamps[-1].append(row["research_values"])
     seen, groups = set(), defaultdict(lambda: defaultdict(list))
     labels = sorted(outcomes["rows"], key=lambda s: (s["signal_id"], s["horizon"]))
     for result in labels:
@@ -106,6 +108,7 @@ def _join(runs, outcomes, spec):
                     stress = _value(result["stress_pct"])
                     _check(stress <= net, "压力成本反而增加收益")
         groups[version, horizon][day].append(dict(features=features, as_of=as_of, known=known,
+            measurements=row.get("research_values", []),
             eligible=row["status"] == "eligible", net=net, stress=stress, state=state))
     _check(len(seen) == len(originals) * len(horizons), "后验遗漏原信号或持有期")
     dates = [day for day in days if spec["start_date"] <= day <= spec["end_date"]]
@@ -127,10 +130,27 @@ def _daily(version, horizon, day, rows, minimum):
             note += "，压力成本下" + ("仍为正" if stress > 0 else "为负" if stress < 0 else "持平")
         else:
             note += "，压力成本未核实"
-    return dict(version=version, trade_date=day, horizon=horizon, total=len(rows), eligible=eligible,
-                executable=len(usable), missing=eligible-len(usable), mature=count["mature"],
-                pending=count["pending"], unknown=count["unknown"], net_pct=_display(net),
-                stress_pct=_display(stress), summary=note + "。未调整正式权重。", weights_changed=False)
+    result = dict(version=version, trade_date=day, horizon=horizon, total=len(rows), eligible=eligible,
+                  executable=len(usable), missing=eligible-len(usable), mature=count["mature"],
+                  pending=count["pending"], unknown=count["unknown"], net_pct=_display(net),
+                  stress_pct=_display(stress), summary=note + "。未调整正式权重。", weights_changed=False)
+    # Coverage only. A signed continuous value is neither a hit nor an
+    # orientation, and missing values remain in the full cohort denominator.
+    coverage = {}
+    for row in rows:
+        seen = set()
+        for item in row["measurements"]:
+            key = item["key"]
+            entry = coverage.setdefault(key, dict(name=item["name"], measured=0, mature=0, executable=0))
+            _check(key not in seen and entry["name"] == item["name"], "研究量值重复或名称不一致")
+            seen.add(key)
+            if item["value"] is not None:
+                entry["measured"] += 1
+                entry["mature"] += row["state"] == "mature"
+                entry["executable"] += row["net"] is not None
+    if coverage:
+        result["measurement_coverage"] = list(coverage.values())
+    return result
 
 
 def _duplicates(bits, n, retained, percent):

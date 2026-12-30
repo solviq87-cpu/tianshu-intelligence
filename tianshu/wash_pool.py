@@ -330,11 +330,15 @@ def wash_pool_projection(run, packet, *, member, samples, previous):
         record, fact = judged
         records[key] = record
         if fact:
-            hits.append((key, fact["score"], float(samples[key][1]["wash"]["main_net_cny"]), fact["shape"]))
+            hits.append((key, fact["score"], float(samples[key][1]["wash"]["main_net_cny"]), fact))
     hits.sort(key=lambda h: (-h[1], -h[2]))
-    kept = [(rows[k], [f"原判{shape}，排序分 {score}", f"当日主力净流入 {net:,.2f} 元",
-                      f"完整候选中第 {i} 位，普通趋势跟踪有效"])
-            for i, (k, score, net, shape) in enumerate(hits[:12], 1)]
+    kept = []
+    for i, (k, score, net, fact) in enumerate(hits[:12], 1):
+        reasons = [f"原判{fact['shape']}，排序分 {score}", f"当日主力净流入 {net:,.2f} 元",
+                   f"完整候选中第 {i} 位，普通趋势跟踪有效"]
+        if fact.get("warning"):
+            reasons.append(fact["warning"])
+        kept.append((rows[k], reasons))
     journal = {k: run[k] for k in ("mode", "trade_date", "batch_id", "as_of")}
     journal.update(records=records, previous_digest=p["continuity"]["previous_digest"],
                    source_digest=_fingerprint(packet), scanned=queue)

@@ -1,7 +1,39 @@
-"""Closing leg of V6_BO/server.js:15308–15428 (9afcee50), independently computed."""
+"""Dated changes to focus, and the closing move from V6_BO/server.js:15308–15428."""
 from decimal import Decimal, ROUND_HALF_UP
 
+from contracts.observation import parse_timestamp
+from tools.verify_daily import CHINA
 from .pool_receipt import _member
+
+
+def focus_timeline(events, cutoff):
+    """Events are already in source order. Keep expiry separate from supersession."""
+    changes = [e for e in events if e["kind"] in ("focus_in", "focus_out")]
+    if not changes:
+        return
+    last = parse_timestamp(changes[-1]["source_time"])
+    for e in changes:
+        at = parse_timestamp(e["source_time"])
+        if at > cutoff or e.get("received_time") and parse_timestamp(e["received_time"]) > cutoff:
+            raise ValueError("重点变更晚于核对时点")
+        if at < last:
+            state = "已被后续变更取代"
+        elif e["kind"] == "focus_out":
+            state = "已退出"
+        elif not e["active"] or not e.get("valid_until") or cutoff >= parse_timestamp(e["valid_until"]):
+            state = "已失效"
+        else:
+            state = "跟踪中"
+        yield e, state
+
+
+def focus_reasons(events, cutoff):
+    reasons = []
+    for e, state in focus_timeline(events, cutoff):
+        when = parse_timestamp(e["source_time"]).astimezone(CHINA).time().isoformat()
+        action = "加入重点" if e["kind"] == "focus_in" else "退出重点"
+        reasons.append(f"{when} {action} · {e['reason']}（{state}）")
+    return reasons
 
 
 def closing_move(row, window, cap, evidence):

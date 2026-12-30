@@ -1,4 +1,5 @@
 """Local research over immutable original decisions, never a path to rescore them."""
+from collections import Counter
 from datetime import date, time, timedelta
 from decimal import Decimal
 import json
@@ -9,6 +10,7 @@ from .journal import _checked_runs, _transaction, _utc
 from .evaluation import evaluate_factors
 from .events import events_for_connection, check_events
 from .outcomes import calendar_conflict, evaluate_outcomes
+from .review import _records as close_records
 from .facts import _canonical, _check, _fingerprint, _simulated_source
 from . import pool_archive
 
@@ -100,6 +102,24 @@ def _samples(con, spec, through, instant):
         evidence = {k: run[k] for k in ("mode", "trade_date", "batch_id", "as_of", "version")}
         evidence.update(original=_fingerprint(frozen), pool_version=None, pool_digest=None,
                         rows=[{k: r[k] for k in ("signal_id", "snapshot_id", "entity_id")} for r in run["rows"]])
+        if run["mode"] == "daily":
+            closed = next(close_records(con, key), None)
+            if closed:
+                _, report = closed
+                if report.get("captured_at"):
+                    captured = _utc(report["captured_at"])
+                    if captured > instant:
+                        continue
+                    # Only the research copy receives the first local commit
+                    # time. A late write cannot train an earlier test window.
+                    if captured > _utc(run.get("verified_at", run["as_of"])):
+                        run["captured_at"] = evidence["captured_at"] = captured
+                stopped = {r["signal_id"]: r["risk_stop"] for r in report["rows"] if r.get("risk_stop")}
+                if stopped:
+                    evidence["stop_digest"] = _fingerprint(stopped)
+                    for row in run["rows"]:
+                        if row["signal_id"] in stopped:
+                            row["risk_stop"] = stopped[row["signal_id"]]
         pool = has_pools and con.execute(
             "SELECT frozen,digest FROM pool_batches WHERE run_id=?", (key,)).fetchone()
         if pool:
@@ -110,6 +130,8 @@ def _samples(con, spec, through, instant):
                 _check(all(row[k] == detail[k] for k in ("signal_id", "snapshot_id")),
                        "选股分项与原信号不匹配")
                 row["patterns"] = detail["patterns"]
+                if values := detail.get("research_values", {}).get("values"):
+                    row["research_values"] = values
             evidence.update(pool_version=details["version"], pool_digest=pool[1])
         inputs.append(evidence)
         runs.append(run)
@@ -130,6 +152,16 @@ def _validate_inputs(con, inputs):
         if original["pool_digest"]:
             pool = con.execute("SELECT digest FROM pool_batches WHERE run_id=?", (row[0],)).fetchone()
             _check(pool and pool[0] == original["pool_digest"], "研究引用的选股分项已缺失或更改")
+        if "stop_digest" in original or "captured_at" in original:
+            closed = next(close_records(con, row[0]), None)
+            _check(closed, "研究引用的收盘留档已缺失")
+            report = closed[1]
+            if "captured_at" in original:
+                _check(_utc(report["captured_at"]) == original["captured_at"], "研究引用的本机留档时点已更改")
+            if "stop_digest" in original:
+                _check(_fingerprint({r["signal_id"]: r["risk_stop"] for r in report["rows"]
+                                    if r.get("risk_stop")}) == original["stop_digest"],
+                       "研究引用的盘中否决已缺失或更改")
 
 
 def save_study(db, spec, grant, now, *, before_commit=None):
@@ -206,6 +238,63 @@ def conflicting_report(report):
     return calendar_conflict(report["spec"], (item["trade_date"] for item in report["inputs"]))
 
 
+def _basis(report):
+    spec = report["spec"]
+    versions = {(r["version"], r["pool_version"]) for r in report["inputs"]
+                if r["trade_date"] <= spec["end_date"]}
+    sources = {spec["calendar"]["source"], *(r["source"] for r in spec["conditions"])}
+    return (spec["mode"], spec["start_date"], sorted(spec["horizons"]), spec["costs"],
+            spec["evaluation"], report["evaluation"]["version"], versions, spec["calendar"]["source"], sources)
+
+
+def _changes(con, row, report):
+    """Compare adjacent frozen studies only. Never pool returns or rescore labels."""
+    prior = con.execute("""SELECT id,mode,recorded_at,frozen,digest FROM study_reports
+        WHERE mode=? AND recorded_at<=? AND rowid<(SELECT rowid FROM study_reports WHERE id=?)
+        ORDER BY recorded_at DESC,rowid DESC LIMIT 1""", (row[1], row[2], row[0])).fetchone()
+    if not prior:
+        return dict(reason="同一用途下尚无上期留档，暂不计算样本增减")
+    try:
+        old = _read(con, prior)
+    except (ValueError, KeyError, TypeError):
+        return dict(reason="上期留档未通过完整性核验，无法比较样本")
+    original, current = old["spec"], report["spec"]
+    def suppliers(spec):
+        return {(item["trade_date"], item["entity_id"]): item["source"] for item in spec["conditions"]}
+
+    former, latest = suppliers(original), suppliers(current)
+    if (conflicting_report(old) or _basis(old) != _basis(report)
+            or any(former[k] != latest[k] for k in former.keys() & latest.keys())
+            or original["end_date"] > current["end_date"]
+            or not original["calendar"]["days"].items() <= current["calendar"]["days"].items()):
+        return dict(reason="上期与本期的样本范围、来源、日历、版本或研究假设不一致，暂不比较")
+
+    def samples(study):
+        fields = ("signal_id", "snapshot_id", "entity_id", "trade_date", "as_of", "version", "horizon")
+        return {tuple(r[k] for k in fields): r for r in study["outcomes"]["rows"]}
+
+    before, after = samples(old), samples(report)
+    if (not before.keys() <= after.keys() or len(before) != old["outcomes"]["counts"]["total"]
+            or len(after) != report["outcomes"]["counts"]["total"]):
+        return dict(reason="原判或快照无法逐项对齐，未把缺失记录计作剔除")
+    added, matured, lost, included, exclusions = set(), 0, 0, 0, Counter()
+    for key, item in after.items():
+        previous = before.get(key, {})
+        if not previous:
+            added.add(item["signal_id"])
+        matured += item["state"] == "mature" and previous.get("state") != "mature"
+        lost += item["state"] != "mature" and previous.get("state") == "mature"
+        if item["execution"] == "simulated":
+            included += previous.get("execution") != "simulated"
+        elif previous.get("execution") == "simulated":
+            exclusions[item["trade_date"], item["horizon"], item["reason"]] += 1
+    return dict(previous_at=prior[2], previous_end=original["end_date"], added_signals=len(added),
+                newly_mature=matured, no_longer_mature=lost, included=included,
+                excluded=sum(exclusions.values()), exclusions=[
+                    dict(trade_date=day, horizon=h, reason=reason, count=n)
+                    for (day, h, reason), n in sorted(exclusions.items())])
+
+
 def public_studies(db, now, demo, report_id=None):
     """The client receives no permit, file reference, raw calendar, declarations or evidence."""
     if demo or not db.exists():
@@ -227,6 +316,6 @@ def public_studies(db, now, demo, report_id=None):
                         end_date=spec["end_date"])
         if conflicting_report(report):
             return dict(identity, calendar_conflict=True)
-        return dict(identity, settings=spec["evaluation"],
+        return dict(identity, settings=spec["evaluation"], changes=_changes(con, row, report),
                     costs={k: str(v) if v is not None else None for k, v in spec["costs"].items()},
                     outcomes=report["outcomes"], evaluation=report["evaluation"])

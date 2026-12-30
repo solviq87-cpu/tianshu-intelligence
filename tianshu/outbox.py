@@ -13,6 +13,7 @@ from .notice_queue import (_LABELS, _entries, _present, capture_reviews, check_o
 from .notice_binding import TOPICS, action_id, active_binding, claimed_actions
 from . import notice_topics
 from .session_receipt import signal_chain
+from .review import session_blocks
 
 _TRANSITIONS = {"派发中": {"accepted": "网关受理", "failed": "失败", "unknown": "状态未知"},
                 "网关受理": {"receipt": "实收证据已核", "failed": "失败", "unknown": "状态未知"},
@@ -71,7 +72,7 @@ def public_outbox(db, now, demo):
     claims = claimed_actions(db, now)
     binding = active_binding(db, now)
     if binding:
-        result.update(enabled=True, reason="已绑定本人私聊，仍需终端逐条确认")
+        result.update(enabled=True, reason="已绑定本人私聊，未单独核准的记录须在终端逐条确认")
     with _transaction(db, now) as (con, instant):
         unproven = set()
         legacy = set()
@@ -84,6 +85,7 @@ def public_outbox(db, now, demo):
         check_events(con)
         latest = {}
         holds = event_holds(con, now)
+        stopped = session_blocks(con)
         progress = {event: (state, updated) for event, state, updated in
                     con.execute("SELECT event,state,updated FROM notice_status")}
         for signal, key, entity, day, start, end, expired, event, version, kind, digest, known, _ in _entries(con):
@@ -108,6 +110,8 @@ def public_outbox(db, now, demo):
                 state = last if updated <= instant else "暂停待核"
             if key in unproven and state in ("待审核", "已入队"):
                 state = "许可期限待核"
+            if kind in ("selection", "recovery") and key in stopped and state in ("待审核", "已入队"):
+                state = "风险拦截"
             item = dict(signal_id=key, entity_id=entity, trade_date=day, version=version,
                         known_at=known, expires_at=end, kind=_LABELS[kind], state=state,
                         last_state=last if last and updated <= instant else None,
@@ -169,6 +173,7 @@ def _transition(con, signal_id, version, operation, now, policy=None, *, proof=N
                             "(SELECT signal FROM notice_events WHERE id=?)", (event,))
             return "已过期"
         if (version != latest or kind == "review"
+                or kind in ("selection", "recovery") and signal_id in session_blocks(con, signal_id)
                 or kind == "selection" and signal_id in event_holds(con, now)):
             return "版本已变更或资格待核"
         if (operation == "approve" and previous) or (operation == "claim" and state != "已入队"):

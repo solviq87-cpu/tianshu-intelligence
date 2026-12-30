@@ -12,7 +12,8 @@ import re
 
 from tools.verify_daily import CHINA, _in_units, _price
 from .facts import _check, _scheduled_closure, _text
-from .ths import _date, _EPOCH, _MS, _number, _stamp
+from .market import index_identity
+from .ths import _date, _EPOCH, _MS, _number, _single_snapshot, _stamp
 
 
 ENDPOINTS = {
@@ -212,16 +213,17 @@ def parse(kind, params, data, received):
         result["window_start"] = since.isoformat()
         return result
     if snapshot:
-        total = data.get("total")
-        _check("timestamp" in data and type(total) is int and total >= len(rows), "指数快照总数或时刻不符")
         wanted = query["thscodes"].split(",")
+        _check("timestamp" in data, "指数快照缺少时刻信息")
+        single = _single_snapshot(rows, data.get("total"), wanted)
+        result["total"] = data["total"]
         result["missing"] = list(wanted)
         for row in rows:
             code = row.get("thscode")
             _check(code in result["missing"] and row.get("ticker") == code[:6], "指数快照错配或重复")
             result["missing"].remove(code)
             # A batch maximum cannot be attributed to an individual instrument.
-            source = ready.isoformat() if len(wanted) == 1 else None
+            source = ready.isoformat() if single else None
             result["items"].append(dict(thscode=code, source_time=source, **_quote(row, True)))
         return result
     result["current_only"] = True
@@ -256,10 +258,11 @@ def reconcile(kind, result, snapshot):
                            and (record.get("last_trade_date") or day) >= day, "同日名册或成分与证券证据冲突")
     else:
         indexes = (market.get("context") or {}).get("payload", {}).get("indexes", [])
-        by_code = {item["name"]: item for item in indexes}
+        by_code = {index_identity(item["name"]): item for item in indexes}
+        _check(len(by_code) == len(indexes), "指数对照重复")
         for row in result["items"]:
             source = row["source_time"]
-            local = by_code.get(row["thscode"])
+            local = by_code.get(index_identity(row["thscode"]))
             if local is None or not source or source[:10] != day or datetime.fromisoformat(source).time() < time(15):
                 continue
             for key, value in (("close", row.get("last_points", row.get("close"))),

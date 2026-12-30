@@ -2,8 +2,9 @@
 from decimal import Decimal
 import json
 
-from tools.verify_daily import _exchange_close, _price
-from .pipeline import snapshotter
+from tools.verify_daily import _exchange_close, _price, normalized_id
+from .facts import _fingerprint, snapshotter
+from .journal import _checked_runs, _utc
 
 
 def _source(name):
@@ -15,17 +16,17 @@ def _source(name):
     return name
 
 
-def project_evidence(run, *, subset=False):
+def project_evidence(run, *, subset=False, sectors=False):
     """Consume the private inputs of a disposable copy. Never re-score or contact a source."""
     if "frozen_inputs" not in run:
         return
     try:
-        _project(run, subset)
+        _project(run, subset, sectors)
     except (KeyError, TypeError, AttributeError, ArithmeticError, IndexError, RecursionError) as exc:
         raise ValueError("冻结行情证据缺失或结构损坏") from exc
 
 
-def _project(run, subset):
+def _project(run, subset, sectors):
     """Read only attribution and times from the same snapshot, never score it again."""
     frozen = run.pop("frozen_inputs")
     ref, data = json.loads(frozen, parse_float=Decimal)
@@ -52,6 +53,12 @@ def _project(run, subset):
         run["benchmark_received"] = check["received_time"]
         run["benchmark_known"] = check["known_at"]
     sources = ref.get("quote_origin", {}).get("origins", {})
+    if sectors:
+        # Only the private comparison copies get these keys. Bind the actual
+        # upstream, not just the adapter's name. Never return receipt paths.
+        run["_market_series"] = _fingerprint([
+            normalized_id(market[k]["payload"]["upstream"]) if k in market else None
+            for k in ("rotation", "context", "breadth")])
     if sources:
         run["quote_sources"] = sorted({_source(v["source"]) for v in sources.values()})
     for row in run["rows"]:
@@ -61,7 +68,16 @@ def _project(run, subset):
             if "origins" in check:
                 row["benchmark_clock"]["source"] = _source(check["origins"][entity]["source"])
         stock = stocks[entity]
-        if snapshot(quotes[entity], stock) != row["snapshot_id"]:
+        if sectors:
+            origin = sources.get(entity, ref.get("quote_origin", {}))
+            benchmark = ref.get("benchmark", {})
+            independent = benchmark.get("origins", {}).get(entity, benchmark)
+            bar = stock.get("bar", {})
+            row["_stock_series"] = _fingerprint([
+                normalized_id(name) if name else None for name in (
+                    origin.get("upstream"), independent.get("upstream"), stock["source"],
+                    bar.get("source"), bar.get("payload", {}).get("upstream"))])
+        if snapshot(quotes[entity], stock, row.get("derived")) != row["snapshot_id"]:
             raise ValueError("证券证据与冻结快照不符")
         packet = quotes[entity]
         if "raw_close" in packet:
@@ -93,3 +109,49 @@ def _project(run, subset):
                 events.append({"title": title, "published_at": item["published_at"],
                                "known_at": item["known_at"]})
         row["announcement_evidence"] = {"source": _source(notices.get("source")), "events": events}
+
+
+def _trim(run):
+    # Historical comparisons use bars, not recorded minute curves, book
+    # levels or the detailed breakdown of each strategy. Keep the original
+    # risk state, keys, source timestamps, prices, and adjustment chain.
+    run.pop("session_evidence", None)
+    run.pop("next_session", None)
+    run.pop("market_view", None)
+    for row in run["rows"]:
+        for field in ("minutes", "book", "rules", "reasons", "measurements"):
+            row.pop(field, None)
+
+
+def _sector_history(con, target, *, access_at=None, before_id=None):
+    # Follow the declared chain only. A split batch on one date is ambiguous.
+    # The rotation projection still checks the exchange calendar and cutoffs.
+    cutoff = _utc(target["as_of"])
+    access = _utc(access_at) if access_at is not None else cutoff
+    current = target
+    while day := (current.get("rotation_evidence") or {}).get("previous_trade_date"):
+        if day >= current["trade_date"]:
+            return
+        # A backfilled batch may have an earlier exchange stamp. It was not
+        # available in the archive transaction that froze this close.
+        ids = con.execute("""SELECT id FROM runs WHERE mode=? AND trade_date=? AND as_of<=?
+                              AND (? IS NULL OR id<?)""",
+                          (target["mode"], day, cutoff, before_id, before_id))
+        through = _utc(current.get("verified_at", current["as_of"]))
+        prior = None
+        for key, in ids:
+            candidate, = _checked_runs(con, key)
+            if _utc(candidate.get("verified_at", candidate["as_of"])) > through:
+                continue
+            if target["mode"] == "daily" and (not candidate.get("authorization_until")
+                                               or _utc(candidate["authorization_until"]) <= access):
+                return
+            if prior is not None:
+                return
+            prior = candidate
+        if prior is None:
+            return
+        current = prior
+        _trim(current)
+        project_evidence(current, sectors=True)
+        yield current

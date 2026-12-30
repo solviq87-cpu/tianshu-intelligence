@@ -49,6 +49,22 @@ def evaluate(runs, spec):
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_measurement_coverage_does_not_treat_direction_or_veto_as_an_execution(self):
+        runs, spec = experiment()
+        baseline = evaluate(runs, spec)
+        for row, value in zip(runs[0]["rows"], ("0", None, "-1")):
+            row["research_values"] = [dict(name="有向价格路径效率", key="qlib_sumd20", value=value)]
+        result = evaluate(runs, spec)
+        self.assertNotEqual(result["digest"], baseline["digest"])
+        self.assertEqual(result["factors"], baseline["factors"])
+        day = result["daily"][0]
+        self.assertEqual(day.pop("measurement_coverage"), [
+            dict(name="有向价格路径效率", measured=2, mature=2, executable=1)])
+        self.assertEqual(result["daily"], baseline["daily"])
+        runs[0]["rows"][0]["research_values"] *= 2
+        with self.assertRaisesRegex(ValueError, "重复"):
+            evaluate(runs, spec)
+
     def test_isolation_deduplication_and_no_weight_change(self):
         runs, spec = experiment()
         original = deepcopy((runs, spec))

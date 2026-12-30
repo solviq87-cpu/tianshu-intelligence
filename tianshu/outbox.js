@@ -1,7 +1,7 @@
 "use strict";
 function renderOutbox(area,view){
-  $("mode").textContent=view.enabled?"本人单次授权":"未启用";
-  $("caption").textContent=view.reason+" · 待审核记录不会自动发送，过期不补发";
+  $("mode").textContent=view.enabled?"本人私聊已绑定":"未启用";
+  $("caption").textContent=view.reason+" · 自动派发默认关闭，过期不补发";
   const groups=new Map();
   for(const item of view.items){
     const identity=item.topic_id||item.signal_id;
@@ -9,7 +9,7 @@ function renderOutbox(area,view){
     groups.get(identity).push(item);
   }
   const rows=[...groups.values()];
-  const stages={queued:"原待审入队",approved:"本人批准",reserved:"占用",started:"派发",outcome:"网关结果登记",receipt:"本人实收核对"};
+  const stages={window:"本人核准自动范围",queued:"原待审入队",approved:"派发核准",reserved:"占用",started:"派发",outcome:"网关结果登记",receipt:"本人实收核对"};
   const timing=values=>Object.entries(stages).filter(([key])=>values?.[key])
     .map(([key,title])=>title+" "+esc(stamp(values[key]))).join(" · ");
   const links=[];

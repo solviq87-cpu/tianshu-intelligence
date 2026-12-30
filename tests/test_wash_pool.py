@@ -47,6 +47,51 @@ def project(case, previous=False):
 
 
 class WashPoolTests(unittest.TestCase):
+    def test_single_pool_cannot_accept_impossible_cashflows_without_a_second_scan(self):
+        for patch in ({"main_net_cny": -2_000_000}, {"main_net_cny": 200_000_001},
+                      {"super_net_cny": -200_000_001}, {"big_net_cny": 200_000_001},
+                      {"main_pct": 101}, {"main_net_cny": 0}, {}):
+            case = wash_market()
+            bars, features = next(iter(case[2].values()))
+            proof = features["wash"]
+            proof.update(patch)
+            proof["flow_history"][-1]["main_net_cny"] = proof["main_net_cny"]
+            if not patch:
+                proof["flow_history"][-6]["main_net_cny"] = -200_000_001
+            with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, "方向|超出"):
+                project(case)
+        case = wash_market()
+        bars, features = next(iter(case[2].values()))
+        bars[-6]["amount"] = None
+        self.assertIsNone(project(case)[-1])
+
+    def test_sudden_drawdown_follows_the_original_member_without_changing_rank(self):
+        from tianshu.wash import wash_evidence
+
+        for peak in (114, 116, 118):
+            case = wash_market()
+            run, _, samples = case
+            row, = run["rows"]
+            bars, features = samples[row["entity_id"]]
+            previous = 100
+            for bar, price in zip(bars[-10:], [100, 105, 111, peak, 110, 105, 102, 101, 100, 100]):
+                bar.update(prior=str(previous), open=str(price), close=str(price), high=str(price + 1),
+                           low=str(price - 1), amount=str(price * 2_000_000), upper_limit=str(round(previous * 1.1, 2)))
+                previous = price
+            fact = wash_evidence(row, bars, features, trade_date=run["trade_date"], as_of=run["as_of"])
+            features["wash_fact"] = fact
+            active, _, _, _ = project(case)
+            if peak == 118:
+                self.assertFalse(active)  # Existing trend veto still wins.
+                continue
+            member, = active
+            self.assertEqual((fact["shape"], fact["score"], member["formal"]), ("吸筹", 4, False))
+            self.assertIn("第 1 位", "".join(member["reasons"]))
+            self.assertEqual("warning" in fact, peak == 116)
+            if peak == 116:
+                self.assertIn(fact["warning"], member["reasons"])
+                self.assertIn("16.0%，至今回撤 13.8%", fact["warning"])
+
     def test_original_order_amount_budget_and_final_rank(self):
         case = wash_market(32)
         order = list(case[2])

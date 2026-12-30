@@ -3,6 +3,7 @@
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta
+from decimal import Decimal
 import json
 from pathlib import Path
 import sqlite3
@@ -38,6 +39,84 @@ class ReviewTests(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.db = Path(folder.name) / "review.sqlite"
+
+    def test_next_open_uses_its_own_official_reference_and_never_changes_the_plan(self):
+        from tests.test_pool_input import record
+        from tianshu.journal import _utc
+        from tianshu.archive import list_runs
+        for change in ("unchanged", "renamed", "uncovered"):
+            db = self.db.with_name(change + ".sqlite")
+            day, later = "2026-07-07", "2026-07-08"
+            data, ref, permit = record(day, next_day=later)
+            data["mode"] = permit["mode"] = "daily"
+            stock, = data["evidence"]
+            if change != "uncovered":
+                data["market"]["next_session"]["payload"]["securities"][stock["entity_id"]] = dict(
+                    name=stock["name"], is_st=False, tradable=True, trade_date=later)
+            now = datetime.fromisoformat(ref["as_of"])
+            save(db, analyze(data, ref, now, permit), now)
+            prior, = public_reviews(db, now, False)
+            self.assertNotIn("later_openings", prior)
+            data, ref, permit = record(later)
+            data["mode"] = permit["mode"] = "daily"
+            newer, = data["evidence"]
+            newer["bar"]["payload"]["open"] = Decimal("9.90")
+            if change == "renamed":
+                newer["name"] = permit["master"]["securities"][newer["entity_id"]]["name"] = "另一证券"
+            captured = datetime.fromisoformat(ref["as_of"]) + timedelta(seconds=1)
+            save(db, analyze(data, ref, captured, permit), captured)
+            self.assertNotIn("later_openings", public_reviews(db, captured-timedelta(seconds=1), False)[-1])
+            old = public_reviews(db, captured, False)[-1]
+            self.assertEqual(old["rows"], prior["rows"])
+            if change == "unchanged":
+                point = old["later_openings"][prior["rows"][0]["signal_id"]]
+                self.assertEqual((point["date"], point["low_open"], point["gap_pct"], point["known_at"]),
+                                 (later, True, "-1.00", _utc(captured)))
+            else:
+                self.assertNotIn("later_openings", old)
+            self.assertNotIn("later_openings", list_runs(db, captured)[-1])
+
+    def test_adverse_move_needs_the_full_interval_after_verification_not_the_daily_low(self):
+        data, ref, permit = market_fixture()
+        stock, = data["evidence"]
+        start = "2020-01-02T14:55:00+08:00"
+        bars = stock["minutes"]["payload"]["bars"]
+        for k in range(5):
+            end = (datetime.fromisoformat(start) + timedelta(minutes=k+1)).isoformat()
+            bars.append(dict(end=end, open=102, high=102, low=101, close=102, volume=10, amount=1018))
+        run = analyze(data, ref, AS_OF, permit)
+        row, = run["rows"]
+        session = {k: run[k] for k in ("mode", "trade_date", "batch_id", "as_of")}
+        first = dict(phase="下午连续竞价", first_at=start, first_checked_at=start, first_price="102",
+                     first_source_time=start, first_received_time=start)
+        reading = {k: row[k] for k in ("entity_id", "name", "sector", "prior")}
+        board = dict(touched=True, confirmed_close=False, first_at="2020-01-02T09:32:00+08:00",
+                     last_at="2020-01-02T09:32:00+08:00", sealed=False, breaks=1, seal_shares=0)
+        reading.update(kind="close", status="观察", auction={}, price="102", relay=board,
+                       received_time=ref["as_of"], screens=[first])
+        session.update(rows=[reading], coverage=dict(failed=0))
+        review = _snapshot(run, AS_OF.isoformat(), session)["rows"][0]
+        self.assertEqual(review["limit_state"], "炸板")
+        path = review["screens"][0]["after"]
+        self.assertFalse(path["first_seal_after"])
+        self.assertEqual((path["mae_pct"], path["minutes"], path["expected_minutes"]), ("-0.98", 5, 5))
+        self.assertNotIn("after", first)
+        first.update(first_checked_at="2020-01-02T14:55:01+08:00")
+        partial = _snapshot(run, AS_OF.isoformat(), session)["rows"][0]["screens"][0]["after"]
+        self.assertIsNone(partial["mae_pct"])
+        self.assertTrue(partial["partial_first"])
+        self.assertEqual((partial["minutes"], partial["observed_adverse_pct"]), (4, "-0.98"))
+        first.update(first_checked_at=start)
+        del bars[-2]
+        run = analyze(data, ref, AS_OF, permit)
+        sparse = _snapshot(run, AS_OF.isoformat(), session)["rows"][0]["screens"][0]["after"]
+        self.assertIsNone(sparse["mae_pct"])
+        self.assertEqual(sparse["minutes"], 4)
+        reading.update(name="原日线另一名称")
+        conflict = _snapshot(run, AS_OF.isoformat(), session)["rows"][0]
+        self.assertEqual(conflict["session_status"], "冲突")
+        self.assertNotIn("screens", conflict)
+        self.assertNotIn("limit_state", conflict)
 
     def test_next_open_after_holiday_stays_frozen_on_expiry_and_restore(self):
         data, ref, permit, now = with_next()

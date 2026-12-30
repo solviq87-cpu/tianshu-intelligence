@@ -6,8 +6,10 @@ from fractions import Fraction
 import json
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import normalized_id
-from .facts import _check, _fingerprint, _text
+from tools.verify_daily import CHINA, normalized_id
+from .facts import _check, _fingerprint, _text, _utc
+from .journal import _checked_runs
+from .market import basis_changed
 
 _FIELDS = {"change_id", "signal_id", "mode", "entity_id", "name", "confirmed", "effective_at", "known_at"}
 _PARTS = {"watch", "position"}
@@ -41,6 +43,40 @@ def _active(state):
     if pos and pos["position"]["status"] != "closed":
         return pos
     return None
+
+
+def _quotes(con):
+    # Point to the original frozen value, never a separately supplied price.
+    return {(run["mode"], row["signal_id"]): (run, row)
+            for run in _checked_runs(con) for row in run["rows"]}
+
+
+def _basis_changes(quotes):
+    """Index disclosed actions and contradictions by security, never by price movement."""
+    changes, prior = {}, {}
+    # The journal yields newest first. Only compare identified neighbouring closes.
+    for run, row in reversed(quotes.values()):
+        key = run["mode"], row["entity_id"]
+        adj = row.get("adjustment")
+        old = prior.get(key)
+        prior[key] = run["trade_date"], row
+        if not adj:
+            continue
+        preceding = old[1] if old and adj["previous_trade_date"] == old[0] else {}
+        if (basis_changed(adj, preceding.get("adjustment"))
+                or preceding and Fraction(row["prior"]) != Fraction(preceding["price"])):
+            changes.setdefault(key, []).append((run["trade_date"], _utc(run["as_of"])))
+    return changes
+
+
+def _pending_basis(change, quotes, changes, cutoff):
+    events = changes.get((change["mode"], change["entity_id"]))
+    if not events:
+        return None
+    anchor = quotes[change["mode"], change["signal_id"]][0]["trade_date"]
+    effective = parse_timestamp(change["effective_at"]).astimezone(CHINA).date().isoformat()
+    return next((day for day, known in reversed(events)
+                 if known <= cutoff and min(anchor, effective) < day), None)
 
 
 def _money(value):
@@ -146,7 +182,8 @@ def _values(items):
                     and r["position"]["status"] != "closed"]
             for item in held:
                 pos = item["position"]
-                if pos["quantity"] is None or pos["status"] != "held" or pos.get("unmatched_name"):
+                if (pos["quantity"] is None or pos["status"] != "held"
+                        or pos.get("unmatched_name") or pos.get("basis_change")):
                     continue
                 price = Decimal(item["price"])
                 item["market_value"] = str(price * pos["quantity"])

@@ -132,6 +132,7 @@ async function workspacePage(url,display,refresh=false,saved=null){
     if(request.signal.aborted)return;
     workspaceTimer=null;
     if(url==="/api/session"&&accessState?.heads)accessState.heads.tape=null;
+    if(url==="/api/outbox"&&accessState?.heads)accessState.heads.notice=null;
     if(url==="/api/tracking"&&accessState?.heads)accessState.heads.tracking=null;
     if(url==="/api/shadows"&&accessState?.heads)accessState.heads.shadow=null;
     if(url==="/api/studies"&&accessState?.heads)accessState.heads.study=null;
@@ -229,6 +230,8 @@ function renderDetails(){
       "入选价 "+price(r.price)+" 元 · 查看后续变化":"查看后续报价"} ${icon("down")}</summary>
       <div id="price-progress" role="status"></div></details>
     ${ongoingRisk(r)}<div class="verdict ${r.original_status||r.status}">${r.original_status?"原判 · "+labels[r.original_status]+"　":""}${esc(r.reasons.join("；"))}</div>
+    ${r.sector_warnings?.length?`<div class="verdict observe">板块风险待复核 · ${esc(r.sector_warnings.join(" · "))}。不自动派发机会。</div>`:""}
+    ${r.session_warning?`<div class="verdict observe">${esc(r.session_warning)}。不自动派发机会。</div>`:""}
     <div class="tabbar">${tabNames.map((name,i)=>`<button class="${tab===i?"active":""}" data-tab="${i}" aria-pressed="${tab===i}">${name}</button>`).join("")}</div>
     <div id="evidence"></div>
     <div class="tail"><span>行情时点 ${clock(r.source_time)}</span><span>私密通知 · ${esc(r.notification)}${r.delivery_state?" · 此前"+esc(r.delivery_state):""}</span></div>
@@ -258,6 +261,11 @@ function renderDetails(){
       "价格口径":"人民币元 · 不复权","原规则版本":run.version,"通知状态":r.notification};
     for(const [field,label] of [["total_cap_cny","总市值"],["float_cap_cny","流通市值"]])
       values[label]=moneyShort(r.bar?.[field]);
+    const volume=r.derived?.volume_ratio;
+    if(volume){
+      values["收盘量比"]=Number(volume.value).toLocaleString("zh-CN",{maximumSignificantDigits:6})+" 倍";
+      values["量比依据"]=volume.first_date+" 至 "+run.trade_date+"，当日成交股数 ÷ 前五个交易日日均股数";
+    }
     for(const [field,label,unit] of [["turnover_pct","换手率","%"],["volume_ratio","量比"," 倍"]]){
       const m=r.measurements?.[field];
       if(!m)continue;
@@ -325,7 +333,9 @@ function followArchive(heads,resume=null){
   const previous=accessState.heads;
   const keep=inspectingBatch();
   const next=heads.close!==((keep?runs[0]:run)?.batch_ref??null);
-  if(next||heads.event!==previous?.event){
+  // A terminal-side approval, receipt or revocation can change both the
+  // notification page and an already open stock, without a new quote.
+  if(next||heads.event!==previous?.event||heads.notice!==previous?.notice){
     load(!next||keep,null,false,heads);
     return;
   }

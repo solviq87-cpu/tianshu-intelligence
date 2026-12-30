@@ -17,6 +17,13 @@ def _positive(value, *, zero=False):
     return value
 
 
+def basis_changed(current, previous=None):
+    """A declared action or a jump on the same cumulative adjustment scale."""
+    return bool(current and (current["action"] != "none"
+                or previous and current["series"] == previous["series"]
+                and Decimal(current["factor"]) != Decimal(previous["factor"])))
+
+
 def check_exact_amount(prices, shares, amount):
     """Each distinct open, high, low and close needs at least one traded share."""
     ticks = {Fraction(Decimal(p)) for p in prices}
@@ -36,8 +43,11 @@ def daily_bar(payload, price, amount, native):
     if (price != c or not low <= min(o, c) <= max(o, c) <= h
             or type(volume) is not int or not 0 < volume < 2**53):
         raise ValueError("日线高低、成交股数或收盘与核价不符")
-    if amount is not None and not Fraction(low)*volume <= amount <= Fraction(h)*volume:
-        raise ValueError("成交股数与同口径高低价、成交额不相容")
+    if amount is not None:
+        # A daily bar declares exact shares, unlike a rounded exchange lot
+        # display. Distinct OHLC prints consume volume even without a split
+        # between auction and after-hours turnover.
+        check_exact_amount((o, h, low, c), volume, amount)
     bar = {key: str(payload[key]) for key in ("open", "high", "low", "close", "volume")}
     for key in ("upper_limit", "lower_limit", "total_cap_cny", "float_cap_cny", "limit_pct"):
         if key in payload:
@@ -62,6 +72,36 @@ def _change(price, prior):
     return Fraction(Decimal(price)) / Fraction(Decimal(prior)) - 1
 
 
+def opening_result(opening, prior):
+    """A matched opening price relative to that session's applicable reference."""
+    change = _change(opening, prior)
+    return dict(low_open=change < 0, gap_pct=_percent(change))
+
+
+def limit_result(bar):
+    """Price facts only. A touch says nothing about a tradeable queue or its time."""
+    if not all(bar.get(k) for k in ("close", "high", "upper_limit")):
+        return None
+    upper = Decimal(bar["upper_limit"])
+    if Decimal(bar["close"]) == upper:
+        return "收盘涨停"
+    return "触板未封" if Decimal(bar["high"]) == upper else "未触板"
+
+
+# Financial-API docs/api/index/a-share-index.md (revision in ths_market).
+# Keep the original spelling in the archive and explicitly assigned roles.
+SHANGHAI_COMPOSITE = ("000001.SH", "上证指数", "上证综指")
+_INDEX_KEYS = {normalized_id(name): group[0]
+               for group in (SHANGHAI_COMPOSITE, ("399001.SZ", "深证成指"),
+                             ("000300.SH", "399300.SZ", "沪深300")) for name in group}
+
+
+def index_identity(name):
+    """Strictly for rejecting conflicts. Positive evidence requires an exact name."""
+    key = normalized_id(name)
+    return _INDEX_KEYS.get(key, key)
+
+
 def context_evidence(payload, sector_counts, close_time):
     """Validate a frozen sector denominator and index comparison if provided."""
     sectors = payload["sector_sizes"]
@@ -77,7 +117,7 @@ def context_evidence(payload, sector_counts, close_time):
     for item in payload["indexes"]:
         if not isinstance(item, dict) or item.keys() != {"name", "close", "prior", "amount_cny"}:
             raise ValueError("指数对照字段不符")
-        key = normalized_id(item["name"])
+        key = index_identity(item["name"])
         if key in seen:
             raise ValueError("指数对照重复")
         seen.add(key)
@@ -95,10 +135,9 @@ def _summary(rows):
     changes = [_change(r["price"], r["prior"]) for r in rows]
     amounts = [Decimal(r["amount"]) for r in rows if r["amount"] is not None]
     bars = [r.get("bar", {}) for r in rows]
-    limits = [b for b in bars if b.get("upper_limit")]
+    limits = [result for b in bars if (result := limit_result(b))]
     lower = [b for b in bars if b.get("lower_limit")]
-    sealed = sum(Decimal(b["close"]) == Decimal(b["upper_limit"]) for b in limits)
-    opened = sum(Decimal(b["high"]) == Decimal(b["upper_limit"]) for b in limits) - sealed
+    sealed, opened = limits.count("收盘涨停"), limits.count("触板未封")
     down_limit = sum(Decimal(b["close"]) == Decimal(b["lower_limit"]) for b in lower)
     best = max(changes)
     leader = None

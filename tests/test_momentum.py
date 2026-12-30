@@ -79,9 +79,12 @@ def tied_fixture():
             day = _previous(day)
             step = 1 if j < 6 else -1 if j == 6 else 0
             old = close - step * Decimal(".05")
+            low, high = min(old, close), max(old, close)+Decimal(".05")
+            # One quarter of the synthetic shares trades at each OHLC print.
+            amount = (old + high + low + close) * 5_000_000
             bars.insert(0, dict(entity_id=key, trade_date=day, as_of=day+"T15:30:00+08:00",
-                                open=old, prior=old, low=min(old, close), high=max(old, close)+Decimal(".05"),
-                                close=close, volume=20_000_000, limit_pct=10, turnover=6))
+                                open=old, prior=old, low=low, high=high,
+                                close=close, volume=20_000_000, amount=amount, limit_pct=10, turnover=6))
             close = old
         histories[key] = bars + histories[key][-1:]
         net = 2000000 if i else -2000000
@@ -129,7 +132,7 @@ class Momentum(TestCase):
                 ref["closes"][q["entity_id"]], ref["reference_closes"][q["entity_id"]] = price, prior
                 raw.update(close=price, open=prior, high=bar["high"], low=bar["low"], volume=bar["volume"],
                            upper_limit=round(prior*Decimal("1.1"), 2), lower_limit=round(prior*Decimal(".9"), 2))
-                stock.update(turnover_pct=bar["turnover"], amount=bar["volume"]*price)
+                stock.update(turnover_pct=bar["turnover"], amount=bar["amount"])
                 data["market"]["breadth"]["payload"].update(qualified_flat=2*int(price == prior),
                         qualified_up=2*int(price > prior), qualified_down=2*int(price < prior))
             return data, ref, datetime.fromisoformat(ref["as_of"])
@@ -190,6 +193,11 @@ class Momentum(TestCase):
             bars.pop()
         self.assertEqual(project(run, packet, history)[0], members)
         a, b = p["candidates"]["raw_scan"]["universe"]["items"]
+        # Both observations need the same verified three-day amount window.
+        with patch.dict(history[a["entity_id"]][-2], amount=None):
+            self.assertEqual(project(run, packet, history)[:2], ([], 2))
+            with patch.dict(a["funds"][-1], main_net_cny=1), self.assertRaisesRegex(ValueError, "当日主力"):
+                project(run, packet, history)
         a["funds"], b["funds"] = b["funds"], a["funds"]
         reversed_flow, gaps, _ = project(run, packet, history)
         self.assertEqual((gaps, [m["signal_id"] for m in reversed_flow]), (0, ["sig0"]))

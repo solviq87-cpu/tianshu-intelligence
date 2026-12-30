@@ -14,7 +14,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _quote_number
 from .auction import (AUCTION_FIELDS, _BOARD, _JUNK, _Missing, _need, _ordered, _prior_roles, _strong)
 from .daily_patterns import _number, _positive
-from .facts import _check, _previous, _text
+from .facts import _check, _fingerprint, _previous, _text
 from .session import market_phase
 from .wash import _rounded
 from .pool_receipt import identities, market_receipt, missing, projection, sequence
@@ -92,6 +92,13 @@ def _opening(run, rows, sealed, auction, histories, session):
         prior[key] = history[-2]
     roles = _prior_roles(data, rows, prior, capture, run.get("rotation_evidence") or {})
     strong = _strong(run["trade_date"], opening, live, capture, roles, closing=rows)
+    if session.get("verified_preseal"):
+        original = _need(session.get("frozen_opening"), "缺盘中前哨所接续的原开盘筛选")
+        anchor = session["verified_preseal"][0]["opening"]
+        _check(anchor and anchor["screen"] == _fingerprint(original)
+               and original["captured_at"] == data["captured_at"]
+               and list(strong) == [item["entity_id"] for item in original["entries"]],
+               "前哨开盘原件或强势顺序与盘中留存不符")
     if not strong:
         return []
     secondary = []
@@ -302,10 +309,32 @@ def _alerts(run, raw, rows, sealed, histories, session, auction):
     checked_quotes, vetoed, pending = {}, {}, {}
     # Preserve first detection independently of the original 20-event display.
     discovered = {}
+
+    def review_decisions(record, at, scope):
+        for key, reasons in record.get("veto", {}).items():
+            if key in scope and reasons:
+                vetoed.setdefault(key, (at, "、".join(reasons)))
+        for entry in record["entries"]:
+            key = entry["entity_id"]
+            if key not in scope:
+                continue
+            decision = entry.get("decision", {})
+            if decision.get("status") == "blocked":
+                vetoed.setdefault(key, (at, "、".join(decision["reasons"])))
+            elif decision.get("status") != "eligible":
+                pending[key] = decision.get("reasons") or ["缺盘中即时确认依据"]
+
     for event in opening:
         key = event["entity_id"]
         original = live[key]["auction"]["matched"]
         discovered[key] = event, original["source_time"], str(original["price"])
+    if opening and verified:
+        # A later clearance can authorise a fresh signal, never an earlier
+        # opening prediction which was blocked or still awaiting evidence.
+        original = session["frozen_opening"]
+        review_decisions(original, original["captured_at"], discovered)
+        for key in discovered.keys() - {entry["entity_id"] for entry in original["entries"]}:
+            pending[key] = ["竞价次强仅供回顾，缺当时独立确认依据"]
 
     for index, shot in enumerate(shots):
         # A frozen frame already matched its original trade on arrival. At
@@ -315,16 +344,7 @@ def _alerts(run, raw, rows, sealed, histories, session, auction):
             _check(record["at"] == shot["captured_at"], "本机前哨留档时点不符")
             _check_scan(shot, rows, {}, checked_quotes, closing=True)
             events = record["events"]
-            for key, reasons in record["veto"].items():
-                if reasons:
-                    vetoed.setdefault(key, (record["at"], "、".join(reasons)))
-            for entry in record["entries"]:
-                key = entry["entity_id"]
-                decision = entry.get("decision", {})
-                if decision.get("status") == "blocked":
-                    vetoed.setdefault(key, (record["at"], "、".join(decision["reasons"])))
-                elif decision.get("status") != "eligible":
-                    pending[key] = decision.get("reasons") or ["缺盘中即时确认依据"]
+            review_decisions(record, record["at"], rows)
         else:
             events, vetoed, state = _advance(day, shot, rows, histories, state, live=live, closing=True, prior=prior)
         now = parse_timestamp(shot["captured_at"])

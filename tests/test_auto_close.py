@@ -1,7 +1,7 @@
 """A synthetic clock and two in-memory replies. No external feed, identity or dispatch."""
 from contextlib import closing
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
@@ -11,8 +11,10 @@ from unittest.mock import patch
 
 from tests.test_collection import inputs
 from tests.test_review import with_next
+from tests.test_pool_input import DAY, research_record
 from tianshu.archive import list_runs
-from tianshu.auto_close import auto_close
+from tianshu.auto_close import EvidenceConflict, auto_close
+from tianshu.facts import _previous
 from tianshu.operations import operations_status, verify_archive
 from tianshu.outbox import public_outbox
 from tianshu.review import public_reviews
@@ -35,6 +37,29 @@ class AutomaticCloseTests(TestCase):
 
     def collect(self, **options):
         return auto_close(self.db, self.permit, self.fetch, clock=lambda: self.now, **options)
+
+    def test_scheduled_window_freezes_the_ratio_once_without_refetch_or_rescoring(self):
+        days = [DAY]
+        for _ in range(5):
+            days.append(_previous(days[-1]))
+        for day in reversed(days):
+            data, ref, self.permit = research_record(day, last=day == DAY)
+            data["mode"] = self.permit["mode"] = "daily"
+            self.now = datetime.fromisoformat(ref["as_of"])
+            self.sources.update(daily=data, reference=ref)
+            result = self.collect()
+            self.assertEqual(result["state"], "new")
+        self.assertEqual(result["eligible"], 1)
+        self.assertEqual(self.collect()["state"], "complete")
+        self.assertEqual(self.requests, ["daily", "reference"] * 6)
+        run = list_runs(self.db, self.now)[0]
+        row, = run["rows"]
+        self.assertEqual(row["derived"]["volume_ratio"]["value"], "2")
+        review = public_reviews(self.db, self.now, False)[0]
+        self.assertIn("突破", review["rows"][0]["hits"])
+        self.assertIn("资金持续性", review["rows"][0]["research"])
+        self.assertEqual(row["notification"], "待审核")
+        self.assertEqual(verify_archive(self.db)["runs"], 6)
 
     def mixed_master(self):
         data, ref = self.sources["daily"], self.sources["reference"]
@@ -90,6 +115,43 @@ class AutomaticCloseTests(TestCase):
         review, = public_reviews(self.db, at, False)
         self.assertEqual(review["coverage"]["total"], 2)
         self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_proven_nontrades_cannot_also_hide_a_contradictory_market_direction(self):
+        self.mixed_master()
+        # One known gain and one loss. The other two known names are a
+        # suspension and a verified zero-volume close, neither a missing trade.
+        counts = self.sources["daily"]["market"]["breadth"]["payload"]
+        for up, down, flat in ((8, 0, 0), (0, 8, 0), (0, 0, 8)):
+            with self.subTest(up=up, down=down), self.assertRaises(EvidenceConflict) as error:
+                counts.update(qualified_up=up, qualified_down=down, qualified_flat=flat)
+                self.collect()
+            self.assertIn("涨跌方向", str(error.exception.__cause__))
+            self.assertFalse(self.db.exists())
+        counts.update(universe_size=15, qualified_observed=12, qualified_up=12,
+                      qualified_down=0, qualified_flat=0)
+        self.assertEqual(self.collect()["state"], "new")
+        saved, = list_runs(self.db, self.now)
+        self.assertEqual(saved["breadth"]["score"], "100.00")
+        self.assertEqual(len(saved["excluded"]), 2)
+
+    def test_nontradable_print_retains_its_risk_veto_but_does_not_supply_market_width(self):
+        _, warning, _, _ = self.mixed_master()
+        snapshot = self.sources["daily"]
+        snapshot["evidence"][1]["tradable"] = False
+        self.permit["master"]["securities"][warning]["tradable"] = False
+        counts = snapshot["market"]["breadth"]["payload"]
+        with self.assertRaises(EvidenceConflict):
+            self.collect()
+        counts.update(universe_size=15, qualified_observed=12, qualified_up=0, qualified_down=12)
+        with self.assertRaises(EvidenceConflict):
+            self.collect()
+        self.assertFalse(self.db.exists())
+        counts.update(qualified_up=12, qualified_down=0)
+        self.assertEqual(self.collect()["state"], "new")
+        run, = list_runs(self.db, self.now)
+        blocked = next(row for row in run["rows"] if row["entity_id"] == warning)
+        self.assertEqual((run["breadth"]["score"], blocked["status"], blocked["notification"]),
+                         ("100.00", "blocked", "不发送"))
 
     def test_exclusion_requires_its_own_proof_before_collection(self):
         _, _, suspended, empty = self.mixed_master()

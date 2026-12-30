@@ -44,14 +44,18 @@ function renderTracking(area,data){
     const pnl=tone(entry.pnl);
     return `<article class="position">
       <div class="section-head"><button class="text-link" data-held="${index}">${esc(entry.name)} · ${esc(code(entry))} →</button>
-      <span>${watch?(watch.unmatched_name?"关注待核　":"已关注　"):""}${pos?(pos.unmatched_name?"持仓待核":positions[pos.status]):""}</span></div>
+      <span>${watch?(watch.unmatched_name||watch.basis_change?"关注待核　":"已关注　"):""}${pos?(pos.unmatched_name||pos.basis_change?"持仓待核":positions[pos.status]):""}</span></div>
       ${watch?.unmatched_name?`<p>原关注名称为「${esc(watch.unmatched_name)}」，暂停价格提醒。核实后请重新申报关注。</p>`:""}
       ${pos?.unmatched_name?`<p>原持仓名称为「${esc(pos.unmatched_name)}」，暂停估值。核实后请重新申报持仓。</p>`:""}
+      ${watch?.basis_change?`<p class="warning">${esc(watch.basis_change)} 起价格口径待核，暂停价格提醒。请按最新收盘记录重新设置提醒价。</p>`:""}
+      ${pos?.basis_change?`<p class="warning">${esc(pos.basis_change)} 起暂停估值。请核对权益变动，按最新收盘记录重新申报数量、成本及可卖量。</p>`:""}
       ${current(entry)}
       <p>${esc(entry.trade_date)} · ${mode(batch)}　收盘 ${cash(entry.price)}</p>
       <p>原判 ${badge(entry.status)} ${entry.expired?" · 已过期":""}</p>
+      ${row.sector_warnings?.length?`<p class="warning">板块风险待复核 · ${esc(row.sector_warnings.join(" · "))}</p>`:""}
+      ${row.session_warning?`<p class="warning">${esc(row.session_warning)}</p>`:""}
       ${entry.hold?`<button class="event-hold" data-held-news="${index}">${entry.hold==="block"?"关联风险仍在拦截":"关联事件需复核"} · 查情报 →</button>`:""}
-      ${watch?`<p class="muted">${watchText||"未设价格提醒"} · 关注变更 ${esc(stamp(watch.known_at))}</p>`:""}
+      ${watch?`<p class="muted">${watch.basis_change?"原申报 ":""}${watchText||"未设价格提醒"} · 关注变更 ${esc(stamp(watch.known_at))}</p>`:""}
       ${pos?`<div class="holding-fields">${fields.map(([k,v],j)=>`<div><small>${k}</small><strong class="${j===4?pnl:""}">${v}</strong></div>`).join("")}</div>
       <small>申报时点 ${esc(stamp(pos.effective_at))}　盈亏比例 ${value(entry.pnl_pct,"%")} · 未扣费用</small>
       ${pos.sellable===0&&pos.status!=="closed"?'<p class="muted">原申报可卖量为零，未推定可成交。</p>':""}`:""}
