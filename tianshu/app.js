@@ -132,6 +132,7 @@ async function workspacePage(url,display,refresh=false,saved=null){
     if(url==="/api/session"&&accessState?.heads)accessState.heads.tape=null;
     if(url==="/api/tracking"&&accessState?.heads)accessState.heads.tracking=null;
     if(url==="/api/shadows"&&accessState?.heads)accessState.heads.shadow=null;
+    if(url==="/api/studies"&&accessState?.heads)accessState.heads.study=null;
     $("mode").textContent="";
     area.replaceChildren();
     $("caption").textContent="读取失败，请检查本机服务和留档后重试。";

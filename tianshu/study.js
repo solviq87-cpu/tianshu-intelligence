@@ -69,12 +69,15 @@ function showResearch(area,report){
   cohort.replaceChildren(...daily.map((d,i)=>new Option(d.trade_date+" · "+d.horizon+" 日 · 规则 "+d.version,i)));
   cohort.selectedIndex=Math.max(0,daily.findIndex(d=>preferredHorizon?d.horizon===preferredHorizon:dayKey(d)===labelChoice));
   preferredHorizon=null;
-  function change(){
-    const day=daily[cohort.selectedIndex];
-    labelChoice=dayKey(day);
+  function change(event){
+    const day=daily[cohort.selectedIndex], selected=dayKey(day);
+    // Automatic rendering follows the latest report. A manual selection
+    // stays with its original evidence when a new study arrives.
+    if(event)studyChoice=report.id;
+    if(studyChoice===report.id)labelChoice=selected;
     $("study-daily").innerHTML=`<p>${esc(day.summary)}</p><p class="muted">成熟 ${day.mature} / ${day.total}，原入选可模拟 ${day.executable} / ${day.eligible}
       　等权净收益 ${researchPct(day.net_pct)}　压力情形 ${researchPct(day.stress_pct)}</p>`;
-    const labels=o.rows.filter(r=>dayKey(r)===labelChoice);
+    const labels=o.rows.filter(r=>dayKey(r)===selected);
     const box=$("study-labels");
     let limit=60;
     const draw=()=>{box.innerHTML=labels.slice(0,limit).map(studyLabel).join("")+
@@ -93,9 +96,10 @@ function showResearch(area,report){
     const key=f=>f.group+" · "+f.name;
     factor.replaceChildren(...factors.map((f,i)=>new Option(key(f),i)));
     factor.selectedIndex=Math.max(0,factors.findIndex(f=>key(f)===factorChoice));
-    factor.onchange=()=>{
+    factor.onchange=event=>{
       const f=factors[factor.selectedIndex];
-      factorChoice=f?key(f):null;
+      if(event){studyChoice=report.id;labelChoice=selected;}
+      if(studyChoice===report.id)factorChoice=f?key(f):null;
       $("factor-view").innerHTML=f?factorReport(f):'<p class="muted">未留存可评价的因子证据。</p>';
     };
     factor.onchange();
@@ -120,7 +124,10 @@ async function renderStudies(area,reports){
     const stop=()=>request.abort();
     page.signal.addEventListener("abort",stop,{once:true});
     const id=reports[menu.selectedIndex].id;
-    if(event)studyChoice=id;
+    if(event){
+      studyChoice=id;
+      labelChoice=factorChoice=preferredHorizon=null;
+    }
     content.textContent="正在核对原判与研究留档…";
     try{
       const res=await apiFetch("/api/studies?"+new URLSearchParams({report:id}),{signal:request.signal,cache:"no-store"});
@@ -130,7 +137,10 @@ async function renderStudies(area,reports){
       if(report?.id!==id)throw Error();
       showResearch(content,report);
     }catch{
-      if(!request.signal.aborted)content.textContent="研究报告读取失败，请核对原始证据和留档。";
+      if(!request.signal.aborted){
+        if(accessState?.heads)accessState.heads.study=null;
+        content.textContent="研究报告读取失败，请核对原始证据和留档。";
+      }
     }finally{page.signal.removeEventListener("abort",stop);}
   };
   await menu.onchange();
