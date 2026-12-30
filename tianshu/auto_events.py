@@ -32,7 +32,7 @@ def next_events(plan, now, job):
     start, end = (datetime.combine(today, time.fromisoformat(opts[k]), CHINA) for k in ("start_at", "end_at"))
     earliest = max(start, datetime.combine(date.fromisoformat(opts["start_date"]), start.time(), CHINA))
     due = max(now, earliest, parse_timestamp(job["next"]) if "next" in job else now)
-    return due if due < end else max(start + timedelta(days=1), earliest)
+    return due if due < end else max(start + timedelta(days=1), due)
 
 
 def _has_scope(db, batch, now, anchor):

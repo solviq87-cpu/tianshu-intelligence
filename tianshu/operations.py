@@ -64,7 +64,7 @@ def _exclusive(db, role, required_bytes=None):
             raise ValueError("本库已有" + label + "或本机无法取得单实例锁") from exc
         if required_bytes is not None and not capacity(db, required_bytes)["enough"]:
             raise ValueError("可用空间低于指定需求，未写入本批")
-        yield
+        yield fd
     finally:
         os.close(fd)
 

@@ -30,11 +30,14 @@ python3 -B -m tianshu mobile --host 192.168.1.10 --device 192.168.1.11 --cert pr
 
 ## 自动收盘、选股和复盘
 
-使用者先在私有终端新建本人身份，核实每个来源允许自动读取、本地分析及保留证据，确认调用不增加费用。在该目录运行下列命令。采集进程独立于工作台，保持运行后按北京时间跨日处理，无需打开浏览器或每天执行 run。一次核准只适用原配置和有效期。加 `--once` 仅处理当前到期的一轮，Ctrl+C 停止。程序不安装系统服务，不发送通知。
+使用者先在私有终端新建本人身份，核实每个来源允许自动读取、本地分析及保留证据，确认调用不增加费用。在支持 fork 的 POSIX 主机上，用本人终端口令启动一次。采集进程脱离启动终端，按北京时间跨日处理，无需打开浏览器或每天执行 run。一次核准只适用原配置和有效期。程序不安装系统服务，不发送通知。
 
 ```sh
-python3 -B -m tianshu schedule private/collection.json --db private/tianshu.sqlite
+python3 -B -m tianshu schedule private/collection.json --background --db private/tianshu.sqlite
+python3 -B -m tianshu status --db private/tianshu.sqlite
 ```
+
+在设置的「批次与本机性能」可核对调度状态、最近任务和下次检查时间。停止时在本人终端执行 `python3 -B -m tianshu schedule --stop --db private/tianshu.sqlite`，再用 status 确认已停止。停止请求只针对本库本次启动，正在读取时须等响应或超时。配置移除、变更或许可到期后停止继续采集。异常退出后缺少进程锁会显示状态待核。重启主机或系统清退会话进程后需本人重新核准启动。不加 --background 为前台运行，Ctrl+C 停止。改用 --once 仅处理当前到期的一轮。
 
 没有内置供应商、密钥或默认授权。配置需放在本人私有目录，普通文件权限 0600。按 [隔离接口用例](tests/test_collection.py) 中的 `inputs` 核对格式，虚构来源及许可不能用于真实业务。
 
