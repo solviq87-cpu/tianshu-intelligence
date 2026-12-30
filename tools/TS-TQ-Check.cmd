@@ -56,12 +56,13 @@ title Tianshu - TQ
   " return $text+('（相差 {0:N1} 秒，{1}）' -f $age,$note);" ^
   "};" ^
   "function Show-TqRow($code,$v,$received) {" ^
-  " if(!$v -or $v -is [array] -or ($v.Code -and $v.Code -ne $code) -or" ^
+  " if(!$v -or $v -is [array] -or $v.Now -is [array] -or $v.LastClose -is [array] -or" ^
+  "    ($v.Code -and $v.Code -ne $code) -or" ^
   "    ($null -ne $v.ErrorId -and [string]$v.ErrorId -ne '0')){" ^
   "  Write-Host ($code+'  缺本股原报或标识不符'); return $false;" ^
   " };" ^
   " foreach($p in @($v.Now,$v.LastClose)){" ^
-  "  if([string]$p -notmatch '^[0-9]{1,6}([.][0-9]{1,4})?$' -or [decimal]$p -le 0){" ^
+  "  if($p -is [array] -or [string]$p -notmatch '^[0-9]{1,6}([.][0-9]{1,4})?$' -or [decimal]$p -le 0){" ^
   "   Write-Host ($code+'  现价或前收未能核实'); return $false;" ^
   "  };" ^
   " };" ^
@@ -83,7 +84,12 @@ title Tianshu - TQ
   " for($step=1;$step -le 3;$step++){" ^
   "  if($step -gt 1){Start-Sleep -Seconds 7};" ^
   "  $rows=Read-TqQuote $method @{stock_list=$symbols};" ^
-  "  if(!$rows -and $step -eq 1){" ^
+  "  $found=$false;" ^
+  "  foreach($item in $symbols){" ^
+  "   $stock=$rows.$item;" ^
+  "   if($stock -and $stock -isnot [array] -and ($null -ne $stock.Now -or $null -ne $stock.LastClose)){$found=$true};" ^
+  "  };" ^
+  "  if(!$found -and $step -eq 1){" ^
   "   Write-Host '批量快照未提供，改核对本机基础价量。';" ^
   "   $method='get_pricevol'; $rows=Read-TqQuote $method @{stock_list=$symbols};" ^
   "  };" ^
@@ -93,7 +99,10 @@ title Tianshu - TQ
   "  $last=$now; Write-Host ('第 {0} 次  北京时间 {1}  {2}' -f $step,$received.ToString('HH:mm:ss'),$gap);" ^
   "  if(!$rows -or $rows -is [array]){Write-Host '本机没有返回按代码区分的行情。'; break};" ^
   "  $ok=0;" ^
-  "  foreach($code in $symbols){if(Show-TqRow $code $rows.$code $received){$ok++}};" ^
+  "  foreach($code in $symbols){" ^
+  "   try {if(Show-TqRow $code $rows.$code $received){$ok++}}" ^
+  "   catch {Write-Host ($code+'  原报格式无法核对')};" ^
+  "  };" ^
   "  $seen+=$ok;" ^
   " };" ^
   " Write-Host ('共取得 {0}/6 份可读的现价与前收。接收间隔不代表源端更新间隔。' -f $seen);" ^

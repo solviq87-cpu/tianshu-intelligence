@@ -147,3 +147,17 @@ class TqWindowsTests(TestCase):
             code, text, seen = self.trial(lambda req: response)
             self.assertEqual((code, seen), (1, ["get_version"]), text)
             self.assertIn("未完成", text)
+
+    @skipUnless(SHELL, "PowerShell runtime unavailable")
+    def test_empty_snapshot_falls_back_once_and_one_malformed_row_does_not_hide_sibling(self):
+        for empty in (None, {}, {CODES[0]: {}, CODES[1]: {}}):
+            def reply(q):
+                data = {} if q["id"] == 1 else empty if q["id"] == 2 else {
+                    CODES[0]: dict(Now=["20.01"], LastClose="19.81"),
+                    CODES[1]: dict(Now="11.85", LastClose="11.71")}
+                return 200, dict(id=q["id"], result=dict(ErrorId="0", Value=data))
+            code, text, seen = self.trial(reply)
+            self.assertEqual(code, 0, text)
+            self.assertEqual(seen, ["get_version", "get_market_snapshot_batch"] + ["get_pricevol"]*3)
+            self.assertEqual(text.count("11.85"), 3)
+            self.assertIn("3/6", text)
