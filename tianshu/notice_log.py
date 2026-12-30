@@ -2,6 +2,7 @@
 from datetime import timedelta
 from hashlib import sha256
 import json
+import re
 
 from contracts.observation import parse_timestamp
 from .facts import _canonical, _check, _fingerprint, _utc
@@ -56,11 +57,19 @@ def traces(con):
         elif stage == "reserved":
             _check(data["channel"] == channel and known <= data["approved_at"] <= stamp,
                    "通知授权、对象或时点不符")
+            if {"window", "window_at", "window_end"}.intersection(data):
+                _check(re.fullmatch("[a-f0-9]{64}", data["window"])
+                       and _utc(data["window_at"]) == data["window_at"] < known
+                       and stamp < data["window_end"] == _utc(data["window_end"]),
+                       "自动派发的本人授权范围或时点不符")
             states[event] = "派发中"
         elif stage == "outcome":
             _check(data["operation"] in _STATES and ((data["operation"] == "unknown" and data["started_at"] is None)
                    or prior <= data["started_at"] <= stamp),
                    "网关记录与派发次序不符")
+            reserved = records[event]["reserved"][1]
+            if "window" in reserved and data["started_at"] is not None:
+                _check(data["started_at"] < reserved["window_end"], "派发时刻超过自动授权截止")
             states[event] = _STATES[data["operation"]]
         elif stage == "receipt":
             _check(states[event] != "失败", "明确失败的通知不能确认实收")
@@ -80,6 +89,8 @@ def public_steps(steps, instant):
     if "reserved" in result:
         data = steps["reserved"][1]
         result.update(approved=data["approved_at"], confirmed=data["confirmed_at"], source=data["source_at"])
+        if "window" in data:
+            result["window"] = data["window_at"]
     if "outcome" in result:
         data = steps["outcome"][1]
         result["accepted"] = data["operation"] == "accepted"

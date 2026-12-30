@@ -71,7 +71,7 @@ def public_outbox(db, now, demo):
     claims = claimed_actions(db, now)
     binding = active_binding(db, now)
     if binding:
-        result.update(enabled=True, reason="已绑定本人私聊，仍需终端逐条确认")
+        result.update(enabled=True, reason="已绑定本人私聊，未单独核准的记录须在终端逐条确认")
     with _transaction(db, now) as (con, instant):
         unproven = set()
         legacy = set()

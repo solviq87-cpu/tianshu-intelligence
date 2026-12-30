@@ -262,15 +262,32 @@ def _market(db, reader, required_bytes, finished):
 
 
 def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, report=None,
-        current=None, ready=None):
+        current=None, ready=None, notice_auto=None):
     """Run in a dedicated process independent of browsers. No OS installation."""
     clock = clock or (lambda: datetime.now(timezone.utc))
     external_wait = stop is not None
     stop = stop or Event()
     db = Path(db)
+    events_deadline = None
+    events_seen = False
+    revoked = Event()
 
     def active():
         return not (stop.is_set() or worker and worker.stopping()) and (not current or current())
+
+    def dispatch_active():
+        return not revoked.is_set() and active()
+
+    def events_fresh():
+        return "events" not in plan or events_deadline is not None and clock() < events_deadline
+
+    def dispatch_window():
+        if notice_auto is None:
+            return nullcontext()
+        from .notice_cli import authorize_window
+        _check(not once and ready is None and current is not None and active() and start <= clock() < end,
+               "受控派发只支持许可有效的前台持续调度")
+        return authorize_window(db, notice_auto, plan, clock, dispatch_active, fresh=events_fresh)
 
     try:
         validate(plan)
@@ -278,7 +295,8 @@ def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, rep
         end = parse_timestamp(plan["valid_until"])
         start = parse_timestamp(plan["valid_from"])
         with (_exclusive(db, "scheduler", required_bytes) as fd,
-              (nullcontext() if once else background.Worker(db, fd, ready)) as worker):
+              (nullcontext() if once else background.Worker(db, fd, ready)) as worker,
+              dispatch_window() as notify):
             last = previous = None
             finished = {}
             while not stop.is_set() and not (worker and worker.stopping()):
@@ -290,6 +308,22 @@ def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, rep
                 if current:
                     _check(current(), "本人配置或许可已变化，自动采集已暂停")
                 result = _cycle(db, plan, clock, required_bytes, active, finished, worker)
+                if notify is not None:
+                    if "events" in plan:
+                        job = result.get("events", {})
+                        if job.get("state") == "events":
+                            events_seen = True
+                            stop_at = datetime.combine(now.astimezone(CHINA).date(),
+                                                       time.fromisoformat(plan["events"]["end_at"]), CHINA)
+                            events_deadline = min(parse_timestamp(job["next"]), stop_at)
+                        elif job.get("state") == "waiting" or job.get("state") == "partial" and not events_seen:
+                            # Before the first daily slot there may be no records to associate.
+                            events_deadline = None
+                        else:
+                            # A failed disclosure feed cannot leave a previous clearance live.
+                            revoked.set()
+                    if now <= clock() < end and dispatch_active() and events_fresh():
+                        notify()
                 if report and result != previous:
                     report(result)
                 previous = result
@@ -341,6 +375,8 @@ def arguments(commands):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="只处理当前到期的一轮")
     mode.add_argument("--background", action="store_true", help="本人核准后脱离终端持续运行")
+    mode.add_argument("--notice-auto", type=Path, metavar="FILE",
+                      help="本人另行核准后，仅本次前台调度按限额派发当日新项，默认关闭")
     mode.add_argument("--stop", action="store_true", help="请求停止本库调度，无需原配置")
     mode.add_argument("--preview-10d", type=Path, metavar="FILE", help="只读预检近十日本地文件，离线")
     mode.add_argument("--import-dump", nargs=2, metavar=("KIND", "FILE"), help="核验并保存已授权本地导出")
@@ -349,6 +385,11 @@ def arguments(commands):
 
 
 def execute(args):
+    window = getattr(args, "notice_auto", None)
+    if window is not None:
+        _check(not any(getattr(args, key, None) for key in (
+            "stop", "once", "background", "preview_10d", "request_preview_10d", "import_dump")),
+            "受控派发只支持前台持续调度")
     if args.stop:
         _check(args.profile is None, "停止时只需指定业务库")
         owner_cli.verify(args.db)
@@ -385,7 +426,7 @@ def execute(args):
 
     def start(ready=None):
         run(args.db, plan, once=args.once, required_bytes=args.required_bytes,
-            report=None if ready else emit, current=current, ready=ready)
+            report=None if ready else emit, current=current, ready=ready, notice_auto=window)
 
     if offline or request:
         from .ths_dumps import local_file

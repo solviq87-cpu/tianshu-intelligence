@@ -1,14 +1,19 @@
-"""Explicit, local owner actions. No secret arguments and no bulk-send command."""
+"""Local owner actions. Private delivery is off unless explicitly authorised."""
+from contextlib import contextmanager, suppress
 from datetime import date
 from pathlib import Path
+from threading import Event, Thread
 
+from contracts.observation import parse_timestamp
 from tools.verify_daily import STOCK, _load
 from . import owner
-from .delivery import confirm_receipt, dispatch, preview, receipt_target
-from .notice_binding import TOPICS, active_binding, binding_terms, replace_binding
+from .collection_state import decode, private_read
+from .delivery import _deliver, confirm_receipt, dispatch, pending, preview, receipt_target
+from .notice_binding import TOPICS, active_binding, binding_terms, channel_id, replace_binding, window_terms
+from .notice_queue import _LABELS
 from .notice_topics import TOPIC_ID
 from .owner_cli import _terminal, now, read_secret, verify
-from .facts import _check, _fingerprint
+from .facts import _check, _fingerprint, _utc
 
 
 def arguments(commands):
@@ -33,6 +38,103 @@ def _destination():
     return read_secret("新自建应用标识（隐藏）　"), read_secret("本人在该应用中的 Open ID（隐藏）　")
 
 
+def _permission(path):
+    raw = private_read(path)
+    stat = Path(path).lstat()
+    return raw, stat.st_dev, stat.st_ino, stat.st_ctime_ns
+
+
+def _drain(db, window, after, guard, clock, wake, stop, app, recipient, secret):
+    """One consumer of the original queue. Coalesce wake-ups, never retry a job."""
+    remaining = window["terms"]["limit"]
+
+    def ready_to_send():
+        return guard(sending=True)
+
+    try:
+        while remaining:
+            ready = wake.wait(1)
+            if stop.is_set():
+                return
+            guard()
+            if not ready:
+                continue
+            wake.clear()
+            after, jobs = pending(db, after, window)
+            for event, selection in jobs:
+                state = _deliver(db, selection, app, recipient, secret, clock,
+                                 window=window, event=event, guard=ready_to_send)
+                if state is None:
+                    continue
+                remaining -= 1
+                _check(state == "网关受理", "需本人核对派发结果")
+                if not remaining:
+                    break
+        print("本次自动派发已达到上限，网关受理仍须本人核对实收。", flush=True)
+    except Exception:
+        # Neither transport errors nor a lost terminal may leak private data
+        # or bring down collection. An interrupted reservation stays occupied.
+        if not stop.is_set():
+            with suppress(OSError, ValueError):
+                _terminal()
+                print("自动派发已停止。请核对本人授权和通知记录，结果未知不重派。", flush=True)
+
+
+@contextmanager
+def authorize_window(db, path, plan, clock, active, *, fresh=None):
+    """Foreground only. A policy file alone is never authority to dispatch."""
+    _terminal()
+    _check(active(), "采集配置或许可已变更")
+    last = clock()
+    current = active_binding(db, last)
+    permission = _permission(path)
+    terms = window_terms(decode(permission[0]), current, plan, last)
+    deadline = parse_timestamp(terms["end"])
+    app, recipient = _destination()
+    _check(channel_id(app, recipient) == current["channel"], "目的地与本人绑定不符")
+    labels = _LABELS | TOPICS
+    print("限本次前台进程、本日当前采集批次，收件人尾号", recipient[-6:])
+    print("只处理核准后新到的有效记录", "、".join(labels[k] for k in terms["kinds"]))
+    print("本次上限", terms["limit"], "与逐条发送共享每日上限", current["daily_limit"],
+          "静默时段（北京时间）", current["quiet_hours"], "截止（UTC）", terms["end"])
+    print("请核实转发许可和免费余量。撤销本人私聊、撤走本次授权文件或停止调度可终止后续派发。")
+    secret = read_secret("新应用密钥（仅本次前台运行使用，隐藏）　")
+    target = _fingerprint(terms)
+    code = _consent(db, "notice_auto", target, "仅授权本批本日零费用自动发给本人")
+    wake, stop = Event(), Event()
+
+    def guard(*, sending=False):
+        nonlocal last
+        at = clock()
+        _check(not stop.is_set() and last <= at < deadline, "自动派发已停止或时钟已回拨")
+        binding = active_binding(db, at)
+        _terminal()
+        _check(binding and binding["revision"] == terms["revision"] and active()
+               and _permission(path) == permission, "私密通道、本人许可或采集资料已改变")
+        if sending:
+            _check(_fingerprint(plan) == terms["profile"] and (fresh is None or fresh()),
+                   "本次采集资料或最新风险尚未核实")
+        last = clock()
+        _check(not stop.is_set() and at <= last < deadline, "自动派发许可已过期或时钟已回拨")
+        return last
+
+    approved = guard()
+    identity = owner.consume_confirmation(db, code, "notice_auto", target, approved)
+    _check(_fingerprint(identity) == terms["owner_ref"], "本人绑定已改变")
+    window = dict(terms=terms, at=_utc(approved))
+    after, _ = pending(db)
+    worker = Thread(target=_drain, args=(db, window, after, guard, clock, wake, stop, app, recipient, secret))
+    try:
+        worker.start()
+        del app, recipient, secret, code
+        yield wake.set
+    finally:
+        stop.set()
+        wake.set()
+        if worker.ident is not None:
+            worker.join()
+
+
 def execute(args):
     db = args.db
     _terminal()
@@ -49,7 +151,7 @@ def execute(args):
         print("须已确认真实数据允许经该平台私密转发且零新增费用。此操作不会发送消息。")
         code = _consent(db, "notice_bind", _fingerprint(terms), "仅绑定本人新私聊")
         replace_binding(db, policy, app, recipient, code, now())
-        print("本人私聊已绑定。每条仍须本人确认。")
+        print("本人私聊已绑定。自动派发默认关闭，须另行核准。")
         return
     if op == "unbind":
         current = active_binding(db, now())

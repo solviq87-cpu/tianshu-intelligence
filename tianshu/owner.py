@@ -13,7 +13,7 @@ import stat
 from .facts import _utc
 
 _ACTIONS = {"shadow_approve", "shadow_reject", "shadow_rollback", "tracking",
-            "notice_bind", "notice_unbind", "notice_send", "notice_receipt"}
+            "notice_bind", "notice_unbind", "notice_send", "notice_auto", "notice_receipt"}
 _UNAVAILABLE = "本人身份配置缺失、损坏或与本机库不匹配，请检查私有目录"
 _REJECTED = "本人验证未通过，凭据可能无效、已到期或已撤销"
 

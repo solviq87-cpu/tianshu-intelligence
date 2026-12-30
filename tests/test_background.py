@@ -1,4 +1,6 @@
 """Only disposable local storage, injected wall clocks and loopback sources."""
+from argparse import ArgumentParser
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 import json
 import os
@@ -91,6 +93,66 @@ class BackgroundTests(TestCase):
         self.assertEqual(schedule_status(self.db)["state"], "unknown")
         with self.assertRaises(ValueError):
             request_stop(self.db)
+
+    def test_notice_auto_cannot_attach_to_other_modes_or_a_revoked_generation(self):
+        parser = ArgumentParser()
+        scheduler.arguments(parser.add_subparsers())
+        argv = ["schedule", "profile.json", "--notice-auto", "window.json"]
+        args = parser.parse_args(argv)
+        self.assertEqual(args.notice_auto, Path("window.json"))
+        for option in ("--once", "--stop", "--background", "--preview-10d=x",
+                       "--request-preview-10d", "--import-dump"):
+            with self.subTest(option=option), patch("sys.stderr"), self.assertRaises(SystemExit):
+                parser.parse_args(argv + [option] + (["daily-k-10d", "x"] if option == "--import-dump" else []))
+        with patch("tianshu.notice_cli.authorize_window") as window:
+            for options in (dict(once=True), dict(ready=lambda: None), dict(current=lambda: False),
+                            dict(current=None), dict(stop=self.stopped())):
+                with self.subTest(options=options), self.assertRaises(ValueError):
+                    run(self.db, self.plan, clock=lambda: self.at, notice_auto=args.notice_auto,
+                        **({"current": lambda: True} | options))
+            run(self.db, self.plan, once=True, clock=lambda: self.at)
+            window.assert_not_called()
+
+    @staticmethod
+    def stopped():
+        done = Event()
+        done.set()
+        return done
+
+    def test_event_outage_ends_only_the_window_without_renewal_after_retry(self):
+        sub, stop, calls = Subscription(), Event(), []
+        self.at = sub.now
+        plan = self.plan
+        plan.update(events=sub.plan["events"], valid_from="2026-07-06T07:00:00+08:00",
+                    valid_until=sub.plan["valid_until"])
+        plan["sources"].extend(sub.plan["sources"])
+        plan["routes"]["events"] = endpoint("http://127.0.0.1:1/events", "unit-notices", "unit-origin")
+        Reader(self.db, plan, lambda: self.at)
+        replies = iter(["partial", "waiting", "events", "timeout", "events"])
+
+        @contextmanager
+        def window(db, path, plan, clock, active, *, fresh):
+            self.assertTrue(active())
+            self.assertFalse(fresh())
+            yield lambda: calls.append("notify" if fresh() else "late")
+            self.assertFalse(active())
+
+        def cycle(*args):
+            reply = next(replies)
+            calls.append(reply)
+            return dict(state="waiting", events=dict(state=reply, at=self.at.isoformat(),
+                                                      next=(self.at + timedelta(seconds=60)).isoformat()))
+
+        def advance(seconds):
+            self.at += timedelta(seconds=seconds)
+            if len(calls) >= 6:
+                stop.set()
+
+        with (patch.object(stop, "wait", advance), patch("tianshu.notice_cli.authorize_window", window),
+              patch.object(scheduler, "_cycle", cycle)):
+            run(self.db, plan, stop=stop, current=lambda: True, clock=lambda: self.at,
+                notice_auto=Path("window.json"))
+        self.assertEqual(calls, ["partial", "waiting", "events", "notify", "timeout", "events"])
 
     def test_recovery_during_request_rejects_reply_until_new_approval(self):
         replies, calls = {}, []

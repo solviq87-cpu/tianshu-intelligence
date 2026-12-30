@@ -9,7 +9,7 @@ from .facts import _canonical, _check, _fingerprint, _utc
 from .journal import _checked_runs, _header
 from .notice_binding import TOPICS, active_binding
 from .session_receipt import signal_chain, signals_exist
-from .notice_log import _identity, append_step, change_reference, create_steps, traces
+from .notice_log import _exists as has_steps, _identity, append_step, change_reference, create_steps, traces
 
 _LABELS = {"selection": "首次入选", "risk": "风险变化", "review": "风险待核实",
            "correction": "关联更正", "withdrawal": "关联撤回", "recovery": "风险解除"}
@@ -161,6 +161,39 @@ TOPIC_ID = re.compile(r"T[0-9a-f]{32}")
 
 def _has_topics(con):
     return con.execute("SELECT 1 FROM sqlite_master WHERE name='notice_topics'").fetchone()
+
+
+def window_jobs(con, after=None, window=None):
+    """Read only new local jobs. The dispatch path verifies every decision again."""
+    if not _present(con):
+        _check(not after, "自动派发期间待审队列已变化")
+        return 0, []
+    latest, = con.execute("SELECT coalesce(max(id),0) FROM notice_events").fetchone()
+    _check(after is None or latest >= after, "自动派发期间待审记录已回退")
+    if after is None or latest == after or not has_steps(con):
+        return latest, []
+    scope = window["terms"]
+    links = """SELECT e.id,s.run_id,s.entity_id FROM notice_events e JOIN signals s ON s.id=e.signal
+               JOIN reviews v ON v.signal=s.id WHERE e.id>:after AND v.expired=0
+               AND NOT EXISTS(SELECT 1 FROM notice_events n WHERE n.signal=e.signal AND n.version>e.version)"""
+    if _has_topics(con):
+        links += """ UNION ALL SELECT t.event,t.run_id,t.topic FROM notice_topics t
+               WHERE t.event>:after AND t.expired=0 AND t.revision=:revision
+               AND NOT EXISTS(SELECT 1 FROM notice_topics n WHERE n.topic=t.topic AND n.version>t.version)"""
+    # Prioritise new hard holds. The only possible origins are daily decisions
+    # and their subscriptions, never intraday, historical or demo records.
+    rows = con.execute("""WITH source AS (""" + links + """)
+        SELECT e.id,r.trade_date,s.entity_id,e.version,e.kind FROM source s
+        JOIN notice_events e ON e.id=s.id JOIN runs r ON r.id=s.run_id
+        JOIN notice_steps q ON q.event=e.id AND q.stage='queued'
+        LEFT JOIN notice_status d ON d.event=e.id
+        WHERE r.mode='daily' AND r.trade_date=:day AND r.batch_id=:batch_id
+          AND q.at>:start AND e.known_at>:start AND d.event IS NULL
+        ORDER BY e.kind IN ('risk','withdrawal','correction') DESC,e.id""",
+        dict(after=after, start=window["at"], day=scope["day"],
+             batch_id=scope["daily"]["batch_id"], revision=scope["revision"]))
+    return latest, [(event, (day, entity, version)) for event, day, entity, version, kind in rows
+                    if kind in scope["kinds"]]
 
 
 def _enable(con, instant):

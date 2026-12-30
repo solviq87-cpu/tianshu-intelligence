@@ -13,6 +13,10 @@ from . import owner
 TOPICS = {"official": "官方重要公告", "closing": "收盘复盘", "plan": "次日观察", "learning": "学习日报"}
 
 
+class QuotaReached(ValueError):
+    """Further jobs in this permission window cannot be sent."""
+
+
 def channel_id(app, recipient):
     from .feishu import validate_destination
     validate_destination(app, recipient)
@@ -60,6 +64,42 @@ def active_binding(db, now):
         return _binding(con, identity[0], now)
 
 
+def window_terms(policy, binding, plan, now):
+    """Narrow an existing personal binding. Never infer consent from a subscription."""
+    flags = {"automatic_delivery_allowed", "private_delivery_allowed", "no_added_cost"}
+    _check(binding and isinstance(policy, dict)
+           and policy.keys() == flags | {"valid_until", "limit", "kinds", "evidence_ref"}
+           and all(policy[k] is True for k in flags) and _text(policy["evidence_ref"])
+           and type(policy["limit"]) is int and 0 < policy["limit"] <= binding["daily_limit"],
+           "请核对自动派发的本人许可、私密转发权、免费额度和本次上限")
+    kinds = policy["kinds"]
+    grant = {k: plan[k] for k in ("batch_id", "sources", "evidence_ref", "local_analysis_and_archive", "valid_until")}
+    grant["mode"] = "daily"
+    allowed = {"selection"} | set(binding.get("topics", ()))
+    events = None
+    if "events" in plan:
+        route = plan["routes"]["events"]
+        events = dict(grant, sources=[route["source"], route["upstream"]],
+                      official_sources=plan["events"]["official_sources"])
+        allowed.update(("risk", "withdrawal", "correction", "recovery"))
+    else:
+        allowed.discard("official")
+    study = _fingerprint(plan["study"]["grant"]) if "study" in plan else None
+    if not study:
+        allowed.discard("learning")
+    _check(isinstance(kinds, list) and kinds and all(isinstance(k, str) and k in allowed for k in kinds)
+           and len(set(kinds)) == len(kinds), "请核对通知类型、对应的采集许可和已订阅的摘要")
+    end = parse_timestamp(policy["valid_until"])
+    local = now.astimezone(CHINA)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    _check(parse_timestamp(plan["valid_from"]) <= now < end <= parse_timestamp(plan["valid_until"])
+           and end <= parse_timestamp(binding["valid_until"]), "自动派发须在采集和本人通道的许可时段内")
+    return dict(revision=binding["revision"], owner_ref=binding["owner_ref"], day=local.date().isoformat(),
+                daily=grant, events=events, study=study,
+                end=_utc(min(end, midnight)), limit=policy["limit"], kinds=sorted(kinds),
+                approval=_fingerprint(policy), profile=_fingerprint(plan), nonce=secrets.token_hex(16))
+
+
 def replace_binding(db, policy, app, recipient, code, now):
     """A revoke and a new grant require different single-use owner actions."""
     if policy is None:
@@ -94,7 +134,7 @@ def claimed_actions(db, now):
         return {row[0] for row in con.execute("SELECT target FROM audit WHERE operation='notice_claim' AND success=1")}
 
 
-def protect_claim(db, policy, now, *, reserve=False):
+def protect_claim(db, policy, now, *, reserve=False, window=None):
     """An old business snapshot cannot spend the same owner's authorization twice.
 
     The vault retains only the opaque action fingerprint, never an outbox,
@@ -106,15 +146,27 @@ def protect_claim(db, policy, now, *, reserve=False):
     with owner._access(db, now, "notice_claim" if reserve else "authenticate") as (con, identity, context):
         terms = _binding(con, identity[0], now)
         _check(terms and terms["revision"] == policy["revision"], "通道授权已撤销或改变")
+        if window:
+            _check(window["terms"]["revision"] == terms["revision"]
+                   and window["at"] <= _utc(now) < window["terms"]["end"]
+                   and con.execute("""SELECT 1 FROM audit WHERE operation='consume_confirmation' AND success=1
+                                   AND action='notice_auto' AND target=? AND at=?""",
+                                   (_fingerprint(window["terms"]), window["at"])).fetchone(),
+                   "本次自动派发授权已失效")
+            spent, = con.execute("""SELECT count(*) FROM audit WHERE operation='notice_claim'
+                                 AND success=1 AND action='notice_auto' AND at>=?""", (window["at"],)).fetchone()
+            if spent >= window["terms"]["limit"]:
+                raise QuotaReached("本次自动派发额度已用完")
         _check(not con.execute("""SELECT 1 FROM audit WHERE operation='notice_claim' AND success=1
                               AND (target=? OR at>?) LIMIT 1""", (target, _utc(now))).fetchone(),
                "本人已占用此通知或本机发生回拨，禁止重复派发")
         count, = con.execute("""SELECT COUNT(*) FROM audit WHERE operation='notice_claim'
                               AND success=1 AND at>=? AND at<?""",
                              (_utc(midnight), _utc(midnight + timedelta(days=1)))).fetchone()
-        _check(count < terms["daily_limit"], "当日本人核准额度已用完")
+        if count >= terms["daily_limit"]:
+            raise QuotaReached("当日本人核准额度已用完")
         if reserve:
-            context.update(action="notice_send", target=target)
+            context.update(action="notice_auto" if window else "notice_send", target=target)
 
 
 def private_policy(db, signal_id, version, app, recipient, now):

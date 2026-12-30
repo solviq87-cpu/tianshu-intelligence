@@ -1,19 +1,24 @@
-"""One confirmed event to one new private recipient. No daemon or retry loop."""
+"""One checked event to one new private recipient. No transport retries."""
 from datetime import timedelta
+from decimal import Decimal
+import json
 import re
 import secrets
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, STOCK
 from . import feishu, owner
+from .batch import _read
 from .journal import _checked_runs, _transaction, _utc
 from .events import check_events, event_holds
 from .evidence import project_evidence
-from .notice_binding import TOPICS, private_policy, protect_claim
+from .notice_binding import TOPICS, QuotaReached, private_policy, protect_claim
 from . import notice_topics
 from .notice_log import append_step
+from .notice_queue import window_jobs
 from .outbox import _LABELS, _transition, capture_reviews, check_outbox, linked_change
 from .facts import _check, _fingerprint
+from .pipeline import _authorize
 from .review import check_reviews
 
 
@@ -38,7 +43,35 @@ def _local(stamp):
     return parse_timestamp(stamp).astimezone(CHINA).strftime("%H:%M:%S")
 
 
-def _review(con, selection, app, recipient, db, now, *, claimed=False):
+def _window_sources(con, run, scope, event, kind, origin, now):
+    """Use the collector's grant and original evidence, including cross-day corrections."""
+    grant = scope["daily"]
+    _check(run["batch_id"] == grant["batch_id"] and run["authorization_ref"] == grant["evidence_ref"]
+           and _utc(run["authorization_until"]) == _utc(grant["valid_until"]), "日线许可已变化")
+    ref, data = json.loads(run["frozen_inputs"], parse_float=Decimal)
+    calendar, master = json.loads(run["session_evidence"], parse_float=Decimal)
+    permit = dict(grant, trade_date=scope["day"], calendar=calendar, master=master)
+    _authorize(data, ref, permit, scope["day"], now, parse_timestamp(run["as_of"]))
+    if kind == "learning":
+        raw, = con.execute("""SELECT s.frozen FROM notice_topics t JOIN study_reports s ON t.origin=s.id
+                              WHERE t.event=?""", (event,)).fetchone()
+        _check(_fingerprint(json.loads(raw)["authorization"]) == scope["study"], "学习日报许可已变化")
+    if origin or kind == "official":
+        if origin:
+            raw, = con.execute("""SELECT authorization FROM news_events
+                                  WHERE mode='daily' AND signal_id=? AND event_id=?""",
+                               (origin["signal_id"], origin["event_id"])).fetchone()
+        else:
+            raw, = con.execute("""SELECT e.authorization FROM notice_topics t JOIN news_events e ON t.origin=e.digest
+                                  WHERE t.event=?""", (event,)).fetchone()
+        rights = json.loads(raw)
+        # check_events has already bound this date to the original article's
+        # signal. Its later correction can affect today's opportunity.
+        del rights["trade_date"]
+        _check(rights == scope["events"], "公告许可不属于本次采集范围")
+
+
+def _review(con, selection, app, recipient, db, now, *, claimed=False, window=None, fresh=False):
     """Bind the visible text, frozen evidence, owner, channel and validity window."""
     day, entity, version = selection
     instant = _utc(now)
@@ -54,22 +87,31 @@ def _review(con, selection, app, recipient, db, now, *, claimed=False):
         expired = expired or "expired" in steps.get(event, {})
     _check(not expired and known <= instant < end and day == now.astimezone(CHINA).date().isoformat(),
            "仅允许当日有效窗口内的原记录，过期不补发")
-    allowed = ("派发中",) if claimed else (None, "已入队")
+    allowed = ("派发中",) if claimed else (None,) if fresh else (None, "已入队")
     _check(last == version and state in allowed and kind != "review",
            "通知已处理、已变更或仍须复核，不得重新派发")
     policy = private_policy(db, signal, version, app, recipient, now)
     _check(not channel or policy["channel"] == channel, "已入队目标与本人绑定不符")
     if not claimed:
-        protect_claim(db, policy, now)
+        protect_claim(db, policy, now, window=window)
     used, = con.execute("SELECT COUNT(*) FROM notice_status WHERE attempt_day=?", (day,)).fetchone()
-    _check(used - int(claimed) < policy["daily_limit"], "当日本人核准额度已用完")
+    if used - int(claimed) >= policy["daily_limit"]:
+        raise QuotaReached("当日本人核准额度已用完")
     run, = _checked_runs(con, run_id)
+    if window:
+        scope = window["terms"]
+        queued = steps.get(event, {}).get("queued")
+        _check(queued and window["at"] < known <= queued[0] <= instant < scope["end"]
+               and day == scope["day"] and kind in scope["kinds"] and policy["revision"] == scope["revision"],
+               "该版本不在本次自动派发范围内")
     check_reviews(con, run_id)
     _check(run["mode"] == "daily" and run.get("authorization_ref") and run.get("frozen_inputs")
            and run.get("session_evidence") and run.get("benchmark_source"),
            "正式日线核对依据不足，不可外发")
     _check(run.get("authorization_until") and end <= _utc(run["authorization_until"]),
            "原日线缺少覆盖本次通知的许可期限，不可外发")
+    if window:
+        _window_sources(con, run, scope, event, kind, origin, now)
     project_evidence(run)
     if kind in TOPICS:
         body, source = notice_topics.content(con, run, run_id, event, signal, kind, known, policy, now)
@@ -108,53 +150,96 @@ def preview(db, selection, app, recipient, now):
         return _review(con, selection, app, recipient, db, now)
 
 
-def _confirmed(con, db, selection, app, recipient, target, now):
-    record = _review(con, selection, app, recipient, db, now)
+def _confirmed(con, db, selection, app, recipient, target, now, window=None):
+    record = _review(con, selection, app, recipient, db, now, window=window)
     _check(record["target"] == target, "原件、授权、通道或正文已改变，请重新核对")
     return record
 
 
 def dispatch(db, selection, app, recipient, secret, target, confirmation, clock):
     """Consume an owner confirmation before either network call, claim before send."""
-    approved = clock()
-    identity = owner.consume_confirmation(db, confirmation, "notice_send", target, approved)
+    return _deliver(db, selection, app, recipient, secret, clock, target=target, confirmation=confirmation)
+
+
+def pending(db, after=None, window=None):
+    if not db.exists():
+        _check(not after, "自动派发期间原件已变化")
+        return 0, []
+    with _read(db) as con:
+        return window_jobs(con, after, window)
+
+
+def _deliver(db, selection, app, recipient, secret, clock, *, target=None, confirmation=None,
+             window=None, event=None, guard=None):
+    before = guard if window else clock
+    approved = before()
+    if window:
+        expected_owner = window["terms"]["owner_ref"]
+    else:
+        expected_owner = _fingerprint(owner.consume_confirmation(db, confirmation, "notice_send", target, approved))
     with _transaction(db, approved) as (con, _):
-        record = _confirmed(con, db, selection, app, recipient, target, approved)
+        if window:
+            # A stale, superseded, quiet or out-of-scope version stays local.
+            # Never pick up a previous manual approval or failed authentication.
+            try:
+                record = _review(con, selection, app, recipient, db, approved, window=window, fresh=True)
+            except QuotaReached:
+                raise
+            except ValueError:
+                return None
+            _check(record["event"] == event, "待审版本已变更")
+            target = record["target"]
+        else:
+            record = _confirmed(con, db, selection, app, recipient, target, approved)
         policy = record["policy"]
-        _check(_fingerprint(identity) == policy["owner_ref"], "本人绑定已改变")
+        _check(expected_owner == policy["owner_ref"], "本人绑定已改变")
         signal, version = policy["signal_id"], policy["version"]
         _check(_transition(con, signal, version, "approve", approved, policy) == "已入队", "该通知不可入队")
 
     # Credentials are transient. Token failure precedes reservation; a subsequent
     # attempt requires a fresh owner confirmation, even for the same event.
+    deadline = min(parse_timestamp(record["end"]), parse_timestamp(policy["valid_until"]),
+                   approved + timedelta(minutes=5))
+    evidence = {}
+    if window:
+        scope = window["terms"]
+        deadline = min(deadline, parse_timestamp(scope["end"]))
+        evidence = dict(window=_fingerprint(scope), window_at=window["at"], window_end=scope["end"])
+        checked = before()
+        _check(approved <= checked < deadline and private_policy(db, signal, version, app, recipient, checked) == policy,
+               "本人许可或通道已变化，未请求令牌")
+        _check(before() < deadline, "核对期间许可已失效，未请求令牌")
     token = feishu.authenticate(app, secret)
     witness = secrets.token_hex(10)
     uuid = _fingerprint(["tianshu", signal, version, policy["channel"]])[:48]
     message = record["text"] + "\n本人实收核对码 " + witness + "（仅在本人终端输入）"
-    reserved = clock()
-    deadline = min(parse_timestamp(record["end"]), parse_timestamp(policy["valid_until"]),
-                   approved + timedelta(minutes=5))
+    reserved = before()
     with _transaction(db, reserved) as (con, _):
         _check(approved <= reserved < deadline, "授权已失效或时钟回拨，未派发")
-        _confirmed(con, db, selection, app, recipient, target, reserved)
+        _confirmed(con, db, selection, app, recipient, target, reserved, window)
         _check(_transition(con, signal, version, "claim", reserved, policy) == "本次占用", "没有本次派发权")
-        protect_claim(db, policy, reserved, reserve=True)
+        protect_claim(db, policy, reserved, reserve=True, window=window)
         append_step(con, record["event"], "reserved", reserved, dict(
             approved_at=_utc(approved), owner_ref=policy["owner_ref"], channel=policy["channel"],
             target=target, channel_revision=policy["revision"], source_at=record["source"],
             confirmed_at=record["known"], witness=_fingerprint([target, witness]),
-            message_digest=_fingerprint(message), uuid=uuid))
+            message_digest=_fingerprint(message), uuid=uuid, **evidence))
 
     # An ambiguous result, a process exit or a failed final transaction must
     # leave the durable reservation in place. Never call the transport twice.
-    recheck = clock()
+    recheck = before()
     with _transaction(db, recheck) as (con, _):
-        latest = _review(con, selection, app, recipient, db, recheck, claimed=True)
+        latest = _review(con, selection, app, recipient, db, recheck, claimed=True, window=window)
         _check(latest["target"] == target, "派发前资格已变更，已占用，不重试")
-    started = clock()
+    started = before()
     _check(reserved <= recheck <= started < deadline, "派发前时钟异常或授权已过期，已占用，不重试")
     _check(private_policy(db, signal, version, app, recipient, started) == policy,
            "派发前通道授权已变更，已占用，不重试")
+    if window:
+        # The preceding vault read may have waited on another writer. Recheck
+        # cancellation, feed freshness and time immediately before transport.
+        started = before()
+        _check(started < deadline, "派发前许可已失效，已占用，不重试")
     result = feishu.send_text(token, recipient, message, uuid)
     finished = clock()
     _check(finished >= started, "回执时钟回拨，保留原占用，禁止重派")
