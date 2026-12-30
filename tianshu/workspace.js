@@ -129,15 +129,17 @@ function renderLookup(area,saved){
       issue=next?.unavailable||"尚无盘中留档，无法核对当前报价。";
       daily=tape?sessionDaily(tape):new Map();
       match();restoreScroll(saved);saved=null;
-      if(tape?.mode==="intraday")workspaceTimer=setTimeout(refreshTape,conserve()?15000:5000);
+      workspaceTimer=tape?.mode==="intraday"?setTimeout(refreshTape,conserve()?15000:5000):null;
     }catch{
       if(request.signal.aborted||!field.isConnected)return;
+      workspaceTimer=null;
+      if(accessState?.heads)accessState.heads.tape=null;
       tape=null;issue="读取失败，请检查本机服务和留档后刷新。";match();
     }
   }
   for(const b of area.querySelectorAll("[data-scope]"))b.onclick=()=>{
     if(lookupScope===b.dataset.scope)return;
-    workspaceRequest?.abort();clearTimeout(workspaceTimer);
+    workspaceRequest?.abort();clearTimeout(workspaceTimer);workspaceTimer=null;
     lookupScope=b.dataset.scope;lookupLimit=60;tape=null;saved=null;
     issue="正在读取本机盘中观测…";match();
     if(lookupScope==="session")refreshTape();
@@ -154,6 +156,7 @@ function distribution(m,v){
     ${balance(up,flat,down,n)}`;
 }
 async function summarizeSession(batch){
+  workspaceRequest?.abort();
   const node=$("pulse"), request=new AbortController();
   workspaceRequest=request;
   try{
@@ -161,7 +164,7 @@ async function summarizeSession(batch){
     if(!res.ok)throw Error();
     const data=await res.json();
     if(request.signal.aborted||batch!==run||!node.isConnected)return;
-    if(!data||data.unavailable){node.textContent=data?.unavailable||"未导入盘中观测，无法核对异动。";return;}
+    if(!data||data.unavailable){node.textContent=data?.unavailable||"等待盘中观测，尚无法核对异动。";return;}
     const separate=batch&&!sameSession(batch,data);
     const c=data.coverage;
     const moves=data.rows.filter(r=>r.events.some(e=>e.kind==="move"&&e.active));
@@ -170,7 +173,11 @@ async function summarizeSession(batch){
       <p>可见报价 ${c.available} / ${c.total}　重点 ${c.focus}　${moves.length?"有异动原件 "+moves.length+" 只":"暂无有效异动原件"}</p>
       ${(data.screens||[]).map(s=>`<p>${screenLabel(s)}</p>`).join("")}
       ${moves.slice(0,3).map(r=>`<b>${esc(r.name)} </b>`).join("")}`;
-  }catch{if(!request.signal.aborted)node.textContent="盘中留档暂时不可读，请检查本机服务。";}
+  }catch{
+    if(request.signal.aborted)return;
+    if(accessState?.heads)accessState.heads.tape=null;
+    node.textContent="盘中留档暂时不可读，请检查本机服务。";
+  }
 }
 function renderOverview(area,batch){
   const link=(key,text)=>`<button class="text-link" data-jump="${key}">${text} →</button>`;

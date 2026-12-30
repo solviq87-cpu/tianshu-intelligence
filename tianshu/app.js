@@ -104,6 +104,7 @@ async function workspacePage(url,display,refresh=false,saved=null){
   workspaceRequest=request;
   clearTimeout(workspaceTimer);
   if(!refresh){
+    workspaceTimer=null;
     area.replaceChildren();
     area.onclick=null;
     $("caption").textContent="正在读取本机留档…";
@@ -117,6 +118,7 @@ async function workspacePage(url,display,refresh=false,saved=null){
     const interval=await display(area,data);
     if(request.signal.aborted)return;
     restoreScroll(saved);
+    workspaceTimer=null;
     // Do not stretch a server deadline in data saver mode. The daily timer
     // already reloads this view if it is due first.
     const due=started+data?.refresh_after_ms;
@@ -126,6 +128,8 @@ async function workspacePage(url,display,refresh=false,saved=null){
     }else if(interval>0)workspaceTimer=setTimeout(()=>workspacePage(url,display,true),conserve()?interval*3:interval);
   }catch{
     if(request.signal.aborted)return;
+    workspaceTimer=null;
+    if(url==="/api/session"&&accessState?.heads)accessState.heads.tape=null;
     $("mode").textContent="";
     area.replaceChildren();
     $("caption").textContent="读取失败，请检查本机服务和留档后重试。";
@@ -137,7 +141,7 @@ function reset(){
 function render(saved=null){
   clearChart();
   workspaceRequest?.abort();
-  clearTimeout(workspaceTimer);
+  clearTimeout(workspaceTimer);workspaceTimer=null;
   const [title,url,display]=pages[section];
   const showingMarket=section==="market", archiving=section==="history";
   $("market-view").hidden=!showingMarket || !run;
@@ -154,7 +158,7 @@ function render(saved=null){
   $("mode").textContent=run && !archiving && (!url || bound) ? mode(run) : "";
   if(url && !bound){workspacePage(url,display,false,saved);return;}
   if(!run){
-    $("caption").textContent="暂无留档，请先在本机运行获授权的日线批次。";
+    $("caption").textContent="暂无日线留档，等待获授权的收盘批次。";
     if(section==="overview")renderOverview(area,run);
     if(section==="lookup")renderLookup(area,saved);
     return;
@@ -261,15 +265,17 @@ function renderDetails(){
 function preparing(message){
   clearChart();
   workspaceRequest?.abort();
-  clearTimeout(workspaceTimer);
+  clearTimeout(workspaceTimer);workspaceTimer=null;
   syncNavigation();
   $("title").textContent=pages[section][0];
   $("screen").hidden=$("archives").hidden=$("market-view").hidden=$("workspace-view").hidden=true;
   $("caption").textContent=message;
 }
+let pinned=false;
 function openRun(i){
   const batch=runs[i];
   if(!batch)return;
+  pinned=i!==0;
   if(batch.catalog_only||($("reload").disabled&&batch.batch_ref)){
     preparing("正在核对所选批次…");
     load(false,batch.batch_ref);
@@ -291,23 +297,52 @@ $("search").oninput=()=>{listLimit=80;renderList();};
 $("list").onclick=e=>{
   const b=e.target.closest("[data-stock]");
   if(!b)return;
+  pinned=true;
   selected=run.rows[Number(b.dataset.stock)];tab=selected.status==="blocked"?1:0;
   renderList();
   if(matchMedia("(max-width:850px)").matches)$("details").scrollIntoView();
 };
 $("details").onclick=e=>{
   const b=e.target.closest("[data-tab]");
-  if(b){tab=Number(b.dataset.tab);renderDetails();}
+  if(b){pinned=true;tab=Number(b.dataset.tab);renderDetails();}
 };
 let expiryTimer, loadRequest, nextRead=Infinity;
-async function load(keepSelection=false,reference=null,expandHistory=false){
+function inspectingBatch(){
+  return !!run&&(pinned||!!priorPage||section==="lookup"||
+    section==="home"&&(filter!=="all"||$("search").value!==""||!!$("details").querySelector("details[open]")));
+}
+function followArchive(heads){
+  // Use the existing paired heartbeat. A new quote does not invalidate
+  // daily history, and an active intraday view already has its own clock.
+  if(!heads||$("reload").disabled)return;
+  const previous=accessState.heads;
+  const keep=inspectingBatch();
+  const next=heads.close!==((keep?runs[0]:run)?.batch_ref??null);
+  if(next||heads.event!==previous?.event){
+    load(!next||keep,null,false,heads);
+    return;
+  }
+  if(heads.study!==previous?.study && ["learning","outbox"].includes(section)){
+    const [,url,display]=pages[section];
+    workspacePage(url,display,true);
+  }
+  if(heads.tape!==previous?.tape&&!workspaceTimer){
+    if(section==="overview")summarizeSession(run);
+    if(section==="session")workspacePage("/api/session",renderSession,true);
+    if(section==="lookup"&&lookupScope==="session")render(rememberPage());
+    if(section==="tracking")workspacePage("/api/tracking",renderTracking,true);
+  }
+  accessState.heads=heads;
+}
+async function load(keepSelection=false,reference=null,expandHistory=false,heads=null){
+  const atSection=section;
   const request=new AbortController();
   loadRequest?.abort();
   loadRequest=request;
   historyRequest=expandHistory?request:null;
   // Keep the active decision's deadline while an optional history read
   // is pending. Leaving that page must not cancel or extend the deadline.
-  if(!expandHistory){
+  if(!expandHistory&&!heads){
     clearTimeout(expiryTimer);
     nextRead=Infinity;
   }
@@ -320,12 +355,16 @@ async function load(keepSelection=false,reference=null,expandHistory=false){
     if(!res.ok)throw Error();
     const received=await res.json(), receivedAt=performance.now();
     if(request.signal.aborted)return;
+    if(heads&&(exiting||document.hidden||atSection!==section||(!keepSelection&&inspectingBatch())))return;
     if(fullPages.has(section)&&received.some(r=>r.catalog_only))return load(true);
+    const saved=heads&&keepSelection?rememberPage():null;
+    if(saved?.news)newsFilter=saved.news.filter;
+    if(heads)accessState.heads=heads;
     clearTimeout(expiryTimer);
     nextRead=Infinity;
     runs=received;
     keepSelection=!reference&&(keepSelection||!!priorPage||section==="lookup");
-    const next=runs.find(r=>run && r.batch_id===run.batch_id && r.trade_date===run.trade_date && r.mode===run.mode);
+    const next=runs.find(r=>run && !r.catalog_only && r.batch_id===run.batch_id && r.trade_date===run.trade_date && r.mode===run.mode);
     // Manual reload opens the latest decision. A deadline refresh keeps
     // the batch being inspected without changing the selected security.
     run=keepSelection && next ? next : runs.find(r=>!r.catalog_only);
@@ -333,7 +372,7 @@ async function load(keepSelection=false,reference=null,expandHistory=false){
     if(keepSelection && next){
       selected=next.rows.find(r=>selected && r.signal_id===selected.signal_id);
     }else{priorPage=null;reset();}
-    render();
+    render(saved);
     if(section==="lookup")$("query")?.focus({preventScroll:true});
     noteReading(readStart,receivedAt,request,section==="overview");
     // Re-read the archive once at the nearest server deadline. No client
@@ -343,7 +382,7 @@ async function load(keepSelection=false,reference=null,expandHistory=false){
     }
     if(Number.isFinite(nextRead))expiryTimer=setTimeout(()=>load(true),Math.max(1,nextRead-Date.now()));
   }catch{
-    if(request.signal.aborted)return;
+    if(request.signal.aborted||(heads&&(exiting||atSection!==section)))return;
     runs=[];run=null;priorPage=null;render();
     $("caption").textContent="收盘记录读取失败，请检查工作台服务或本地留档后重试。";
   }finally{
@@ -354,5 +393,5 @@ async function load(keepSelection=false,reference=null,expandHistory=false){
 document.addEventListener("visibilitychange",()=>{
   if(!document.hidden && Date.now()>=nextRead)load(true);
 });
-$("reload").onclick=()=>load();
+$("reload").onclick=()=>{pinned=false;load();};
 startAccess();

@@ -1,12 +1,19 @@
 """Exercise the actual loopback service with disposable identities and no remote calls."""
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 import json
 import secrets
 import unittest
 
 from tests import test_workbench as workbench
+from tests.test_events import event_fixture
+from tests.test_refresh import seed
+from tianshu.archive import save
+from tianshu.events import ingest_events
+from tianshu.pipeline import analyze
+from tianshu.session_store import ingest_session, public_session
+from tianshu.web import _heads, public_runs
 from tianshu import owner
 
 
@@ -53,8 +60,10 @@ class AccessTests(unittest.TestCase):
             self.assertTrue(all(flag in cookie for flag in ("Secure", "SameSite=Strict", "HttpOnly", "Path=/api/")))
             post("/api/pair", body, 401)
             token = cookie.split(";", 1)[0]
-            self.assertIn("临时浏览器", c.request(port, "/api/access", Cookie=token))
-            self.assertTrue(json.loads(c.request(port, Cookie=token)))
+            device = json.loads(c.request(port, "/api/access", Cookie=token))
+            self.assertEqual(device["device"], "临时浏览器")
+            latest = json.loads(c.request(port, "/api/runs?focus=latest", Cookie=token))[0]
+            self.assertEqual(device["heads"], dict(close=latest["batch_ref"], tape=None, event=None))
             other = c.directory / "other.sqlite"
             owner.initialize(other, secrets.token_urlsafe(24), now)
             with self.assertRaises(ValueError):
@@ -62,3 +71,32 @@ class AccessTests(unittest.TestCase):
             self.assertIn("Max-Age=0", post("/api/logout", "{}", 200, {"Cookie": token}))
             c.request(port, Cookie=token, expected=401)
             self.assertTrue(json.loads(c.request(port)))
+
+    def test_committed_heads_are_separate_and_follow_only_visible_records(self):
+        db = self.case.directory / "isolated.sqlite"
+        data, rights, start = seed()
+        empty = dict(close=None, event=None, tape=None)
+        self.assertEqual(_heads(db, start), empty)
+        self.assertFalse(db.exists())
+        ingest_session(db, data, rights, start)
+        tape = _heads(db, start)
+        self.assertRegex(tape["tape"], r"^[a-f0-9]{64}$")
+        self.assertEqual(tape, empty | {"tape": tape["tape"]})
+        # The live clock and late verification can change during a read.
+        # They do not indicate that a new batch arrived.
+        public_session(db, start + timedelta(seconds=1), False)
+        self.assertEqual(_heads(db, start + timedelta(seconds=1)), tape)
+        raw, ref, permit = workbench.fixture("daily", day=data["trade_date"])
+        close = datetime.fromisoformat(ref["as_of"])
+        result = analyze(raw, ref, close, permit)
+        save(db, result, close)
+        save(db, result, close)
+        self.assertEqual(_heads(db, start), tape)
+        batch = _heads(db, close)
+        self.assertEqual(batch, tape | {"close": public_runs(db, close, False)[0]["batch_ref"]})
+        event_at = close + timedelta(seconds=4)
+        ingest_events(db, *event_fixture(result), event_at)
+        self.assertEqual(_heads(db, close), batch)
+        update = _heads(db, event_at)
+        self.assertRegex(update["event"], r"^[a-f0-9]{64}$")
+        self.assertEqual(update, batch | {"event": update["event"]})

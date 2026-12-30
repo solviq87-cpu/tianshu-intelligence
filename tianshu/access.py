@@ -57,7 +57,7 @@ class Access:
                 self.reply(401, "text/plain", b"Unauthorized")
             return False
         if path == "/api/access":
-            self.send_json(info)
+            self.send_json(dict(info, heads=self.archive_heads()))
             return False
         return True
 
