@@ -50,6 +50,7 @@ class MarketTests(unittest.TestCase):
                               ("bar", {"volume_unit": "lot"}), ("bar", {"volume": 2}),
                               ("minutes", {"trade_date": "2020-01-03"}),
                               ("context", {"sector_sizes": {"测试板块": 0}}),
+                              ("context", {"membership_at": "2020-01-02T15:07:00+08:00"}),
                               ("context", {"membership_at": "2020-01-02T16:00:00+08:00"})):
             data, ref, scope = market_fixture()
             owner = data["market"] if target == "context" else data["evidence"][0]
@@ -60,6 +61,20 @@ class MarketTests(unittest.TestCase):
         scope["sources"].remove("unit-bars-base")
         with self.assertRaises(ValueError):
             analyze(data, ref, AS_OF, scope)
+
+    def test_limits_without_percentage_must_agree_with_applicable_reference(self):
+        for prior in (104, 96):
+            data, ref, scope = market_fixture()
+            quote, = data["observations"]
+            ref["reference_closes"][quote["entity_id"]] = prior
+            quote["payload"]["reference_close_cny"] = prior
+            with self.subTest(prior=prior), self.assertRaisesRegex(ValueError, "日线限价"):
+                analyze(data, ref, AS_OF, scope)
+            bar = data["evidence"][0]["bar"]["payload"]
+            del bar["upper_limit"], bar["lower_limit"]
+            summary = overview(analyze(data, ref, AS_OF, scope))
+            self.assertIsNone(summary["sealed"])
+            self.assertIsNone(summary["down_limit"])
 
     def test_http_chart_is_bound_to_a_frozen_signal(self):
         c = workbench.WorkbenchTests()
