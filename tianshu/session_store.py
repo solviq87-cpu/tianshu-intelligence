@@ -1,5 +1,6 @@
 """Local intraday snapshots. Only the inspected projection can leave this module."""
 
+from contextlib import nullcontext
 from decimal import Decimal
 import json
 
@@ -93,12 +94,12 @@ def ingest_session(db, snapshot, permit, now, *, demo=False, on_commit=None, gua
     return _persist(db, snapshot, permit, view, now, on_commit)
 
 
-def _persist(db, snapshot, permit, view, now, on_commit):
+def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None):
     scope = view["mode"], view["trade_date"], view["batch_id"]
     cutoff = _utc(view["as_of"])
     digest = _fingerprint([snapshot, permit])
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with _transaction(db, now) as (con, _):
+    with (_transaction(db, now) if connection is None else nullcontext((connection, None))) as (con, _):
         con.execute("""CREATE TABLE IF NOT EXISTS captures(
             mode TEXT, trade_date TEXT, batch_id TEXT, as_of TEXT,
             digest TEXT NOT NULL, frozen TEXT NOT NULL,
@@ -156,6 +157,66 @@ def _persist(db, snapshot, permit, view, now, on_commit):
         if on_commit is not None:
             on_commit(con)
     return True
+
+
+def capture_closing(con, db, run, now, *, packet, received, upstream, permit):
+    """Join the optional final prints to the cumulative tape in the daily transaction."""
+    day, batch = run["trade_date"], run["batch_id"]
+    cutoff = parse_timestamp(run["as_of"])
+    calendar, master, items = (packet[k] for k in ("calendar", "master", "observations"))
+    _check(run["mode"] == permit["mode"] == "daily" and con.in_transaction
+           and packet.keys() == {"calendar", "master", "observations"}
+           and isinstance(items, list) and items and received <= cutoff <= now
+           and calendar["phase"] == "收盘及盘后" and calendar["ordinary_session"] is True
+           and all(calendar[k] == value for k, value in permit["calendar"].items())
+           and master["source"] == permit["master"]["source"]
+           and master["trade_date"] == day, "收盘原件与本次交易日历不符")
+    rows = {row["entity_id"]: row for row in run["rows"]}
+    daily = permit["master"]["securities"]
+    stocks = master["securities"]
+    _check(stocks.keys() >= daily.keys() == rows.keys(), "收盘名册缺少本批证券")
+    rights = dict(permit, mode="intraday", calendar=calendar, master=master)
+    data = dict(mode="intraday", trade_date=day, batch_id=batch, observations=[])
+    if _exists(con):
+        record = con.execute("""SELECT * FROM captures WHERE mode='intraday' AND trade_date=?
+                                ORDER BY as_of DESC, rowid DESC LIMIT 1""", (day,)).fetchone()
+        if record:
+            data, old = _decode(record)
+            _check(data["batch_id"] == batch and parse_timestamp(data["as_of"]) < received
+                   and old["calendar"]["rules_version"] == calendar["rules_version"]
+                   and all(old[k] == rights[k] for k in rights if k not in ("calendar", "master"))
+                   and parse_timestamp(old["master"]["known_at"]) <= parse_timestamp(master["known_at"]),
+                   "当日盘中批次、规则、许可或名册时序不一致")
+            for key in ("market_roster", "clock_policy"):
+                if key in old:
+                    rights[key] = old[key]
+            data.pop("screen", None)
+    data["as_of"] = _utc(received)
+    for key, row in rows.items():
+        stock = stocks[key]
+        _check(stock["trade_status"] == "active" and stock["reference_close_cny"] == Decimal(row["prior"])
+               and all(stock[k] == daily[key][k] for k in ("name", "sector", "is_st", "tradable")),
+               "收盘证券身份、交易状态或适用前收冲突")
+        bar = row.get("bar", {})
+        for field, limit in (("upper_limit", "limit_up_cny"), ("lower_limit", "limit_down_cny")):
+            if field in bar and limit in stock:
+                _check(Decimal(bar[field]) == stock[limit], "收盘适用限价冲突")
+    seen = set()
+    for item in items:
+        key, p = item["entity_id"], item["payload"]
+        _check(key not in seen and "received_time" not in item and item["quality"] == "available"
+               and item["source"] == calendar["source"] and p["upstream"] == upstream
+               and p["kind"] == "close" and p["price_cny_unadjusted"] == Decimal(rows[key]["price"])
+               and parse_timestamp(p["valid_until"]) > cutoff, "收盘来源、价格、时效或封板记录冲突")
+        if "board" in p:
+            _check(rows[key]["amount"] is not None and p["board"]["amount_cny"] == Decimal(rows[key]["amount"]),
+                   "封板成交额与日线不符")
+        seen.add(key)
+        data["observations"].append(dict(item, received_time=_utc(received)))
+    view = analyze_session(data, rights, now, decision_time=cutoff)
+    _check(all(row["status"] != "冲突" for row in view["rows"] if row["entity_id"] in seen),
+           "收盘观测与已有行情冲突")
+    _persist(db, data, rights, view, now, None, connection=con)
 
 
 def session_for_run(con, run):

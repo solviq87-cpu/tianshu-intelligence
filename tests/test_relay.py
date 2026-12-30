@@ -1,6 +1,7 @@
 """Synthetic complete and conflicting closing receipts. No live observations."""
 
 from copy import deepcopy
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -75,7 +76,7 @@ def views(run, packet, tape, histories, model=None):
     return {v["name"]: v for v in result}
 
 
-def prepare(db):
+def prepare(db, *, automatic=False):
     days = []
     day = DAY
     for _ in range(24):
@@ -83,7 +84,11 @@ def prepare(db):
         days.insert(0, day)
     for day in days:
         inputs = state_record(day)
-        save(db, analyze(*inputs[:2], NOW, inputs[2]), NOW)
+        stamp = NOW
+        if automatic:
+            inputs[0]["mode"] = inputs[2]["mode"] = "daily"
+            stamp = datetime.fromisoformat(inputs[1]["as_of"])
+        save(db, analyze(*inputs[:2], stamp, inputs[2]), stamp)
     inputs = state_record(DAY)
     data, ref, grant = inputs
     stock, = data["evidence"]
@@ -106,11 +111,74 @@ def prepare(db):
             upstream="unit-partition", valid_until=at("16:30:00")))
     tape = dict(trade_date=DAY, batch_id=ref["batch_id"], mode=data["mode"],
                 as_of=at("15:02:00"), observations=[observation])
+    if automatic:
+        data["mode"] = grant["mode"] = data["market"]["relay"]["payload"]["mode"] = "daily"
+        observation.pop("received_time")
+        observation["source"] = ref["source"]
+        observation["payload"]["upstream"] = ref["quote_origin"]["upstream"]
+        return inputs, dict(calendar=dict(grant["calendar"], phase=phase, ordinary_session=True,
+                                           rules_version="local"), master=master, observations=[observation])
     ingest_session(db, tape, rights, NOW)
     return inputs
 
 
 class ClosingRelay(TestCase):
+    def test_automatic_daily_receipt_is_atomic_with_final_board_and_review(self):
+        from unittest.mock import patch
+        from tests.test_collection import feeds, inputs
+        from tianshu.operations import verify_archive
+        from tianshu.review import public_reviews
+        from tianshu.scheduler import run
+        db = Path(self.enterContext(TemporaryDirectory())) / "close.sqlite"
+        (data, ref, grant), closing = prepare(db, automatic=True)
+        now = datetime.fromisoformat(ref["as_of"])
+        calls, replies = [], {}
+        plan, _, _ = inputs(self.enterContext(feeds(replies, calls)))
+        plan["routes"]["context"]["upstream"] = ref["quote_origin"]["upstream"]
+        plan.update(closing_at="15:01:00", sources=grant["sources"], valid_until=grant["valid_until"])
+        replies.update(context=dict(calendar=grant["calendar"], master=grant["master"], closing=closing),
+                       daily=dict(snapshot=data, quote_origin=ref["quote_origin"]),
+                       reference={k: ref[k] for k in ("benchmark", "closes", "reference_closes", "as_of", "session_close")})
+        decision = analyze(data, ref, now, grant)
+        for invalid in ("received_time", "source", "amount", "price", "status", "expiry"):
+            changed = deepcopy(closing)
+            tick, = changed["observations"]
+            if invalid == "received_time":
+                tick["received_time"] = at("15:00:03")
+            if invalid == "source":
+                tick["source"] = "unit-price"
+            if invalid == "amount":
+                tick["payload"]["board"]["amount_cny"] += 1
+            if invalid == "price":
+                tick["payload"]["price_cny_unadjusted"] = 10
+            if invalid == "status":
+                changed["master"]["securities"][KEY]["tradable"] = False
+            if invalid == "expiry":
+                tick["payload"]["valid_until"] = ref["as_of"]
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                save(db, decision, now, closing=dict(packet=changed, received=now, permit=grant,
+                                                     upstream=ref["quote_origin"]["upstream"]))
+        early = now - timedelta(minutes=7)
+        self.assertEqual(run(db, plan, once=True, clock=lambda: early)["close"]["state"], "waiting")
+        self.assertEqual([k for k, _ in calls], ["context"])
+        with patch("tianshu.review.capture_review", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            run(db, plan, once=True, clock=lambda: now)
+        self.assertEqual(verify_archive(db)["captures"], 0)
+        self.assertEqual(len(list_runs(db, now)), 24)
+        now += timedelta(seconds=10)
+        self.assertEqual(run(db, plan, once=True, clock=lambda: now)["close"]["state"], "resume")
+        self.assertEqual(run(db, plan, once=True, clock=lambda: now)["close"]["state"], "complete")
+        self.assertEqual([name for name, _ in calls], ["context", "daily", "reference"])
+        self.assertEqual(calls[0][1]["closing"], ["1"])
+        self.assertEqual(verify_archive(db)["captures"], 1)
+        review = public_reviews(db, now, False)[0]
+        self.assertEqual(review["ladder"], [dict(streak=1, members=[KEY])])
+        self.assertEqual(datetime.fromisoformat(review["session_at"]), early)
+        row = list_runs(db, now)[0]["rows"][0]
+        pools = public_pools(db, now, False, row["signal_id"], row["snapshot_id"])
+        hit, = pools["pools"][17]["members"]
+        self.assertEqual(hit["ranking_score"], 87)
+
     def test_original_caps_risk_no_backfill_and_no_second_ranking(self):
         data = sample([1] * 9 + [2, 3, 2, 2, 3, 2, 2, 7])
         run, packet, tape, _ = data
