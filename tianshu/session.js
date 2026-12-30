@@ -90,7 +90,7 @@ function sessionRows(rows,open,daily){
 }
 function renderSession(area,data){
   if(!data||data.unavailable){
-    $("caption").textContent=data?.unavailable||"尚无盘中留档。导入有效的盘中快照后可查看观测轨迹。";
+    $("caption").textContent=data?.unavailable||"尚无盘中留档。等待获授权的盘中观测。";
     $("mode").textContent="";
     area.replaceChildren();
     return;

@@ -8,7 +8,8 @@ function renderReview(area,reviews){
   }
   $("caption").textContent="按收盘时点冻结 · 后续变化单列 · 计划仅供复核";
   const key=r=>JSON.stringify([r.trade_date,r.mode,r.batch_id]);
-  let index=Math.max(0,reviews.findIndex(r=>key(r)===reviewSelection));
+  let index=reviews.findIndex(r=>key(r)===reviewSelection);
+  if(index<0){index=0;reviewSelection=undefined;}
   const days=[...new Set(reviews.map(r=>r.trade_date))];
   area.innerHTML=`<section class="panel data-panel review-picker">
     <label>交易日<select id="review-date" aria-label="复盘交易日"></select></label>
@@ -28,7 +29,6 @@ function renderReview(area,reviews){
   function draw(){
     index=Number($("review-run").value);
     const r=reviews[index], c=r.coverage, m=r.market;
-    reviewSelection=key(r);
     const readOnly=r.mode!=="daily"||r.expired;
     $("mode").textContent=mode(r);
     $("freeze-state").textContent=r.state+(r.captured_at?" · 记录于 "+stamp(r.captured_at):"");
@@ -85,7 +85,8 @@ function renderReview(area,reviews){
       if(row&&row.entity_id===item.entity_id&&r.batch_id===batch.batch_id)openStock(batch,row,item.event_hold?4:0);
     };
   }
-  $("review-date").onchange=pick;
-  $("review-run").onchange=draw;
+  // Only an explicit date, batch or original-record link pins the review.
+  $("review-date").onchange=()=>{pick();reviewSelection=key(reviews[index]);};
+  $("review-run").onchange=()=>{draw();reviewSelection=key(reviews[index]);};
   pick();
 }

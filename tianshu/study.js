@@ -110,12 +110,13 @@ async function renderStudies(area,reports){
   menu.selectedIndex=Math.max(0,reports.findIndex(r=>r.id===studyChoice));
   let last;
   const page=workspaceRequest;
-  menu.onchange=async()=>{
+  menu.onchange=async event=>{
     last?.abort();
     const request=last=new AbortController();
     const stop=()=>request.abort();
     page.signal.addEventListener("abort",stop,{once:true});
-    const id=studyChoice=reports[menu.selectedIndex].id;
+    const id=reports[menu.selectedIndex].id;
+    if(event)studyChoice=id;
     content.textContent="正在核对原判与研究留档…";
     try{
       const res=await apiFetch("/api/studies?"+new URLSearchParams({report:id}),{signal:request.signal,cache:"no-store"});

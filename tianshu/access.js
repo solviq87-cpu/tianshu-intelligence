@@ -1,8 +1,9 @@
 "use strict";
-let accessState, accessTimer, exiting=false;
+let accessState, accessTimer, deviceRequest, exiting=false;
 function leaveWorkspace(){
   if(exiting)return;
   exiting=true;
+  deviceRequest?.abort();
   $("device-dialog").close();
   $("app-window").hidden=true;
   clearTimeout(accessTimer);
@@ -24,21 +25,26 @@ async function sendAccess(action,body){
 }
 async function checkDevice(){
   clearTimeout(accessTimer);
-  if(exiting||accessState?.state!=="paired")return;
+  if(exiting||document.hidden||accessState?.state!=="paired")return;
+  deviceRequest?.abort();
+  const request=new AbortController();
+  deviceRequest=request;
   try{
-    const res=await apiFetch("/api/access",{cache:"no-store"});
+    const res=await apiFetch("/api/access",{cache:"no-store",signal:request.signal});
     if(!res.ok)throw Error();
     const info=await res.json();
+    if(exiting||request.signal.aborted||document.hidden)return;
     if(info.state!=="paired"||info.expires_at!==accessState.expires_at)return leaveWorkspace();
     $("private-gate").hidden=true;
-    $("app-window").hidden=document.hidden;
+    $("app-window").hidden=false;
+    followArchive(info.heads);
   }catch{
+    if(exiting||request.signal.aborted||document.hidden)return;
     $("device-dialog").close();
     $("app-window").hidden=true;
     $("private-gate").hidden=false;
     $("pair-form").hidden=true;
-    $("pair-message").textContent="暂时无法核对设备，请检查电脑上的工作台服务并刷新。";
-    return;
+    $("pair-message").textContent="暂时无法核对设备，已暂停显示。连接恢复后将自动核对。";
   }
   accessTimer=setTimeout(checkDevice,30000);
 }
@@ -109,6 +115,7 @@ document.addEventListener("visibilitychange",()=>{
     $("device-dialog").close();
     $("app-window").hidden=true;
     clearTimeout(accessTimer);
+    deviceRequest?.abort();
   }else checkDevice();
 });
 window.addEventListener("pageshow",e=>{if(e.persisted)leaveWorkspace();});

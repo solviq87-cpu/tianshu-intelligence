@@ -25,7 +25,7 @@ from .evidence import project_evidence
 from .session_store import public_session, session_scope
 from .pool_archive import public_pools
 from .maintenance import status
-from .operations import service, capacity
+from .operations import service, capacity, _read, _exists
 
 STATIC = Path(__file__).parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
@@ -45,6 +45,42 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/app.js": ("app.js", "text/javascript")}
 
 
+def _batch_ref(mode, day, batch, stamp):
+    return _fingerprint([mode, day, batch, _utc(stamp)])
+
+
+def _heads(db, now):
+    """Read committed cursors in one snapshot. No quotes or archives are replayed."""
+    heads = dict(close=None, event=None, tape=None)
+    if not db.exists() or db.stat().st_size == 0:
+        return heads
+    instant = _utc(now)
+    with _read(db) as con:
+        latest = con.execute("""SELECT mode,trade_date,batch_id,as_of FROM runs
+            WHERE mode='historical' OR (mode='daily' AND as_of<=?)
+            ORDER BY as_of DESC,id DESC LIMIT 1""", (instant,)).fetchone()
+        if latest:
+            heads["close"] = _batch_ref(*latest)
+        if _exists(con, "news_events"):
+            event = con.execute("""SELECT rowid,digest FROM news_events
+                WHERE mode!='synthetic' AND imported_at<=? ORDER BY rowid DESC LIMIT 1""",
+                                (instant,)).fetchone()
+            if event:
+                heads["event"] = _fingerprint(list(event))
+        if _exists(con, "study_reports"):
+            report = con.execute("""SELECT id FROM study_reports WHERE recorded_at<=?
+                                  ORDER BY recorded_at DESC,rowid DESC LIMIT 1""", (instant,)).fetchone()
+            if report:
+                heads["study"] = _fingerprint(report[0])
+        if _exists(con, "captures"):
+            tape = con.execute("""SELECT rowid,digest FROM captures
+                WHERE mode!='synthetic' AND as_of<=? ORDER BY rowid DESC LIMIT 1""",
+                               (instant,)).fetchone()
+            if tape:
+                heads["tape"] = _fingerprint([*tape, now.astimezone(CHINA).date().isoformat()])
+    return heads
+
+
 def _catalogue(con, demo, now, focus):
     """Unopened dates are navigation choices only, never a status or a count."""
     index = []
@@ -59,7 +95,7 @@ def _catalogue(con, demo, now, focus):
             raise ValueError("批次日期索引不符")
         if mode == "daily" and parse_timestamp(stamp) > now:
             continue
-        ticket = _fingerprint([mode, day, batch, stamp])
+        ticket = _batch_ref(mode, day, batch, stamp)
         if focus == ticket or not index and focus == "latest":
             active = key, len(index)
         index.append(dict(mode=mode, trade_date=day, as_of=stamp, batch_ref=ticket, catalog_only=True))
@@ -89,6 +125,7 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
         licensed = run.pop("authorization_until", None)
         run.pop("session_evidence", None)
         run["session_scope"] = session_scope(run)
+        run["batch_ref"] = _batch_ref(run["mode"], run["trade_date"], run["batch_id"], run["as_of"])
         run.pop("next_session", None)
         end = parse_timestamp(run["expires_at"])
         if run["mode"] == "daily":
@@ -137,6 +174,9 @@ def handler(db, demo, required_bytes=None):
         demo = demonstration
         business_db = db
         cookie = None
+
+        def archive_heads(self):
+            return _heads(db, datetime.now(timezone.utc))
 
         def log_message(self, *args):
             pass
