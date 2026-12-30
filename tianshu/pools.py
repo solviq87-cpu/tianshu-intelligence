@@ -175,13 +175,17 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
     rows = run["rows"]
     if len({r["entity_id"] for r in rows}) != len(rows) or len({r["signal_id"] for r in rows}) != len(rows):
         raise ValueError("同一批次重复证券或信号")
+    scan = None
+    if market and "raw_scan" in market.get("system_picks", {}).get("payload", {}):
+        from .system_picks import compute_scan
+        scan = compute_scan(run, market["system_picks"], histories or {})
     values = {}
     matches, gaps = _quant(rows, quant_priors or {}, run.get("as_of"))
     values["量化发现"] = matches[:50], gaps
     values["全部命中"] = matches, gaps
     values["十四条件"] = _fourteen(rows)
     for name in ("趋势轨道", "稳态上行", "小阳线"):
-        values[name] = _trend(rows, name)
+        values[name] = _trend(rows, name, scan.get("prescreen") if scan else None)
     if session is not None:
         if (any(session[k] != run[k] for k in ("mode", "trade_date", "batch_id"))
                 or parse_timestamp(session["as_of"]) > parse_timestamp(run["as_of"])):
@@ -199,6 +203,19 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
     else:
         archives, annotations = relay_projections(run, session, relay_reviews, _member)
     values.update(archives)
+    if scan is not None:
+        # market.js:986 uses dashboard-view.js:422, not the owner's watch list.
+        # Keep manual focus visible separately in the same session.
+        from .pool_receipt import missing, projection
+        if "published" in scan:
+            by_key = {r["entity_id"]: r for r in rows}
+            focused = [(by_key[item["entity_id"]], ["原始扫描聚焦，近五日未出现急涨", *item["paths"]])
+                       for item in scan["published"] if item["focused"]]
+            found, notes = projection("重点跟踪", focused, _member, "按同批候选原顺序筛选聚焦股，个人关注另见盘中")
+        else:
+            found, notes = missing("重点跟踪", run, scan["missing"])
+        values.update(found)
+        annotations.update(notes)
     if wash:
         values.update(wash[0])
         annotations.update(wash[1])
@@ -221,6 +238,10 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
             if field not in market:
                 continue
             options = {"previous_day": previous_day} if field == "shortline" else {}
+            if field in ("system_picks", "shortline"):
+                options["scan"] = scan
+            if field == "preseal":
+                options.update(histories=histories or {}, session=session, auction=market.get("auction"))
             if field in ("auction", "momentum"):
                 options.update(session=session, histories=histories or {})
             if field == "reserve":

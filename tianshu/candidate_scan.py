@@ -1,0 +1,308 @@
+"""Cold-start candidate scan from the verified daily series and ordered roster.
+
+Independent calculations for V6_BO 9afcee50, candidate-scan-coverage.js 62–116,
+analysis.js 214–320, 801–851, 1311–1402, 1569–1680, bazi.js 36–394 and
+server.js 5500–5856. No learned adjustments, previous signals or vendor access.
+"""
+
+from collections import defaultdict
+from datetime import date
+from decimal import Decimal
+from fractions import Fraction
+import re
+
+from contracts.observation import parse_timestamp
+from .daily_patterns import _bars, _number, _positive, _profit_info
+from .facts import _check, _previous
+from .pool_receipt import identities, sequence
+from .wash import _profile, _rounded, _volumes
+
+
+class MissingScan(ValueError):
+    """A complete candidate universe could not be established."""
+
+
+def _need(value, message):
+    if value is None:
+        raise MissingScan(message)
+    return value
+
+
+def _fixed(x, places=1):
+    return _rounded(x, places)
+
+
+def _average(values):
+    return sum(values) / len(values)
+
+
+def _gain(row):
+    return 100 * (_positive(row["price"]) / _positive(row["prior"]) - 1)
+
+
+def prescreen(rows, receipts, day):
+    """Union of four stable rankings. Preserve input order on tied ranks."""
+    by_key = {row["entity_id"]: row for row in rows}
+    roster = identities([item["entity_id"] for item in receipts])
+    _check(roster <= by_key.keys() and len({k[-6:] for k in roster}) == len(roster), "初筛名册重复或不符")
+    if roster != by_key.keys():
+        raise MissingScan("缺完整初筛名册")
+    eligible = []
+    for item in receipts:
+        key = item["entity_id"]
+        row = by_key[key]
+        listed = date.fromisoformat(_need(item["listed_on"], "缺上市日期"))
+        age = (date.fromisoformat(day) - listed).days
+        _check(listed.isoformat() == item["listed_on"] and age >= 0, "上市日期不符")
+        cap = _need(_positive(item["float_cap_cny"]), "缺原始流通市值")
+        bar_cap = _positive((row.get("bar") or {}).get("float_cap_cny"))
+        _check(bar_cap is None or bar_cap == cap, "初筛流通市值与日线冲突")
+        name = row["name"]
+        if (re.search(r"^(?:S|\*ST)|退", name, re.I) or "N" in name or "C " in name or age < 30
+                or key[-6:].startswith(("30", "68")) or cap < 4_000_000_000):
+            continue
+        turn = _need(_number(row.get("turnover")), "缺全量换手")
+        _check(turn >= 0, "初筛换手为负")
+        net = _need(_number(item["main_inflow_cny"]), "缺全量主力净额")
+        eligible.append((key, turn, net, _gain(row)))
+    result = {}
+    for group, column, descending, size in (
+        (eligible, 1, True, 300), (eligible, 2, True, 200),
+        ([r for r in eligible if 0 < r[3] <= Fraction(19, 2)], 3, True, 150),
+        ([r for r in eligible if r[3] < 0], 3, False, 220),
+    ):
+        for item in sorted(group, key=lambda r: r[column], reverse=descending)[:size]:
+            result[item[0]] = None
+    return list(result)
+
+
+def _ema(values, window):
+    weight = 2 / (window + 1)
+    result = [values[0]]
+    for value in values[1:]:
+        result.append(value * weight + result[-1] * (1 - weight))
+    return result
+
+
+def _paths(bars, turnover_rank, profit, seals, main, weighted_flow):
+    close = [b["close"] for b in bars]
+    pct = [b["pct"] for b in bars]
+    volume = [b["volume"] for b in bars]
+    price = close[-1]
+    above = price > _fixed(_average(close[-5:]), 2)
+    dif = [a-b for a, b in zip(_ema(close, 12), _ema(close, 26))]
+    dea = _ema(dif, 9)
+    # The reference buckets weeks from the Unix epoch, not ISO Mondays.
+    weeks = {}
+    for b in bars:
+        weeks[(date.fromisoformat(b["trade_date"]) - date(1970, 1, 1)).days // 7] = b["close"]
+    weekly = list(weeks.values())
+    platform = bars[-11:-1]
+    low = min(b["low"] for b in platform)
+    tests = {
+        "温和连阳": profit >= 70 and sum(p > 0 for p in pct[-5:]) >= 3,
+        "高换手": profit >= 70 and turnover_rank <= 300,
+        "涨停基因": profit >= 85 and seals >= 2,
+        "碎阳向上": above and sum(0 < p <= 5 for p in pct[-8:]) >= 5
+                  and 2 <= sum(pct[-8:]) <= 15 and max(pct[-8:]) <= 6,
+        "低位启动": above and price / min(b["low"] for b in bars) < 1.2 and sum(pct[-3:]) > 4
+                  and volume[-1] >= 1.5 * volume[-2],
+        "MACD水上金叉": dif[-2] <= dea[-2] and dif[-1] > dea[-1] > 0,
+        "周线金叉": len(weekly) >= 11 and _average(weekly[-5:]) > _average(weekly[-10:])
+                  and _average(weekly[-6:-1]) <= _average(weekly[-11:-1]),
+        "横盘放量": (max(b["high"] for b in platform) - low)/low < .25
+                  and volume[-1] >= 1.6 * _average(volume[-6:-1]),
+        "筹码峰<11%": profit < 11,
+        "主力吸筹": weighted_flow > 0 and sum(pct[-3:]) < 6,
+        "大单流入": main >= 8 and 0 < pct[-1] < 7,
+    }
+    return [name for name, hit in tests.items() if hit]
+
+
+def _direction(bars, threshold):
+    up = [b["volume"] for b in bars[-10:] if b["pct"] > threshold]
+    down = [b["volume"] for b in bars[-10:] if b["pct"] < -threshold]
+    return up, down
+
+
+def _score(bars, rank, profit, main, flow):
+    today = bars[-1]
+    pct, turn = today["pct"], today["turnover"]
+    zt = [b["pct"] >= b["limit_pct"] - .3 for b in bars[-90:]]
+    n90, n5 = sum(zt), sum(zt[-5:])
+    last = [b["pct"] for b in bars[-3:]]
+    up = sum(x > 0 for x in last)
+    ratio = today["volume"] / _average([b["volume"] for b in bars[-6:-1]])
+    detail = {
+        "3日上涨": (10 if sum(last) <= 12 else 4) if up == 3 else 6 if up == 2 else 0,
+        "3日最大涨幅": 8 if max(last) <= 7 else 4 if max(last) <= 9.9 else 0,
+        "获利筹码": 15 if profit >= 85 else 11 if profit >= 70 else 6 if profit >= 50 else 0,
+        "换手排名": 12 if rank <= 100 else 7 if rank <= 300 else 4 if rank <= 600 else 0,
+        "90日涨停": min(3, n90)*3,
+        "主力净占比": 14 if main >= 10 else 11 if main >= 5 else 6 if main > 0 else 0,
+        "涨幅": 10 if 2 <= pct <= 7 else 5 if 0 < pct < 2 else 0,
+        "今日换手": 5 if 3 <= turn <= 20 else 0,
+        "近5日涨停": 10 if n5 >= 2 else 6 if n5 else 0,
+        "量能比": 5 if ratio <= .7 else 3 if ratio <= 1.3 else 1 if ratio <= 2.5 else 0,
+    }
+    weighted = sum(.6*m + b + s for m, b, s in flow)
+    paths = _paths(bars, rank, profit, n90, main, weighted)
+    volumes = [b["volume"] for b in bars]
+    verdict = _volumes(volumes, [b["pct"] for b in bars])[-1]
+    chip = 2*_profile([b["close"] for b in bars], volumes) + {"bad": -4, "warn": -2}.get(verdict, 0)
+    low = 8 if {"筹码峰<11%", "低位启动", "周线金叉"}.intersection(paths) else 0
+    base = min(100, sum(detail.values()))
+    score = min(100, max(0, base + chip) + low)
+    focused = bool(paths) and all(b["pct"] < b["limit_pct"] - 1 for b in bars[-5:])
+    return dict(points=detail, base=base, chip=chip, low=low, score=score, paths=paths,
+                focused=focused, profit_ratio=str(_fixed(profit)), zt90=n90, turnover_rank=rank)
+
+
+def _position(bars, ma, rising, above, drawdown, gain, volume_ratio, sealed):
+    price = bars[-1]["close"]
+    base = bars[-6]["close"]
+    acceleration = _fixed((price - base)/base*100) >= 15 or _fixed((price - ma)/ma*100) >= 18
+    near = drawdown <= 6
+    stage, score = "趋势中继", 50
+    if acceleration:
+        stage, score = ("高位加速", 22) if near else ("拉升中", 40)
+    if price > 1.005 * max(b["high"] for b in bars[-21:-1]) and (drawdown > 12 or near and not acceleration):
+        stage = "启动位"
+        score += 20 + (6 if volume_ratio >= 1.3 else -6 if volume_ratio < 1 and not sealed else 0)
+    low = min(b["low"] for b in bars[-10:])
+    if (stage == "趋势中继" and gain >= 8 and max(b["high"] for b in bars[-10:])/low - 1 <= .18
+            and low >= ma*.95 and volume_ratio < 1.1):
+        stage, score = "洗盘位", score + 14
+    if stage == "趋势中继" and above and drawdown > 25:
+        stage, score = "底部蓄势", score + 2
+    if not above and not rising:
+        stage, score = "破位整理", score - 20
+    return stage, score
+
+
+def _gate(bars, flow, leaders):
+    close = [b["close"] for b in bars]
+    last, price = bars[-1], close[-1]
+    ma5, ma10, ma20, ma60 = (_average(close[-n:]) for n in (5, 10, 20, 60))
+    rising = ma20 >= .998 * _average(close[-21:-1])
+    top = max(b["high"] for b in bars[-60:])
+    low = min(b["low"] for b in bars[-10:])
+    drawdown = _fixed((top - price)/top*100)
+    gain = _fixed((price-close[-21])/close[-21]*100)
+    ratio = _fixed(last["volume"]/_average([b["volume"] for b in bars[-20:]]), 2)
+    trend = 50 + (18 if ma5 > ma10 > ma20 else -18 if ma5 < ma10 < ma20 else 0)
+    trend += (10 if rising else -12) + (6 if price > ma60 else -6)
+    trend += 10 if low >= .97*ma20 else -12 if low < .9*ma20 else 0
+    if drawdown > 35:
+        trend -= 14
+    if (last["high"] - max(last["open"], price))/last["high"]*100 >= 3 and last["pct"] > 3:
+        trend -= 8
+    trend += 10 if len(leaders) >= 2 else 2 if leaders else 0
+    trend += 4 if leaders and max(leaders) >= 5 else 0
+    net = [v[0] for v in flow]
+    fund = 50 + (16 if sum(net) > 0 else -18 if sum(net) < 0 else 0)
+    fund += 8 if min(net) > 0 else -8 if max(net) < 0 else 0
+    seals = [b["pct"] >= b["limit_pct"] - .3 for b in bars[-20:]]
+    big = sum(b["pct"] >= 5 and not sealed for b, sealed in zip(bars[-20:], seals))
+    fund += 12 if sum(seals) >= 2 else 7 if any(seals) else 8 if big >= 3 else 3 if big else 0
+    if any(a["pct"] < -2 and b["pct"] > 1.5 for a, b in zip(bars[-11:], bars[-10:])):
+        fund += 8
+    fund += 8 if ratio >= 1.5 and last["pct"] > 0 else -4 if ratio < .7 and not seals[-1] else 0
+    if drawdown <= 6 and gain >= 15:
+        fund -= 8
+    rounded = _fixed(ma20, 2)
+    stage, position = _position(bars, rounded, rising, price > ma20, drawdown, gain, ratio, seals[-1])
+    support = 50
+    up, down = _direction(bars, .5)
+    if min(len(up), len(down)) >= 2:
+        support += 16 if _average(down) < .8*_average(up) else -14 if _average(down) > 1.2*_average(up) else 0
+    support += 12 if low >= .98*rounded else -10 if low < .92*rounded else 0
+
+    def shadow(b):
+        return (min(b["close"], b["open"]) - b["low"])/b["high"]*100
+    if last["high"] > last["low"]:
+        location = (price - last["low"])/(last["high"] - last["low"])
+        support += 14 if location >= .7 and shadow(last) >= 1.5 else -12 if location <= .3 else 0
+    support += 10 if sum(shadow(b) >= 2 for b in bars[-10:]) >= 3 else 0
+    dims = {k: min(100, max(0, v)) for k, v in
+            dict(trend=trend, fund=fund, position=position, support=support).items()}
+    total = 3*(dims["trend"] + dims["fund"]) + 2*(dims["position"] + dims["support"])
+    cap = {"高位加速": 520, "破位整理": 450}
+    return dict(dims=dims, stage=stage, gate_tenths=min(cap.get(stage, 1000), total), veto=stage in cap)
+
+
+def _window(row, item, history, day, cutoff):
+    bars = _bars(history[-95:], row, day, cutoff)
+    if len(bars) != 95 or any(not b["volume"] or b["turnover"] is None or not b["limit_pct"]
+                              or not b["prior"] for b in bars):
+        raise MissingScan("缺同股完整95日不复权日线、换手或适用限幅")
+    for a, b in zip(bars, bars[1:]):
+        _check(a["trade_date"] == _previous(b["trade_date"]) and a["close"] == b["prior"],
+               "精选窗口价格或日历断档")
+    flows = _need(item["funds"], "缺三日资金原件")
+    _check(isinstance(flows, list) and len(flows) == 3, "资金窗口必须为相邻三日")
+    flow = []
+    fields = ("main_net_cny", "big_net_cny", "super_net_cny")
+    for raw, bar in zip(flows, bars[-3:]):
+        _check(isinstance(raw, dict) and raw.keys() == {"trade_date", *fields}
+               and raw["trade_date"] == bar["trade_date"], "资金窗口与本批日期冲突")
+        flow.append(tuple(_need(_number(raw[k]), "三日大单资金缺证") for k in fields))
+    _check(flow[-1][0] == _number(item["main_inflow_cny"]), "当日主力净额与三日窗口冲突")
+    main = _need(_number(item["main_pct"]), "主力净占比缺证")
+    amount = _need(_positive(row.get("amount")), "缺收盘成交额")
+    _check(abs(main) <= 100 and abs(main-flow[-1][0]*100/amount) <= Fraction(1, 200), "主力净占比与成交额冲突")
+    profit, _ = _profit_info(bars, {})
+    numeric = [{k: float(v) if isinstance(v, Fraction) else v for k, v in b.items()} for b in bars]
+    return numeric, float(profit), float(main), [tuple(map(float, line)) for line in flow]
+
+
+def rebuild(run, raw, rows, sealed, histories):
+    """Publish once for both pools. Lack of model state never implies a cold start."""
+    _check(isinstance(raw, dict) and raw.keys() == {"universe", "model_state"}, "原始扫描字段不符")
+    if raw["model_state"] != "cold":
+        raise MissingScan("仅可复算明确无路径学习调整且尚无模型基线的冷启动，学习态须有同版本模型证据")
+    inputs = _need(sequence(raw["universe"]), "缺原始有序全量行情")
+    required = {"entity_id", "listed_on", "float_cap_cny", "main_pct", "main_inflow_cny", "funds"}
+    _check(all(isinstance(i, dict) and i.keys() == required for i in inputs), "原始扫描须逐股提供原始字段")
+    day = run["trade_date"]
+    roster = prescreen(run["rows"], inputs, day)
+    cutoff = parse_timestamp(run["as_of"])
+    by_key = {i["entity_id"]: i for i in inputs}
+    data = {k: _window(rows[k], by_key[k], histories.get(k, []), day, cutoff) for k in roster}
+    leaders = defaultdict(list)
+    for k in sealed:
+        leaders[rows[k]["sector"]].append(_gain(rows[k]))
+
+    def turnover(key):
+        return sum(b["turnover"] for b in data[key][0][-2:])
+    scored, inflow, positive = [], set(), set()
+    for rank, k in enumerate(sorted(roster, key=turnover, reverse=True), 1):
+        bars, profit, main, flow = data[k]
+        entry = _score(bars, rank, profit, main, flow)
+        entry["entity_id"] = k
+        scored.append(entry)
+        if flow[-1][0] > 0:
+            positive.add(k)
+        if k in positive or sum(f[0] for f in flow) > 0:
+            inflow.add(k)
+
+    def qualifies(item):
+        paths = item["paths"]
+        threshold = 58 if set(paths) - {"温和连阳", "高换手", "涨停基因"} else 65
+        return paths and item["score"] >= threshold and item["entity_id"] in inflow
+    # The original stable sort precedes low-position adjustments as well.
+    scored.sort(key=lambda c: (c["focused"], min(100, max(0, c["base"] + c["chip"])), Decimal(c["profit_ratio"])), reverse=True)
+    scored.sort(key=lambda c: (c["focused"], c["score"], Decimal(c["profit_ratio"])), reverse=True)
+    chosen = [c for c in scored if qualifies(c)]
+    if not chosen:
+        chosen = [c for c in scored if c["score"] >= 70 and (c["paths"] or c["entity_id"] in positive)]
+    survivors = []
+    for c in chosen[:80]:
+        key = c["entity_id"]
+        bars, _, _, flow = data[key]
+        c.update(_gate(bars, flow, leaders[rows[key]["sector"]]))
+        if not c["veto"]:
+            survivors.append(c)
+    survivors.sort(key=lambda c: (not c["focused"], -c["gate_tenths"], -c["score"], c["entity_id"][-6:]))
+    # The original secondary fallback cannot admit unjudged securities.
+    return dict(prescreen=roster, scored=scored, published=survivors[:50], sealed=sealed)

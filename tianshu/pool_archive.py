@@ -47,6 +47,9 @@ def validate_market_packets(market, close, verified, known, replay):
     for key, fields in scope.items():
         if key not in market:
             continue
+        raw = {"system_picks": "raw_scan", "preseal": "snapshots"}.get(key)
+        if raw and raw in market[key]["payload"]:
+            fields = MARKET_FIELDS + (raw,)
         p = _bound_payload(market[key], market, "CN:market:A", fields, close, verified, known, replay)
         if key != "frontier":
             observed = sequence(p["current_seals"])
@@ -86,6 +89,11 @@ def _closing_facts(market, evidence):
     if "relay" in market:
         for item in sequence(market["relay"]["payload"]["boards"]) or ():
             for field in ("streak", "main_inflow_cny", "main_pct"):
+                bind(item["entity_id"], field, item[field])
+    raw = market.get("system_picks", {}).get("payload", {}).get("raw_scan")
+    if raw is not None:
+        for item in sequence(raw["universe"]) or ():
+            for field in ("float_cap_cny", "main_inflow_cny", "main_pct"):
                 bind(item["entity_id"], field, item[field])
     if "shortline" in market:
         p = market["shortline"]["payload"]
@@ -347,6 +355,8 @@ def capture_pools(con, run_id, run, session):
         source = data["market"]
         frontier = prepare_frontier(source.get("frontier"), run)
         histories, samples, sources, movements = {}, {}, {}, {}
+        raw_scan = "raw_scan" in source.get("system_picks", {}).get("payload", {})
+        raw_preseal = "snapshots" in source.get("preseal", {}).get("payload", {})
         _closing_facts(source, evidence)
         if "momentum" in source:
             _verify_intraday(con, run, source["momentum"], session)
@@ -368,8 +378,8 @@ def capture_pools(con, run_id, run, session):
             bar = _bar_for(row, quotes[entity])
             current = _bar(run, row, bar)
             window = prior_bars(con, run, row, sources=sources) + [current] if current else []
-            if any(k in source for k in ("reserve", "auction", "momentum", "relay")):
-                histories[entity] = window[-61:]
+            if raw_scan or raw_preseal or any(k in source for k in ("reserve", "auction", "momentum", "relay")):
+                histories[entity] = window[-95:] if raw_scan else window[-61:]
             if current:
                 record = (run["mode"], entity, run["trade_date"], _utc(run["as_of"]), _canonical(current))
                 con.execute("INSERT INTO pool_bars VALUES(?,?,?,?,?,?)", (run_id, *record))

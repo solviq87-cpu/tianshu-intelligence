@@ -1,0 +1,101 @@
+"""Isolated raw-input checks, using synthetic daily bars and dated flows only."""
+
+from copy import deepcopy
+from decimal import Decimal
+from unittest import TestCase
+
+from tianshu.facts import _previous
+from tianshu.pools import project_pools
+from tests.test_system_picks import DAY, at, listed
+
+
+def sample():
+    days = [DAY]
+    for _ in range(94):
+        days.insert(0, _previous(days[0]))
+    rows, quotes, histories = [], [], {}
+    # Gradual rises, a fast run-up, a declining close and a cap exclusion.
+    for i, changes in enumerate(([8, 9, 12, 13, 23], [0, 0, 8, 9, 8], [10, 7, 9, 20, 25],
+                                 [45, 45, 45, 45, 45], [-25, -25, -25, -25, -25], [5]*5)):
+        key = f"SH:stock:9900{i:02}"
+        bars = histories[key] = []
+        cents = 1000
+        for day, change in zip(days, [0]*90 + changes):
+            prior = cents
+            cents += change
+            def money(n):
+                return str(Decimal(n)/100)
+            bars.append(dict(entity_id=key, trade_date=day, prior=money(prior), close=money(cents),
+                             open=money(prior), high=money(max(cents, prior)+8), low=money(min(cents, prior)-8),
+                             volume=30000000, amount=300000*cents, turnover=6, limit_pct=10))
+        last = bars[-1]
+        rows.append(dict(entity_id=key, price=last["close"], prior=last["prior"], name=f"合成{i}", sector="合成",
+                         signal_id=f"sig{i}", bar=last, source_time=at("15:00"), status="eligible",
+                         turnover="6", amount=str(last["amount"]), reasons=[],
+                         risk=[[field, "clear", "合成"] for field in ("市场", "板块", "公告")]))
+        main = (12, 6, 4, 14, -5, 9)[i]
+        net = last["amount"] * main // 100
+        quotes.append(dict(entity_id=key, listed_on="2020-01-02", float_cap_cny=5000000*cents if i != 5 else 3000000000,
+                           main_pct=main, main_inflow_cny=net, funds=[
+                               dict(trade_date=d, main_net_cny=net, big_net_cny=net, super_net_cny=0)
+                               for d in days[-3:]]))
+    run = dict(mode="synthetic", trade_date=DAY, batch_id="batch", as_of=at("16:00"), rows=rows,
+               breadth=dict(universe_size=len(rows), qualified_observed=len(rows)))
+    base = dict(entity_id="CN:market:A", mode="synthetic", trade_date=DAY, batch_id="batch", upstream="sample",
+                evidence_ref="sample", known_at=at("15:40"), universe_count=len(rows), observed_count=len(rows),
+                current_seals=listed([]))
+    def packet(**fields):
+        return dict(schema_version=0, entity_id="CN:market:A", quality="available", source="synthetic",
+                    source_time=at("15:20"), received_time=at("15:30"), payload=dict(base, **fields))
+    market = dict(system_picks=packet(raw_scan=dict(universe=listed(quotes), model_state="cold")),
+                  shortline=packet(previous_date=days[-2], previous_seals=listed([]), preselection=None,
+                                   limit_down_count=0, candidates=None))
+    return run, market, histories
+
+
+def project(run, market, histories):
+    pools = project_pools(run, market=market, histories=histories, previous_day=_previous(DAY))
+    return {p["name"]: p for p in pools}
+
+
+class RawScan(TestCase):
+    def test_cold_publication_risk_veto_and_distinct_rankings(self):
+        args = sample()
+        before = deepcopy(args)
+        result = project(*args)
+        self.assertEqual(args, before)
+        picks, short = result["系统精选"], result["短线信号"]
+        self.assertEqual([r["signal_id"] for r in picks["members"]], ["sig0", "sig1", "sig2"])
+        self.assertEqual([r["signal_id"] for r in short["members"]], ["sig0", "sig2", "sig1"])
+        self.assertEqual([r["signal_id"] for r in result["重点跟踪"]["members"]], ["sig0", "sig2", "sig1"])
+        # Checked against the fixed pure calculations at 9afcee50.
+        self.assertEqual([(r["entity_id"][-1], r["base"], r["chip"], r["low"], r["score"],
+                           r.get("gate_tenths")) for r in picks["scan"]], [
+            ("3", 77, 2, 0, 79, 520), ("0", 77, 2, 0, 79, 768), ("1", 69, 2, 8, 79, 728),
+            ("2", 69, 2, 0, 71, 768), ("4", 28, 0, 8, 36, None)])
+        self.assertEqual(picks["scan"][0]["stage"], "高位加速")
+        self.assertTrue(picks["scan"][0]["veto"])
+        self.assertEqual(picks["scan"][1]["dims"], dict(trend=94, fund=74, position=70, support=62))
+        self.assertEqual(picks["scan"][1]["paths"], ["温和连阳", "高换手", "碎阳向上", "主力吸筹", "大单流入"])
+        args[0]["rows"][0]["risk"][2][1] = "block"
+        args[0]["rows"][0]["status"] = "blocked"
+        result = project(*args)
+        self.assertEqual([r["signal_id"] for r in result["系统精选"]["members"]], ["sig1", "sig2"])
+        self.assertEqual(result["重点跟踪"]["inactive"][0]["signal_id"], "sig0")
+        self.assertEqual(result["短线信号"]["inactive"][0]["signal_id"], "sig0")
+
+    def test_missing_model_window_and_forged_results(self):
+        run, market, history = sample()
+        raw = market["system_picks"]["payload"]["raw_scan"]
+        raw["model_state"] = "trained"
+        self.assertEqual(project(run, market, history)["系统精选"]["state"], "missing")
+        raw["model_state"] = "cold"
+        key = run["rows"][0]["entity_id"]
+        self.assertEqual(project(run, market, history | {key: history[key][1:]})["短线信号"]["state"], "missing")
+        market["shortline"]["payload"]["candidates"] = listed([])
+        with self.assertRaises(ValueError):
+            project(run, market, history)
+        market["shortline"]["payload"]["candidates"] = None
+        raw["universe"]["items"][0]["score"] = 99
+        with self.assertRaises(ValueError):
+            project(run, market, history)
