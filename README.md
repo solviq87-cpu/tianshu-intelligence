@@ -44,6 +44,7 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 - `automated_collection`、`local_analysis_and_archive`、`no_added_cost` 必须逐项核实为真。填写 `evidence_ref`、含时区的 `valid_from` 与 `valid_until`、`sources` 全部允许的来源与上游、`batch_id` 批次名（与交易日联合定位）、`daily_at` 北京时间收盘后取数时刻、`retry_seconds` 失败退避基数、`timeout_ms` 请求时限、`max_bytes` 每份回复字节上限。
 - `routes` 分别设置 context、daily、reference。每路提供 `url`、`source`、`upstream`、`daily_limit` 日请求上限、`min_interval_ms` 最短请求间隔。同上游共享额度，失败也占用。仅向已核准的 HTTPS 地址或本机 127.0.0.1 明确端口发 GET，附 trade_date、batch_id、mode=daily。不接收重定向、地址凭据、付费连接或由响应指定的下一跳。
 - 来源按应用 JSON 合同返回数据。context 提供原授权格式中的 calendar 和 master，休市仅回 calendar。daily 提供 snapshot 和 quote_origin，支持原有日线快照内沪深收盘原表。独立 reference 提供原核对表的 session_close、as_of、closes、reference_closes、benchmark。各自须有真实原件、上游及接收证据。主源不能决定独立基准价格。远端不能声明本机获准。
+- 日线或核价另有获准备用时，在 routes 中分别选填 `daily_fallback` 或 `reference_fallback`，字段和响应合同与对应主路相同。报价、核价和各备用的来源、上游和请求入口必须相互独立。启用封板时核价备用也须独立于封板源。主路限流、超时、网络不可达或返回 502、503、504 时仅补未收到的那一路，按实际请求扣减各自额度并检查最短间隔。只接受同批完整原件，按实际来路和首次接收时刻恢复。缺行、错时、错源、核价冲突不能靠换源放行，禁止拼接不同来源后宣称单一原件。
 - 本机首次收齐时间用于当日判定。任一路缺证或冲突不出正式结果。通过后原规则、风险、选股、收盘复盘和具备依据的次日计划一同冻结。超时或限流按预算补缺，完整原件冲突暂停本批核实。当日重启沿用同一配置和原库。不要删除、替换或随业务库回滚同目录 runtime 下的私有额度和到件记录。按许可保管及到期处理原件、摘要和时刻。
 
 有权随收盘名册接收封板原件时，另设 `closing_at`，须在北京时间 15 点起、daily_at 之前。届时只提前发出当日 context 请求，附 `closing=1`，日线时刻复用该次名册。响应可同时给出 `closing`，包含原盘中格式的收盘日历 calendar、名册 master 和 observations。日历须含当日规则版本及收盘阶段。观测只接同日同批、同来源和上游的 close，不填 received_time，本机记首次实收。若接力榜已在本机收到封板前生成，不能倒填接力依据。见[从日线回包到复盘及接力池](tests/test_relay.py)。
