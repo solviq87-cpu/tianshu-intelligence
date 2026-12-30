@@ -308,6 +308,7 @@ $("list").onclick=e=>{
 };
 $("details").onclick=e=>{
   const b=e.target.closest("[data-tab]");
+  if(chartRequest&&b&&Number(b.dataset.tab)===tab)return;
   if(b){pinned=true;tab=Number(b.dataset.tab);renderDetails();}
 };
 let expiryTimer, loadRequest, nextRead=Infinity;
@@ -315,15 +316,20 @@ function inspectingBatch(){
   return !!run&&(pinned||!!priorPage||section==="lookup"||
     section==="home"&&(filter!=="all"||$("search").value!==""||!!$("details").querySelector("details[open]")));
 }
-function followArchive(heads){
+function followArchive(heads,resume=null){
   // Use the existing paired heartbeat. A new quote does not invalidate
   // daily history, and an active intraday view already has its own clock.
-  if(!heads||$("reload").disabled)return;
+  if(!heads||(!resume&&$("reload").disabled))return;
   const previous=accessState.heads;
   const keep=inspectingBatch();
   const next=heads.close!==((keep?runs[0]:run)?.batch_ref??null);
   if(next||heads.event!==previous?.event){
     load(!next||keep,null,false,heads);
+    return;
+  }
+  if(resume&&resume.section===section){
+    render(resume);
+    accessState.heads=heads;
     return;
   }
   if((heads.study!==previous?.study && ["learning","outbox"].includes(section)) ||

@@ -1,5 +1,18 @@
 "use strict";
-let accessState, accessTimer, deviceRequest, exiting=false;
+let accessState, accessTimer, deviceRequest, pausedView, exiting=false;
+function pauseWorkspace(){
+  // An unchanged capture can expire while the tab is hidden or offline.
+  // Pause this tab's reads only. The server continues collecting.
+  if(!pausedView&&(section==="session"||section==="tracking"||
+      section==="lookup"&&lookupScope==="session")){
+    pausedView=rememberPage();
+    workspaceRequest?.abort();
+    clearTimeout(workspaceTimer);workspaceTimer=null;
+    $("workspace-view").hidden=true;
+  }
+  $("device-dialog").close();
+  $("app-window").hidden=true;
+}
 function leaveWorkspace(){
   if(exiting)return;
   exiting=true;
@@ -37,11 +50,11 @@ async function checkDevice(){
     if(info.state!=="paired"||info.expires_at!==accessState.expires_at)return leaveWorkspace();
     $("private-gate").hidden=true;
     $("app-window").hidden=false;
-    followArchive(info.heads);
+    followArchive(info.heads,pausedView);
+    pausedView=null;
   }catch{
     if(exiting||request.signal.aborted||document.hidden)return;
-    $("device-dialog").close();
-    $("app-window").hidden=true;
+    pauseWorkspace();
     $("private-gate").hidden=false;
     $("pair-form").hidden=true;
     $("pair-message").textContent="暂时无法核对设备，已暂停显示。连接恢复后将自动核对。";
@@ -112,8 +125,7 @@ document.addEventListener("DOMContentLoaded",()=>{
 document.addEventListener("visibilitychange",()=>{
   if(accessState?.state!=="paired")return;
   if(document.hidden){
-    $("device-dialog").close();
-    $("app-window").hidden=true;
+    pauseWorkspace();
     clearTimeout(accessTimer);
     deviceRequest?.abort();
   }else checkDevice();

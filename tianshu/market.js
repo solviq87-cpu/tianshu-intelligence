@@ -124,9 +124,11 @@ function renderChart(batch,row){
     '<button data-period="'+key+'" aria-pressed="'+(key===requested)+'">'+name+'</button>').join("")+'</div><div id="plot" aria-live="polite"><p class="muted">读取同一证券的留档…</p></div>';
   const output=$("plot");
   holder.querySelector(".price-basis").onclick=e=>{
+    if(chartRequest===request&&e.target.dataset.basis===basis)return;
     if(e.target.dataset.basis){chartBasis=e.target.dataset.basis;renderChart(batch,row);}
   };
   holder.querySelector(".timeframes").onclick=e=>{
+    if(chartRequest===request&&e.target.dataset.period===requested)return;
     if(e.target.dataset.period){period=e.target.dataset.period;renderChart(batch,row);}
   };
   const query=new URLSearchParams({signal:row.signal_id,snapshot:row.snapshot_id,period:requested,basis});
@@ -138,7 +140,8 @@ function renderChart(batch,row){
     if(series.entity_id!==row.entity_id||series.basis!==basis||series.period!==requested||series.trade_date!==batch.trade_date||
         series.as_of!==batch.as_of||series.mode!==batch.mode)throw Error();
     drawSeries(series,output,batch,row);
-  }).catch(()=>{if(chartRequest===request)output.textContent="本批图表读取失败，请重新读取留档。";});
+  }).catch(()=>{if(chartRequest===request)output.textContent="本批图表读取失败，请重新读取留档。";})
+    .finally(()=>{if(chartRequest===request)chartRequest=null;});
 }
 function drawSeries(series,output,batch,row){
   const notes=series.notes.map(t=>'<p class="muted">'+esc(t)+'</p>').join("");
