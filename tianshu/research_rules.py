@@ -186,6 +186,50 @@ def _indicator(x):
     return Decimal.from_float(x).quantize(Decimal(".0001"), context=Context(prec=300, rounding=ROUND_HALF_UP))
 
 
+def _price_indicators(bars, price):
+    """Supply the same research fields as dated observations, each on its own window."""
+    # Only the two consecutive MACD values need 27 complete candles. A gap
+    # invalidates every window crossing it. Never skip a day to fill a gap.
+    if not 10 <= len(bars) <= 5000:
+        return {}
+    start = next((i + 1 for i in range(len(bars) - 1, -1, -1) if not bars[i]["volume"]), 0)
+    if len(bars) - start < 10:
+        return {}
+    data = [float(b["close"]) for b in bars[start:]]
+    result = {}
+    ma5, ma10 = _indicator(sum(data[-5:]) / 5), _indicator(sum(data[-10:]) / 10)
+    if min(ma5, ma10) > 0:
+        result["ma5_over_10"] = Fraction(ma5) / Fraction(ma10)
+        result["close_over_10"] = price / Fraction(ma10)
+    if len(data) >= 15:
+        moves = [b - a for a, b in zip(data[-15:-1], data[-14:])]
+        up, down = sum(max(m, 0.0) for m in moves), sum(max(-m, 0.0) for m in moves)
+        rsi = 100 - 100 / (1 + up / down) if down else (100.0 if up else 50.0)
+        result["rsi14"] = _indicator(rsi)
+    if len(data) >= 20:
+        mean = sum(data[-20:]) / 20
+        ma20 = _indicator(mean)
+        if min(ma10, ma20) > 0:
+            result["ma10_over_20"] = Fraction(ma10) / Fraction(ma20)
+            result["close_over_20"] = price / Fraction(ma20)
+        band = mean + 2 * (sum((v - mean)**2 for v in data[-20:]) / 20)**0.5
+        if band > 0:
+            result["close_over_upper_band"] = price / Fraction(band)
+        result["drawdown_20_pct"] = 100 * (price / max(b["close"] for b in bars[-20:]) - 1)
+    if len(data) < 27 or start:
+        return result
+    fast = slow = data[0]
+    signal = hist = 0
+    for value in data:
+        fast = 2 * value / 13 + (1 - 2 / 13) * fast
+        slow = 2 * value / 27 + (1 - 2 / 27) * slow
+        diff = fast - slow
+        signal = 2 * diff / 10 + (1 - 2 / 10) * signal
+        previous, hist = hist, 2 * (diff - signal)
+    result.update(macd_hist=_indicator(hist), prior_macd_hist=_indicator(previous))
+    return result
+
+
 def _technical(bars):
     # Range, prior highs and volume do not depend on the MACD warm-up.
     if not bars:
@@ -208,34 +252,7 @@ def _technical(bars):
             result[f"close_over_prior_{n}_high"] = price / max(b["high"] for b in bars[-n-1:-1])
     if len(bars) >= 6 and all(b["volume"] and b.get("action", "none") == "none" for b in bars[-6:]):
         result["volume_ratio"] = _indicator(observed_volume_ratio(bars, research=True))
-    if len(bars) < 27 or len(bars) > 5000 or not all(b["volume"] is not None for b in bars):
-        return result
-    data = [float(b["close"]) for b in bars]
-    ma = {n: _indicator(sum(data[-n:]) / n) for n in (5, 10, 20)}
-    if min(ma.values()) <= 0:
-        return result
-    fast = slow = data[0]
-    signal = hist = 0
-    for value in data:
-        fast = 2 * value / 13 + (1 - 2 / 13) * fast
-        slow = 2 * value / 27 + (1 - 2 / 27) * slow
-        diff = fast - slow
-        signal = 2 * diff / 10 + (1 - 2 / 10) * signal
-        previous, hist = hist, 2 * (diff - signal)
-    moves = [b - a for a, b in zip(data[-15:-1], data[-14:])]
-    up, down = sum(max(m, 0.0) for m in moves), sum(max(-m, 0.0) for m in moves)
-    rsi = 100 - 100 / (1 + up / down) if down else (100.0 if up else 50.0)
-    m = sum(data[-20:]) / 20
-    band = m + 2 * (sum((v - m)**2 for v in data[-20:]) / 20)**0.5
-    result.update({
-        "ma5_over_10": Fraction(ma[5]) / Fraction(ma[10]),
-        "ma10_over_20": Fraction(ma[10]) / Fraction(ma[20]),
-        "close_over_20": price / Fraction(ma[20]), "close_over_10": price / Fraction(ma[10]),
-        "macd_hist": _indicator(hist), "prior_macd_hist": _indicator(previous),
-        "close_over_upper_band": price / Fraction(band),
-        "rsi14": _indicator(rsi),
-        "drawdown_20_pct": 100 * (price / max(b["close"] for b in bars[-20:]) - 1),
-    })
+    result.update(_price_indicators(bars, price))
     return result
 
 

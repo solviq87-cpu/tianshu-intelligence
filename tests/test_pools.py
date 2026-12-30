@@ -262,6 +262,31 @@ class DailyPools(TestCase):
             self.assertFalse(stale[name]["members"][0]["active"])
         self.assertTrue(all(e["active"] for e in events))
 
+    def test_research_windows_neither_wait_for_macd_nor_bridge_incomplete_bars(self):
+        bars = candles(27)
+        bars[-1].update(close="10.4", high="10.5")
+        for n in (9, 10, 14, 15, 19, 20, 26, 27):
+            with self.subTest(days=n):
+                row = analyzed(bars[-n:])
+                self.assertIs(get(row, "研究", "均线多头"), True if n >= 20 else None)
+                self.assertIs(get(row, "研究", "MACD转强"), True if n == 27 else None)
+                results = {r["name"]: r["reasons"] for r in row["patterns"] if r["group"] == "研究"}
+                self.assertEqual("缺少证据" in results["均线多头"][0], n < 10)
+                self.assertEqual("缺少证据" in results["超跌修复"][1], n < 15)
+                self.assertFalse(views(batch(row))["全部命中"]["members"])
+        for missing in (None, 0):
+            with self.subTest(volume=missing):
+                bars[-20]["volume"] = missing
+                row = analyzed(bars)
+                self.assertIsNone(get(row, "研究", "均线多头"))
+                self.assertIsNone(get(row, "研究", "MACD转强"))
+                bars[-20]["volume"] = 10000
+                bars[-21]["volume"] = missing
+                row = analyzed(bars)
+                self.assertTrue(get(row, "研究", "均线多头"))
+                self.assertIsNone(get(row, "研究", "MACD转强"))
+                bars[-21]["volume"] = 10000
+
     def test_research_age_is_per_rule_and_not_a_signal(self):
         r = [packet("leader_rank", 1, "rank"),
              packet("daily_return_pct", D(2), "percent"), packet("volume_ratio", D("1.5"), "ratio"),

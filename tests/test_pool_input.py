@@ -317,8 +317,11 @@ class PoolInputTests(TestCase):
         data["observations"][0]["payload"]["close_cny_unadjusted"] = ref["closes"][stock["entity_id"]] = price
         stock["bar"]["payload"].update(close=price, low=10)
         stock["amount"] = 21_000_000
-        for field, claim in (("close_location", "0.9"), ("close_over_prior_20_high", "1.05")):
-            stock["research"] = [research_packet(stock, field, Decimal(claim), "ratio")]
+        for field, claim, unit in (("close_location", "0.9", "ratio"),
+                                   ("close_over_prior_20_high", "1.05", "ratio"),
+                                   ("ma5_over_10", "0.9", "ratio"), ("rsi14", "30", "score"),
+                                   ("drawdown_20_pct", "-18", "percent")):
+            stock["research"] = [research_packet(stock, field, Decimal(claim), unit)]
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "冲突"):
                 save(self.db, analyze(data, ref, NOW, permit, db=self.db), NOW)
 
@@ -342,6 +345,8 @@ class PoolInputTests(TestCase):
                 rules = {p["name"]: p for p in pool["rows"][0]["patterns"]}
                 self.assertTrue(rules["换手承接"]["hit"])
                 self.assertIsNone(rules["MACD转强"]["hit"])
+                self.assertIs(rules["均线多头"]["hit"], None if split else True)
+                self.assertIs(rules["超跌修复"]["hit"], None if split else False)
                 self.assertIs(rules["平台突破"]["hit"], None if split else True)
                 self.assertEqual("缺少证据" in rules["平台突破"]["reasons"][0], split)
 
