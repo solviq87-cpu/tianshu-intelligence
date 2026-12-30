@@ -39,7 +39,7 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 
 在设置的「批次与本机性能」可核对调度状态、最近任务和下次检查时间。停止时在本人终端执行 `python3 -B -m tianshu schedule --stop --db private/tianshu.sqlite`，再用 status 确认已停止。停止请求只针对本库本次启动，正在读取时须等响应或超时。配置移除、变更或许可到期后停止继续采集。本人恢复身份后，原调度授权随之失效。在途请求仍须等待响应或超时，失效后的回包不纳入本批。请用新口令重新核准启动。异常退出后缺少进程锁会显示状态待核。重启主机或系统清退会话进程后需本人重新核准启动。不加 --background 为前台运行，Ctrl+C 停止。改用 --once 仅处理当前到期的一轮。
 
-没有内置供应商、密钥或默认授权。配置需放在本人私有目录，普通文件权限 0600。按 [隔离接口用例](tests/test_collection.py) 中的 `inputs` 核对格式，虚构来源及许可不能用于真实业务。
+来源默认关闭，未内置密钥或授权。配置需放在本人私有目录，普通文件权限 0600。按 [隔离接口用例](tests/test_collection.py) 中的 `inputs` 核对格式，虚构来源及许可不能用于真实业务。
 
 - `automated_collection`、`local_analysis_and_archive`、`no_added_cost` 必须逐项核实为真。填写 `evidence_ref`、含时区的 `valid_from` 与 `valid_until`、`sources` 全部允许的来源与上游、`batch_id` 批次名（与交易日联合定位）、`daily_at` 北京时间收盘后取数时刻、`retry_seconds` 失败退避基数、`timeout_ms` 请求时限、`max_bytes` 每份回复字节上限。
 - `routes` 分别设置 context、daily、reference。每路提供 `url`、`source`、`upstream`、`daily_limit` 日请求上限、`min_interval_ms` 最短请求间隔。同上游共享额度，失败也占用。仅向已核准的 HTTPS 地址或本机 127.0.0.1 明确端口发 GET，附 trade_date、batch_id、mode=daily。不接收重定向、地址凭据、付费连接或由响应指定的下一跳。
@@ -50,6 +50,15 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 有权随收盘名册接收封板原件时，另设 `closing_at`，须在北京时间 15 点起、daily_at 之前。届时只提前发出当日 context 请求，附 `closing=1`，日线时刻复用该次名册。响应可同时给出 `closing`，包含原盘中格式的收盘日历 calendar、名册 master 和 observations。日历须含当日规则版本及收盘阶段。观测只接同日同批、同来源和上游的 close，不填 received_time，本机记首次实收。若接力榜已在本机收到封板前生成，不能倒填接力依据。见[从日线回包到复盘及接力池](tests/test_relay.py)。
 
 程序沿用已有盘中原件，将核准的收盘观测、选股与复盘一起提交。价格、适用前收、证券身份、封板成交额或限价冲突时整批拒绝。没有提供收盘原件时沿用原路径，缺封板证据的股票不会仅凭盘中触及涨停计入梯队。
+
+### 同花顺 Financial-API（可选）
+
+适配依据为[官方接口说明](https://github.com/Hithink-Tech-Org/Financial-API/tree/cb8ea21d0a66863ab5824921a38a34d9c58e534f/docs/api)。[合成联调用例](tests/test_ths_schedule.py)只验证程序，实际许可、额度、字段质量和到件时效须另核。先核实允许自动读取、分析、留档和零新增费用，再在上述私有配置中启用。
+
+- 加入 `financial_api`，只含 `key_file`（本人私有目录下 0600 普通文件绝对路径，单行密钥）、`valid_seconds`（按获准时效取 1 至 86400 的整数秒，原 15 秒及时性标准不变）、`auction`（只有获准竞价及盘中主路才设为 true）。密钥仅经白名单 HTTPS 请求头传送，不写入配置正文或命令行。更换密钥后重新核准启动。
+- 将 `fuyao.aicubes.cn` 列入 `sources`，相应路由的 `source` 和 `upstream` 均填该域名。日线 `daily.url` 用 `https://fuyao.aicubes.cn/api/a-share/prices/historical-batch`。盘中 `primary.url` 用 `https://fuyao.aicubes.cn/api/a-share/prices/snapshot`，`intraday.refresh.batch_size` 设为 1。平台按自身协议传参。同库日线、快照与竞价共用相同的 `daily_limit` 和正数 `min_interval_ms`，请求发出前记账。请预留其他客户端用量，本库不能核算全账户余额。触发日限额或鉴权拒绝后当日停止向该平台请求。
+- 收盘按同日不复权日线每批至多十只，另需逐股快照，核实北京时间 15 点起的源时刻、适用前收、开高低收、股数与人民币成交额。日线另配已授权的 `routes.daily_inputs`，按通用日线路由返回仅含 `snapshot` 的对象，保留市场、风险及逐股依据等原字段，省略 `observations`。程序用核对后的原件填入报价和缺省的量价数据。仍需 `context` 及独立 `reference`，不可将同平台重复用作核价或备用。等候间隔或重启时复用已收原件。
+- 连续竞价逐股核时。开盘竞价启用后使用同域 `/api/a-share/auction/snapshot` 的 live 与 final，保留原始回包。响应组装时刻不能证明交易所撮合时刻，缺证不出正式信号。
 
 ## 隔夜公告和更正
 
