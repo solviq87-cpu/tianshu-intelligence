@@ -130,6 +130,7 @@ async function workspacePage(url,display,refresh=false,saved=null){
     if(request.signal.aborted)return;
     workspaceTimer=null;
     if(url==="/api/session"&&accessState?.heads)accessState.heads.tape=null;
+    if(url==="/api/tracking"&&accessState?.heads)accessState.heads.tracking=null;
     $("mode").textContent="";
     area.replaceChildren();
     $("caption").textContent="读取失败，请检查本机服务和留档后重试。";
@@ -333,8 +334,10 @@ function followArchive(heads){
   if(changed&&!workspaceTimer){
     if(section==="session")workspacePage("/api/session",renderSession,true);
     if(section==="lookup"&&lookupScope==="session")render(rememberPage());
-    if(section==="tracking")workspacePage("/api/tracking",renderTracking,true);
   }
+  // A watch or position revision can arrive while there is no active tape.
+  if(section==="tracking"&&(heads.tracking!==previous?.tracking||changed&&!workspaceTimer))
+    workspacePage("/api/tracking",renderTracking,true);
   accessState.heads=heads;
 }
 async function load(keepSelection=false,reference=null,expandHistory=false,heads=null){

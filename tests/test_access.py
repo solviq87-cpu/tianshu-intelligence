@@ -9,10 +9,12 @@ import unittest
 from tests import test_workbench as workbench
 from tests.test_events import event_fixture
 from tests.test_refresh import seed
+from tests.test_tracking import sample, tracking_fixture
 from tianshu.archive import save
 from tianshu.events import ingest_events
 from tianshu.pipeline import analyze
 from tianshu.session_store import ingest_session, public_session
+from tianshu.tracking import save_tracking
 from tianshu.web import _heads, public_runs
 from tianshu import owner
 
@@ -100,3 +102,22 @@ class AccessTests(unittest.TestCase):
         update = _heads(db, event_at)
         self.assertRegex(update["event"], r"^[a-f0-9]{64}$")
         self.assertEqual(update, batch | {"event": update["event"]})
+        # A declaration alone must wake the tracking page, without leaking
+        # any of its fields or advancing the quote and news cursors.
+        declared = event_at + timedelta(seconds=1)
+        change = tracking_fixture(result)
+        save_tracking(db, change, declared)
+        self.assertEqual(_heads(db, event_at), update)
+        tracked = _heads(db, declared)
+        self.assertRegex(tracked["tracking"], r"^[a-f0-9]{64}$")
+        self.assertEqual(tracked, update | {"tracking": tracked["tracking"]})
+        save_tracking(db, change, declared)
+        demo = sample(mode="synthetic")
+        save(db, demo, declared)
+        save_tracking(db, tracking_fixture(demo), declared, demo=True)
+        self.assertEqual(_heads(db, declared), tracked)
+        cancel = change | dict(change_id="cancel", known_at=declared.isoformat(),
+                               watch=dict(active=False, above=None, below=None))
+        del cancel["position"]
+        save_tracking(db, cancel, declared)
+        self.assertNotEqual(_heads(db, declared)["tracking"], tracked["tracking"])
