@@ -1,12 +1,15 @@
 """Licensed closing replies on the existing Reader, scheduler and v0 contracts."""
 
+from datetime import time
+from fractions import Fraction
 from hashlib import sha256
 
 from contracts.observation import parse_timestamp, validate_observation
-from tools.verify_daily import SSE_COLUMNS, _exchange_close
+from tools.verify_daily import (CHINA, SSE_COLUMNS, _exchange_close, _in_units, _price, _reported_number,
+                                daily_measures)
 from .auto_close import EvidenceConflict
-from .collection_state import RequestPending
-from .facts import _canonical, _check, _fingerprint, _utc
+from .collection_state import RequestPending, decode
+from .facts import _canonical, _check, _fingerprint, _text, _utc
 
 
 def _exchange(data, route, batch, day, stocks, received):
@@ -29,10 +32,173 @@ def _exchange(data, route, batch, day, stocks, received):
     return result
 
 
+_DATED = {"baostock-day", "tdx-tq-day", "akshare-day-em"}
+
+
+def _dated_rows(data, wire, day, pending):
+    """Parse one unadjusted day. No date label is an issuer timestamp."""
+    if wire == "baostock-day":
+        from .baostock import daily_rows
+        return daily_rows(data, day, pending)
+    raw = decode(data)
+    table = {}
+    if wire == "tdx-tq-day":
+        result = raw["result"]
+        values = result["Value"]
+        counts = result["KlineTotal"]
+        _check(result["ErrorId"] == "0" and result["has_more"] is False and result["KlinePaged"] is True
+               and type(result["stock_total"]) is int and result["stock_total"] == len(values)
+               and counts.keys() == values.keys(), "通达信日线不完整或分页不明")
+        labels = {e[-6:]+"."+e[:2]: e for e in pending}
+        columns = {"Date", "Time", "Open", "High", "Low", "Close", "Volume", "Amount", "ForwardFactor"}
+        for code, entry in values.items():
+            _check(code in labels and type(counts[code]) is int and counts[code] == 1
+                   and entry["ErrorId"] == "0" and entry.keys() - {"ErrorId", "VolInStock"} == columns
+                   and all(isinstance(v, list) and len(v) == 1 for k, v in entry.items() if k != "ErrorId")
+                   and entry["Date"] == [day.replace("-", "")] and entry["Time"] == ["0"]
+                   and ("VolInStock" not in entry or _reported_number(entry["VolInStock"][0]) == 0)
+                   and _price(_reported_number(entry["ForwardFactor"][0])),
+                   "通达信日线日期、证券、复权或列结构不符")
+            table[labels[code]] = {k: entry[k][0] for k in columns}
+    else:
+        _check(wire == "akshare-day-em" and isinstance(raw, list), "日线格式不符")
+        labels = {e[-6:]: e for e in pending}
+        keys = {"日期", "股票代码", "开盘", "收盘", "最高", "最低", "成交量", "成交额", "振幅", "涨跌幅", "涨跌额", "换手率"}
+        _check(len(labels) == len(pending), "日线证券市场不唯一")
+        for entry in raw:
+            _check(entry.keys() == keys and entry["日期"] == day and entry["股票代码"] in labels,
+                   "日线原报字段、代码或日期不符")
+            entity = labels[entry["股票代码"]]
+            if entity in table and _fingerprint(table[entity]) != _fingerprint(entry):
+                raise EvidenceConflict("同股同日原报有不同结果")
+            table[entity] = entry
+
+    result = {}
+    for key, item in table.items():
+        tq = wire == "tdx-tq-day"
+        fields = ("Open", "High", "Low", "Close", "Volume", "Amount") if tq else (
+                  "开盘", "最高", "最低", "收盘", "成交量", "成交额")
+        opening, high, low, close, volume, amount = (_price(_reported_number(item[f])) for f in fields)
+        for price in (opening, high, low, close):
+            _in_units(price, 100)
+        _check(low <= min(opening, close) <= max(opening, close) <= high, "日线高低价冲突")
+        row = dict(entity_id=key, trade_date=day, open_cny=opening, high_cny=high, low_cny=low,
+                   close_cny_unadjusted=close, is_st=None, turnover_pct=None)
+        if tq:
+            row.update(auction_shares=_in_units(volume, 1), auction_wan=amount)
+        else:
+            _in_units(amount, 1000)
+            row.update(volume_lots=_in_units(volume, 1), amount_cny=amount,
+                       delta=_reported_number(item["涨跌额"]), rate=_reported_number(item["涨跌幅"]),
+                       amplitude=_reported_number(item["振幅"]))
+            if item["换手率"] is not None:
+                row["turnover_pct"] = _reported_number(item["换手率"])
+                _check(row["turnover_pct"] >= 0, "日线换手率不能为负")
+        result[key] = row
+    return result
+
+
+def _complete_day(route, ev, bar, proof):
+    """Use disclosed totals and prior close. Never derive a share count from lots."""
+    tq = route["format"] == "tdx-tq-day"
+    required = {"version", "price_basis", "reference_close_cny", "volume_shares", "bar_scope"}
+    if tq:
+        required.update({"after_hours_shares", "auction_amount_basis"})
+    _check(required <= proof.keys() and proof["version"] == route["version"]
+           and proof["price_basis"] == "unadjusted" and proof["trading_scope"] == "full_day"
+           and proof["bar_scope"] == ("auction" if tq else "full_day"), "日线版本、复权或统计范围未核准")
+    prior = _price(proof["reference_close_cny"])
+    _in_units(prior, 100)
+    shares = proof["volume_shares"]
+    _check(type(shares) is int and 0 < shares < 2**53, "缺少全日实际股数")
+    close = bar["close_cny_unadjusted"]
+    if tq:
+        amount, _ = daily_measures(ev)
+        parts = ev["amount_parts"]
+        post = proof["after_hours_shares"]
+        _check(amount and type(post) is int and 0 <= post < shares
+               and post + bar["auction_shares"] == shares
+               and Fraction(parts["after_hours_cny"]) == post * Fraction(close),
+               "通达信日线与竞价、盘后量额不符")
+        # Only a separately documented rounding convention may explain a
+        # difference. Never manufacture exact yuan from a rounded display.
+        original = parts["auction_cny"]
+        if proof["auction_amount_basis"] == "half_up_0.01_wan":
+            _check((_in_units(original, 1000) + 50_000) // 100_000 == _in_units(bar["auction_wan"], 100),
+                   "竞价成交额与万元原报不符")
+        else:
+            _check(proof["auction_amount_basis"] == "exact_wan"
+                   and Fraction(original) == Fraction(bar["auction_wan"]) * 10_000, "竞价金额精度未核准")
+        bar["amount_cny"] = amount
+        volume = bar["auction_shares"]
+    else:
+        original = bar["amount_cny"]
+        volume = shares
+        move = Fraction(close) - Fraction(prior)
+        spread = Fraction(bar["high_cny"]) - Fraction(bar["low_cny"])
+        _check(abs(100 * bar["volume_lots"] - shares) <= 99 and move == bar["delta"]
+               and abs(100 * move / Fraction(prior) - Fraction(bar["rate"])) <= Fraction(1, 200)
+               and abs(100 * spread / Fraction(prior) - Fraction(bar["amplitude"])) <= Fraction(1, 200),
+               "东财日线手数、涨幅、振幅或适用前收不符")
+    _check(Fraction(bar["low_cny"])*volume <= original <= Fraction(bar["high_cny"])*volume,
+           "日线金额、股数与价格范围冲突")
+    bar.update(volume_shares=shares, reference_close_cny=prior)
+    return required
+
+
+def _bind(route, ev, bar, publication, at):
+    """A date-only bar needs separate issuer evidence, bound to its exact bytes."""
+    validate_observation(publication)
+    key = ev["entity_id"]
+    proof = publication["payload"]
+    scope = {k: ev[k] for k in ("entity_id", "batch_id", "trade_date")}
+    extra = _complete_day(route, ev, bar, proof) if route["format"] != "baostock-day" else set()
+    _check(publication["source"] == route["source"] and publication["quality"] == "available"
+           and publication["entity_id"] == key == bar["entity_id"]
+           and proof.keys() - {"trading_scope"} - extra == scope.keys() | {"upstream", "raw_sha256", "evidence_ref"}
+           and all(proof[k] == v for k, v in scope.items())
+           and proof["upstream"] == route["upstream"] and proof["raw_sha256"] == bar["raw_sha256"]
+           and _text(proof["evidence_ref"]), "日线发布时间与原件、上游或身份不符")
+    stamp = parse_timestamp(publication["source_time"])
+    if bar["trade_date"] >= "2026-07-06" or "trading_scope" in proof:
+        _check(proof.get("trading_scope") == "full_day" and stamp.astimezone(CHINA).time() >= time(15, 30),
+               "待核盘后全日量额统计口径及最终源时刻")
+    received = parse_timestamp(bar["received_time"])
+    known = max(received, parse_timestamp(publication["received_time"]))
+    _check(stamp.astimezone(CHINA).date().isoformat() == bar["trade_date"] and stamp <= received
+           and known <= parse_timestamp(ev["known_at"]) <= at, "日线发布时间、收件或可知时刻冲突")
+    _check(bar["is_st"] is None or bar["is_st"] is ev["is_st"], "日线警示状态冲突")
+    _check(ev.get("amount_unit", "CNY") == "CNY" and ev.get("amount", bar["amount_cny"]) == bar["amount_cny"],
+           "日线金额或单位冲突")
+    ev.update(amount_unit="CNY", amount=bar["amount_cny"])
+    original = dict(schema_version=0, quality="available", entity_id=key, source=route["source"],
+                    source_time=publication["source_time"], received_time=bar["received_time"])
+    info = dict(scope, upstream=route["upstream"], known_at=_utc(known), evidence_ref=bar["raw_sha256"])
+    ohlc = dict(open=bar["open_cny"], high=bar["high_cny"], low=bar["low_cny"],
+                close=bar["close_cny_unadjusted"], volume=bar["volume_shares"])
+    if "bar" in ev:
+        _check(all(ev["bar"]["payload"][k] == v for k, v in ohlc.items()), "日线与已收量价冲突")
+    else:
+        ev["bar"] = dict(original, payload=dict(info, **ohlc, currency="CNY",
+                                                volume_unit="share", price_basis="unadjusted"))
+    turn = bar["turnover_pct"]
+    if turn is not None:
+        measures = ev.setdefault("measurements", {})
+        if "turnover_pct" in measures:
+            _check(measures["turnover_pct"]["payload"]["turnover_pct"] == turn, "日线与已收换手率冲突")
+        elif turn > 0:
+            measures["turnover_pct"] = dict(original, payload=dict(info, turnover_pct=turn))
+        else:
+            _check(ev.get("turnover_pct") in (None, 0) and ev.get("turnover_bp") in (None, 0),
+                   "零换手率与原件冲突")
+    return dict(original, payload=dict(scope, trade_status="traded", close_cny_unadjusted=ohlc["close"],
+                                       reference_close_cny=bar["reference_close_cny"]))
+
+
 def _covers(route, entity):
-    return entity.startswith({"sse-close": "SH:stock:60", "szse-close": "SZ:stock:00",
-                              "baostock-day": ("SH:stock:60", "SH:stock:688", "SZ:stock:00", "SZ:stock:30")}
-                             [route["format"]])
+    if route["format"] in _DATED:
+        return entity.startswith(("SH:stock:60", "SH:stock:688", "SZ:stock:00", "SZ:stock:30"))
+    return entity.startswith({"sse-close": "SH:stock:60", "szse-close": "SZ:stock:00"}[route["format"]])
 
 
 def _parts(reader, name, traded, alternate):
@@ -47,7 +213,7 @@ def _parts(reader, name, traded, alternate):
     def collect(leg, keys, parent=None):
         route = routes[leg]
         size = route["batch_size"]
-        binary = route["format"] == "baostock-day"
+        binary = route["format"] in _DATED
         for start in range(0, len(keys), size):
             pending = keys[start:start+size]
             while pending:
@@ -61,13 +227,15 @@ def _parts(reader, name, traded, alternate):
                     query = {"entity_id": pending}
                     if route["format"] == "sse-close":
                         query["select"] = SSE_COLUMNS
+                    elif route["format"] == "akshare-day-em":
+                        query.update(period="daily", adjust="", start_date=day.replace("-", ""),
+                                     end_date=day.replace("-", ""))
                     _, value, at, raw = reader._read_route(leg, "daily", query, switch=False, slot=slot)
                     return key, value, at, raw
 
                 def check(data, at):
                     if binary:
-                        from .baostock import daily_rows
-                        rows = daily_rows(data, day, pending)
+                        rows = _dated_rows(data, route["format"], day, pending)
                         digest = sha256(data).hexdigest()
                         for row in rows.values():
                             row.update(received_time=_utc(at), raw_sha256=digest)
@@ -118,8 +286,8 @@ def _parts(reader, name, traded, alternate):
     if len(legs) > 1:
         origin["origins"] = {k: dict(source=routes[leg]["source"], upstream=routes[leg]["upstream"],
                                       evidence_ref=digest) for k, (leg, digest) in suppliers.items()}
-    csv = {k: routes[leg] for k, (leg, _) in suppliers.items() if routes[leg]["format"] == "baostock-day"}
-    return lead, records, origin, csv
+    dated = {k: routes[leg] for k, (leg, _) in suppliers.items() if routes[leg]["format"] in _DATED}
+    return lead, records, origin, dated
 
 
 def _benchmark(reader, name, records, origin, close):
@@ -138,25 +306,24 @@ def _benchmark(reader, name, records, origin, close):
                 reference_closes={k: v["payload"]["reference_close_cny"] for k, v in rows.items()}), at
 
 
-def _daily(reader, records, origin, csv):
+def _daily(reader, records, origin, dated):
 
     def inputs(data, at):
         snapshot = data["snapshot"]
-        _check(data.keys() == ({"snapshot", "publications"} if csv else {"snapshot"})
+        _check(data.keys() == ({"snapshot", "publications"} if dated else {"snapshot"})
                and "observations" not in snapshot
                and snapshot["market"]["source"] == reader.plan["routes"]["daily_inputs"]["source"]
                and len(snapshot["evidence"]) == len(records)
                and {r["entity_id"] for r in snapshot["evidence"]} == records.keys(),
                "日线补充证据来源或名册冲突")
-        if csv:
-            from .baostock import bind
+        if dated:
             pubs = data["publications"]
-            _check(isinstance(pubs, dict) and pubs.keys() == csv.keys(), "缺逐股日线发布时间原件")
+            _check(isinstance(pubs, dict) and pubs.keys() == dated.keys(), "缺逐股日线发布时间原件")
         snapshot["observations"] = []
         for entry in snapshot["evidence"]:
             entity = entry["entity_id"]
             row = records[entity]
-            obs = bind(csv[entity], entry, row, pubs[entity], at) if entity in csv else row[0]
+            obs = _bind(dated[entity], entry, row, pubs[entity], at) if entity in dated else row[0]
             snapshot["observations"].append(obs)
         digest = _fingerprint([origin["evidence_ref"], data.get("publications")])
         return dict(snapshot=snapshot, quote_origin=dict(origin, evidence_ref=digest)), at
@@ -171,11 +338,11 @@ def closing_leg(reader, name, traded, session_close):
     def load(leg, alternate=None):
         if "format" not in routes[leg]:
             return reader._read_route(leg, "daily", {}, switch=False)
-        leg, records, origin, csv = _parts(reader, leg, traded, alternate)
+        leg, records, origin, dated = _parts(reader, leg, traded, alternate)
         if leg.startswith("reference"):
             result, at = _benchmark(reader, leg, records, origin, session_close)
         else:
-            result, at = _daily(reader, records, origin, csv)
+            result, at = _daily(reader, records, origin, dated)
         return leg, result, at, _canonical(result).encode()
 
     def started(leg):

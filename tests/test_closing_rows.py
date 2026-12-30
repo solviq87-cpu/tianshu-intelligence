@@ -415,6 +415,112 @@ class CloseWireTests(TestCase):
         self.assertFalse(self.db.exists())
         self.assertNotIn("reference", [k for k, _ in self.calls])
 
+    def native_day(self, local):
+        self.profile()
+        if local:
+            source, provider, wire, version = "tdx-tq", "tdx", "tdx-tq-day", "1.3.6"
+            point = dict(Date=[DAY.replace("-", "")], Time=["0"], ErrorId="0", ForwardFactor=["1.0"],
+                         Open=["10.00"], High=["11.00"], Low=["9.80"], Close=["11.00"],
+                         Volume=["500000.00"], Amount=["500.00"], VolInStock=["0"])
+            code = self.entity[-6:] + ".SH"
+            body = dict(id=1, result=dict(ErrorId="0", has_more=False, KlinePaged=True, stock_total=1,
+                         stock_page_count=1, stock_page_index=0, KlineTotal={code: 1}, Value={code: point}))
+            self.routes["daily"]["url"] = "http://127.0.0.1:17709/"
+            self.snapshot["evidence"][0].update(amount_unit="CNY",
+                amount_parts=dict(auction_cny=5000000, after_hours_cny=1100, total_wan_cny=500.11),
+                turnover_pct=2)
+        else:
+            source, provider, wire, version = "stock_zh_a_hist_em", "eastmoney", "akshare-day-em", "1.21.3"
+            body = [dict(日期=DAY, 股票代码=self.entity[-6:], 开盘=10, 最高=11, 最低=9.8, 收盘=11,
+                         成交量=5000, 成交额=5000000, 振幅=12, 涨跌幅=10, 涨跌额=1, 换手率=2)]
+            self.replies["daily"] = body
+        self.plan["sources"] += [source, provider]
+        self.routes["daily"].update(format=wire, source=source, upstream=provider, version=version)
+        proof = self.publication(sha256(json.dumps(body).encode()).hexdigest())
+        pub = self.replies["daily_inputs"]["publications"][self.entity]
+        pub.update(source=source)
+        proof.update(upstream=provider, price_basis="unadjusted", version=version, reference_close_cny=10,
+                     volume_shares=500100 if local else 500001, bar_scope="auction" if local else "full_day")
+        if local:
+            proof.update(after_hours_shares=100, auction_amount_basis="exact_wan")
+        return body, proof
+
+    def test_tq_one_real_request_shape_no_forward_fill_or_double_count(self):
+        from tests.test_basic_quotes import loopback_tq
+        body, proof = self.native_day(True)
+        received = loopback_tq(self, lambda req: body)
+        self.assertEqual(self.cycle()["state"], "new")
+        self.assertEqual(self.cycle()["state"], "complete")
+        self.assertEqual(received, [("/", dict(id=1, method="get_market_data",
+            params=dict(period="1d", count=1, dividend_type="none", stock_list=["609999.SH"],
+                        fill_data=False, end_time="20260707")))])
+        report, = public_runs(self.db, self.at, False)
+        row, = report["rows"]
+        self.assertEqual((row["bar"]["volume"], row["price"], row["turnover"]), ("500100", "11.00", "2"))
+        self.assertEqual(row["source_time"], DAY+"T15:30:00+08:00")
+        self.assertEqual(public_reviews(self.db, self.at, False)[0]["rows"][0]["signal_id"], row["signal_id"])
+        self.assertNotIn(proof["raw_sha256"], json.dumps(report))
+        self.assertNotIn("17709", json.dumps(report))
+
+    def test_akshare_day_without_exact_shares_prior_or_source_clock_never_passes(self):
+        body, proof = self.native_day(False)
+        pub = self.replies["daily_inputs"]["publications"][self.entity]
+        with patch.dict(pub, source_time=DAY+"T15:00:00+08:00"):
+            result = self.cycle()
+            self.assertEqual(result["state"], "rejected")
+        for change in (dict(volume_shares=None), dict(volume_shares=500100), dict(price_basis="forward"),
+                       dict(reference_close_cny=9), dict(bar_scope="auction"), dict(raw_sha256="other")):
+            with patch.dict(proof, change):
+                self.at = parse_timestamp(result["next"])
+                result = self.cycle()
+                self.assertEqual(result["state"], "rejected")
+                self.assertFalse(self.db.exists())
+        self.at = parse_timestamp(result["next"])
+        self.assertEqual(self.cycle()["state"], "new")
+        query, = [q for k, q in self.calls if k == "daily"]
+        self.assertEqual((query["period"], query["start_date"], query["end_date"]),
+                         (["daily"], ["20260707"], ["20260707"]))
+        report, = public_runs(self.db, self.at, False)
+        row, = report["rows"]
+        self.assertEqual((row["bar"]["volume"], row["price"], row["turnover"]), ("500001", "11", "2"))
+        self.assertEqual(row["source_time"], pub["source_time"])
+        self.assertEqual(report["source"], "stock_zh_a_hist_em")
+        clone = self.db.with_suffix(".restored")
+        backup(self.db, clone)
+        self.assertEqual(verify_archive(clone)["runs"], 1)
+
+    def test_local_daily_rejects_undisclosed_rounding_after_hours_or_wrong_version(self):
+        from tests.test_basic_quotes import loopback_tq
+        body, proof = self.native_day(True)
+        received = loopback_tq(self, lambda req: body)
+        ev = self.snapshot["evidence"][0]
+        ev["amount_parts"].update(auction_cny=5000001)
+        for change in ({}, dict(auction_amount_basis="half_up_0.01_wan", after_hours_shares=0),
+                       dict(auction_amount_basis="half_up_0.01_wan", version="1.3.5")):
+            with patch.dict(proof, change):
+                result = self.cycle()
+                self.assertEqual(result["state"], "rejected")
+                self.assertFalse(self.db.exists())
+            self.at = parse_timestamp(result["next"])
+        proof["auction_amount_basis"] = "half_up_0.01_wan"
+        self.assertEqual(self.cycle()["state"], "new")
+        self.assertEqual(len(received), 1)
+
+    def test_day_wrong_entity_date_page_or_conflicting_duplicate_stops(self):
+        from tianshu.closing_rows import _dated_rows
+        body, _ = self.native_day(True)
+        item = body["result"]["Value"]["609999.SH"]
+        for change in (dict(Date=["20260706"]), dict(Time=["150000"]), dict(Volume=["5000.2"]),
+                       dict(High=["10"]), dict(ForwardFactor=[]), dict(ErrorId="1")):
+            with patch.dict(item, change), self.assertRaises(ValueError):
+                _dated_rows(json.dumps(body).encode(), "tdx-tq-day", DAY, [self.entity])
+        with patch.dict(body["result"], has_more=True), self.assertRaises(ValueError):
+            _dated_rows(json.dumps(body).encode(), "tdx-tq-day", DAY, [self.entity])
+        body, _ = self.native_day(False)
+        for change in (dict(日期="2026-07-06"), dict(股票代码="000001"), dict(成交量=1.5), dict(换手率=0)):
+            with self.assertRaises(ValueError):
+                _dated_rows(json.dumps(body+[dict(body[0], **change)]).encode(), "akshare-day-em", DAY, [self.entity])
+
     def test_csv_alone_cannot_supply_the_missing_time_and_correct_evidence_is_reused(self):
         self.profile()
         digest = self.csv_reply()

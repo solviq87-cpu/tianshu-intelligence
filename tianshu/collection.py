@@ -21,9 +21,11 @@ from .collection_state import RequestPending, _replace, decode, private_read, ru
 _TQ_URL = "http://127.0.0.1:17709/"
 BASIC = {"akshare-spot-em": "eastmoney", "tdx-tq-pricevol": "tdx"}
 _SPOT = {"eastmoney-clist": "eastmoney", "tencent-quote": "tencent", "sina-quote": "sina", **BASIC}
-_CLOSE = {"sse-close": "sse", "szse-close": "szse", "baostock-day": "baostock"}
+_DAY = {"tdx-tq-day": "tdx", "akshare-day-em": "eastmoney"}
+_TQ = {"tdx-tq-pricevol", "tdx-tq-day"}
+_CLOSE = {"sse-close": "sse", "szse-close": "szse", "baostock-day": "baostock", **_DAY}
 _RAW = {"tencent-quote": "text/plain", "sina-quote": "text/plain", "baostock-day": "text/csv",
-        "eastmoney-clist": "application/json"}
+        "eastmoney-clist": "application/json", "akshare-day-em": "application/json", "tdx-tq-day": "application/json"}
 
 
 def _endpoint(route, sources):
@@ -33,11 +35,11 @@ def _endpoint(route, sources):
         expected = (_SPOT | _CLOSE).get(wire)
         _check(expected and _source_id(route["upstream"]) == expected
                and feed_host(route["source"]) in (None, expected), "原始格式与获准来源或上游不符")
-        if wire in BASIC:
+        if wire in _DAY or wire in BASIC:
             fields.add("version")
             _check(isinstance(route.get("version"), str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", route["version"]),
-                   "基础观察须登记实际软件版本")
-        if wire == "tdx-tq-pricevol":
+                   "采集须登记实际软件版本")
+        if wire in _TQ:
             _check(route["url"] == _TQ_URL, "通达信仅接受本人已核准的本机客户端地址")
         if wire in _SPOT:
             fields.update({"format", "valid_seconds"})
@@ -46,7 +48,8 @@ def _endpoint(route, sources):
         else:
             fields.update({"format", "batch_size"})
             _check(type(route["batch_size"]) is int and route["batch_size"] > 0
-                   and (wire == "baostock-day" or route["source"] == expected.upper()),
+                   and (wire == "baostock-day" or wire in _DAY or route["source"] == expected.upper())
+                   and (wire != "tdx-tq-day" or route["batch_size"] <= 100),
                    "收盘原件来源或请求批量不符")
     _check(route.keys() == fields
            and type(route["daily_limit"]) is int and route["daily_limit"] > 0
@@ -183,6 +186,11 @@ def _tq_request(wire, entities, request_id, day):
            and all(re.fullmatch(r"(?:SH:stock:(?:60[0-9]|688)|SZ:stock:(?:00|30)[0-9])[0-9]{3}", e)
                    for e in entities), "通达信请求须为已核实的沪深 A 股")
     codes = [e[-6:]+"."+e[:2] for e in entities]
+    if wire == "tdx-tq-day":
+        _check(len(codes) <= 100, "日线单批超过本机可核验范围")
+        return dict(id=request_id, method="get_market_data", params=dict(
+            stock_list=codes, count=1, period="1d", end_time=day.replace("-", ""),
+            dividend_type="none", fill_data=False))
     _check(wire == "tdx-tq-pricevol", "未核准的通达信本机取数类型")
     return dict(id=request_id, method="get_pricevol", params=dict(stock_list=codes))
 
@@ -401,7 +409,7 @@ class Reader:
             if native is not None:
                 status, raw, *delays = _download(url, query, timeout, plan["max_bytes"], api_key=secret)
                 _check(secret.encode("ascii") not in raw, "原件包含受保护信息")
-            elif route.get("format") == "tdx-tq-pricevol":
+            elif route.get("format") in _TQ:
                 request_id = used["count"]
                 tq = (route["format"], filters["entity_id"], request_id, self.day)
                 raw = _download(url, {}, timeout, plan["max_bytes"], tq=tq)
@@ -445,6 +453,8 @@ class Reader:
             pins = self.state.setdefault("pinned_legs", {})
             _check(pins.setdefault(slot or leg, kind) == kind, "已到件的来源不允许切换")
             self.save()
+        if route.get("format") == "tdx-tq-day":
+            _tq_result(decode(raw), request_id)
         return kind, raw if route.get("format") in _RAW else decode(raw), received, raw
 
     def once(self, kind, verify, *, with_route=False, load=None, binary=False):

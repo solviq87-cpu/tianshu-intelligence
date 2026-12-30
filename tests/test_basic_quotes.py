@@ -27,6 +27,39 @@ def stock(key, name):
             "换手率": 3, "量比": 2, "涨速": -1, "流通市值": 500000000, "总市值": 600000000}
 
 
+def loopback_tq(case, response):
+    calls = []
+
+    class Service(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append((self.path, request))
+            data = json.dumps(response(request)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    temp = case.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Service))
+    worker = Thread(target=temp.serve_forever, args=(.02,), daemon=True)
+    worker.start()
+    case.addCleanup(worker.join, 3)
+    case.addCleanup(temp.shutdown)
+
+    def loopback(host, port, **kwargs):
+        case.assertEqual(host, "127.0.0.1")
+        target = temp.server_port if port == 17709 else port
+        case.assertIn(target, (temp.server_port, int(case.url.rsplit(":", 1)[-1][:-1])))
+        return HTTPConnection(host, target, **kwargs)
+
+    case.enterContext(patch("tianshu.collection.HTTPConnection", loopback))
+    return calls
+
+
 class BasicTests(TestCase):
     def setUp(self):
         self.clock = Clock("10:00:01")
@@ -106,35 +139,7 @@ class BasicTests(TestCase):
     def use_local(self, response):
         self.routes["primary"].update(format="tdx-tq-pricevol", url="http://127.0.0.1:17709/",
                                       source="tdx-tq", upstream="tdx", version="1.3.6")
-        calls = self.native = []
-
-        class Service(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_POST(self):
-                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                calls.append((self.path, request))
-                data = json.dumps(response(request)).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-        temp = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Service))
-        worker = Thread(target=temp.serve_forever, args=(.02,), daemon=True)
-        worker.start()
-        self.addCleanup(worker.join, 3)
-        self.addCleanup(temp.shutdown)
-
-        def loopback(host, port, **kwargs):
-            self.assertEqual(host, "127.0.0.1")
-            target = temp.server_port if port == 17709 else port
-            self.assertIn(target, (temp.server_port, int(self.url.rsplit(":", 1)[-1][:-1])))
-            return HTTPConnection(host, target, **kwargs)
-
-        self.enterContext(patch("tianshu.collection.HTTPConnection", loopback))
+        self.native = loopback_tq(self, response)
 
     def test_local_pricevol_uses_exact_request_and_recovers_only_missing_or_priority(self):
         def answer(request):

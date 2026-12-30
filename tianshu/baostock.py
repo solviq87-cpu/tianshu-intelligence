@@ -9,7 +9,7 @@ import csv
 import io
 import re
 from collections.abc import Collection
-from datetime import date, time
+from datetime import date
 from fractions import Fraction
 
 from tools.verify_daily import STOCK, _in_units, _price, _reported_number
@@ -96,55 +96,3 @@ def daily_rows(raw: bytes, day: str, entities) -> dict[str, dict]:
     except csv.Error as exc:
         raise ValueError("日线 CSV 结构无效") from exc
     return result
-
-
-def bind(route, ev, bar, publication, at):
-    """A date-only CSV needs separate issuer evidence, bound to its exact bytes."""
-    from contracts.observation import parse_timestamp, validate_observation
-    from tools.verify_daily import CHINA
-    from .facts import _text, _utc
-
-    validate_observation(publication)
-    key = ev["entity_id"]
-    proof = publication["payload"]
-    scope = {k: ev[k] for k in ("entity_id", "batch_id", "trade_date")}
-    _check(publication["source"] == route["source"] and publication["quality"] == "available"
-           and publication["entity_id"] == key == bar["entity_id"]
-           and proof.keys() - {"trading_scope"} == scope.keys() | {"upstream", "raw_sha256", "evidence_ref"}
-           and all(proof[k] == v for k, v in scope.items())
-           and proof["upstream"] == route["upstream"] and proof["raw_sha256"] == bar["raw_sha256"]
-           and _text(proof["evidence_ref"]), "日线发布时间与原件、上游或身份不符")
-    stamp = parse_timestamp(publication["source_time"])
-    if bar["trade_date"] >= "2026-07-06" or "trading_scope" in proof:
-        _check(proof.get("trading_scope") == "full_day" and stamp.astimezone(CHINA).time() >= time(15, 30),
-               "待核盘后全日量额统计口径及最终源时刻")
-    received = parse_timestamp(bar["received_time"])
-    known = max(received, parse_timestamp(publication["received_time"]))
-    _check(stamp.astimezone(CHINA).date().isoformat() == bar["trade_date"] and stamp <= received
-           and known <= parse_timestamp(ev["known_at"]) <= at, "日线发布时间、收件或可知时刻冲突")
-    _check(bar["is_st"] is None or bar["is_st"] is ev["is_st"], "日线警示状态冲突")
-    _check(ev.get("amount_unit", "CNY") == "CNY" and ev.get("amount", bar["amount_cny"]) == bar["amount_cny"],
-           "日线金额或单位冲突")
-    ev.update(amount_unit="CNY", amount=bar["amount_cny"])
-    original = dict(schema_version=0, quality="available", entity_id=key, source=route["source"],
-                    source_time=publication["source_time"], received_time=bar["received_time"])
-    info = dict(scope, upstream=route["upstream"], known_at=_utc(known), evidence_ref=bar["raw_sha256"])
-    ohlc = dict(open=bar["open_cny"], high=bar["high_cny"], low=bar["low_cny"],
-                close=bar["close_cny_unadjusted"], volume=bar["volume_shares"])
-    if "bar" in ev:
-        _check(all(ev["bar"]["payload"][k] == v for k, v in ohlc.items()), "日线与已收量价冲突")
-    else:
-        ev["bar"] = dict(original, payload=dict(info, **ohlc, currency="CNY",
-                                                volume_unit="share", price_basis="unadjusted"))
-    turn = bar["turnover_pct"]
-    if turn is not None:
-        measures = ev.setdefault("measurements", {})
-        if "turnover_pct" in measures:
-            _check(measures["turnover_pct"]["payload"]["turnover_pct"] == turn, "日线与已收换手率冲突")
-        elif turn > 0:
-            measures["turnover_pct"] = dict(original, payload=dict(info, turnover_pct=turn))
-        else:
-            _check(ev.get("turnover_pct") in (None, 0) and ev.get("turnover_bp") in (None, 0),
-                   "零换手率与原件冲突")
-    return dict(original, payload=dict(scope, trade_status="traded", close_cny_unadjusted=ohlc["close"],
-                                       reference_close_cny=bar["reference_close_cny"]))
