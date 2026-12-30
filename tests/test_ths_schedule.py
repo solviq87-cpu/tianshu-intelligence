@@ -1,5 +1,6 @@
 """Exercise the ordinary scheduler. Only synthetic receipts, fail on all socket I/O."""
 from datetime import datetime, timedelta
+from decimal import Decimal
 import json
 from pathlib import Path
 import secrets
@@ -31,7 +32,10 @@ class NativeSchedule(TestCase):
         self.placeholder = secrets.token_hex(24)
         self.key.write_text(self.placeholder)
         self.plan, self.bodies, self.at = inputs("https://example.invalid/")
-        self.bodies["daily_inputs"] = dict(snapshot=self.bodies.pop("daily")["snapshot"])
+        self.at = self.at.replace(minute=35)
+        self.bodies["daily_inputs"] = dict(snapshot=self.bodies.pop("daily")["snapshot"],
+            trading_scope=dict(trade_date=self.at.date().isoformat(), batch_id=self.plan["batch_id"],
+                               upstream=HOST, evidence_ref="isolated-scope", daily="full_day", snapshot="full_day"))
         evidence = self.bodies["daily_inputs"]["snapshot"]
         del evidence["observations"]
         del evidence["evidence"][0]["amount"]
@@ -116,6 +120,42 @@ class NativeSchedule(TestCase):
         for p in self.root.rglob("*"):
             if p.is_file() and p != self.key:
                 self.assertNotIn(self.placeholder.encode(), p.read_bytes())
+
+    def test_prior_price_window_stays_distinct_from_final_day_totals(self):
+        self.at = self.at.replace(minute=8)
+        self.assertEqual(self.cycle(), "waiting")
+        self.assertEqual(self.calls, ["context"])
+        self.at = self.at.replace(minute=35)
+        self.failures["daily"] = 200, fixture("daily", [A], self.at, volume=110000, amount=11220000, batch=True)
+        self.failures["snapshot"] = 200, fixture("snapshot", [A], self.at.replace(minute=0))
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(seconds=1)
+        inputs = self.bodies["daily_inputs"]
+        ev = inputs["snapshot"]["evidence"][0]
+        ev.update(known_at=self.at.isoformat(),
+                  amount_parts=dict(auction_cny=10200000, after_hours_cny=1020000, total_wan_cny=1122))
+        scope = inputs.pop("trading_scope")
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertFalse(self.db.exists())
+        inputs["trading_scope"] = dict(scope, snapshot="auction", after_hours_shares={A: 10000})
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle(), "new")
+        decision, = list_runs(self.db, self.at)
+        row, = decision["rows"]
+        self.assertEqual((row["price"], row["bar"]["volume"]), ("102", "110000"))
+        self.assertEqual(Decimal(row["amount"]), 11220000)
+        self.assertEqual(datetime.fromisoformat(row["source_time"]).minute, 0)
+        _, frozen = json.loads(decision["frozen_inputs"])
+        self.assertEqual(datetime.fromisoformat(frozen["evidence"][0]["bar"]["source_time"]).minute, 35)
+
+    def test_total_amount_or_time_does_not_override_a_contrary_full_day_print(self):
+        self.failures["daily"] = 200, fixture("daily", [A], self.at, volume=110000, amount=11220000, batch=True)
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(seconds=1)
+        self.bodies["daily_inputs"]["snapshot"]["evidence"][0]["known_at"] = self.at.isoformat()
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertNotIn("reference", self.calls)
+        self.assertFalse(self.db.exists())
 
     def _add_stock(self, key, name, *, st=False):
         stocks = self.bodies["context"]["master"]["securities"]

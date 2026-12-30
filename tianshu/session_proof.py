@@ -113,10 +113,9 @@ def corroborate(snapshot, permit, cutoff, current, rows, phase, source_check):
     used = {_source_id(permit["master"]["source"])}
     if "upstream" in permit["master"]:
         used.add(_source_id(permit["master"]["upstream"]))
-    for p in snapshot["observations"]:
-        used.add(_source_id(p["source"]))
-        if p["payload"]:
-            used.add(_source_id(p["payload"]["upstream"]))
+    providers = {p["source"] for p in snapshot["observations"]}
+    providers.update(p["payload"]["upstream"] for p in snapshot["observations"] if p["payload"])
+    used.update(map(_source_id, providers))
     if "screen" in snapshot:
         used.update((_source_id(snapshot["screen"]["source"]), _source_id(snapshot["screen"]["payload"]["upstream"])))
         risk = snapshot["screen"]["payload"].get("confirmation", {})

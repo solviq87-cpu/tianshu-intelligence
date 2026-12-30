@@ -191,6 +191,24 @@ def signal_chain(con, day=None, *, verify=False):
         yield last[key]
 
 
+def signal_quote(con, prior, scans):
+    """Return the exact scan behind a live trigger, once per origin in this write."""
+    origin = prior["origin"]
+    digest = origin["capture"]
+    if digest not in scans:
+        record = con.execute("""SELECT * FROM captures WHERE mode='intraday' AND trade_date=?
+                               AND batch_id=? AND as_of=?""",
+                             (prior["trade_date"], prior["batch_id"], origin["as_of"])).fetchone()
+        _check(record and record[4] == digest, "盘中信号缺少同批筛选依据")
+        snapshot, _ = _decode(record)
+        scans[digest] = {q["entity_id"]: q for q in snapshot["screen"]["payload"]["quotes"]["items"]}
+    quote = scans[digest][prior["entity_id"]]
+    _check(quote["observation_id"] == prior["observation_id"]
+           and parse_timestamp(quote["source_time"]) == parse_timestamp(prior["source_time"]),
+           "盘中信号与原报价时刻不符")
+    return quote
+
+
 def _verify_origin(con, day, batch, entity, version, data, at, end):
     origin = data["origin"]
     if "capture" in origin:

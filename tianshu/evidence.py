@@ -53,6 +53,8 @@ def _project(run, subset):
         run["benchmark_known"] = check["known_at"]
     for row in run["rows"]:
         entity = row["entity_id"]
+        if "benchmark_source" in run and "clocks" in check:
+            row["benchmark_clock"] = check["clocks"][entity]
         stock = stocks[entity]
         if snapshot(quotes[entity], stock) != row["snapshot_id"]:
             raise ValueError("证券证据与冻结快照不符")

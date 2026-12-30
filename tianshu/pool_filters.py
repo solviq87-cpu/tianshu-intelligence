@@ -80,7 +80,8 @@ def _board(row, item, cutoff):
     n = relay.get("streak")
     if (not _level(n) or type(relay.get("previous_streak")) is not int or relay["previous_streak"] != n - 1
             or not _level(relay.get("sector_streak")) or relay["sector_streak"] < n
-            or row.get("amount") is not None and _positive(relay.get("amount_cny")) != _number(row["amount"])):
+            or row.get("amount") is not None
+            and _positive(relay.get("amount_cny")) != _number(item.get("_auction_cny", row["amount"]))):
         raise ValueError("归档与已核连板、板块梯队或成交额冲突")
     return n
 

@@ -158,6 +158,17 @@ class SessionTests(unittest.TestCase):
         for token in ("private-", "synthetic-origin", "evidence_ref"):
             self.assertNotIn(token, json.dumps(view))
 
+    def test_focus_frequency_obeys_last_receipt_without_retiming_a_delayed_source(self):
+        data, permit, now = live_batch("arrival", "10:00:00",
+            packet(B, "09:59:44", "trade", 102, receipt="10:00:00"))
+        data["refresh"]["focus_seconds"] = 5
+        for seconds, due in ((0, False), (4, False), (5, True)):
+            view = analyze_session(data, permit, now + timedelta(seconds=seconds))
+            row = view["rows"][1]
+            self.assertEqual(row["age_ms"], (16+seconds)*1000)
+            self.assertFalse(row["fresh"])
+            self.assertEqual(any(B in b["entities"] for b in view["refresh"]["batches"]), due)
+
     def test_late_older_duplicate_conflict_and_expiry(self):
         data, permit, now = session_fixture()
         old = packet(A, "09:59:40", "trade", 97, receipt="09:59:59")

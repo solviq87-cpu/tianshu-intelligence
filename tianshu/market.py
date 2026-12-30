@@ -125,3 +125,71 @@ def overview(run):
         groups.append(group)
     groups.sort(key=lambda g: (-Decimal(g["mean_pct"]), g["name"]))
     return dict(summary, sectors=groups)
+
+
+def trade_detail(raw, price, stock):
+    """Keep disclosed lot and money precision for cross-checks, never for scoring."""
+    base = {"name", "volume", "volume_unit", "amount", "amount_unit"}
+    optional = {"open_cny", "high_cny", "low_cny", "turnover_pct"}
+    if (not isinstance(raw, dict) or not base <= raw.keys() <= base | optional
+            or (raw["name"] is not None and (not isinstance(raw["name"], str) or not raw["name"].isprintable()))
+            or raw["volume_unit"] not in ("share", "lot") or raw["amount_unit"] not in ("CNY", "wan_cny")
+            or type(raw["volume"]) is not int or not 0 < raw["volume"] < 2**53):
+        raise ValueError("实报名称、股数或金额单位与名册或行情合同不符")
+    _positive(raw["amount"])
+    for key in optional & raw.keys():
+        _positive(raw[key], zero=key == "turnover_pct")
+    opening = raw.get("open_cny", price)
+    low, high = raw.get("low_cny"), raw.get("high_cny")
+    if ((low is not None and low > min(opening, price))
+            or (high is not None and high < max(opening, price))):
+        return raw, "实报价格不在当天高低价之间"
+    if not price_range(raw, stock):
+        return raw, "实报高低价或开盘价超出当日涨跌停范围"
+    volume, odd, amount, rounding = _units(raw)
+    floor = low if low is not None else stock.get("limit_down_cny")
+    ceiling = high if high is not None else stock.get("limit_up_cny")
+    if (amount+rounding < price or (volume == 1 and not odd and abs(amount-Fraction(price)) > rounding)
+            or (floor is not None and Fraction(floor)*(volume-odd) > amount+rounding)
+            or (ceiling is not None and Fraction(ceiling)*(volume+odd) < amount-rounding)):
+        return raw, "累计量额与可成交区间冲突"
+    return raw, None
+
+
+def price_range(item, stock):
+    upper, lower = stock.get("limit_up_cny"), stock.get("limit_down_cny")
+    return all((lower is None or lower <= item[key]) and (upper is None or item[key] <= upper)
+               for key in ("open_cny", "high_cny", "low_cny") if item.get(key) is not None)
+
+
+def _units(row):
+    if "volume_unit" not in row:
+        return row["volume_shares"], 0, Fraction(row["amount_cny"]), 0
+    lot = 100 if row["volume_unit"] == "lot" else 1
+    scale = 10000 if row["amount_unit"] == "wan_cny" else 1
+    return row["volume"] * lot, lot-1, Fraction(row["amount"]) * scale, scale if scale > 1 else 0
+
+
+def comparable(a, b, *, later=False):
+    """Same tick must agree. Cumulative volume, cash and range cannot shrink."""
+    if a is None or b is None:
+        return True
+    x, v, cash, allowance = _units(a)
+    y, w, total, margin = _units(b)
+    # Two observations in identical units cannot disagree at the same instant.
+    if v == w:
+        v = w = 0
+    if allowance == margin:
+        allowance = margin = 0
+    if (x-y if later else abs(x-y)) > v+w or (cash-total if later else abs(cash-total)) > allowance+margin:
+        return False
+    for k in ("open_cny", "high_cny", "low_cny", "turnover_pct"):
+        if a.get(k) is not None and b.get(k) is not None:
+            change = Fraction(b[k])-Fraction(a[k])
+            if not later or k == "open_cny":
+                change = -abs(change)
+            elif k == "low_cny":
+                change = -change
+            if change < (-Fraction(1, 200) if k == "turnover_pct" else 0):
+                return False
+    return True

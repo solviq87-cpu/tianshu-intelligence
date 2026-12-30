@@ -17,8 +17,29 @@ from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _
 from .collection_state import RequestPending, _replace, decode, private_read, runtime
 
 
+_SPOT = {"eastmoney-clist": "eastmoney", "tencent-quote": "tencent", "sina-quote": "sina"}
+_CLOSE = {"sse-close": "sse", "szse-close": "szse", "baostock-day": "baostock"}
+_RAW = {"tencent-quote": "text/plain", "sina-quote": "text/plain", "baostock-day": "text/csv",
+        "eastmoney-clist": "application/json"}
+
+
 def _endpoint(route, sources):
-    _check(route.keys() == {"url", "source", "upstream", "daily_limit", "min_interval_ms"}
+    fields = {"url", "source", "upstream", "daily_limit", "min_interval_ms"}
+    if "format" in route:
+        wire = route["format"]
+        expected = (_SPOT | _CLOSE).get(wire)
+        _check(expected and _source_id(route["upstream"]) == expected
+               and feed_host(route["source"]) in (None, expected), "原始格式与获准来源或上游不符")
+        if wire in _SPOT:
+            fields.update({"format", "valid_seconds"})
+            _check(type(route["valid_seconds"]) is int and 0 < route["valid_seconds"] <= 86400,
+                   "盘中原件须有获准有效期")
+        else:
+            fields.update({"format", "batch_size"})
+            _check(type(route["batch_size"]) is int and route["batch_size"] > 0
+                   and (wire == "baostock-day" or route["source"] == expected.upper()),
+                   "收盘原件来源或请求批量不符")
+    _check(route.keys() == fields
            and type(route["daily_limit"]) is int and route["daily_limit"] > 0
            and type(route["min_interval_ms"]) is int and route["min_interval_ms"] >= 0
            and {route["source"], route["upstream"]} <= sources, "采集源或请求预算未获核准")
@@ -59,6 +80,16 @@ def validate(plan):
     if "daily_at" in keys:
         required.update({"daily", "reference"})
     optional = {"daily_fallback", "reference_fallback"} if "daily" in required else set()
+    for name, route in routes.items():
+        if "format" in route:
+            wire = route["format"]
+            if wire in _SPOT:
+                _check(name in ("primary", "fallback"), "盘中格式不可代替其他原件")
+            elif name in ("daily", "daily_fallback"):
+                required.add("daily_inputs")
+            else:
+                _check(wire in ("sse-close", "szse-close") and name in ("reference", "reference_fallback"),
+                       "核价须有同股源端时刻")
     if "financial_api" in plan:
         from .ths_schedule import validate_routes
         if validate_routes(plan):
@@ -121,7 +152,7 @@ class _Limited(ConnectionRefusedError):
         return due
 
 
-def _download(url, query, timeout, limit, *, api_key=None):
+def _download(url, query, timeout, limit, *, api_key=None, content_type="application/json"):
     if api_key is not None:
         from .ths_schedule import ENDPOINTS
         _check(url.geturl() in ENDPOINTS.values(), "同花顺请求地址未核准")
@@ -146,7 +177,7 @@ def _download(url, query, timeout, limit, *, api_key=None):
         # A per-read socket timeout alone would allow a trickle response forever.
         timer = Timer(remaining, cancel)
         timer.start()
-        headers = {"Accept": "application/json", "Cache-Control": "no-cache", "Connection": "close"}
+        headers = {"Accept": content_type, "Cache-Control": "no-cache", "Connection": "close"}
         if api_key is not None:
             headers["X-api-key"] = api_key
         client.request("GET", url.path + "?" + urlencode(query, doseq=True), headers=headers)
@@ -158,7 +189,7 @@ def _download(url, query, timeout, limit, *, api_key=None):
             if res.status in (502, 503, 504):
                 raise OSError("采集服务暂不可用")
             _check((res.status == 200 or api_key is not None and 400 <= res.status < 500)
-                   and res.headers.get_content_type() == "application/json"
+                   and res.headers.get_content_type() == content_type
                    and not res.getheader("Content-Encoding"), "行情服务未返回可核对的原件")
             lengths = res.headers.get_all("Content-Length", [])
             _check((not lengths and res.chunked) or (len(lengths) == 1 and not res.chunked
@@ -257,10 +288,16 @@ class Reader:
     def request(self, kind, mode, **filters):
         return self._read_route(kind, mode, filters)[1:]
 
-    def _read_route(self, kind, mode, filters, *, native=None):
+    def _read_route(self, kind, mode, filters, *, native=None, switch=True):
         plan = self.plan
         backup = kind + "_fallback"
-        can_switch = native is None and mode == "daily" and kind in ("daily", "reference") and backup in plan["routes"]
+        can_switch = (switch and native is None and mode == "daily" and kind in ("daily", "reference")
+                      and backup in plan["routes"])
+        if can_switch and (pinned := self.state.get("pinned_legs", {}).get(kind)):
+            _check(pinned in (kind, backup), "已到件的来源路径不符")
+            if pinned == backup:
+                return self._read_route(pinned, mode, filters)
+            can_switch = False
         route = plan["routes"][kind]
         url = _endpoint(route, set(plan["sources"]))
         now = self.clock()
@@ -311,6 +348,8 @@ class Reader:
             if native is not None:
                 status, raw = _download(url, query, timeout, plan["max_bytes"], api_key=secret)
                 _check(secret.encode("ascii") not in raw, "原件包含受保护信息")
+            elif route.get("format") in _RAW:
+                raw = _download(url, query, timeout, plan["max_bytes"], content_type=_RAW[route["format"]])
             else:
                 raw = _download(url, query, timeout, plan["max_bytes"])
         except OSError as exc:
@@ -319,7 +358,7 @@ class Reader:
                 self.save()
             if can_switch:
                 return self._read_route(backup, mode, filters)
-            if native is not None and not isinstance(exc, (ConnectionError, TimeoutError)):
+            if not isinstance(exc, (ConnectionError, TimeoutError)):
                 raise ConnectionError("行情服务暂不可达") from exc
             raise
         received = self.clock()
@@ -331,9 +370,16 @@ class Reader:
             body = decode(raw)
             _check(secret not in _canonical(body), "拒绝保存回显凭据的响应")
             return status, body, received, raw
-        return kind, decode(raw), received, raw
+        leg = kind.removesuffix("_fallback")
+        if mode == "daily" and leg in ("daily", "reference") and leg + "_fallback" in plan["routes"]:
+            # A delivered but invalid document must never become a usable
+            # alternate just because the primary quota expires on retry.
+            pins = self.state.setdefault("pinned_legs", {})
+            _check(pins.setdefault(leg, kind) == kind, "已到件的来源不允许切换")
+            self.save()
+        return kind, raw if route.get("format") in _RAW else decode(raw), received, raw
 
-    def once(self, kind, verify, *, with_route=False, load=None):
+    def once(self, kind, verify, *, with_route=False, load=None, binary=False):
         """Keep an accepted leg across retries, including the first local receipt."""
         def check(value, received, selected):
             if with_route:
@@ -349,7 +395,7 @@ class Reader:
             received = parse_timestamp(records[kind]["at"])
             self._valid(received)
             _check(received <= self.clock(), "原件尚未收到")
-            return check(decode(raw), received, records[kind].get("route", kind))
+            return check(raw if binary else decode(raw), received, records[kind].get("route", kind))
         query = {"closing": 1} if kind == "context" and "closing_at" in self.plan else {}
         selected, value, received, raw = load() if load else self._read_route(kind, "daily", query)
         result = check(value, received, selected)

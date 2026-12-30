@@ -34,14 +34,19 @@ def feeds(values, calls):
             answer = values[key]
             if callable(answer):
                 answer = answer(query)
+            mime = "application/json"
+            if isinstance(answer, tuple):
+                mime, answer = answer
             if type(answer) is int:
                 self.send_response(answer)
+                if answer == 429 and mime.isdigit():
+                    self.send_header("Retry-After", mime)
                 self.send_header("Location", "/daily")
                 self.end_headers()
                 return
             payload = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -296,6 +301,22 @@ class CollectionTests(TestCase):
         self.at += timedelta(milliseconds=1)
         self.assertEqual(self.cycle()["close"]["eligible"], 1)
         self.assertEqual([k for k, _ in self.calls], ["context", "daily", "reference"])
+
+    def test_retry_after_outlives_a_restart_without_spending_hidden_budget(self):
+        routes = self.plan["routes"]
+        routes["context"].update(upstream=routes["daily"]["upstream"])
+        self.values["context"] = ("17", 429)
+        first = self.cycle()["close"]
+        self.assertEqual(first["state"], "rate_limit")
+        self.at += timedelta(seconds=16)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        with self.assertRaises(RequestPending) as waiting:
+            reader.request("daily", "daily")
+        self.assertEqual(waiting.exception.due, self.at + timedelta(seconds=1))
+        self.assertEqual(len(self.calls), 1)
+        self.at += timedelta(seconds=1)
+        reader.request("daily", "daily")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily"])
 
     def test_upstream_throttle_is_persistent_and_shared_by_other_routes(self):
         routes = self.plan["routes"]

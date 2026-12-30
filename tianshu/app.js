@@ -250,8 +250,8 @@ function renderDetails(){
     renderChart(run,r);
   } else {
     const values={"数据用途":mode(run),"行情来源":origin(run),"交易日期":run.trade_date,"报价时间":stamp(r.source_time),"接收时间":stamp(r.received_time),"判定时间":stamp(run.as_of),
-      ...(run.benchmark_source?{"核价来源":run.benchmark_source,"核价源时间":stamp(run.benchmark_time)}:{}),
-      ...(run.benchmark_received?{"核价接收":stamp(run.benchmark_received),"核价可知":stamp(run.benchmark_known)}:{}),
+      ...(run.benchmark_source?{"核价来源":run.benchmark_source,"核价源时间":stamp(r.benchmark_clock?.source_time??run.benchmark_time)}:{}),
+      ...(run.benchmark_received?{"核价接收":stamp(r.benchmark_clock?.received_time??run.benchmark_received),"整批核价可知":stamp(run.benchmark_known)}:{}),
       ...(run.verified_at?{"核验时间":stamp(run.verified_at)}:{}),
       "价格口径":"人民币元 · 不复权","原规则版本":run.version,"通知状态":r.notification};
     for(const [field,label] of [["total_cap_cny","总市值"],["float_cap_cny","流通市值"]])

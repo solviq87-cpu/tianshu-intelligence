@@ -159,6 +159,97 @@ class SessionSignalTests(TestCase):
         self.db = Path(tmp.name) / "trial.db"
         shutil.copyfile(self.base, self.db)
 
+    def test_a_bare_print_cannot_hide_same_time_details_or_reversing_volume(self):
+        for case in ("same_time", "two_details", "reversal", "price_limit", "screen_limit", "consistent"):
+            with self.subTest(case=case):
+                db = self.db.with_name(case+".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed()
+                item = data["screen"]["payload"]["quotes"]["items"][0]
+                first = data["observations"][0]
+
+                def more(shares, when="09:59:52", at="09:59:50"):
+                    tick = deepcopy(first)
+                    tick.update(received_time=ts(when), source_time=ts(at))
+                    tick["payload"]["trade_detail"] = dict(name="合成0", volume=shares, volume_unit="share",
+                        amount=shares*10, amount_unit="CNY", low_cny=10, high_cny=item["high_cny"],
+                        open_cny=10, turnover_pct=3)
+                    return tick
+
+                if case == "two_details":
+                    data["observations"].extend([more(20_000_000), more(10_000, "09:59:53")])
+                elif case == "reversal":
+                    data["observations"].extend([more(40_000_000, "09:59:46", "09:59:45"), more(20_000_000)])
+                elif case == "screen_limit":
+                    item["low_cny"] = 8
+                elif case == "price_limit":
+                    wrong = more(20_000_000)
+                    wrong["payload"]["trade_detail"]["low_cny"] = 8
+                    data["observations"].append(wrong)
+                elif case == "same_time":
+                    data["observations"].append(more(10_000))
+                else:
+                    data["observations"].append(more(20_000_000))
+                if case in ("same_time", "screen_limit"):
+                    with self.assertRaisesRegex(ValueError, "冲突|涨跌停"):
+                        ingest_session(db, data, grant, now)
+                else:
+                    self.assertTrue(ingest_session(db, data, grant, now))
+                    view = public_session(db, now, False)
+                    self.assertEqual(view["rows"][0]["status"], "观察" if case == "consistent" else "冲突")
+                self.assertEqual(len(pending(db, now)), int(case == "consistent"))
+
+    def test_late_trade_details_recheck_the_trigger_without_replacing_a_newer_price(self):
+        from tests.test_refresh import Clock, controls
+        from tianshu.refresh import refresh_source
+
+        for case in ("newer", "same", "cross", "confirmed", "one_share"):
+            with self.subTest(case=case):
+                db = self.db.with_name(case+".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed()
+                data["focus"] = []
+                correction = deepcopy(data["observations"][0])
+                qty = {"confirmed": 20000000, "one_share": 1}.get(case, 10000)
+                correction["payload"]["trade_detail"] = dict(name="合成0", volume=qty, volume_unit="share",
+                    amount=qty*10, amount_unit="CNY", low_cny=10, high_cny=Decimal("10.5"),
+                    open_cny=10, turnover_pct=3)
+                if case == "cross":
+                    earlier = deepcopy(data)
+                    earlier.pop("screen")
+                    earlier["as_of"] = ts("09:59:54")
+                    earlier["observations"].append(dict(correction, received_time=ts("09:59:53")))
+                    prior = json.loads(_canonical([earlier, grant]).replace(BATCH, "earlier"), parse_float=Decimal)
+                    ingest_session(db, *prior, datetime.fromisoformat(earlier["as_of"]))
+                    with self.assertRaisesRegex(ValueError, "实收冲突"):
+                        ingest_session(db, data, grant, now)
+                    self.assertFalse(pending(db, now))
+                    continue
+                ingest_session(db, data, grant, now)
+                self.assertTrue(public_session(db, now, False)["formal"])
+                if case == "newer":
+                    data, later = tick(data, "10:00:01", Decimal("10.5"))
+                    ingest_session(db, data, grant, later)
+                clock = Clock()
+                policy = controls()
+                del policy["fallback"]
+
+                def fetch(name, keys):
+                    self.assertEqual((name, keys), ("primary", [A]))
+                    return [dict(correction, received_time=clock().isoformat())]
+
+                event = observed("10:00:02", "move", "合成量额复查")
+                stats = refresh_source(db, policy, fetch, clock=clock, events=[event])
+                result = public_session(db, clock(), False)
+                self.assertEqual(result["formal"], case == "confirmed")
+                states = {row["state"] for row in pending(db, clock())}
+                self.assertEqual(states, {"待审核"} if case == "confirmed" else {"暂停待核", "已被更新"})
+                if case == "newer":
+                    self.assertEqual(result["rows"][0]["price"], "10.5")
+                    self.assertEqual(stats["corrections"], 1)
+                if case == "one_share":
+                    self.assertIsNone(result["rows"][0]["price"])
+
     def test_raw_preseal_persists_first_trigger_cooldown_and_later_veto(self):
         data, grant, now = preseal_frame()
         self.assertTrue(ingest_session(self.db, data, grant, now))
@@ -351,6 +442,56 @@ class SessionSignalTests(TestCase):
                 self.assertEqual(public_session(db, later, False)["formal"], expected)
                 if expected:
                     backup(db, db.with_suffix(".backup"))
+
+    def test_close_board_join_is_per_stock_and_keeps_auction_distinct_from_daily_cash(self):
+        for case, status in (("limit", "冲突"), ("cash", "冲突"), ("split", "观察"),
+                             ("wrong_split", "冲突"), ("no_split", "成交额待核")):
+            with self.subTest(case=case):
+                db = self.db.with_name(case + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed()
+                ingest_session(db, data, grant, now)
+                data.pop("screen")
+                data["as_of"] = ts("15:02:00")
+                grant["calendar"]["phase"] = "收盘及盘后"
+                raw, ref, permission = close_inputs()
+                for i, key in enumerate((A, B)):
+                    amount = 300_000_000
+                    if key == A and case in ("cash", "split", "no_split"):
+                        amount -= 11_000
+                    board = dict(first_at=ts("14:00:00"), last_at=ts("14:00:00"), breaks=0, sealed=True,
+                                 seal_shares=5_000_000, previous_streak=0, sector_streak=1, amount_cny=amount)
+                    tick = observed("15:00:00", "close", 11)
+                    tick["entity_id"] = key
+                    tick["payload"].update(entity_id=key, board=board, reference_close_cny=10, valid_until=ts("16:00:00"))
+                    data["observations"].append(tick)
+                    raw["observations"][i]["payload"]["close_cny_unadjusted"] = ref["closes"][key] = 11
+                    raw["evidence"][i]["bar"]["payload"]["close"] = 11
+                raw["market"]["breadth"]["payload"].update(qualified_flat=0, qualified_up=2)
+                if case == "limit":
+                    raw["evidence"][0]["bar"]["payload"].update(upper_limit=12, lower_limit=8, limit_pct=20)
+                if case.endswith("split"):
+                    ref["as_of"] = raw["evidence"][0]["known_at"] = ts("15:35:00")
+                    raw["observations"][0].update(source_time=ts("15:30:00"), received_time=ts("15:31:00"))
+                    if case != "no_split":
+                        raw["evidence"][0]["amount_parts"] = dict(auction_cny=299_989_000,
+                            after_hours_cny=11_000, total_wan_cny=30_000)
+                ingest_session(db, data, grant, datetime.fromisoformat(data["as_of"]))
+                end = datetime.fromisoformat(ref["as_of"])
+                run = analyze(raw, ref, end, permission)
+                save(db, run, end)
+                review = public_reviews(db, end, False)[0]
+                row = run["rows"][0]
+                pools = public_pools(db, end, False, row["signal_id"], row["snapshot_id"])
+                chart = next(p for p in pools["pools"] if p["name"] == "涨停图谱")
+                expected = [A, B] if case == "split" else [B]
+                self.assertEqual([r["entity_id"] for r in chart["members"]], expected)
+                self.assertEqual(review["ladder"], [dict(members=expected, streak=1)])
+                self.assertEqual(review["rows"][0]["session_status"], status)
+                self.assertEqual(review["rows"][0]["intraday_signals"][0]["state"],
+                                 "收盘确认" if case == "split" else "收盘待核")
+                self.assertEqual(Decimal(row["amount"]), 300_000_000)
+                self.assertNotIn("_auction_cny", json.dumps([review, pools]))
 
     def test_final_bar_checks_trigger_again_even_without_a_second_tape(self):
         for choice, status in (("withdraw", "收盘撤回"), ("keep", "收盘确认"), ("conflict", "收盘更正")):

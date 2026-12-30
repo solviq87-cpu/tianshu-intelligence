@@ -62,13 +62,22 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 
 程序沿用已有盘中原件，将核准的收盘观测、选股与复盘一起提交。价格、适用前收、证券身份、封板成交额或限价冲突时整批拒绝。没有提供收盘原件时沿用原路径，缺封板证据的股票不会仅凭盘中触及涨停计入梯队。
 
+### 使用已获准的原格式交付
+
+同一 `schedule` 也能直接解析下列回包。只有供方允许机读和本地留档，且获准的交付地址接受上述 GET 参数时才填写 `format`。未配置时仍使用原 v0 合同。程序不代登录、不内置抓取地址。来源名或封装库不同不能证明数据独立，额度、最短间隔和限流等待按实际供应方共同执行。
+
+- 收盘路由在原字段上加 `batch_size` 和 `format`，按 `entity_id` 分组。沪深主板盘后原表分别用 `sse-close`、`szse-close`，对应来源 `SSE`、`SZSE`，原表可单条或数组。支持日线或独立核价，保留各股原时刻。原件少股时保留已验条目，重启只补缺口。隔离用例见 [收盘入口](tests/test_closing_rows.py)。
+- `baostock-day` 用于已获准的未复权日线 CSV，实际上游为 `BaoStock`。保留日期、证券代码、开高低收、适用前收、股数、元、交易状态和复权标志，换手为空仍缺失。CSV 日期不能当源时间，不能代替独立核价。
+- 原格式日线须配 `daily_inputs`，返回去掉 observations 的 `snapshot`，保留市场与个股原始依据。CSV 还须带逐股 `publications`，每份 v0 发布证据绑定同股、同日、同批、实际来源和上游、原件 `raw_sha256` 和 `evidence_ref`。自 2026-07-06 起还需确认 `trading_scope` 为 `full_day` 及 15:30 起的实际发布时间。禁止用下载时刻或预计收盘时间代填。
+- 日线使用明确的当天最终口径。15:00 的收盘价格与盘后成交合计分开核对。分钟和封板优先核对同口径的竞价分项，分项缺失不从日总数倒推。
+
 ### 同花顺 Financial-API（可选）
 
 适配依据为[官方接口说明](https://github.com/Hithink-Tech-Org/Financial-API/tree/cb8ea21d0a66863ab5824921a38a34d9c58e534f/docs/api)。[合成联调用例](tests/test_ths_schedule.py)只验证程序，实际许可、额度、字段质量和到件时效须另核。先核实允许自动读取、分析、留档和零新增费用，再在上述私有配置中启用。
 
 - 加入 `financial_api`，必填 `key_file`（本人私有目录下 0600 普通文件绝对路径，单行密钥）、`valid_seconds`（按获准时效取 1 至 86400 的整数秒，原 15 秒及时性标准不变）、`auction`（只有获准竞价及盘中主路才设为 true）。密钥仅经白名单 HTTPS 请求头传送，不写入配置正文或命令行。更换密钥后重新核准启动。
 - 将 `fuyao.aicubes.cn` 列入 `sources`，相应路由的 `source` 和 `upstream` 均填该域名。日线 `daily.url` 用 `https://fuyao.aicubes.cn/api/a-share/prices/historical-batch`。盘中 `primary.url` 用 `https://fuyao.aicubes.cn/api/a-share/prices/snapshot`，`intraday.refresh.batch_size` 设为 1。平台按自身协议传参。同库日线、快照与竞价共用相同的 `daily_limit` 和正数 `min_interval_ms`，请求发出前记账。请预留其他客户端用量，本库不能核算全账户余额。触发日限额或鉴权拒绝后当日停止向该平台请求。
-- 收盘按同日不复权日线每批至多十只，另需逐股快照，核实北京时间 15 点起的源时刻、适用前收、开高低收、股数与人民币成交额。日线另配已授权的 `routes.daily_inputs`，按通用日线路由返回仅含 `snapshot` 的对象，保留市场、风险及逐股依据等原字段，省略 `observations`。程序用核对后的原件填入报价和缺省的量价数据。仍需 `context` 及独立 `reference`，不可将同平台重复用作核价或备用。等候间隔或重启时复用已收原件。
+- 收盘按同日不复权日线每批至多十只，另需逐股快照，核实北京时间 15 点起的源时刻、适用前收、开高低收、股数与人民币成交额。日线另配已授权的 `routes.daily_inputs`，返回 `snapshot`，保留市场、风险及逐股依据等原字段，省略 `observations`。自 2026-07-06 起一并提供 `trading_scope`，绑定 `trade_date`、`batch_id`、`upstream`、口径原件 `evidence_ref`。要求 `daily` 为 `full_day`，`snapshot` 为 `full_day` 或 `auction`。若快照只含竞价，须另有逐股实际盘后股数 `after_hours_shares`、个股 `amount_parts` 及带最终源时刻的日线。程序用核对后的原件填入报价和缺省的量价数据。仍需 `context` 及独立 `reference`，不可将同平台重复用作核价或备用。等候间隔或重启时复用已收原件。
 - 连续竞价逐股核时。开盘竞价启用后使用同域 `/api/a-share/auction/snapshot` 的 live 与 final，保留原始回包。响应组装时刻不能证明交易所撮合时刻，缺证不出正式信号。
 
 **可选收盘补证**　仅在逐项取得自动采集、使用及留档许可后，给上述日线路由的 `financial_api` 增加 `supplements` 数组。每项由 `kind`、`params`、`evidence_ref` 组成。后一项填写本机的许可索引，严禁填密钥。只取明列的页和窗口，不自动翻页。比如交易日历使用 `{"kind":"trading-days","params":{},"evidence_ref":"本人留存的许可索引"}`。日期参数可用 `$day`（上海日期 YYYY-MM-DD）、`$compact_day`（YYYYMMDD）、`$midnight_ms`（当日上海零点毫秒）。相同查询仅登记一次，额度须涵盖当天报价、补证和重试。
@@ -109,8 +118,10 @@ routes.study 按已登记来源取回 trade_date、batch_id、source、upstream�
 使用同一个 schedule 进程。没有盘中许可就不配置 intraday。仅获准盘中时省略 daily_at、routes.daily 与 routes.reference，收盘后不发日线请求。无需先运行 session 或 refresh，原有命令仍可作离线核对。
 
 - 在 `intraday` 填写盘前北京时间 prepare_at、定时检查 tick_seconds、名册复核 context_seconds、异常退避基数 base_seconds、熔断次数 trip_after、探测上限 probe_size、起始重点证券数组 focus 和原 refresh 分组预算（limits、batch_size、focus_seconds）。重点间隔 5 至 10 秒，检查间隔不得更长。按实际授权填各路额度和统一超时，可另提供获准的独立 clock_policy。
-- routes 的 primary 为主源，fallback 为可选独立补缺源，moves 为可选同主源异动与市场筛选订阅。context 按 mode=intraday、phase 返回适用交易阶段的 calendar 和 master，可附 market_roster、clock_samples。无独立证据时不确认全市场覆盖或即时资格。程序在阶段切换时重新确认日历名册，午休停止取价。
+- routes 的 primary 为主源，fallback 为可选独立补缺源，moves 为可单独核准来源与上游的异动与市场筛选订阅。context 按 mode=intraday、phase 返回适用交易阶段的 calendar 和 master，可附 market_roster、clock_samples。无独立证据时不确认全市场覆盖或即时资格。程序在阶段切换时重新确认日历名册，午休停止取价。
 - 报价 GET 按证券重复传 entity_id 参数。响应为 v0 数组，去掉 received_time 由本机在完整接收后填入，保留原 source_time。先接异动，按原队列分批，重点和市场重叠时合并。订阅只接异动、重点变化或独立筛选原件，不能代收普通报价。筛选只能关联发布前已实收的同股报价，不能补造缺失价格、时间、全量分母或正式信号。例见 [闭环测试](tests/test_auto_session.py)。真实许可、规模与逐笔时效须另验。
+
+- 连续竞价的 primary、fallback 如获准接收原格式，可增设 `format` 与正整数 `valid_seconds`。支持 `eastmoney-clist` 的 JSON、`tencent-quote` 和 `sina-quote` 的纯文本，分别绑定 eastmoney、tencent、sina 上游。仅使用逐股时标，逐项核对市场代码、前收、报价与量额。字段位置及单位见[隔离样例](tests/test_quote_rows.py)。不把这些格式的普通成交当竞价原件。超过 15 秒的基础报价不能支持即时信号。盘中待审仍须实际筛选、风险、校时、名册和规则证据。
 
 ## 使用获准的私有快照
 

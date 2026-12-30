@@ -310,8 +310,17 @@ def _run(data, ref, now, permit):
             from .pool_archive import validate_inputs
             validate_inputs(ev, close_time, verified, known, "decision_at" in data)
         if "minutes" in ev:
+            # A 15:00 minute cannot contain later fixed-price trades. Keep the
+            # verified full-day figures intact for daily rules and archives.
+            minute_amount = (native or ev.get("amount_parts", {})).get("auction_cny", valid_amount)
+            limits = bar
+            if "auction_volume_upper_shares" in native:
+                cap = native["auction_volume_upper_shares"]
+                if bar.get("volume") is not None:
+                    cap = min(cap, Decimal(bar["volume"]))
+                limits = bar | {"volume": cap}
             chart["minutes"] = validate_minutes(ev["minutes"], ev, verified, known, "decision_at" in data,
-                                                price=price, amount=valid_amount, bar=bar or None)
+                                                price=price, amount=minute_amount, bar=limits or None)
         sector, sector_reason = _risk(ev.get("sector_risk"))
         announcements, ann_reason = _announcements(ev.get("announcements"), entity, known)
         review = RiskReview(key, market_state, sector, announcements)

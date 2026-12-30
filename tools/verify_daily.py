@@ -210,7 +210,7 @@ def _verify_origins(reference, day, end, cutoff):
     primary, other = reference["quote_origin"], reference["benchmark"]
     common = {"upstream", "evidence_ref"}
     if (not isinstance(primary, dict) or primary.keys() != common
-            or not isinstance(other, dict) or other.keys() != common | {
+            or not isinstance(other, dict) or other.keys() - {"clocks"} != common | {
                 "source", "batch_id", "trade_date", "source_time", "received_time", "known_at"}):
         raise ValueError("行情或独立核价来源字段缺失或多余")
     primary_ids = {_source_id(reference["source"]), _source_id(primary["upstream"])}
@@ -230,6 +230,22 @@ def _verify_origins(reference, day, end, cutoff):
             or known.astimezone(CHINA).date().isoformat() != day
             or not end <= source <= received <= cutoff or not source <= known <= cutoff):
         raise ValueError("独立核价交易日或时点不符")
+    if "clocks" in other:
+        clocks = other["clocks"]
+        if (not isinstance(clocks, dict) or not clocks or not isinstance(reference["closes"], dict)
+                or clocks.keys() != reference["closes"].keys()):
+            raise ValueError("逐股核价时刻未覆盖同一证券范围")
+        stamps, arrivals = [], []
+        for clock in clocks.values():
+            if not isinstance(clock, dict) or clock.keys() != {"source_time", "received_time"}:
+                raise ValueError("逐股核价时刻字段不符")
+            t, at = parse_timestamp(clock["source_time"]), parse_timestamp(clock["received_time"])
+            if not end <= t <= at <= received or t.astimezone(CHINA).date().isoformat() != day:
+                raise ValueError("逐股核价交易日或时刻冲突")
+            stamps.append(t)
+            arrivals.append(at)
+        if min(stamps) != source or max(arrivals) != received:
+            raise ValueError("核价汇总时刻与原件不符")
 
 
 def _reported_number(value):
@@ -335,7 +351,8 @@ def _exchange_close(record):
     if Fraction(last) * shares * 1000 != _in_units(post_amount, 1000):
         raise ValueError("盘后固定价格成交量额不符")
     normalized_id(q["name"])
-    measures.update(name=q["name"], auction_cny=q["amount"], after_hours_cny=post_amount)
+    measures.update(name=q["name"], auction_cny=q["amount"], after_hours_cny=post_amount,
+                    auction_volume_upper_shares=maximum)
     # SZSE's whole-lot display does not establish an exact share count.
     bar = dict(open=str(opening), high=str(high), low=str(low), close=str(last),
                volume=str(volume + shares) if source == "SSE" else None)

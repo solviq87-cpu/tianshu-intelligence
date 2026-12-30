@@ -26,10 +26,6 @@ def validate_settings(plan):
            and type(budget["focus_seconds"]) is int and 5 <= budget["focus_seconds"] <= 10
            and opts["tick_seconds"] <= budget["focus_seconds"] and isinstance(opts["focus"], list),
            "须核准盘前时刻、重点、分组、退避和采集预算")
-    routes = plan["routes"]
-    if "moves" in routes:
-        _check(all(routes["moves"][k] == routes["primary"][k] for k in ("source", "upstream")),
-               "异动订阅须关联已核准的主源")
 
 
 def _controls(reader):
@@ -39,6 +35,10 @@ def _controls(reader):
     for name in ("primary", "fallback"):
         if name in routes:
             policy[name] = {k: routes[name][k] for k in ("source", "upstream")}
+    if "moves" in routes:
+        subscription = {k: routes["moves"][k] for k in ("source", "upstream")}
+        if subscription != policy["primary"]:
+            policy["subscription"] = subscription
     return dict(policy, timeout_ms=plan["timeout_ms"], trade_date=reader.day,
                 evidence_ref=plan["evidence_ref"], batch_id=plan["batch_id"])
 
@@ -106,6 +106,7 @@ def collect_session(reader, db, rights, validate_context, required_bytes):
 
     def fetch(kind, entities):
         _check(market_phase(reader.checked_time()) == phase, "阶段已经切换")
+        route = reader.plan["routes"][kind]
         if kind == "primary" and "financial_api" in reader.plan:
             from .ths_schedule import native_route, session_prices
             if native_route(reader.plan, kind):
@@ -113,6 +114,11 @@ def collect_session(reader, db, rights, validate_context, required_bytes):
         data, at, _ = reader.request(kind, "intraday", phase=phase, entity_id=entities)
         if kind == "primary":
             reader.state.pop("moves_before_quotes", None)
+        if "format" in route:
+            from .quote_rows import packets as project_quotes
+            _check(market_phase(at) == phase, "盘中回包阶段不符")
+            return project_quotes(route["format"], data, entities, reader.day, reader.plan["batch_id"],
+                                  route["source"], route["upstream"], at, route["valid_seconds"])
         _check(market_phase(at) == phase and isinstance(data, list), "盘中回包阶段或封装不符")
         # The adapter records arrival after the entire response. Never trust
         # remote claims of how quickly this machine received a tick.
@@ -134,10 +140,14 @@ def collect_session(reader, db, rights, validate_context, required_bytes):
             reader.state["moves_before_quotes"] = phase
         except (ValueError, OSError, RecursionError):
             missed = True
+    inactive = {k for k in ("primary", "fallback") if "format" in reader.plan["routes"].get(k, {})
+                and phase not in ("上午连续竞价", "下午连续竞价")}
     with writer(db, required_bytes=required_bytes):
-        stats = refresh_source(db, _controls(reader), fetch, clock=reader.checked_time, events=moves)
+        stats = refresh_source(db, _controls(reader), fetch, clock=reader.checked_time, events=moves,
+                               inactive=inactive)
     reader.state.pop("moves_before_quotes", None)
     degraded = (missed or stats["rejected"] or stats["cancelled"] or stats["backoff"]
+                or inactive and stats["waiting"]
                 or any(c["state"] != "正常" for c in stats["circuits"].values())
                 or any(b["status"] != "ok" for b in stats["batches"]))
     return dict(state="partial" if degraded else "observed",

@@ -65,6 +65,11 @@ def collect_close(reader, db, required_bytes):
         return dict(state="closed")
     now = reader.checked_time().astimezone(CHINA)
     due = datetime.combine(now.date(), time.fromisoformat(plan["daily_at"]), CHINA)
+    # The closing print remains at 15:00. Wait for the actual final volume
+    # window before freezing a raw day bar or independent exchange table.
+    if reader.day >= "2026-07-06" and ("format" in routes["daily"] or "format" in routes["reference"]
+                                      or "daily_inputs" in routes and "financial_api" in plan):
+        due = max(due, datetime.combine(now.date(), time(15, 30), CHINA))
     if now < due:
         return dict(state="waiting", next=_utc(due))
     permit = _rights(reader, "daily") | metadata
@@ -74,8 +79,10 @@ def collect_close(reader, db, required_bytes):
     if closing:
         closing["permit"] = permit
     quote = {}
+    daily = None
 
     def quotes(data, at, route):
+        nonlocal daily
         snapshot = data["snapshot"]
         origin = data["quote_origin"]
         _check(data.keys() == {"snapshot", "quote_origin"}
@@ -91,6 +98,7 @@ def collect_close(reader, db, required_bytes):
                and all(p["source"] == route["source"]
                    and parse_timestamp(p["received_time"]) <= at for p in snapshot["observations"]),
                "日线原件与本次请求不符")
+        daily = snapshot
         quote.update(source=route["source"], quote_origin=origin)
         return snapshot
 
@@ -107,6 +115,9 @@ def collect_close(reader, db, required_bytes):
 
     def fetch(kind):
         load = None
+        if any("format" in routes.get(k, {}) for k in (kind, kind + "_fallback")):
+            from .closing_rows import closing_leg
+            load = lambda: closing_leg(reader, kind, traded, permit["calendar"]["session_close"], daily)
         if kind == "daily" and "financial_api" in plan:
             from .ths_schedule import native_route, daily_quote
             if native_route(plan, kind):

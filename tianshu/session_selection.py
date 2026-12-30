@@ -12,6 +12,7 @@ from contracts.daily_eligibility import valid_score
 from contracts.observation import parse_timestamp
 from .facts import _canonical, _check, _fingerprint, _utc
 from .journal import daily_deadline
+from .market import comparable, price_range
 from .notice_queue import record_session, restrict_session, revise_session
 from .positions import reentry_ready
 from .preseal import live_preseal
@@ -22,7 +23,7 @@ from .pool_archive import _POOL_VERSION, _exists as has_bars, prior_bars
 from .session_proof import confirmation, evidence_cap, scan_deadline, screen_risks
 from .session import _source, _timeline, _reading, market_phase, phase_end, validate_screen as validate_screen
 from .session_receipt import (_read_screen, _screens_exist, check_aggregates, reconcile_screen as reconcile_screen,
-                              signal_chain, signal_key)
+                              signal_chain, signal_key, signal_quote)
 
 _NAMES = {"opening": "开盘强势", "momentum": "盘中动量", "preseal": "封板前哨"}
 
@@ -113,6 +114,11 @@ def _rank(con, p, permit, view, rows, filters, frozen):
         _check(item.pop("observation_id") == row["observation_id"]
                and parse_timestamp(item["received_time"]) == parse_timestamp(row["received_time"]),
                "动量行情未对应原成交回包")
+        details, earlier = row.get("trade_detail", ((), ()))
+        _check(all(comparable(raw, item) for raw in details)
+               and all(comparable(raw, item, later=True) for raw in earlier),
+               "筛选量额、高低价或换手与实收冲突")
+        _check(price_range(item, permit["master"]["securities"][key]), "筛选成交区间超出当日涨跌停范围")
         matched = row["auction"].get("matched")
         if matched:
             _check(item["open_cny"] in (None, Decimal(matched["price"])), "动量开盘价与实际撮合冲突")
@@ -420,20 +426,32 @@ def _may_reenter(prior, policy, hit, now, resets):
             and reentry_ready(*args, checked, reset["price"], now))
 
 
-def _crossed(prior, packets, permit, now):
+def _crossed(prior, packets, permit, now, con, scans):
     """A rebound in the same response cannot erase an intervening loss of validity."""
     key = prior["entity_id"]
     first = prior["first"]
     anchor = parse_timestamp(prior.get("reset_at") or prior["source_time"])
     security = permit["master"]["securities"][key]
-    tape = []
+    tape, broken = [], False
+    quote = None
     for packet in packets:
         p = packet["payload"]
-        if (p and p["kind"] in ("trade", "matched") and p["phase"] == first["phase"]
-                and parse_timestamp(packet["source_time"]) >= anchor):
+        if not p or p["kind"] not in ("trade", "matched") or p["phase"] != first["phase"]:
+            continue
+        instant = parse_timestamp(packet["source_time"])
+        if "trade_detail" in p and prior["status"] == "有效":
+            # The trigger might have arrived as a price-only tick. A later
+            # disclosure must also agree with its frozen cumulative scan.
+            if quote is None:
+                quote = signal_quote(con, prior, scans)
+            detail = p["trade_detail"]
+            if instant < anchor:
+                broken |= not comparable(detail, quote, later=True)
+            else:
+                broken |= not comparable(quote, detail, later=instant > anchor)
+        if instant >= anchor:
             tape.append(_reading(packet, security, prior["trade_date"], prior["batch_id"],
                                  "intraday", set(permit["sources"]), now))
-    broken = False
     points = []
     for (stamp, received, _, quality, end, info), conflict in _timeline(tape, now)[1]:
         if conflict or quality != "available" or received >= end:
@@ -460,7 +478,7 @@ def update_signals(con, snapshot, permit, view, screen, now, digest):
         for packet in snapshot["observations"]:
             if packet["entity_id"] in active:
                 active[packet["entity_id"]].append(packet)
-    suspended, resets = set(), {}
+    suspended, resets, scans = set(), {}, {}
     for prior in previous.values():
         entity = prior["entity_id"]
         row = rows.get(entity)
@@ -497,7 +515,7 @@ def update_signals(con, snapshot, permit, view, screen, now, digest):
             continue
         if prior["status"] != "有效" and not prior.get("reset_at"):
             continue
-        resets[entity], broken = _crossed(prior, active[entity], permit, now)
+        resets[entity], broken = _crossed(prior, active[entity], permit, now, con, scans)
         if resets[entity] and prior["status"] == "有效":
             reset = resets[entity][0]
             level = first["decision"]["invalid_below_cny"]
@@ -515,7 +533,8 @@ def update_signals(con, snapshot, permit, view, screen, now, digest):
                 # Never upgrade an actual price withdrawal to a mere pause.
                 status = "已撤回" if prior["status"] == "已撤回" else "暂停待核"
                 revise_session(con, now, prior, "review", origin, status,
-                               row["reasons"] or ["名册、报价、校时或事件待核"], **options)
+                               row["reasons"] or (["实收量价或时效与原入选依据不符"] if broken else
+                                                  ["名册、报价、校时或事件待核"]), **options)
             continue
         if prior["status"] != "有效":
             continue
@@ -651,6 +670,7 @@ def reconcile_signals(con, run, session, now):
         elif (row["name"] != first["security"] or row["sector"] != first["sector"]
               or Decimal(row["prior"]) != Decimal(first["prior"])
               or row["status"] == "observe" or readings[entity].get("event_hold")
+              or readings[entity]["status"] in ("冲突", "成交额待核")
               or prior["kind"] == "review" or not row.get("amount")
               or not all(bar.get(k) for k in ("high", "low", "volume"))):
             kind, status, reason = "review", "收盘待核", "身份、量价或风险证据不足"

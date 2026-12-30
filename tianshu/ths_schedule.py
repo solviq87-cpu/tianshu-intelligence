@@ -1,12 +1,13 @@
 """Financial-API binding for the existing Reader and its one durable quota journal."""
 from bisect import bisect_left
 from datetime import datetime, time, timedelta
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, _source_id
+from tools.verify_daily import CHINA, _source_id, daily_measures
 from .facts import _canonical, _check, _fingerprint, _text, _utc
 from . import ths, ths_market, ths_signals, ths_news, ths_dumps
 from .ths_dump_store import needs_increment, read_day
@@ -215,17 +216,56 @@ def _closing_part(reader, kind, entities, *, replay=False):
     return reader.once(key, verify, load=load)
 
 
-def _stock(reader, ev, bar, tick, origin):
+def _scope(reader, data, entities):
+    """Pin a documented definition of turnover, never infer it from equal numbers."""
+    scope = data.get("trading_scope")
+    if scope is None and reader.day < "2026-07-06":
+        return None
+    fields = {"trade_date", "batch_id", "upstream", "daily", "snapshot", "evidence_ref"}
+    _check(isinstance(scope, dict) and scope.keys() - {"after_hours_shares"} == fields
+           and scope["trade_date"] == reader.day and scope["batch_id"] == reader.plan["batch_id"]
+           and scope["upstream"] == HOST and _text(scope["evidence_ref"])
+           and scope["daily"] == "full_day" and scope["snapshot"] in ("auction", "full_day"),
+           "待核同日全日量额及快照统计范围")
+    if scope["snapshot"] == "auction":
+        shares = scope.get("after_hours_shares")
+        _check(isinstance(shares, dict) and shares.keys() == set(entities)
+               and all(type(n) is int and 0 <= n < 2**53 for n in shares.values()),
+               "缺少逐股盘后实际成交股数")
+    else:
+        _check("after_hours_shares" not in scope, "全日量额不能重复添加盘后成交")
+    return scope
+
+
+def _stock(reader, ev, bar, tick, origin, scope):
     key = ev["entity_id"]
     _check(tick["price_cny_unadjusted"] == bar["close_cny_unadjusted"] and
            all(tick[k] is not None and tick[k] == bar[k]
-               for k in ("open_cny", "high_cny", "low_cny", "volume_shares", "amount_cny")),
-           "日线与收盘快照价格或量额冲突")
-    _check(ev.get("amount", tick["amount_cny"]) == tick["amount_cny"]
-           and ev.get("amount_unit", "CNY") == "CNY", "补充依据的成交额口径冲突")
-    ev.update(amount=tick["amount_cny"], amount_unit="CNY")
+               for k in ("open_cny", "high_cny", "low_cny")), "日线与收盘快照四价冲突")
+    volume, amount = bar["volume_shares"], bar["amount_cny"]
+    total = tick
+    if scope and scope["snapshot"] == "auction":
+        # Only compare the two disclosed, non-overlapping parts with a timed
+        # final bar. Never infer shares or yuan from a displayed difference.
+        total = bar
+        _check(bar.get("source_time") and "amount_parts" in ev, "缺全日量额时点或竞价盘后分项")
+        parts = ev["amount_parts"]
+        shares = scope["after_hours_shares"][key]
+        _check(daily_measures(ev)[0] == amount and parts["auction_cny"] == tick["amount_cny"]
+               and Fraction(parts["after_hours_cny"]) == Fraction(tick["price_cny_unadjusted"]) * shares
+               and tick["volume_shares"] + shares == volume, "竞价和盘后分项与日线量额冲突")
+    else:
+        _check(volume == tick["volume_shares"] and amount == tick["amount_cny"],
+               "收盘快照和日线同口径量额冲突")
+    if scope:
+        _check(all(parse_timestamp(stamp).astimezone(CHINA).time() >= time(15, 30)
+                   for stamp in (total["source_time"], bar.get("source_time")) if stamp),
+               "全日量额早于盘后固定价格交易结束")
+    _check(ev.get("amount", amount) == amount and ev.get("amount_unit", "CNY") == "CNY",
+           "补充依据的成交额口径冲突")
+    ev.update(amount=amount, amount_unit="CNY")
     prices = dict(open=tick["open_cny"], high=tick["high_cny"], low=tick["low_cny"],
-                  close=tick["price_cny_unadjusted"], volume=tick["volume_shares"])
+                  close=tick["price_cny_unadjusted"], volume=volume)
     common = dict(entity_id=key, batch_id=reader.plan["batch_id"], trade_date=reader.day)
     # Use the individually timed snapshot, not the bar date or an assembly time.
     packet = dict(schema_version=0, entity_id=key, source=HOST, quality="available",
@@ -233,9 +273,10 @@ def _stock(reader, ev, bar, tick, origin):
     if "bar" in ev:
         _check(all(ev["bar"]["payload"][k] == v for k, v in prices.items()), "补充日线与原件冲突")
     else:
-        ev["bar"] = dict(packet, payload=dict(common, **prices, upstream=HOST, evidence_ref=origin,
+        ev["bar"] = dict(packet, source_time=total["source_time"], received_time=total["received_time"],
+                         payload=dict(common, **prices, upstream=HOST, evidence_ref=origin,
                          price_basis="unadjusted", volume_unit="share", currency="CNY",
-                         known_at=tick["received_time"]))
+                         known_at=total["received_time"]))
     return dict(packet, payload=dict(common, trade_status="traded", close_cny_unadjusted=prices["close"],
                                      reference_close_cny=tick["reference_close_cny"]))
 
@@ -314,6 +355,13 @@ def daily_quote(reader, securities):
     opts = reader.plan["financial_api"]
     queries = _queries(opts, reader.checked_time())
     entities = sorted(securities)
+    def fallback():
+        from .closing_rows import closing_leg
+        return closing_leg(reader, "daily_fallback", securities, None)
+
+    if (reader.state.get("pinned_legs", {}).get("daily") == "daily_fallback" or
+            any(k.startswith("daily_fallback-part-") for k in reader.state["receipts"])):
+        return fallback()
     use_dump = opts.get("market_dumps", {}).get("use_daily")
     try:
         _collect_parts(reader, entities, use_dump)
@@ -322,7 +370,7 @@ def daily_quote(reader, securities):
     except (ConnectionError, TimeoutError):
         if ("daily_fallback" in reader.plan["routes"]
                 and not any(k.startswith("ths-") for k in reader.state["receipts"])):
-            return reader._read_route("daily_fallback", "daily", {})
+            return fallback()
         raise
 
     proofs = [_supplement(reader, key, kind, query) for key, (kind, query) in queries.items()]
@@ -335,13 +383,15 @@ def daily_quote(reader, securities):
 
     def inputs(data, at):
         snapshot = data["snapshot"]
-        _check(data.keys() == {"snapshot"} and "observations" not in snapshot
+        _check(data.keys() - {"trading_scope"} == {"snapshot"} and "observations" not in snapshot
                and snapshot["market"]["source"] == reader.plan["routes"]["daily_inputs"]["source"]
                and len(snapshot["evidence"]) == len(entities)
                and {e["entity_id"] for e in snapshot["evidence"]} == set(entities),
                "补充依据名册或来源异常")
-        origin = _fingerprint({k: v for k, v in reader.state["receipts"].items() if k.startswith(("ths-", "proof-"))})
-        snapshot["observations"] = [_stock(reader, ev, bars[ev["entity_id"]], ticks[ev["entity_id"]], origin)
+        scope = _scope(reader, data, entities)
+        receipts = {k: v for k, v in reader.state["receipts"].items() if k.startswith(("ths-", "proof-"))}
+        origin = _fingerprint([receipts, scope])
+        snapshot["observations"] = [_stock(reader, ev, bars[ev["entity_id"]], ticks[ev["entity_id"]], origin, scope)
                                     for ev in snapshot["evidence"]]
         for module, kind, result in proofs:
             module.reconcile(kind, result, snapshot)

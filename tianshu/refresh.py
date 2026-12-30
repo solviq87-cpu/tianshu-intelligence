@@ -14,9 +14,9 @@ from .collection_state import RequestPending
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, _text
 from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source,
-                      analyze_session, market_phase, validate_screen)
+                      _analyze, market_phase, validate_screen)
 from .session_receipt import _decode, _refresh_state as _state, last_refresh
-from .session_store import _exists, _other_quotes, ingest_session
+from .session_store import _exists, _other_quotes, _persist
 
 _FAILURES = {"timeout", "rate_limit", "zero_fields", "conflict"}
 _ROUTES = ("primary", "fallback")
@@ -25,18 +25,24 @@ _MALFORMED = (ValueError, KeyError, TypeError, ArithmeticError, RecursionError, 
 
 def _latest(con):
     if _exists(con):
-        return con.execute("""SELECT * FROM captures WHERE mode='intraday'
-                              ORDER BY as_of DESC,rowid DESC LIMIT 1""").fetchone()
+        return con.execute("""SELECT * FROM captures WHERE rowid=(
+                              SELECT rowid FROM captures WHERE mode='intraday'
+                              ORDER BY as_of DESC,rowid DESC LIMIT 1)""").fetchone()
 
 
 def _routes(policy, permit):
     counts = {"timeout_ms", "base_seconds", "trip_after", "probe_size"}
     required = counts | {"primary", "trade_date", "batch_id", "evidence_ref"}
-    _check(policy.keys() in (required, required | {"fallback"})
+    _check(policy.keys() - {"subscription"} in (required, required | {"fallback"})
            and all(_natural(policy[k]) and policy[k] for k in counts)
            and _text(policy["evidence_ref"]) and permit["local_analysis_and_archive"] is True
            and all(policy[k] == permit[k] for k in ("trade_date", "batch_id")),
            "本机刷新需要同批授权、明确的超时、退避、熔断及探针预算")
+    if "subscription" in policy:
+        events = policy["subscription"]
+        _check(events.keys() == {"source", "upstream"}, "异动订阅须明确实际来源和上游")
+        for origin in events.values():
+            _source(origin, set(permit["sources"]), "intraday")
     routes, used = {}, set()
     for name in _ROUTES:
         if name not in policy:
@@ -149,12 +155,14 @@ class _Round:
             _check(record, "请先导入获准当日盘中批次")
             self.snapshot, self.permit = _decode(record)
             self.scope = tuple(record[1:3])
+            self.capture = record[4]
             self.data, self.digest = _state(con, self.scope)
             self._check_clock(con, start)
             self.history = _other_quotes(con, self.snapshot, self.permit, start)
         self.routes = _routes(policy, self.permit)
         self.phase = self.permit["calendar"]["phase"]
-        self.view = analyze_session(self.snapshot, self.permit, start, history=self.history)
+        self.receipts = {}
+        self.view = self._project(self.snapshot, start)
         self.budget = self.snapshot.get("refresh")
         _check(self.budget and self.phase not in ("盘前", "午休", "收盘及盘后")
                and self.phase == market_phase(start), "未提供分组预算或不在已确认的交易阶段")
@@ -168,6 +176,10 @@ class _Round:
         self.now()
         self.data["seen"] = {key: stamp for key, stamp in self.data["seen"].items()
                              if _millis(start - parse_timestamp(stamp)) < policy["timeout_ms"]}
+
+    def _project(self, snapshot, now):
+        # Re-evaluate freshness, policy, clock and risk even for unchanged ticks.
+        return _analyze(snapshot, self.permit, now, history=self.history, receipts=self.receipts)
 
     def now(self):
         now = self.clock()
@@ -185,12 +197,14 @@ class _Round:
 
     def _write(self, con, expected, now):
         self._check_clock(con, now)
-        current = _fingerprint([self.snapshot, self.permit])
+        current = self.capture
         if current != expected:
             previous = con.execute("""SELECT digest FROM captures WHERE mode='intraday'
                                       ORDER BY as_of DESC,rowid DESC LIMIT 1 OFFSET 1""").fetchone()
             _check(previous == (current,), "读取期间已更换盘中批次，不写入迟到结果")
-        _check(_latest(con)[4] == expected and _state(con, self.scope)[1] == self.digest,
+        latest = con.execute("""SELECT digest FROM captures WHERE mode='intraday'
+                                ORDER BY as_of DESC,rowid DESC LIMIT 1""").fetchone()
+        _check(latest == (expected,) and _state(con, self.scope)[1] == self.digest,
                "本机调度期间当前批次或记录已切换")
         from .session_selection import apply_signals
         apply_signals(con, self.view, now)
@@ -207,7 +221,7 @@ class _Round:
     def _commit(self, packets, now, *, screen=None):
         if not packets and screen is None:
             with _transaction(self.db, now) as (con, _):
-                self._write(con, _fingerprint([self.snapshot, self.permit]), now)
+                self._write(con, self.capture, now)
             return
         _check(now > parse_timestamp(self.snapshot["as_of"]), "本机批次时刻未前进，不改写原件")
         snapshot = self.snapshot | dict(as_of=now.isoformat(), observations=self.snapshot["observations"] + packets,
@@ -216,11 +230,14 @@ class _Round:
         snapshot.pop("screen", None)
         if screen is not None:
             snapshot["screen"] = screen
-        self.view = analyze_session(snapshot, self.permit, now, history=self.history)
-        expected = _fingerprint([snapshot, self.permit])
-        _check(ingest_session(self.db, snapshot, self.permit, now,
-                              on_commit=lambda con: self._write(con, expected, now)), "本批已经处理")
-        self.snapshot = snapshot
+        self.view = self._project(snapshot, now)
+        # Commit the same verified view, with its digest computed from the
+        # exact stored bytes. The transaction rechecks its immutable parent.
+        digest = _persist(self.db, snapshot, self.permit, self.view, now, None,
+                          append_to=(self.snapshot, self.capture),
+                          on_append=lambda con, key: self._write(con, key, now))
+        _check(digest, "本批已经处理")
+        self.snapshot, self.capture = snapshot, digest
 
     def _fresh(self, entry, now):
         entity, at, reason, packet, key = entry
@@ -279,7 +296,7 @@ class _Round:
         # Quarantine contradictory focus changes instead of blocking other lanes.
         trial = self.snapshot | dict(as_of=now.isoformat(), observations=self.snapshot["observations"] + packets)
         try:
-            analyze_session(trial, self.permit, now, history=self.history)
+            self._project(trial, now)
         except ValueError:
             self.stats["rejected"] += len(packets)
             return
@@ -327,9 +344,13 @@ class _Round:
             self.stats["rejected"] += 1
             return arrivals, []
         pair = self.routes[route]
+        if since is None and route == "primary":
+            pair = self.policy.get("subscription", pair)
         requested = set(requested)
         for packet in packets:
             try:
+                # Never let a later callback mutate an already validated packet.
+                packet = deepcopy(packet)
                 validate_observation(packet)
                 receipt = parse_timestamp(packet["received_time"])
                 payload = packet["payload"]
@@ -343,7 +364,7 @@ class _Round:
                     continue
                 item = dict(pair, trade_date=self.scope[0], batch_id=self.scope[1],
                             received_time=packet["received_time"], observations=[packet])
-                _, (entry,) = _unpack(item, self.routes, self.permit, now)
+                _, (entry,) = _unpack(item, {route: pair}, self.permit, now)
                 entity, _, reason, _, _ = entry
                 if not reason and payload["kind"] in _EVENTS:
                     _check(route == "primary", "异动须来自主来源")
@@ -425,7 +446,7 @@ class _Round:
         if fetch is not None:
             arrivals, screens, failure = self._pull(fetch, route, entities)
             now = self.now()
-        touched, errors, packets, receipts = [], {}, [], []
+        touched, errors, packets, receipts, corrections = [], {}, [], [], []
         for entity in entities:
             row = by_id[entity]
             newest = self.history.get(entity, {}).get("latest")
@@ -439,9 +460,23 @@ class _Round:
                     continue
                 if ((circuit.get("resumed_at") and at <= parse_timestamp(circuit["resumed_at"]))
                         or (phase == "试探" and (at <= parse_timestamp(circuit["at"])
-                                                   or _circuit(circuit, self.policy, at) == "熔断"))
-                        or (not reason and newest and parse_timestamp(packet["source_time"]) < newest)):
+                                                   or _circuit(circuit, self.policy, at) == "熔断"))):
                     self.stats["discarded"] += 1
+                    continue
+                if not reason and newest and parse_timestamp(packet["source_time"]) < newest:
+                    # An older price never fills a gap. Preserve genuinely new
+                    # detail at a recorded instant to recheck a pending signal.
+                    if (fetch is not None and "trade_detail" in packet["payload"]
+                            and _original(packet) not in self.originals
+                            and any(old["entity_id"] == entity and old["source_time"] and
+                                    parse_timestamp(old["source_time"]) == parse_timestamp(packet["source_time"])
+                                    for old in self.snapshot["observations"])):
+                        self.originals.add(_original(packet))
+                        corrections.append(packet)
+                        receipts.append(at)
+                        self.data["seen"][key] = at.isoformat()
+                    else:
+                        self.stats["discarded"] += 1
                     continue
                 candidates.append(entry)
             if not candidates:
@@ -475,10 +510,13 @@ class _Round:
             # A subsequent wait must resume after the last attempted group,
             # never after the planned end of the queue.
             self.data["after"] = self.data["after"] | {lane: touched[-1]}
+        if corrections:
+            self.stats["corrections"] = self.stats.get("corrections", 0) + len(corrections)
+            packets.extend(corrections)
         if packets:
             trial = self.snapshot | dict(as_of=now.isoformat(), observations=self.snapshot["observations"] + packets)
             try:
-                view = analyze_session(trial, self.permit, now, history=self.history)
+                view = self._project(trial, now)
                 for row in view["rows"]:
                     if row["entity_id"] in touched and row["status"] == "冲突":
                         errors[row["entity_id"]] = "conflict"
@@ -515,7 +553,7 @@ class _Round:
             for screen in screens:
                 self._screen(screen)
 
-    def run(self, inbox=None, *, fetch=None, events=()):
+    def run(self, inbox=None, *, fetch=None, events=(), inactive=()):
         if fetch is None:
             events, arrivals = self._inbox(inbox)
             self._events(events)
@@ -527,7 +565,7 @@ class _Round:
             for screen in screens:
                 self._screen(screen)
         now = self.now()
-        self.view = analyze_session(self.snapshot, self.permit, now, history=self.history)
+        self.view = self._project(self.snapshot, now)
         # An unfilled primary failure must not hold back an independent arrival.
         failures = self.data["failures"].copy()
         for row in self.view["rows"]:
@@ -552,7 +590,8 @@ class _Round:
             for batch in plan["batches"]:
                 entities = [e for e in batch["entities"] if e not in plan["cancelled"]]
                 for route in self.routes:
-                    self._batch(batch["lane"], route, entities, arrivals, fetch)
+                    if route not in inactive:
+                        self._batch(batch["lane"], route, entities, arrivals, fetch)
         except RequestPending as wait:
             deferred = wait
         else:
@@ -560,7 +599,7 @@ class _Round:
         covered = {entity for batch in self.stats["batches"] for entity in batch["entities"]}
         self.stats["waiting"] = sorted(set(plan["waiting"]) | (selected - covered))
         final = self.now()
-        self.view = analyze_session(self.snapshot, self.permit, final, history=self.history)
+        self.view = self._project(self.snapshot, final)
         self._commit([], final)
         if deferred is not None:
             raise deferred
@@ -571,10 +610,11 @@ def _original(packet):
     """A new receipt or extended deadline alone cannot revive the same source fact."""
     p = packet["payload"]
     return (packet["entity_id"], parse_timestamp(packet["source_time"]), p["kind"],
-            p.get("reason"), p.get("price_cny_unadjusted"), _fingerprint(p["board"]) if "board" in p else None)
+            p.get("reason"), p.get("price_cny_unadjusted"), _fingerprint(p["board"]) if "board" in p else None,
+            _fingerprint(p["trade_detail"]) if "trade_detail" in p else None)
 
 
-def refresh_source(db, policy, fetch, *, clock=None, events=()):
+def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=()):
     """Run once under the caller's writer lock. The adapter owns I/O and hard timeouts.
 
     fetch(route, entities) returns actual v0 receipts. A primary event subscription
@@ -585,9 +625,10 @@ def refresh_source(db, policy, fetch, *, clock=None, events=()):
         cycle = _Round(db, policy, clock or (lambda: datetime.now(timezone.utc)))
         independent = {_source_id(cycle.permit[key][k]) for key in ("clock_policy", "market_roster")
                        if key in cycle.permit for k in ("source", "upstream")}
-        _check(not any(_source_id(v) in independent for pair in cycle.routes.values() for v in pair.values()),
+        origins = [*cycle.routes.values(), policy.get("subscription", {})]
+        _check(not any(_source_id(v) in independent for pair in origins for v in pair.values()),
                "行情来源不得复用独立校时或核对名册的上游")
-        return cycle.run(fetch=fetch, events=events)
+        return cycle.run(fetch=fetch, events=events, inactive=inactive)
     except RequestPending:
         # The scheduler persists the reader's actual due time across restarts.
         raise

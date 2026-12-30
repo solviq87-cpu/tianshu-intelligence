@@ -91,13 +91,25 @@ def _bound_payload(packet, owner, entity, fields, close, verified, known, replay
 
 def _canonical(value):
     """Deterministic JSON retaining decimal numbers as numbers, not strings."""
+    # Keep the original byte representation (including decimal precision),
+    # without constructing a JSONEncoder for every key and primitive.
+    kind = type(value)
+    if kind is str:
+        return json.encoder.encode_basestring(value)
+    if kind is int:
+        return str(value)
+    if value is None:
+        return "null"
+    if kind is bool:
+        return "true" if value else "false"
     if isinstance(value, Decimal):
         _check(value.is_finite(), "数值必须有限")
         return str(value)
     if isinstance(value, list):
         return "[" + ",".join(map(_canonical, value)) + "]"
     if isinstance(value, dict):
-        return "{" + ",".join(_canonical(k) + ":" + _canonical(value[k])
+        return "{" + ",".join((json.encoder.encode_basestring(k) if type(k) is str else _canonical(k))
+                              + ":" + _canonical(value[k])
                               for k in sorted(value)) + "}"
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
