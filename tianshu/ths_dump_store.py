@@ -6,7 +6,7 @@ security-major Parquet without a second persistent database.
 """
 
 from contextlib import closing, suppress
-from datetime import datetime
+from datetime import datetime, time
 from decimal import Context, Decimal
 from hashlib import sha256
 from itertools import groupby
@@ -17,15 +17,14 @@ import sqlite3
 from tempfile import TemporaryDirectory
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import STOCK
+from tools.verify_daily import CHINA, STOCK
 from .batch import capacity, writer
 from .collection_state import _replace, decode, private_read
 from .facts import _canonical, _check, _fingerprint, _previous, _text, _utc
 from .ths import _date
-from .ths_dump_rows import normalize
+from .ths_dump_rows import KINDS, normalize, validate
 
 
-_KINDS = ("daily-k", "daily-k-10d", "adjustment-factors")
 _SHA = re.compile("[0-9a-f]{64}")
 _EXACT = Context(prec=600)
 
@@ -176,13 +175,60 @@ def _increment(known, days):
            "缺连续增量、三日重叠或已有全量，超过七个交易日须重新取全量")
 
 
-def ingest(reader, kind, batches, received, *, digest, max_rows, max_bytes):
+def needs_increment(reader):
+    """A missing baseline or a gap over seven days must never trigger a full download."""
+    _, known = _snapshot(reader, reader.checked_time(), False)
+    day = reader.day
+    if day in known:
+        return False
+    window = [day]
+    for _ in range(9):
+        window.insert(0, _previous(window[0]))
+    _increment(known, window)
+    return True
+
+
+def _preview(reader, root, batches, received, digest, max_rows, max_bytes):
+    """Count only observed securities. A preview is never an incremental baseline."""
+    kind = "daily-k-10d"
+    grant = reader.plan.get("financial_api", {}).get("market_dumps")
+    validate(grant)
+    _check(kind in grant["kinds"] and max_rows <= grant["max_rows"] and max_bytes <= grant["max_bytes"],
+           "近十日预检未获许可或超出授权容量")
+    _check(capacity(reader.path, 3 * max_bytes)["enough"], "临时预检空间不足")
+    config = _fingerprint(reader.plan)
+    # Stay outside the revision directory, including its writer lock and manifest.
+    with TemporaryDirectory(dir=root.parent) as temp:
+        sort = Path(temp)/"sort"
+        sort.touch(mode=0o600)
+        with closing(sqlite3.connect(sort)) as con:
+            days = _sort(con, reader, kind, batches, received, max_rows, max_bytes)
+            _check(len(days) <= 10 and all(a == _previous(b) for a, b in zip(days, days[1:]))
+                   and datetime.combine(_date(days[-1]), time(15), CHINA) <= received,
+                   "近十日预检须为连续且已收盘的交易日")
+            by_day = dict(con.execute("SELECT day,COUNT(*) FROM part GROUP BY day ORDER BY day"))
+            stocks, = con.execute("SELECT COUNT(DISTINCT stock) FROM part").fetchone()
+            # Match the brackets and separators in the canonical daily shards.
+            size, = con.execute("SELECT SUM(length(raw)+2) FROM part").fetchone()
+            size += 2 * len(days)
+            _check(size <= max_bytes, "日线分片超出授权容量")
+    _check(_allowed(reader) >= received and _scope(reader) == root and _fingerprint(reader.plan) == config,
+           "采集授权或接收时钟已改变")
+    return dict(preview=True, published=False, kind=kind, digest=digest, received=_utc(received),
+                rows=sum(by_day.values()), bytes=size, days=len(days), first=days[0], last=days[-1],
+                securities=stocks, by_day=by_day)
+
+
+def ingest(reader, kind, batches, received, *, digest, max_rows, max_bytes, preview=False):
     """Import decoded row groups. The caller verifies file SHA and authorization."""
+    _check(type(preview) is bool and (not preview or kind == "daily-k-10d"), "仅近十日文件允许只读预检")
     root = _scope(reader)
-    _check(kind in _KINDS and isinstance(digest, str) and _SHA.fullmatch(digest)
+    _check(kind in KINDS and isinstance(digest, str) and _SHA.fullmatch(digest)
            and all(type(v) is int and v > 0 for v in (max_rows, max_bytes)), "原件摘要、类型或容量无效")
     _check(isinstance(received, datetime) and received.utcoffset() is not None
            and parse_timestamp(reader.plan["valid_from"]) <= received <= _allowed(reader), "原件实收时间无效")
+    if preview:
+        return _preview(reader, root, batches, received, digest, max_rows, max_bytes)
     root.mkdir(mode=0o700, exist_ok=True)
     with writer(root/"manifest"), TemporaryDirectory(dir=root) as temp:
         ledger = _ledger(root)

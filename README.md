@@ -70,9 +70,14 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 
 调度用同一个 Reader、许可、额度和首收记录。补证与日线重合的同日、同股、同口径事实冲突则暂停。缺交易时刻、外部风险覆盖、独立分母、原始策略字段等仍需对应证据。补证不能替代日线核价或直接产生预警。测试中的证券、回包和许可均为合成样例。
 
-**Market Dumps 导出边界**　[签出和本地受控读取](tianshu/ths_dumps.py)、[字段及公司行动](tianshu/ths_dump_rows.py)、[收件和修订](tianshu/ths_dump_store.py) 仅供已批准的读取器接入。工程包未附 Parquet 解码依赖，未获准绑定前不要启用。解析测试用合成解码行，文件封装测试用替身，不证明真实 Parquet 兼容。
+**Market Dumps 可选读取**　仅 [导出文件](tianshu/ths_dumps.py) 需要 [PyArrow 27.0.0](https://pypi.org/project/pyarrow/27.0.0/)（Apache-2.0）。工程包不附二进制库，不自动安装。隔离验证采用官方 CPython 3.12 manylinux_2_28 x86_64 wheel，SHA-256 为 `b7c4215d1230d7af4f53c88010bd94a30d91c5b6fc75b4e2dbc49dd366e9fd69`。其他平台需另核匹配的官方文件和摘要。缺库或版本不符，签出前即停止。[合成 Parquet 联调](tests/test_parquet_chain.py)未使用供应商文件。
 
-获准后 `financial_api.market_dumps` 限填 kinds（明确允许的 daily-k、daily-k-10d、adjustment-factors）、evidence_ref、download_host（已核准对象存储域名，本地文件可为 null）、max_file_bytes、max_rows、max_bytes（规范化容量）和布尔 use_daily。程序只接受单独绑定的解码器，配置不执行代码。不记录签名地址，不跨域重定向，不对对象存储发送接口密钥。临时排序文件随批清理，原件按许可及摘要留在私有 runtime 中。增量至少重叠三个交易日，落后超七日需全量。日历日期不是逐股行情时点。use_daily 为 true 时按日读取已收原件代替逐只历史请求，仍核对快照、适用前收、风险原件和独立核价。权益理论值不授予实际前收或复权连续性。历史留档不能直接取得训练授权。
+在本人核准的采集配置中，`financial_api.market_dumps` 限填 kinds（逐种批准的 daily-k、daily-k-10d、adjustment-factors）、evidence_ref、download_host（独立核准的对象存储域名，仅本地文件可为 null）、max_file_bytes、max_rows、max_bytes（行组未压缩总量、解码批累计及规范化容量均不能超过此值）、布尔 use_daily 和可选布尔 auto_increment。仅允许近十日预检时 kinds 只列 daily-k-10d，use_daily 为 false，省略 auto_increment。保持统一许可、本人身份、私有目录与调度锁。离线操作不读取密钥，普通调度须有私有密钥文件。
+
+- 已有获准近十日文件时，用 `python3 -B -m tianshu schedule private/collection.json --preview-10d private/recent.parquet` 离线预检。输出每个实际交易日去重股数、起止、文件摘要，published 为 false，少于十日须核缺口。不会入正式库，不能单独证明全市场覆盖。
+- 仅另获联网许可后，`--request-preview-10d` 代替上述选项与文件参数，走同一预算签出一次近十日文件，临时读取后清除。不会下载全量。签名地址只在进程内，不跨域重定向，不对对象存储发送接口密钥。
+- 全量另获准后，`--import-dump daily-k private/base.parquet` 或 `--import-dump adjustment-factors private/actions.parquet` 核验私有原件。[流式读取](tianshu/ths_parquet.py)每批至多 8192 行，元数据上限 16 MiB，单行组上限 256 MiB。[私有分片](tianshu/ths_dump_store.py)按日及首次知悉时间留存，失败不发布半批。此前的原件不能用当前时点覆盖。
+- use_daily 为 true 时用导出日线替代逐只历史请求。仅显式 auto_increment 为 true 且具备全量基线和许可时，收盘调度才会在缺当天原件时签出近十日增量。至少重叠三个交易日，落后超过七日停下核全量。不自动签出全量。日历日期不能充当行情源时刻，仍须核对逐股快照、适用前收、风险原件和独立核价。[权益理论值](tianshu/ths_dump_rows.py)不授予实际前收或复权连续性。历史留档不能直接取得训练授权。
 
 ## 隔夜公告和更正
 

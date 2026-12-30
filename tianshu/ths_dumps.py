@@ -1,6 +1,6 @@
-"""Market Dumps transport and private Parquet boundary. No bundled decoder.
+"""Market Dumps transport and private Parquet boundary. Optional offline PyArrow decoder.
 
-Only an explicitly supplied, separately approved decoder can request a dump.
+Verify the approved decoder and budget before requesting a signed URL.
 The signed response, query string and URL are never collection receipts.
 """
 from contextlib import closing
@@ -8,7 +8,6 @@ from hashlib import sha256
 from http.client import HTTPSConnection
 import os
 from pathlib import Path
-import re
 import stat
 from tempfile import TemporaryFile
 from time import monotonic
@@ -17,40 +16,29 @@ from urllib.parse import urlsplit
 from contracts.observation import parse_timestamp
 from . import ths
 from .batch import capacity
-from .facts import _check, _text
+from .facts import _check
+from .ths_dump_rows import KINDS, validate
 from .ths_dump_store import ingest
 
 
-KINDS = ("daily-k", "daily-k-10d", "adjustment-factors")
 ENDPOINTS = {k: "https://fuyao.aicubes.cn/api/dump/market-dumps/"+k+"/download-url" for k in KINDS}
 
 
-def validate(grant):
-    sizes = {"max_file_bytes", "max_rows", "max_bytes"}
-    _check(isinstance(grant, dict) and grant.keys() == sizes | {
-        "kinds", "evidence_ref", "download_host", "use_daily"}
-        and _text(grant["evidence_ref"]) and type(grant["use_daily"]) is bool
-        and isinstance(grant["kinds"], list) and grant["kinds"]
-        and all(k in KINDS for k in grant["kinds"])
-        and len(set(grant["kinds"])) == len(grant["kinds"])
-        and (not grant["use_daily"] or "daily-k" in grant["kinds"])
-        and all(type(grant[k]) is int and 0 < grant[k] < 2**63 for k in sizes),
-        "缺导出许可、指定文件种类或容量")
-    host = grant["download_host"]
-    _check(host is None or isinstance(host, str)
-           and re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}", host)
-           and not host.endswith((".local", ".localhost", ".internal"))
-           and host != urlsplit(ths.BASE).hostname, "下载域名须经独立核准")
+DEFAULT_DECODER = object()
 
 
-def _permit(reader, kind, decoder):
+def _permit(reader, kind, decoder, preview):
+    _check(type(preview) is bool and (not preview or kind == "daily-k-10d"), "仅近十日文件允许只读预检")
     grant = reader.plan["financial_api"]["market_dumps"]
     validate(grant)
+    if decoder is DEFAULT_DECODER:
+        from .ths_parquet import decoder as factory
+        decoder = factory(kind, grant)
     _check(kind in grant["kinds"] and callable(decoder), "导出范围或本地 Parquet 解码器未获准")
     reader.checked_time()
     _check(capacity(reader.path, grant["max_file_bytes"] + 3*grant["max_bytes"])["enough"],
            "下载、临时排序和留档空间不足")
-    return grant
+    return grant, decoder
 
 
 def _hash_file(file, limit):
@@ -69,7 +57,7 @@ def _hash_file(file, limit):
     return digest.hexdigest()
 
 
-def _consume(reader, kind, stream, grant, decoder):
+def _consume(reader, kind, stream, grant, decoder, preview):
     received = reader.checked_time()
     digest = _hash_file(stream, grant["max_file_bytes"])
 
@@ -78,19 +66,19 @@ def _consume(reader, kind, stream, grant, decoder):
         _check(digest == _hash_file(stream, grant["max_file_bytes"]), "解码期间文件发生变化")
 
     return ingest(reader, kind, batches(), received, digest=digest, max_rows=grant["max_rows"],
-                  max_bytes=grant["max_bytes"])
+                  max_bytes=grant["max_bytes"], preview=preview)
 
 
-def local_file(reader, kind, path, *, decoder):
+def local_file(reader, kind, path, *, decoder=DEFAULT_DECODER, preview=False):
     """Local grant and same-descriptor hash check. The mtime is not the receipt time."""
-    grant = _permit(reader, kind, decoder)
+    grant, decoder = _permit(reader, kind, decoder, preview)
     path = Path(path).absolute()
     _check(path == path.resolve() and not path.parent.stat().st_mode & 0o022, "须使用私有目录中的原始文件")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         _check(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
                and not info.st_mode & 0o077, "导出文件必须为本人私有普通文件")
-        return _consume(reader, kind, stream, grant, decoder)
+        return _consume(reader, kind, stream, grant, decoder, preview)
 
 
 def _ticket(status, body, now, host):
@@ -132,9 +120,9 @@ def _copy(reader, grant, ticket, stream):
                 remaining -= len(chunk)
 
 
-def collect(reader, kind, *, decoder, authorize):
+def collect(reader, kind, *, decoder=DEFAULT_DECODER, authorize, preview=False):
     """Use the shared quota function. Never call Reader.once on a signing response."""
-    grant = _permit(reader, kind, decoder)
+    grant, decoder = _permit(reader, kind, decoder, preview)
     host = grant["download_host"]
     _check(host is not None, "未核准签名文件下载域名")
     ticket, _, _ = authorize(reader, "daily", ENDPOINTS[kind], {},
@@ -145,4 +133,4 @@ def collect(reader, kind, *, decoder, authorize):
         except Exception:
             # Transport exceptions may contain a complete path and query string.
             raise ValueError("下载未完成，未导入，重试需重新签出") from None
-        return _consume(reader, kind, stream, grant, decoder)
+        return _consume(reader, kind, stream, grant, decoder, preview)

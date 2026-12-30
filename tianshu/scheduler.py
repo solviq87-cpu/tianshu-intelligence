@@ -311,6 +311,9 @@ def arguments(commands):
     mode.add_argument("--once", action="store_true", help="只处理当前到期的一轮")
     mode.add_argument("--background", action="store_true", help="本人核准后脱离终端持续运行")
     mode.add_argument("--stop", action="store_true", help="请求停止本库调度，无需原配置")
+    mode.add_argument("--preview-10d", type=Path, metavar="FILE", help="只读预检近十日本地文件，离线")
+    mode.add_argument("--import-dump", nargs=2, metavar=("KIND", "FILE"), help="核验并保存已授权本地导出")
+    mode.add_argument("--request-preview-10d", action="store_true", help="联网签出并只读预检近十日，须专门授权")
     return parser
 
 
@@ -324,8 +327,11 @@ def execute(args):
     _check(args.profile, "需要本人核准的采集配置")
     raw = private_read(args.profile)
     plan = decode(raw)
+    offline = getattr(args, "preview_10d", None) or getattr(args, "import_dump", None)
+    request = getattr(args, "request_preview_10d", False)
+
     def key_digest():
-        if isinstance(plan, dict) and "financial_api" in plan:
+        if not offline and isinstance(plan, dict) and "financial_api" in plan:
             from .ths_schedule import credential
             return sha256(credential(plan).encode("ascii")).digest()
 
@@ -350,7 +356,21 @@ def execute(args):
         run(args.db, plan, once=args.once, required_bytes=args.required_bytes,
             report=None if ready else emit, current=current, ready=ready)
 
-    if args.background:
+    if offline or request:
+        from .ths_dumps import local_file
+        from .ths_schedule import collect_dump
+        _check("market_dumps" in plan.get("financial_api", {}), "未获导出许可")
+        with _exclusive(args.db, "scheduler", args.required_bytes):
+            reader = Reader(args.db, plan, lambda: datetime.now(timezone.utc), current)
+            if request:
+                result = collect_dump(reader, "daily-k-10d", preview=True)
+            elif args.preview_10d:
+                result = local_file(reader, "daily-k-10d", args.preview_10d, preview=True)
+            else:
+                kind, path = args.import_dump
+                result = local_file(reader, kind, Path(path))
+            emit(result)
+    elif args.background:
         background.launch(start)
         print("本库后台调度已启动。")
     else:
