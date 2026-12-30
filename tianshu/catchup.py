@@ -10,7 +10,7 @@ import re
 
 from .daily_patterns import _count, _number, _positive
 from .market import _change
-from .pipeline import _check
+from .facts import _check
 from .pool_receipt import identities, market_receipt, missing, projection, sequence, sector_roles
 
 

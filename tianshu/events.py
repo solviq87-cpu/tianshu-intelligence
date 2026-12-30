@@ -6,8 +6,9 @@ from urllib.parse import urlsplit
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import normalized_id
-from .archive import _checked_runs, _transaction, _utc
-from .pipeline import _canonical, _fingerprint, _simulated_source
+from .notice_log import change_reference
+from .journal import _checked_runs, _transaction, _utc
+from .facts import _canonical, _fingerprint, _simulated_source
 
 _SCOPE = {"mode", "trade_date", "batch_id"}
 _FIELDS = {"event_id", "previous_id", "action", "entity_id", "sector", "source", "kind",
@@ -121,11 +122,6 @@ def _decision(event, previous):
     return None
 
 
-def change_reference(target, origin, event):
-    """Keep pre-existing same-signal proofs stable and bind cross-day changes to both records."""
-    return _fingerprint([target, event] if target == origin else [target, origin, event])
-
-
 def _changes(con, signal, event, hold, now, on_change):
     # The news item stays on its original chain. Only an active, independently
     # eligible daily review of that same stock may get a linked version.
@@ -214,7 +210,7 @@ def ingest_events(db, data, permit, now, *, on_change=None):
 def _write_events(con, db, data, permit, now, on_change=None):
     """Write a validated group and all linked review changes in the caller's transaction."""
     if on_change is None:
-        from .outbox import record_change
+        from .notice_queue import record_change
         on_change = record_change
     instant = _utc(now)
     found = con.execute("SELECT id FROM runs WHERE mode=? AND trade_date=? AND batch_id=? AND as_of<=?",
@@ -235,7 +231,7 @@ def _write_events(con, db, data, permit, now, on_change=None):
         _check(row and row["sector"] == event["sector"], "事件与该批次的证券或板块不符")
         inserted = _append(con, data, event, row["signal_id"], permit, now, on_change)
         if inserted and data["mode"] == "daily":
-            from .notice_topics import capture_official
+            from .notice_queue import capture_official
             capture_official(con, db, row["signal_id"], event, now)
         count += inserted
     return count

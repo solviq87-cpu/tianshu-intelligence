@@ -1,9 +1,31 @@
+import ast
+from graphlib import TopologicalSorter
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
 from contracts.observation import validate_observation
+
+
+class ArchitectureTests(unittest.TestCase):
+    def test_application_imports_are_acyclic_including_local_imports(self):
+        root = Path(__file__).resolve().parents[1] / "tianshu"
+        graph = TopologicalSorter()
+        for path in root.glob("*.py"):
+            module = "tianshu." + path.stem
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.ImportFrom):
+                    prefix = ("tianshu." if node.level else "") + (node.module or "")
+                    targets = [prefix.rstrip(".") + "." + name.name for name in node.names]
+                elif isinstance(node, ast.Import):
+                    targets = [name.name for name in node.names]
+                else:
+                    continue
+                for target in targets:
+                    if target.startswith("tianshu."):
+                        graph.add(module, ".".join(target.split(".")[:2]))
+        graph.prepare()  # Raises CycleError with the offending path.
 
 
 class ObservationContractTests(unittest.TestCase):

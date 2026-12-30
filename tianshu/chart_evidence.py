@@ -5,6 +5,7 @@ from fractions import Fraction
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _source_id
+from .facts import _bound_payload, _fingerprint, _scheduled_closure
 from .charts import MINUTE_PERIODS, _history, _series, _source
 from .market import _positive
 
@@ -47,7 +48,6 @@ def _book(payload, at, bar):
 
 
 def _adjustment(payload, day, prior):
-    from .pipeline import _fingerprint, _scheduled_closure
     base, previous = (date.fromisoformat(payload[k]) for k in ("base_date", "previous_trade_date"))
     factor = _positive(payload["factor"])
     _check(payload["covered_through"] == day and base.isoformat() <= day
@@ -66,7 +66,6 @@ def _adjustment(payload, day, prior):
 
 def validate_chart_evidence(ev, close, verified, known, replay, *, prior, bar=None):
     """The caller authorizes the two sources of each v0 packet before validation."""
-    from .pipeline import _bound_payload
     result = {}
     for key in ("book", "adjustment"):
         if key not in ev:

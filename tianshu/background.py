@@ -3,9 +3,8 @@ import json
 import os
 import secrets
 
-from .archive import _utc
+from .facts import _check, _utc
 from .collection import decode, private_read, runtime, _replace
-from .pipeline import _check
 
 
 _JOBS = ("session", "close", "events", "study")

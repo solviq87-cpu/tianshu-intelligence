@@ -14,8 +14,8 @@ import re
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
+from .facts import _check, _previous, _text
 from .daily_patterns import _bars, _count, _number, _positive
-from .pipeline import _check, _text
 from .pool_receipt import identities, market_receipt, missing, projection, sequence, sector_roles as _roles
 from .wash import _profile, _rounded, _volumes
 
@@ -226,7 +226,6 @@ def opening_ranking(data, live, histories):
     The caller checks the original market scope and the publication time.
     Previous unadjusted sessions must end strictly before today's opening.
     """
-    from .pool_archive import _previous
 
     day, capture = data["trade_date"], parse_timestamp(data["captured_at"])
     boards = {k for k in live if _BOARD.fullmatch(k)}

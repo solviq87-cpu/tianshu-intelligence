@@ -8,8 +8,8 @@ from threading import Event
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
+from .facts import _check, _scheduled_closure, _utc
 from . import background, owner, owner_cli
-from .archive import _utc
 from .auto_close import EvidenceConflict, _window, auto_close
 from .auto_events import collect_events, next_events
 from .auto_session import collect_session, next_tick
@@ -17,7 +17,6 @@ from .auto_study import collect_study
 from .session import market_phase
 from .collection import Reader, RequestPending, decode, private_read, validate
 from .operations import _exclusive, capacity
-from .pipeline import _check, _scheduled_closure
 
 _INVALID = (KeyError, TypeError, ValueError, AttributeError, OverflowError, ArithmeticError, RecursionError)
 

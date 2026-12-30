@@ -229,7 +229,7 @@ class PreferenceTests(TestCase):
         docs["events"][0]["impact"] = "catalyst"
         ingest_events(c.db, docs, grant, c.now)
         self.assertFalse(any("topic_id" in row for row in c.view()["items"]))
-        with patch("tianshu.notice_topics._enable", side_effect=ValueError("模拟事务失败")):
+        with patch("tianshu.notice_queue._enable", side_effect=ValueError("模拟事务失败")):
             with self.assertRaisesRegex(ValueError, "模拟事务失败"):
                 options(c, "closing")
         self.assertEqual(len(list_runs(c.db, c.now)), 1)

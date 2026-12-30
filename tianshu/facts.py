@@ -1,0 +1,122 @@
+"""Pure shared observation, identity, exchange calendar and evidence checks."""
+
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from hashlib import sha256
+import json
+import re
+import unicodedata
+
+from contracts.daily_eligibility import RISK_REASONS
+from contracts.observation import parse_timestamp
+from tools.verify_daily import normalized_id
+
+_LOW_COVERAGE = "全市场合格覆盖不足 80%，无法核实市场宽度"
+
+_RISK_MARKERS = {
+    "停牌", "不可交易", "风险警示证券", "触发硬风险", "存在已确认的公告风险",
+    "证券简称含风险警示或退市标记", "风险警示状态未知", "交易资格未知",
+    "成交额不足500万元", "个股风险分达到85", "个股风险分缺失或无效",
+    "风险证据缺失或快照不符", normalized_id(_LOW_COVERAGE),
+} | {reason for states in RISK_REASONS.values() for reason in states.values()}
+
+# Published mainland A-share closures (month, first day, last day), inclusive.
+# These can disprove an opening claim, never establish one. See README for notices.
+_CLOSURES = {
+    2026: ((1, 1, 3), (2, 15, 23), (4, 4, 6), (5, 1, 5),
+           (6, 19, 21), (9, 25, 27), (10, 1, 7)),
+    2027: ((1, 1, 3), (2, 5, 13), (4, 3, 5), (5, 1, 5),
+           (6, 9, 9), (9, 15, 15), (10, 1, 7)),
+}
+
+
+def _check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _scheduled_closure(day):
+    return day.weekday() >= 5 or any(
+        m == day.month and first <= day.day <= last
+        for m, first, last in _CLOSURES.get(day.year, ())
+    )
+
+
+def _text(value, *, allow_risk_marker=False):
+    # A populated field can still be an explicit marker for missing evidence.
+    try:
+        key = normalized_id(value)
+        if allow_risk_marker:
+            return True
+        # The workbench joins verdicts with a semicolon, folded to ASCII by NFKC.
+        # Compare whole markers only. Never infer a hard block from prose.
+        parts = [part for part in key.split(";") if part]
+        return bool(parts) and all(normalized_id(part) not in _RISK_MARKERS for part in parts)
+    except ValueError:
+        return False
+
+
+def _simulated_source(name):
+    """Reject explicit data labels. A product name alone cannot establish provenance."""
+    key = normalized_id(name)
+    # Exported column labels often join words with underscores or spaces.
+    compact = re.sub(r"[\W_]+", "", key)
+    if "synthetic" in compact or "合成" in compact:
+        return True
+    if re.search(r"(模拟|仿真|演示|示例|测试)(数据|行情|报价|日线|样本|来源|市场|快照|名册|公告|因子|基准|源)", compact):
+        return True
+    label = unicodedata.normalize("NFKC", name).casefold().replace("_", " ")
+    marker = r"(?<![a-z0-9])(?:simulated|simulation|mock|demo|fixture|test)(?:quotes?|feed|data|market)?(?![a-z0-9])"
+    return bool(re.search(marker, label) or re.search(marker, key) or re.fullmatch(marker, compact)
+                or re.search(r"(?<!\w)(?:模拟|仿真|演示|示例|测试)(?!\w)", label))
+
+
+def _bound_payload(packet, owner, entity, fields, close, verified, known, replay):
+    payload = packet["payload"]
+    _check(payload.keys() == {"entity_id", "trade_date", "batch_id", "upstream",
+                              "evidence_ref", "known_at", *fields}
+           and packet["entity_id"] == payload["entity_id"] == entity
+           and payload["trade_date"] == owner["trade_date"] and payload["batch_id"] == owner["batch_id"]
+           and _text(payload["evidence_ref"]), "补充行情的身份、日期、批次或凭据不符")
+    _check(all(not set("/?#@").intersection(normalized_id(name))
+               for name in (packet["source"], payload["upstream"])),
+           "补充行情须用不含请求地址的来源名和上游名")
+    source = parse_timestamp(packet["source_time"])
+    receipt = parse_timestamp(packet["received_time"])
+    available = parse_timestamp(payload["known_at"])
+    _check(close <= source <= available <= known and receipt <= verified
+           and (replay or receipt <= available), "补充行情时点不符")
+    return payload
+
+
+def _canonical(value):
+    """Deterministic JSON retaining decimal numbers as numbers, not strings."""
+    if isinstance(value, Decimal):
+        _check(value.is_finite(), "数值必须有限")
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ",".join(map(_canonical, value)) + "]"
+    if isinstance(value, dict):
+        return "{" + ",".join(_canonical(k) + ":" + _canonical(value[k])
+                              for k in sorted(value)) + "}"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _fingerprint(obj):
+    return sha256(_canonical(obj).encode()).hexdigest()
+
+
+def _previous(day):
+    """A missing expected weekday must break the series. Never fill a price gap."""
+    prev = date.fromisoformat(day) - timedelta(days=1)
+    while _scheduled_closure(prev):
+        prev -= timedelta(days=1)
+    return prev.isoformat()
+
+
+def _utc(value: datetime | str) -> str:
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError("留档时刻必须含时区")
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds")

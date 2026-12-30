@@ -1,0 +1,46 @@
+"""Private files and deferrals shared by the scheduler's reader and its adapters."""
+
+from contextlib import suppress
+import os
+from pathlib import Path
+import stat
+from tempfile import NamedTemporaryFile
+
+from .facts import _check
+
+
+def private_read(path):
+    path = Path(path).absolute()
+    info = path.lstat()
+    _check(path == path.resolve() and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+           and info.st_uid == os.geteuid() and not info.st_mode & 0o077
+           and not path.parent.stat().st_mode & 0o022, "采集配置和恢复记录须由本人私有保管")
+    return path.read_bytes()
+
+
+def _replace(path, raw):
+    with NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        try:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(f.name)
+
+
+def runtime(db, *, create=True):
+    folder = db.parent / "runtime"
+    if create:
+        folder.mkdir(mode=0o700, exist_ok=True)
+    _check(folder.absolute() == folder.resolve() and folder.stat().st_uid == os.geteuid()
+           and not folder.stat().st_mode & 0o077, "采集运行目录须仅本人可用")
+    return folder
+
+
+class RequestPending(ConnectionRefusedError):
+    """A scheduled wait for the next permitted request, not a failed batch."""
+    def __init__(self, due):
+        super().__init__()
+        self.due = due

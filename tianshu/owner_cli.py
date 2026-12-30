@@ -5,7 +5,7 @@ import sys
 import warnings
 
 from . import owner
-from .pipeline import _fingerprint
+from .facts import _fingerprint
 
 
 def now():

@@ -10,7 +10,8 @@ from tools.verify_daily import CHINA, STOCK, _source_id, normalized_id
 from .archive import _checked_runs, daily_deadline, save
 from .evidence import project_evidence
 from .operations import _read, batch_guard, record_timings
-from .pipeline import _authorize, _canonical, _check, _scheduled_closure, _simulated_source, analyze
+from .facts import _canonical, _check, _scheduled_closure, _simulated_source
+from .pipeline import _authorize, analyze
 from .pool_archive import check_pools
 from .review import _records
 

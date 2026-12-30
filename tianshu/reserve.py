@@ -12,10 +12,10 @@ from fractions import Fraction
 import re
 
 from contracts.observation import parse_timestamp
+from .facts import _check, _previous
 from .catchup import _components
 from .daily_patterns import _bars, _count, _number, _positive
 from .frontier import _SCAN, _bins, _fixed, _predict_scan
-from .pipeline import _check
 from .pool_receipt import market_receipt, missing, projection, sequence
 
 
@@ -176,7 +176,6 @@ def _score(bars, model, n, height, quote):
 
 
 def _history(record, row, frontier):
-    from .pool_archive import _previous
 
     if not record or len(record) < 60:
         return None

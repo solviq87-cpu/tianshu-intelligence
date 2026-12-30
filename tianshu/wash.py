@@ -14,7 +14,7 @@ import re
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _quote_number
 from .daily_patterns import _bars, _number, _positive
-from .pipeline import _check, _text
+from .facts import _check, _text
 
 
 WASH_FIELDS = ("main_pct", "main_net_cny", "super_net_cny", "big_net_cny", "flow_history",

@@ -8,6 +8,7 @@ import re
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, normalized_id
+from .facts import _previous
 from .market import _change, _percent, _positive, _summary, overview
 
 
@@ -42,7 +43,6 @@ def rotation_evidence(payload, run):
     Only public fields are retained here. Source evidence stays in frozen_inputs.
     Membership is a snapshot effective by the close and known at the decision.
     """
-    from .pool_archive import _previous
 
     _require(isinstance(payload, dict) and payload.keys() == {
         "entity_id", "trade_date", "batch_id", "upstream", "evidence_ref", "known_at", *ROTATION_FIELDS})
@@ -283,7 +283,6 @@ def _sectors(run, view, rows, evidence, day, prior):
 
 
 def _history(run, runs):
-    from .pool_archive import _previous
     cutoff = parse_timestamp(run["as_of"])
     earlier = defaultdict(list)
     for item in runs:

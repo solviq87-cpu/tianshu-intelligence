@@ -1,13 +1,13 @@
 """Freeze the original rule evidence once, alongside the unchanged formal signals."""
 
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 from fractions import Fraction
 import json
 
 from tools.verify_daily import _exchange_close, _quote_number
-from .archive import _checked_runs, _transaction, _utc
-from .pipeline import _bound_payload, _canonical, _check, _fingerprint, _scheduled_closure
+from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous
+from .journal import _checked_runs, _transaction, _utc
 from .pool_filters import RELAY_FIELDS, scan_prefilter
 from .daily_patterns import QuantRanks
 from .pools import _member, analyze_patterns, project_pools
@@ -20,7 +20,8 @@ from .catchup import CATCHUP_FIELDS
 from .system_picks import SYSTEM_PICKS_FIELDS
 from .reserve import RESERVE_FIELDS
 from .auction import AUCTION_FIELDS
-from .momentum import MOMENTUM_FIELDS
+from .session import MOMENTUM_FIELDS
+from .session_receipt import _decode, reconcile_screen
 from .wash_pool import WASH_POOL_FIELDS, wash_pool_projection
 from .wash import WASH_FIELDS, wash_evidence
 from .research_rules import research_evidence
@@ -104,7 +105,6 @@ def _closing_facts(market, evidence):
 
 def _verify_intraday(con, run, packet, session):
     """Only compare overlapping fields. No closing value goes into a live feature."""
-    from .session_store import _decode
     raw = sequence(packet["payload"]["quotes"])
     if not raw:
         return
@@ -242,14 +242,6 @@ def _bar(run, row, bar):
                 snapshot_id=row["snapshot_id"])
 
 
-def _previous(day):
-    """A missing expected weekday must break the series. Never fill a price gap."""
-    prev = date.fromisoformat(day) - timedelta(days=1)
-    while _scheduled_closure(prev):
-        prev -= timedelta(days=1)
-    return prev.isoformat()
-
-
 def _bar_source(con, run_id):
     """Get the identity from the frozen decision, including for old unnamed bars."""
     record = con.execute("SELECT frozen,digest FROM pool_batches WHERE run_id=?", (run_id,)).fetchone()
@@ -353,7 +345,6 @@ def capture_pools(con, run_id, run, session):
         if "momentum" in source:
             _verify_intraday(con, run, source["momentum"], session)
         if session and ("momentum" in source or "auction" in source):
-            from .session_selection import reconcile_screen
             if "auction" in source:
                 reconcile_screen(con, session, source["auction"], "opening", run["as_of"])
             if "momentum" in source:

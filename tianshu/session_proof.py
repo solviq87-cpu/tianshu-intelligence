@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, STOCK, _source_id
-from .pipeline import _check, _text
+from .facts import _check, _text
 
 
 def _origin(record, permit, source_check, used):

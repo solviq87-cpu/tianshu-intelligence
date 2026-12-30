@@ -1,10 +1,10 @@
 """Append-only receipt evidence. Never store access tokens, addresses or message text."""
 from datetime import timedelta
+from hashlib import sha256
 import json
 
 from contracts.observation import parse_timestamp
-from .archive import _utc
-from .pipeline import _check, _canonical, _fingerprint
+from .facts import _canonical, _check, _fingerprint, _utc
 
 _NEXT = {None: {"queued", "reserved", "expired"}, "queued": {"reserved", "expired"}, "expired": set(),
          "reserved": {"outcome", "receipt"},
@@ -104,3 +104,47 @@ def measurements(con, now):
                 span = parse_timestamp(values[b]) - parse_timestamp(values[a])
                 result[label].append(span / timedelta(milliseconds=1))
     return result
+
+
+def change_reference(target, origin, event):
+    """Keep pre-existing same-signal proofs stable and bind cross-day changes to both records."""
+    return _fingerprint([target, event] if target == origin else [target, origin, event])
+
+
+def _identity(ref):
+    return sha256(ref.encode()).hexdigest()
+
+
+def linked_change(con, signal, digest, known):
+    """Look up the one source bound to this version, including an earlier day's chain."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE name='news_events'").fetchone():
+        return None
+    for origin, root, raw, grant in con.execute("""SELECT e.signal_id,e.root_id,e.record,e.authorization FROM news_events e
+             JOIN signals s ON e.mode=s.mode AND e.signal_id=s.signal_id
+             JOIN signals t ON t.mode=s.mode AND t.entity_id=s.entity_id AND t.trade_date>=s.trade_date
+             WHERE e.mode='daily' AND t.signal_id=? AND e.imported_at=?""", (signal, known)):
+        event = json.loads(raw)
+        if _identity(change_reference(signal, origin, event)) == digest:
+            return dict(signal_id=origin, root_id=root, event_id=event["event_id"],
+                        published_at=_utc(event["published_at"]), valid_until=_utc(json.loads(grant)["valid_until"]))
+    return None
+
+
+def expire_changes(con, instant, deadlines=None):
+    """Only expire an unclaimed version, never the daily review or later revisions."""
+    query = """SELECT e.id,s.signal_id,e.digest,e.known_at FROM notice_events e
+        JOIN reviews v ON v.signal=e.signal JOIN signals s ON s.id=v.signal
+        LEFT JOIN notice_status d ON d.event=e.id
+        WHERE e.version>1 AND v.expired=0 AND e.known_at<=?
+        AND (d.state IS NULL OR d.state='已入队')
+        AND NOT EXISTS (SELECT 1 FROM notice_events n WHERE n.signal=e.signal AND n.version>e.version)"""
+    if _exists(con):
+        query += " AND NOT EXISTS (SELECT 1 FROM notice_steps t WHERE t.event=e.id AND t.stage='expired')"
+    for event, key, digest, known in con.execute(query, (instant,)).fetchall():
+        origin = linked_change(con, key, digest, known)
+        if origin and origin["valid_until"] <= instant:
+            append_step(con, event, "expired", instant, {"expires_at": origin["valid_until"]})
+        elif origin and deadlines is not None:
+            # Reuse the verified link. This deadline concerns the notification,
+            # never the eligibility of the underlying daily decision.
+            deadlines[key] = parse_timestamp(origin["valid_until"])

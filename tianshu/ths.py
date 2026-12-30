@@ -8,7 +8,7 @@ from datetime import date, datetime, time, timedelta
 from fractions import Fraction
 
 from tools.verify_daily import CHINA, STOCK, _in_units, _price, _quote_number
-from .pipeline import _check, _text
+from .facts import _check, _text
 
 
 BASE = "https://fuyao.aicubes.cn/api/a-share/"

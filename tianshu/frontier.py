@@ -20,6 +20,7 @@ import re
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, normalized_id
+from .facts import _previous
 from .daily_patterns import _bars, _near_limit
 from .pool_filters import scan_order
 
@@ -112,7 +113,6 @@ def _coefficient(x):
 
 
 def _compile(name, model, source):
-    from .pool_archive import _previous
 
     _keys(model, "version features_through labels_through trained_at training_ref totals cells calibration")
     _check(type(model["version"]) is int and model["version"] == (3 if name == _SCAN else 1), "模型版本不符")
@@ -372,7 +372,6 @@ def _result(name, stats, bars, preliminary):
 
 def frontier_row(ctx, row, history, scan):
     """Reuse the existing full-scan prefilter computed on this frozen row."""
-    from .pool_archive import _previous
 
     _check(ctx["signals"].get(row["entity_id"]) == row["signal_id"], "原模型信号身份不符")
     bars = _bars(history or [], row, ctx["day"], ctx["cutoff"])
@@ -392,7 +391,7 @@ def frontier_pools(ctx, run, details, pools):
     """Publish no ranked list until the original universe and all decisions reconcile."""
     if ctx is None:
         return pools
-    from .pools import _member
+    from .pool_receipt import _member
 
     rows = {r["entity_id"]: r for r in run["rows"]}
     records = {item["signal_id"]: item for item in details}

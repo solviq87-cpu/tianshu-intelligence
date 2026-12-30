@@ -10,10 +10,15 @@ from collections import defaultdict
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import STOCK
 from .daily_patterns import _count, _positive
-from .pipeline import _bound_payload, _check
+from .facts import _bound_payload, _check
 
 
 MARKET_FIELDS = ("mode", "universe_count", "observed_count", "current_seals")
+
+
+def _member(row, reasons):
+    return dict(entity_id=row["entity_id"], signal_id=row["signal_id"], status=row["status"],
+                reasons=list(reasons) + (row["reasons"] if row["status"] != "eligible" else []))
 
 
 def sequence(group):

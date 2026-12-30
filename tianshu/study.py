@@ -5,11 +5,11 @@ import json
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, normalized_id
-from .archive import _checked_runs, _transaction, _utc
+from .journal import _checked_runs, _transaction, _utc
 from .evaluation import evaluate_factors
 from .events import events_for_connection, check_events
 from .outcomes import calendar_conflict, evaluate_outcomes
-from .pipeline import _canonical, _check, _fingerprint, _simulated_source
+from .facts import _canonical, _check, _fingerprint, _simulated_source
 from . import pool_archive
 
 
@@ -161,7 +161,7 @@ def save_study(db, spec, grant, now, *, before_commit=None):
             else:
                 con.execute("INSERT INTO study_reports VALUES(?,?,?,?,?)", (key, spec["mode"], instant, frozen, key))
                 if spec["mode"] == "daily":
-                    from .notice_topics import capture_learning
+                    from .notice_queue import capture_learning
                     capture_learning(con, db, report, key, now)
         return key, not existing, outcomes["counts"]
     except (KeyError, TypeError, AttributeError, OverflowError, RecursionError, ArithmeticError) as exc:
