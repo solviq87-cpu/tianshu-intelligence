@@ -16,7 +16,7 @@ from tests.test_session import A, B, BATCH, DAY, packet, ts
 from tests.test_session_selection import close_inputs, history, screen_fixture, save_close
 from tianshu.archive import backup, list_runs, save
 from tianshu.events import ingest_events
-from tianshu.facts import _fingerprint
+from tianshu.facts import _canonical, _fingerprint
 from tianshu.outbox import public_outbox
 from tianshu.pipeline import analyze
 from tianshu.pool_archive import public_pools
@@ -81,6 +81,20 @@ def preseal_frame():
     levels = grant["signal_policy"]["levels"]
     levels["preseal"] = levels.pop("momentum")
     return data, grant, now
+
+
+def simultaneous():
+    first, grant, instant = preseal_frame()
+    later, _, _ = confirmed()
+    levels = grant["signal_policy"]["levels"]
+    levels["momentum"] = deepcopy(levels["preseal"])
+    first["observations"].append(later["observations"][-1])
+    later["observations"] = deepcopy(first["observations"])
+    p = later["screen"]["payload"]
+    p["scan_seals"] = dict(count=1, items=[B])
+    for q, original in zip(p["quotes"]["items"], first["screen"]["payload"]["quotes"]["items"]):
+        q.update({k: v for k, v in original.items() if k in q})
+    return first, grant, instant, later
 
 
 def preseal_close(frames):
@@ -455,17 +469,8 @@ class SessionSignalTests(TestCase):
         backup(self.db, self.db.with_name("both.db"))
 
     def test_two_compatible_scans_share_one_opportunity_not_their_original_reasons(self):
-        first, grant, instant = preseal_frame()
-        later, _, _ = confirmed()
-        levels = grant["signal_policy"]["levels"]
-        levels["momentum"] = deepcopy(levels["preseal"])
-        first["observations"].append(later["observations"][-1])
+        first, grant, instant, later = simultaneous()
         later, at = repeat(later, "10:00:01")
-        later["observations"] = deepcopy(first["observations"])
-        p = later["screen"]["payload"]
-        p["scan_seals"] = dict(count=1, items=[B])
-        for q, original in zip(p["quotes"]["items"], first["screen"]["payload"]["quotes"]["items"]):
-            q.update({k: v for k, v in original.items() if k in q})
         ingest_session(self.db, first, grant, instant)
         bad = deepcopy(later)
         bad["screen"]["payload"]["quotes"]["items"][0]["turnover_pct"] += 1
@@ -577,7 +582,7 @@ class SessionSignalTests(TestCase):
                 self.assertEqual(pending(db, later)[0]["state"], "已过期" if case == "stale" else "暂停待核")
 
     def test_clearing_the_same_print_does_not_erase_a_veto_and_sector_is_shared(self):
-        for case in ("sector", "stock", "market", "score"):
+        for case in ("sector", "stock", "market", "score", "missing"):
             with self.subTest(case=case):
                 db = self.db.with_name(case + ".db")
                 shutil.copyfile(self.base, db)
@@ -588,7 +593,9 @@ class SessionSignalTests(TestCase):
                 clear, later = repeat(data, "09:26:01")
                 sec = p["confirmation"]["securities"]
                 sec[B] = dict(deepcopy(sec[A]), entity_id=B)
-                if case == "sector":
+                if case == "missing":
+                    sec[A]["announcements"]["covered"] = False
+                elif case == "sector":
                     sec[B]["sector_risk"]["blocked"] = True
                 elif case == "market":
                     p["confirmation"]["market_risk"]["blocked"] = True
@@ -599,6 +606,32 @@ class SessionSignalTests(TestCase):
                 clear["screen"]["payload"]["confirmation"]["known_at"] = p["confirmation"]["known_at"]
                 ingest_session(db, clear, grant, later)
                 self.assertEqual(len(pending(db, later)), int(case == "stock"))
+
+    def test_later_market_or_sector_veto_even_if_a_new_batch_omits_the_earlier_stock(self):
+        for cause in ("market", "sector", "scope"):
+            with self.subTest(cause=cause):
+                db = self.db.with_name(cause + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed(True)
+                q = data["screen"]["payload"]["opening"]["items"][0]
+                for field in ("volume_shares", "amount_cny", "main_net_cny"):
+                    q[field] *= 100
+                ingest_session(db, data, grant, now)
+                next_data, later = repeat(data, "09:26:01")
+                risk = next_data["screen"]["payload"]["confirmation"]
+                if cause == "market":
+                    risk["market_risk"]["blocked"] = True
+                if cause == "sector":
+                    risk["securities"][A]["sector_risk"]["blocked"] = True
+                second, permission = json.loads(
+                    _canonical([next_data, grant]).replace(A, "SH:stock:609998").replace(BATCH, "other-batch"),
+                    parse_float=Decimal)
+                for q, original in zip(second["screen"]["payload"]["opening"]["items"], second["observations"]):
+                    q["observation_id"] = _fingerprint(original)
+                ingest_session(db, second, permission, later)
+                latest = next(n for n in pending(db, later) if n["entity_id"] == A)
+                self.assertEqual(latest["change"], "暂停待核" if cause == "scope" else "风险撤回")
+                backup(db, db.with_suffix(".backup"))
 
     def test_suspension_never_fakes_full_quote_coverage_or_keeps_a_contradicted_hit(self):
         data, grant, now = confirmed()
@@ -629,3 +662,50 @@ class SessionSignalTests(TestCase):
         self.assertIn("停牌", current["reasons"][0])
         self.assertEqual(first["signal_id"], current["signal_id"])
         backup(self.db, self.db.with_name("exclusion.db"))
+
+    def test_close_momentum_reuses_intraday_outcome_without_overwriting_the_daily_decision(self):
+        for condition in ("veto", "price", "gap", "confirmed"):
+            with self.subTest(condition=condition):
+                db = self.db.with_name(condition + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed()
+                packet = data["screen"]
+                p = packet["payload"]
+                p["quotes"]["items"][0]["open_cny"] = Decimal("10.2")
+                if condition == "veto":
+                    p["confirmation"]["securities"][A]["riskScore"] = 85
+                elif condition == "gap":
+                    p["confirmation"]["securities"][A]["announcements"]["covered"] = False
+                elif condition == "confirmed":
+                    grant["signal_policy"]["levels"]["momentum"][A].update(
+                        price_cny=10, invalid_below_cny=Decimal("9.9"))
+                ingest_session(db, data, grant, now)
+                if condition == "price":
+                    next_data, later = tick(data, "10:00:01", 10)
+                    ingest_session(db, next_data, grant, later)
+                daily, ref, permission = close_inputs()
+                end = datetime.fromisoformat(ref["as_of"])
+                for key in ("kind", "valid_until", "confirmation"):
+                    p.pop(key)
+                for q in p["quotes"]["items"]:
+                    q.pop("observation_id")
+                p.update(mode="daily", upstream="unit-partition", current_seals=dict(count=0, items=[]),
+                         known_at=ref["as_of"])
+                packet.update(source_time=ref["as_of"], received_time=ref["as_of"], source="unit-bars")
+                daily["market"]["momentum"] = packet
+                run = analyze(daily, ref, end, permission)
+                with patch("tianshu.momentum.momentum_ranking", side_effect=AssertionError):
+                    save(db, run, end)
+                daily_row = run["rows"][0]
+                self.assertEqual(daily_row["status"], "eligible")
+                result = public_pools(db, end, False, daily_row["signal_id"], daily_row["snapshot_id"])
+                pool = next(p for p in result["pools"] if p["name"] == "盘中动量")
+                self.assertEqual(pool["state"], "ready")
+                members = {i["entity_id"]: i for i in pool["members"]}
+                if condition in ("veto", "price"):
+                    self.assertNotIn(A, members)
+                    self.assertIn(A, [i["entity_id"] for i in pool["inactive"]])
+                else:
+                    self.assertEqual(members[A]["active"], condition == "confirmed")
+                self.assertFalse(members[B]["active"])
+                self.assertFalse(any(i["formal"] for i in members.values()))

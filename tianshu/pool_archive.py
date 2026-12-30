@@ -378,7 +378,9 @@ def capture_pools(con, run_id, run, session):
             _verify_intraday(con, run, source["momentum"], session)
         if session and ("momentum" in source or "auction" in source):
             if "auction" in source:
-                reconcile_screen(con, session, source["auction"], "opening", run["as_of"])
+                verified = reconcile_screen(con, session, source["auction"], "opening", run["as_of"])
+                if verified:
+                    session = dict(session, frozen_opening=verified)
             if "momentum" in source:
                 verified = reconcile_screen(con, session, source["momentum"], "momentum", run["as_of"])
                 if verified:

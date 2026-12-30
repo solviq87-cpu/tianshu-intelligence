@@ -16,6 +16,7 @@ from math import floor, fsum
 import re
 
 from contracts.observation import parse_timestamp
+from .facts import _count, complete_traded_scope
 from .research_rules import research
 
 
@@ -38,12 +39,6 @@ def _positive(x):
     if value is not None and value <= 0:
         raise ValueError("市值、参考前收和价格必须为正")
     return value
-
-
-def _count(x):
-    if x is not None and (type(x) is not int or not 0 <= x < 2**53):
-        raise ValueError("数量和连板数须为非负整数")
-    return x
 
 
 def _fmt(v):
@@ -565,7 +560,6 @@ class QuantRanks:
         self.sectors = {}
 
     def finish(self, run, relay):
-        from .pool_receipt import complete_traded_scope
         rows = run["rows"]
         if not complete_traded_scope(run):
             return

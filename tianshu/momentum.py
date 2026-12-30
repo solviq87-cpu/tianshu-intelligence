@@ -23,7 +23,7 @@ from .facts import _check, _previous, _text
 from .auction import _Missing, _adjust, _need, _ordered, _points, smooth_score
 from .candidate_scan import MissingScan, intraday_scan, observed_bar
 from .daily_patterns import _count, _number, _positive
-from .pool_receipt import identities, market_receipt, missing, projection, sequence
+from .pool_receipt import identities, market_receipt, missing, projection, reviewed_members, sequence
 from .reserve import _reported_pct
 from .session import MOMENTUM_FIELDS, market_phase
 from .system_picks import _published
@@ -306,7 +306,8 @@ def momentum_projection(run, packet, *, member, histories=None, session=None):
                 (row["name"], row["sector"], _positive(row["prior"])) ==
                 (live[k]["name"], live[k]["sector"], _positive(live[k]["prior"])) for k, row in rows.items()),
                 "动量原筛选与收盘名册不符")
-            results = [(rows[e["entity_id"]], e["reasons"]) for e in frozen["entries"]]
+            results = reviewed_members([(rows[e["entity_id"]], e["reasons"]) for e in frozen["entries"]],
+                                       frozen, live)
             filters = [dict(signal_id=rows[k]["signal_id"], **result) for k, result in frozen["filters"].items()]
             count = sum(f["hit"] for f in filters)
         else:

@@ -6,13 +6,11 @@ can disprove a match, never establish provenance by themselves.
 """
 
 from collections import defaultdict
-from decimal import Decimal
-import json
 
 from contracts.observation import parse_timestamp, validate_observation
-from tools.verify_daily import STOCK, _reject_constant, _unique_object
+from tools.verify_daily import STOCK
 from .daily_patterns import _count, _positive
-from .facts import _bound_payload, _check, _text, traded_scope
+from .facts import _bound_payload, _check, complete_traded_scope
 
 
 MARKET_FIELDS = ("mode", "universe_count", "observed_count", "current_seals")
@@ -41,49 +39,6 @@ def identities(items):
     _check(all(isinstance(key, str) and STOCK.fullmatch(key) for key in items)
            and len(set(items)) == len(items), "证券身份重复或不符")
     return set(items)
-
-
-def complete_traded_scope(run):
-    """Account for the whole denominator without fabricating prices for non-trades."""
-    breadth = run.get("breadth") or {}
-    rows, excluded = run["rows"], run.get("excluded", [])
-    if (not rows or not isinstance(excluded, list)
-            or _count(breadth.get("qualified_observed")) != len(rows)
-            or _count(breadth.get("universe_size")) != len(rows) + len(excluded)):
-        return False
-    evidence = run.get("session_evidence")
-    if not excluded and not evidence:
-        return True
-    # The public exclusion labels alone cannot distinguish a proven suspension
-    # or zero-volume close from a missing quote or failed request.
-    if (run.get("mode") not in ("daily", "historical") or not _text(run.get("authorization_ref"))
-            or not isinstance(evidence, str)):
-        return False
-    calendar, master = json.loads(evidence, parse_float=Decimal, parse_constant=_reject_constant,
-                                  object_pairs_hook=_unique_object)
-    cutoff = parse_timestamp(run["as_of"])
-    _check(calendar["is_open"] is True and parse_timestamp(calendar["session_close"]) ==
-           parse_timestamp(run["trade_date"] + "T15:00:00+08:00") <= cutoff
-           and all(v["trade_date"] == run["trade_date"] and parse_timestamp(v["known_at"]) <= cutoff
-                   for v in (calendar, master)), "全市场排除依据跨日或晚于本批判定")
-    traded = traded_scope(master)
-    expected = [dict(entity_id=k, name=v["name"], reason="停牌" if v["trade_status"] == "suspended" else "全天无成交")
-                for k, v in sorted(master["securities"].items()) if k not in traded]
-    _check(excluded == expected and len(rows) == len(traded)
-           and {row["entity_id"] for row in rows} == traded.keys(), "成交或排除名单与当日已核名册不符")
-    # Here every unobserved security is accounted for. None can absorb an
-    # unmatched rising, falling or unchanged trade in the market partition.
-    up = down = 0
-    for row in rows:
-        stock = traded[row["entity_id"]]
-        _check((row["name"], row["sector"]) == (stock["name"], stock["sector"])
-               and (row["status"] == "blocked" or not stock["is_st"] and stock["tradable"]),
-               "已成交证券的身份或原风险状态与名册不符")
-        price, prior = Decimal(row["price"]), Decimal(row["prior"])
-        up += price > prior
-        down += price < prior
-    return (up, down, len(rows)-up-down) == tuple(
-        _count(breadth.get(k)) for k in ("qualified_up", "qualified_down", "qualified_flat"))
 
 
 def market_receipt(run, packet, fields, *, require_breadth=False):
@@ -155,6 +110,35 @@ def sector_roles(records):
 
 def missing(name, run, reason):
     return {name: ([], len(run["rows"]))}, {name: dict(reason=reason)}
+
+
+def reviewed_members(results, frozen, live):
+    """A separate close verdict cannot clear a veto on the original screen."""
+    if not frozen:
+        return results
+    hits = {hit["entity_id"]: hit for hit in frozen["entries"]}
+    checked = []
+    for row, why in results:
+        key = row["entity_id"]
+        assessment = hits.get(key, {}).get("decision", {})
+        veto = frozen.get("veto", {}).get(key, [])
+        status, reasons = row["status"], row["reasons"]
+        if status != "blocked":
+            if veto or assessment.get("status") == "blocked":
+                status, reasons = "blocked", veto or assessment["reasons"]
+            elif key in hits:
+                reading = live.get(key, {})
+                linked = {e["signal_id"] for e in reading.get("screens", [])
+                          if "signal_id" in e and e["phase"] == frozen["phase"] and e["name"] == frozen["name"]}
+                change = next((s for s in reading.get("intraday_signals", []) if s["signal_id"] in linked), None)
+                if change and change["state"] in ("风险撤回", "已撤回", "收盘撤回", "收盘更正"):
+                    status, reasons = "blocked", [change["state"], *change["reasons"]]
+                elif assessment.get("status") != "eligible":
+                    status, reasons = "observe", assessment.get("reasons") or ["缺盘中即时确认依据"]
+                elif not change or change["state"] != "收盘确认":
+                    status, reasons = "observe", change["reasons"] if change else ["未取得同一信号的收盘确认"]
+        checked.append((dict(row, status=status, reasons=reasons), why))
+    return checked
 
 
 def projection(name, results, member, reason, **facts):

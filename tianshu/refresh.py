@@ -324,7 +324,7 @@ class _Round:
         arrivals, events, screens = defaultdict(list), [], []
         if not isinstance(packets, (list, tuple)):
             self.stats["rejected"] += 1
-            return arrivals, None
+            return arrivals, []
         pair = self.routes[route]
         requested = set(requested)
         for packet in packets:
@@ -337,6 +337,7 @@ class _Round:
                 if packet["entity_id"] == "CN:market:A":
                     _check(route == "primary" and _millis(now - receipt) < self.policy["timeout_ms"],
                            "原筛选来源或时效不符")
+                    _check(isinstance(payload.get("kind"), str), "缺少原筛选类型")
                     screens.append(packet)
                     continue
                 item = dict(pair, trade_date=self.scope[0], batch_id=self.scope[1],
@@ -357,9 +358,19 @@ class _Round:
             except _MALFORMED:
                 self.stats["rejected"] += 1
         self._events(events)
-        if len(screens) > 1:
-            self.stats["rejected"] += len(screens)
-        return arrivals, screens[0] if len(screens) == 1 else None
+        # Different strategies can arrive with the very same print. Preserve
+        # receipt order, rejecting conflicting copies of a single publication.
+        groups = defaultdict(list)
+        for item in screens:
+            groups[item["payload"]["kind"], _utc(item["source_time"])].append(item)
+        accepted = []
+        for copies in groups.values():
+            if any(item != copies[0] for item in copies[1:]):
+                self.stats["rejected"] += len(copies)
+            else:
+                accepted.append(copies[0])
+                self.stats["discarded"] += len(copies) - 1
+        return arrivals, accepted
 
     def _pull(self, fetch, route, entities):
         start = self.now()
@@ -381,16 +392,18 @@ class _Round:
         if reason == "timeout":
             self.stats["cancelled"] += len(entities)
         if reason:
-            return defaultdict(list), None, reason
-        arrivals, screen = self._incoming(packets, route, now, requested=entities, since=start)
-        if screen is not None and arrivals:
+            return defaultdict(list), [], reason
+        arrivals, screens = self._incoming(packets, route, now, requested=entities, since=start)
+        current = []
+        for screen in screens:
             # A completed scan may ride with newer ticks. Bind it to the receipts
             # already on file before those ticks advance the current projection.
             captured = parse_timestamp(screen["source_time"])
-            if all(entry[1] > captured for group in arrivals.values() for entry in group):
+            if arrivals and all(entry[1] > captured for group in arrivals.values() for entry in group):
                 self._screen(screen)
-                screen = None
-        return arrivals, screen, None
+            else:
+                current.append(screen)
+        return arrivals, current, None
 
     def _batch(self, lane, route, entities, arrivals, fetch=None):
         now = self.now()
@@ -406,7 +419,7 @@ class _Round:
         if not entities:
             return
         if fetch is not None:
-            arrivals, screen, failure = self._pull(fetch, route, entities)
+            arrivals, screens, failure = self._pull(fetch, route, entities)
             now = self.now()
         touched, errors, packets, receipts = [], {}, [], []
         for entity in entities:
@@ -494,8 +507,9 @@ class _Round:
             received_time=max(receipts).isoformat() if receipts else None,
             oldest_age_ms=_millis(now-min(receipts)) if receipts else None))
         self._commit(packets, now)
-        if fetch is not None and screen is not None:
-            self._screen(screen)
+        if fetch is not None:
+            for screen in screens:
+                self._screen(screen)
 
     def run(self, inbox=None, *, fetch=None, events=()):
         if fetch is None:
@@ -505,8 +519,8 @@ class _Round:
             self.stats.update(active=True, screens=0)
             self.originals = {_original(p) for p in self.snapshot["observations"]
                               if p["payload"] and p["quality"] == "available"}
-            arrivals, screen = self._incoming(events, "primary", self.now())
-            if screen is not None:
+            arrivals, screens = self._incoming(events, "primary", self.now())
+            for screen in screens:
                 self._screen(screen)
         now = self.now()
         self.view = analyze_session(self.snapshot, self.permit, now, history=self.history)

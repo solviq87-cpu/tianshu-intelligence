@@ -9,7 +9,7 @@ import unicodedata
 
 from contracts.daily_eligibility import RISK_REASONS
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, STOCK, normalized_id
+from tools.verify_daily import CHINA, STOCK, _reject_constant, _unique_object, normalized_id
 
 _LOW_COVERAGE = "全市场合格覆盖不足 80%，无法核实市场宽度"
 
@@ -191,3 +191,52 @@ def traded_scope(master):
                    and stock["amount_cny"] == 0, "无成交须有当日收盘后可核的零股、零元原件")
     _check(traded, "本批没有可核对的成交，不生成空收盘结果")
     return traded
+
+
+def _count(x):
+    if x is not None and (type(x) is not int or not 0 <= x < 2**53):
+        raise ValueError("数量和连板数须为非负整数")
+    return x
+
+
+def complete_traded_scope(run):
+    """Account for the whole denominator without fabricating prices for non-trades."""
+    breadth = run.get("breadth") or {}
+    rows, excluded = run["rows"], run.get("excluded", [])
+    if (not rows or not isinstance(excluded, list)
+            or _count(breadth.get("qualified_observed")) != len(rows)
+            or _count(breadth.get("universe_size")) != len(rows) + len(excluded)):
+        return False
+    evidence = run.get("session_evidence")
+    if not excluded and not evidence:
+        return True
+    # The public exclusion labels alone cannot distinguish a proven suspension
+    # or zero-volume close from a missing quote or failed request.
+    if (run.get("mode") not in ("daily", "historical") or not _text(run.get("authorization_ref"))
+            or not isinstance(evidence, str)):
+        return False
+    calendar, master = json.loads(evidence, parse_float=Decimal, parse_constant=_reject_constant,
+                                  object_pairs_hook=_unique_object)
+    cutoff = parse_timestamp(run["as_of"])
+    _check(calendar["is_open"] is True and parse_timestamp(calendar["session_close"]) ==
+           parse_timestamp(run["trade_date"] + "T15:00:00+08:00") <= cutoff
+           and all(v["trade_date"] == run["trade_date"] and parse_timestamp(v["known_at"]) <= cutoff
+                   for v in (calendar, master)), "全市场排除依据跨日或晚于本批判定")
+    traded = traded_scope(master)
+    expected = [dict(entity_id=k, name=v["name"], reason="停牌" if v["trade_status"] == "suspended" else "全天无成交")
+                for k, v in sorted(master["securities"].items()) if k not in traded]
+    _check(excluded == expected and len(rows) == len(traded)
+           and {row["entity_id"] for row in rows} == traded.keys(), "成交或排除名单与当日已核名册不符")
+    # Here every unobserved security is accounted for. None can absorb an
+    # unmatched rising, falling or unchanged trade in the market partition.
+    up = down = 0
+    for row in rows:
+        stock = traded[row["entity_id"]]
+        _check((row["name"], row["sector"]) == (stock["name"], stock["sector"])
+               and (row["status"] == "blocked" or not stock["is_st"] and stock["tradable"]),
+               "已成交证券的身份或原风险状态与名册不符")
+        price, prior = Decimal(row["price"]), Decimal(row["prior"])
+        up += price > prior
+        down += price < prior
+    return (up, down, len(rows)-up-down) == tuple(
+        _count(breadth.get(k)) for k in ("qualified_up", "qualified_down", "qualified_flat"))

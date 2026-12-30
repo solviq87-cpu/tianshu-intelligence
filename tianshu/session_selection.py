@@ -14,7 +14,6 @@ from .facts import _canonical, _check, _fingerprint, _utc
 from .journal import daily_deadline
 from .notice_queue import record_session, restrict_session, revise_session
 from .positions import reentry_ready
-from .session_receipt import check_aggregates, signal_chain, signal_key
 from .preseal import live_preseal
 from .auction import _Missing, _ordered, opening_ranking
 from .daily_patterns import _count
@@ -22,7 +21,8 @@ from .momentum import momentum_ranking
 from .pool_archive import _POOL_VERSION, _exists as has_bars, prior_bars
 from .session_proof import confirmation, evidence_cap, scan_deadline, screen_risks
 from .session import _source, _timeline, _reading, market_phase, phase_end, validate_screen as validate_screen
-from .session_receipt import _read_screen, _screens_exist, reconcile_screen as reconcile_screen
+from .session_receipt import (_read_screen, _screens_exist, check_aggregates, reconcile_screen as reconcile_screen,
+                              signal_chain, signal_key)
 
 _NAMES = {"opening": "开盘强势", "momentum": "盘中动量", "preseal": "封板前哨"}
 
@@ -144,10 +144,11 @@ def _risk_stops(con, p, rows, frozen, risk, records):
     previous = con.execute("""SELECT s.*,c.digest FROM session_screens s JOIN captures c
             USING(mode,trade_date,batch_id,as_of) WHERE s.mode=? AND s.trade_date=?
             ORDER BY s.as_of DESC,s.rowid DESC LIMIT 1""", (p["mode"], p["trade_date"])).fetchone()
-    stops = {}
+    stops, gaps = {}, {}
     if previous:
         earlier = _read_screen(previous[:6], previous[8], *previous[6:8])
         stops = earlier.get("risk_stops", {})
+        gaps = earlier.get("risk_gaps", {})
     veto = frozen.get("veto", {})
     clear = []
     if risk:
@@ -158,7 +159,11 @@ def _risk_stops(con, p, rows, frozen, risk, records):
             if row.get("source_time") and not veto.get(key):
                 _check(_utc(row["source_time"]) == source, "盘中风险与成交时点不符")
             if not valid_score(item.get("riskScore")) or any(pair[0] != "clear" for pair in records[key].values()):
+                gaps[key] = max(known, gaps.get(key, known))
                 continue
+            if key in gaps and known <= gaps[key]:
+                continue
+            gaps.pop(key, None)
             clear.append(key)
             if key in stops and known > stops[key][0] and source > stops[key][1]:
                 del stops[key]
@@ -175,6 +180,8 @@ def _risk_stops(con, p, rows, frozen, risk, records):
         for key in stops.keys() & rows.keys():
             if not veto.get(key):
                 frozen.setdefault("veto", {})[key] = ["既有硬风险缺后续实报与更新依据"]
+    if gaps:
+        frozen["risk_gaps"] = gaps
     frozen["risk_clear"] = clear
 
 
@@ -203,6 +210,7 @@ def _freeze(con, snapshot, permit, view, now):
             if type(score) in (int, Decimal) and score >= 85:
                 frozen["veto"][key].append("个股风险分达到85")
         sectors = {rows[k]["sector"] for k, state in records.items() if state["sector"][0] == "block"}
+        frozen["sector_veto"] = sorted(sectors)
         for key, row in rows.items():
             if row["sector"] in sectors and "板块硬风险" not in frozen["veto"].get(key, []):
                 frozen["veto"].setdefault(key, []).append("板块硬风险")
@@ -227,9 +235,13 @@ def _freeze(con, snapshot, permit, view, now):
                                                                      "source_time", "received_time")}))
             if "signal_policy" in permit or risk:
                 hit = frozen["entries"][-1]
+                hold = holds.get(key)
+                if frozen.get("veto", {}).get(key):
+                    hold = "block"
                 hit["decision"] = confirmation(snapshot, permit, view, row, hit, items[key], risk, records.get(key),
-                                               "block" if frozen.get("veto", {}).get(key) else holds.get(key),
-                                               instant, phase_end(parse_timestamp(stamp)), scan_end)
+                                               hold, instant, phase_end(parse_timestamp(stamp)), scan_end)
+                if key in frozen.get("risk_gaps", {}) and hit["decision"]["status"] == "eligible":
+                    hit["decision"].update(status="observe", reasons=["先前风险证据不完整，缺少较新核对依据"])
         frozen["count"] = len(ranked)
     except _Missing as gap:
         frozen["gap"] = str(gap)
@@ -457,8 +469,9 @@ def update_signals(con, snapshot, permit, view, screen, now, digest):
         if prior["status"] in ("风险撤回", "收盘撤回"):
             continue
         if not row:
-            if screen and screen.get("market_veto"):
-                revise_session(con, now, prior, "risk", origin, "风险撤回", ["市场硬风险"], until=permit["valid_until"])
+            if screen and (screen.get("market_veto") or prior["first"]["sector"] in screen.get("sector_veto", [])):
+                reason = "市场硬风险" if screen.get("market_veto") else "板块硬风险"
+                revise_session(con, now, prior, "risk", origin, "风险撤回", [reason], until=permit["valid_until"])
             elif _actionable(prior, now) and (view["coverage"].get("market") or {}).get("valid"):
                 revise_session(con, now, prior, "review", origin, "暂停待核", ["后续批次未覆盖原证券"],
                                until=permit["valid_until"])

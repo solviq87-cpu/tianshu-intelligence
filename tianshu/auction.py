@@ -17,7 +17,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
 from .facts import _check, _previous, _text
 from .daily_patterns import _bars, _count, _number, _positive
-from .pool_receipt import identities, market_receipt, missing, projection, sequence, sector_roles as _roles
+from .pool_receipt import identities, market_receipt, missing, projection, reviewed_members, sequence, sector_roles as _roles
 from .wash import _profile, _rounded, _volumes
 
 
@@ -413,7 +413,8 @@ def auction_projection(run, packet, *, member, session=None, histories=None):
         prior, roles = _ladders(p, rows, live, histories, capture, run.get("rotation_evidence") or {})
         strong = _strong(day, opening, live, capture, prior, closing=rows)
         top = _resonance(run, p, rows, boards, strong, roles, histories, stamp)
-        return projection(_NAME, _adjust(run, top, histories), member,
+        results = reviewed_members(_adjust(run, top, histories), session.get("frozen_opening"), live)
+        return projection(_NAME, results, member,
                           "收盘研究。竞价强势榜或强板块量价入围，先按共享平滑分取二十，再按成交分布和量能调整")
     except _Missing as gap:
         return missing(_NAME, run, str(gap))

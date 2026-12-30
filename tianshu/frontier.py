@@ -20,10 +20,9 @@ import re
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, normalized_id
-from .facts import _previous
+from .facts import _previous, complete_traded_scope
 from .daily_patterns import _bars, _kd_series, _near_limit
 from .pool_filters import scan_order
-from .pool_receipt import complete_traded_scope
 
 
 FRONTIER_FIELDS = ("universe", "models")
