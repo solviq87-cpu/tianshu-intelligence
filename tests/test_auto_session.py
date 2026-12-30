@@ -123,6 +123,21 @@ class SessionWorkerTests(TestCase):
         self.assertEqual(view["screens"][0]["count"], 1)
         self.assertFalse(view["rows"][0]["screens"][0]["formal"])
 
+    def test_worker_distinguishes_backoff_from_normal_idle_after_recovery(self):
+        del self.plan["routes"]["fallback"]
+        self.plan["intraday"]["trip_after"] = 1
+        self.values["primary"] = 429
+        self.assertEqual(self.cycle()["session"]["state"], "partial")
+        self.calls.clear()
+        waiting = self.cycle()["session"]
+        self.assertEqual((waiting["state"], waiting["waiting"], self.calls), ("partial", 3, []))
+        self.clock.time += timedelta(seconds=3)
+        self.values["primary"] = lambda q: [self.quote(e, 101) for e in q["entity_id"]]
+        self.assertEqual(self.cycle()["session"]["accepted"], 3)
+        self.calls.clear()
+        idle = self.cycle()["session"]
+        self.assertEqual((idle["state"], idle["waiting"], self.calls), ("observed", 0, []))
+
     def test_session_ends_between_quota_reservation_and_network(self):
         from tianshu.collection import Reader
         save = Reader.save
