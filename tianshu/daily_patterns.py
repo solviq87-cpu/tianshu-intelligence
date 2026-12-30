@@ -7,7 +7,7 @@ Cross-sectional quant predicates: server.js 4441–48, 6224–51, 14727–54,
 14808–15, 14851–59, 14910–15 and src/core/candidate-scan-coverage.js 101–116.
 """
 
-from collections import Counter
+from collections import Counter, deque
 from datetime import date
 from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from fractions import Fraction as F
@@ -311,6 +311,11 @@ def _fourteen(row, bars, f, ma, left, session, profit_info):
     add("流通市值", None if cap is None else 5_000_000_000 <= cap <= 10_000_000_000,
         f"流通市值 {_fmt(cap)} 元，范围 50–100 亿元"
         + (f"，总市值 {_fmt(total)} 元，50–300 亿元仅作偏好" if total else ""))
+    # nextPlanUniverse (server.js 12775–79) screens membership separately
+    # from the fourteen predicates. Preserve the original per-rule evidence.
+    if re.search(r"^S|^\*ST|退", row["name"], re.I) or cap is not None and cap < 4_000_000_000:
+        rules[0]["pool_exclusion"] = "风险简称或流通市值不足 40 亿元"
+        rules[0]["reasons"].append("十四条件入池预筛排除，仍保留原分项")
     add("股价", price < 40, f"收盘 {_fmt(price)} 元 < 40 元")
     add("均线或通道", ma[0], ma[2])
     if (_all(bars, 40, "pct", "limit_pct") and _all(bars[:-1], 20, "volume")
@@ -384,7 +389,7 @@ def _trend_score(bars, channel, m5, m20, drawdown, small, steady):
     c, low, high = ([float(b[k]) for b in bars] for k in ("close", "low", "high"))
     price = bars[-1]["close"]
     m60 = _mean(bars[-60:], "close")
-    recent = list(_kd_series(c, low, high))[-5:]
+    recent = list(deque(_kd_series(c, low, high), maxlen=5))
     kd = 0
     if recent:
         k, d = recent[-1]
@@ -435,7 +440,7 @@ def _trends(row, bars, f, strong):
     junk = bool(re.search(r"^S|^\*ST|退", row["name"], re.I))
     restricted = (junk or "N" in row["name"] or "C " in row["name"]
                   or row["entity_id"][-6:].startswith(("30", "68")))
-    base = f"流通市值 {_fmt(cap)} 元须满 50 亿，20 日均振幅 {amp}%，大幅波动 {swings} 天"
+    base = f"原趋势规则流通市值 {cap_yi} 亿元须满 50 亿，20 日均振幅 {amp}%，大幅波动 {swings} 天"
     two_days = row.get("turnover") is not None and bars[-2]["turnover"] is not None
 
     def result(name, hit, why, **extra):
@@ -452,9 +457,23 @@ def _trends(row, bars, f, strong):
               and abs(price - m5) <= m5 * F(3, 100)
               and all(-6 <= b["pct"] <= 7 and abs(b["close"] - m5) <= m5 * F(6, 100)
                       for b in bars[-5:]))
-    # Small candles have no flow requirement but share the actual channel's volatility check.
-    stable = min(pct) > -7 if not gentle and strong["hit"] else calm
-    soft = enough and not bank and stable and consecutive
+    # The volatility check depends on the channel even when flow is unknown.
+    drawdown = 100 * (1 - price / _high(bars[-60:]))
+    channel = "温和" if gentle else "强势" if strong["hit"] else None
+    pending = channel is None and (strong["hit"] is None or not _all(bars, 6, "amount"))
+    if not channel and not pending:
+        avg = _mean(bars[-6:-1], "amount")
+        if (5 <= pct[-1] < last["limit_pct"] * F(19, 20) and price > m20
+                and last["low"] <= _low(bars[-6:-1]) * F(51, 50) and drawdown <= 40
+                and 0 < avg * F(3, 2) <= last["amount"]
+                and last["open"] <= bars[-2]["close"] * F(51, 50)
+                and not all(_near_limit(bars[-4:], F(1, 2)))):
+            channel = "V反"
+    strong_stable = min(pct) > -7
+    stable = strong_stable if channel in ("强势", "V反") else calm
+    soft = enough and not bank and consecutive and stable
+    if pending and enough and not bank and consecutive and strong_stable != calm:
+        soft = None
     candle = result("小阳线", soft if two_days else None,
                     f"近 8 根小阳 {small} ≥ 5，最长连涨 {longest} ≥ 4，涨幅之和 {summed}%（2–15%），"
                     f"单日须在 −3% 至 6%，{'银行排除' if bank else '非银行'}"
@@ -478,26 +497,14 @@ def _trends(row, bars, f, strong):
         flow = _number(f.get("main_inflow_cny"))
     if not two_days or flow is None or len(bars) < 60:
         trend = result("趋势轨道", None, "缺两日换手、主力净额或 60 根日线")
+    elif pending:
+        trend = result("趋势轨道", None, "缺强势通道证据或 V 反所需成交额")
     else:
-        drawdown = 100 * (1 - price / _high(bars[-60:]))
-        channel = "温和" if gentle else "强势" if strong["hit"] else None
-        if not channel and (strong["hit"] is None or not _all(bars, 6, "amount")):
-            trend = result("趋势轨道", None, "缺强势通道证据或 V 反所需成交额")
-        else:
-            if not channel:
-                avg = _mean(bars[-6:-1], "amount")
-                if (5 <= pct[-1] < last["limit_pct"] * F(19, 20) and price > m20
-                        and last["low"] <= _low(bars[-6:-1]) * F(51, 50) and drawdown <= 40
-                        and 0 < avg * F(3, 2) <= last["amount"]
-                        and last["open"] <= bars[-2]["close"] * F(51, 50)
-                        and not all(_near_limit(bars[-4:], F(1, 2)))):
-                    channel = "V反"
-            stable = calm if gentle else min(pct) > -7
-            medium = channel == "V反" or price > m20 and rising and drawdown <= 25
-            trend = result("趋势轨道", bool(channel and enough and stable and medium and flow > 0),
-                           f"{channel or '无适用'}通道，主力净额 {_fmt(flow)} 元 > 0，"
-                           f"60 日回撤 {_fmt(drawdown)}%，中期{'通过' if medium else '不符'}，"
-                           f"波动{'通过' if stable else '超限'}")
+        medium = channel == "V反" or price > m20 and rising and drawdown <= 25
+        trend = result("趋势轨道", bool(channel and enough and stable and medium and flow > 0),
+                       f"{channel or '无适用'}通道，主力净额 {_fmt(flow)} 元 > 0，"
+                       f"60 日回撤 {_fmt(drawdown)}%，中期{'通过' if medium else '不符'}，"
+                       f"波动{'通过' if stable else '超限'}")
     if junk:
         steady = result("稳态上行", False, "风险简称排除")
     if restricted:
@@ -509,7 +516,7 @@ def _trends(row, bars, f, strong):
         trend["reasons"].append(f"趋势分 {trend['trend_score']}，KDJ {trend['kdj_points']:+}，量价 {trend['volume_points']:+}")
     for rule in (trend, candle):
         if rule["hit"]:
-            rule["two_day_turnover"] = _fmt((_number(row["turnover"])+bars[-2]["turnover"])/2)
+            rule["two_day_turnover"] = str((_number(row["turnover"])+bars[-2]["turnover"])/2)
     return [trend, steady, candle]
 
 

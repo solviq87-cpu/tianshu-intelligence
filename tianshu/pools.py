@@ -23,7 +23,7 @@ _DEPENDENCIES = {
     "量化发现": "同一批六条件，按命中数和涨幅排序，最多展示 50 只",
     "全部命中": "量化扫描按证券去重，保留每条命中依据",
     "全市场扫描": "缺全市场名册对账和原学习模型的涨停提升值",
-    "十四条件": "至少六项，四连板及以上否决，连板未知不可通过",
+    "十四条件": "本批至少六项、四连板否决，风险简称及不足 40 亿排除，展示前 12 只。未核旧四池并集范围",
     "盘中动量": "缺原盘中强势扫描的分时量价序列与触发凭据",
     "竞价共振": "缺原竞价共振结果及实际撮合依据，指示价不可替代",
     "封板前哨": "缺封板前预警的时序触发和撤销证据",
@@ -86,6 +86,8 @@ def _fourteen(rows):
         if not facts:
             gaps += 1
             continue
+        if facts[0].get("pool_exclusion"):
+            continue
         eligible = facts[10]["hit"]
         known = sum(f["hit"] is not None for f in facts)
         names = [f["name"] for f in facts if f["hit"] is True]
@@ -99,7 +101,7 @@ def _fourteen(rows):
         item = _member(row, [f"满足 {count} 项，可判定 {known} 项，命中率 {rate}%", *names])
         matches.append((count, rate, item | dict(hits=count, known=known, rate=rate, formal=False)))
     matches.sort(key=lambda item: (-item[0], -item[1], item[2]["entity_id"][-6:]))
-    return [m for _, _, m in matches], gaps
+    return [m for _, _, m in matches[:12]], gaps
 
 
 def _trend(rows, name, roster=None):
@@ -183,7 +185,9 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
     matches, gaps = _quant(rows, quant_priors or {}, run.get("as_of"))
     values["量化发现"] = matches[:50], gaps
     values["全部命中"] = matches, gaps
-    values["十四条件"] = _fourteen(rows)
+    use_union = scan is not None and "flow_gate" in market["system_picks"]["payload"]["raw_scan"]
+    if not use_union:
+        values["十四条件"] = _fourteen(rows)
     for name in ("趋势轨道", "稳态上行", "小阳线"):
         values[name] = _trend(rows, name, scan.get("prescreen") if scan else None)
     if session is not None:
@@ -254,6 +258,21 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
                 additions, labels = missing(name, run, "本批尚未对齐全市场合格覆盖，未出完整名单")
             values.update(additions)
             annotations.update(labels)
+    if use_union:
+        from .fourteen_scope import scope
+        ids = None
+        if ("published" in scan and "补涨链" in values and not values["补涨链"][1]
+                and not values["趋势轨道"][1]):
+            ids = scope(run, market["system_picks"], histories or {},
+                        annotations["补涨链"]["source_order"],
+                        [m["entity_id"] for m in values["趋势轨道"][0]])
+        if ids is None:
+            values["十四条件"] = [], len(rows)
+            annotations["十四条件"] = dict(reason="缺四池同批范围、主力门槛或板块资金，不以逐股通过代替入池")
+        else:
+            index = {row["entity_id"]: row for row in rows}
+            values["十四条件"] = _fourteen([index[key] for key in ids])
+            annotations["十四条件"] = dict(scanned=len(ids), reason="涨停、补涨、大单、趋势依次去重前120，按十四条件取前12")
     pools = []
     for name, reason in _DEPENDENCIES.items():
         members, missing = values.get(name, ([], len(rows)))

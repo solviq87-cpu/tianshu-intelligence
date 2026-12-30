@@ -265,7 +265,7 @@ def _window(row, item, history, day, cutoff, stats):
 def rebuild(run, raw, rows, sealed, histories, frontier=None):
     """Publish once for both pools. Lack of model state never implies a cold start."""
     _check(isinstance(raw, dict) and {"universe", "model_state"} <= raw.keys() <= {
-        "universe", "model_state", "preselection_state"} and raw.get("preselection_state") in (None, "initial"),
+        "universe", "model_state", "preselection_state", "flow_gate"} and raw.get("preselection_state") in (None, "initial"),
         "原始扫描字段或预选前态不符")
     mode = raw["model_state"]
     if mode not in ("cold", "up3-only"):
