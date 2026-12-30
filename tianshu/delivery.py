@@ -140,6 +140,8 @@ def _review(con, selection, app, recipient, db, now, *, claimed=False, window=No
            or (kind in ("risk", "correction", "withdrawal") and hold == "block"),
            "最新风险与该通知不符")
     row, = [r for r in run["rows"] if r["signal_id"] == signal and r["entity_id"] == entity]
+    if kind in ("selection", "recovery"):
+        _check(not row.get("risk_stop"), "盘中硬风险未解除，不派发机会")
     if window and kind in ("selection", "recovery"):
         _check(not row.get("sector_warnings"), "板块联动风险尚待本人复核，不自动派发机会")
         _check(not row.get("session_warning"), "盘中风险或证据冲突尚待本人复核，不自动派发机会")

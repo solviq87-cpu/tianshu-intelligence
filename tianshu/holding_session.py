@@ -11,7 +11,8 @@ from decimal import Decimal, InvalidOperation, localcontext
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _price
 from .facts import _simulated_source, _text
-from .session import _ALLOWED, _natural, market_phase
+from .market import opening_result
+from .session import _ALLOWED, RISK_STOP_REASONS, _natural, market_phase
 from .session_receipt import signal_key
 from .positions import _values
 
@@ -20,25 +21,58 @@ def _day(at):
     return at.astimezone(CHINA).date().isoformat()
 
 
-def _selection_warning(quote, session, position, now):
-    """Project only verified screen decisions and the current signal revision.
+def _low_open(quote, recorded, cutoff):
+    """A witnessed morning match is a dated fact, never the current price."""
+    auction = quote.get("auction") or {}
+    if not isinstance(auction, dict) or auction.get("low_open") is not True:
+        return False
+    try:
+        match = auction["matched"]
+        at, received, end = (parse_timestamp(match[k]) for k in ("source_time", "received_time", "valid_until"))
+        return (recorded <= at <= received <= cutoff and received < end and _day(at) == _day(cutoff)
+                and market_phase(at) in _ALLOWED["matched"]
+                and _text(match["source"]) and not _simulated_source(match["source"])
+                and opening_result(_price(Decimal(match["price"])), _price(Decimal(quote["prior"])))["low_open"])
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return False
 
-    A quote can change or become unavailable without lifting a hard veto. Never
-    copy diagnostic text or turn a withdrawn signal into a price or sell order.
-    """
-    day, phase, entity = session["trade_date"], session.get("phase"), quote["entity_id"]
+
+def _warnings(quote, session, position, now):
+    """A verified holding can have known risks even without an exact quantity."""
+    day, phase = session["trade_date"], session.get("phase")
     try:
         cutoff, checked = (parse_timestamp(session[k]) for k in ("as_of", "checked_at"))
         effective, known, recorded = (parse_timestamp(position[k]) for k in ("effective_at", "known_at", "recorded_at"))
         if not (effective <= known <= recorded <= cutoff <= checked <= now and _day(cutoff) == day
                 and market_phase(cutoff) == phase == market_phase(now)):
-            return None
+            return
         if quote.get("source_time"):
             stamp = parse_timestamp(quote["source_time"])
             if not (recorded <= stamp <= parse_timestamp(quote["received_time"]) <= cutoff and _day(stamp) == day):
-                return None
+                return
     except (KeyError, TypeError, ValueError):
-        return None
+        return
+    if _low_open(quote, recorded, cutoff):
+        yield "实际撮合低于当日适用前收"
+    if warning := _selection_warning(quote, session, recorded, cutoff, checked, now):
+        yield warning
+    elif stop := quote.get("risk_stop"):
+        # A market or sector veto may cover a holding outside the shortlist.
+        # Its knowledge time can precede that stock's observed price.
+        try:
+            known, source, seen = (parse_timestamp(stop[k]) for k in ("known_at", "source_time", "checked_at"))
+            if (stop["entity_id"] == quote["entity_id"] and stop["trade_date"] == day
+                    and _day(source) == _day(known) == _day(seen) == day
+                    and recorded <= min(source, known) and max(source, known) <= min(cutoff, seen)
+                    and seen <= checked and isinstance(stop["reasons"], list)):
+                yield from dict.fromkeys(r for r in stop["reasons"] if isinstance(r, str) and r in RISK_STOP_REASONS)
+        except (KeyError, TypeError, ValueError):
+            return
+
+
+def _selection_warning(quote, session, recorded, cutoff, checked, now):
+    """Use only verified decisions. A change of price cannot lift a hard veto."""
+    day, phase, entity = session["trade_date"], session["phase"], quote["entity_id"]
 
     key = signal_key(day, entity, phase)
     signal = max((s for s in quote.get("intraday_signals") or () if isinstance(s, dict) and s.get("signal_id") == key
@@ -86,8 +120,6 @@ def _reading(row, item, session, readings, now):
         return "持仓申报名称与收盘名册不一致"
     if position["status"] != "held":
         return "持仓状态待核"
-    if not _natural(position["quantity"]) or not position["quantity"]:
-        return "申报持仓量待核"
     if not session or session.get("unavailable") or session.get("mode") != "intraday":
         return "无可用盘中实收"
     if session.get("trade_date") != _day(now):
@@ -99,9 +131,7 @@ def _reading(row, item, session, readings, now):
     quote = readings[0]
     if quote.get("name") != item["name"]:
         return "证券名称不一致"
-    if quote.get("intraday_signals") or quote.get("screens"):
-        if warning := _selection_warning(quote, session, position, now):
-            row["risks"].append(warning)
+    row["risks"].extend(_warnings(quote, session, position, now))
     status = quote.get("status")
     if status != "观察":
         return "盘中" + status if status in ("暂停", "过期", "冲突", "阶段不符", "风险拦截") else "盘中价格缺失"
@@ -127,12 +157,14 @@ def _reading(row, item, session, readings, now):
     except (KeyError, TypeError, ValueError, InvalidOperation):
         return "盘中价格、申报或时点依据不足"
 
+    row["risks"].extend(r for r in quote.get("reasons", ())
+                        if r in ("跌停，成交能力未确认", "涨停触及不代表可成交"))
+    if not _natural(position["quantity"]) or not position["quantity"]:
+        return "申报持仓量待核"
     proof = (session.get("time_proof") or {}).get("valid") is True
     timely = proof and quote.get("timely") is True and quote.get("fresh") is True and checked == now
     row.update(kind=kind, price=str(price), timely=timely, source=quote["source"], source_time=quote["source_time"],
                received_time=quote["received_time"], valid_until=quote["valid_until"])
-    row["risks"].extend(r for r in quote.get("reasons", ())
-                        if r in ("跌停，成交能力未确认", "涨停触及不代表可成交"))
     if _day(effective) != _day(now):
         row["sellable_status"] = "申报已跨日，今日可卖量待核"
     elif _natural(position["sellable"]) and position["sellable"] <= position["quantity"]:

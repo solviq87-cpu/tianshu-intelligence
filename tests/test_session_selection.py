@@ -120,6 +120,77 @@ class SelectionTests(TestCase):
         self.addCleanup(tmp.cleanup)
         self.db = Path(tmp.name) / "screens.sqlite"
 
+    def test_unranked_hard_veto_keeps_the_quote_and_halts_an_original_opportunity(self):
+        from tests.test_session_signals import confirmed
+        from tianshu.outbox import public_outbox
+        history(self.db)
+        data, permit, now = confirmed()
+        screen = data["screen"]["payload"]
+        screen["confirmation"]["market_risk"].update(blocked=True, reason="合成市场风险")
+        screen["quotes"]["items"][0]["speed_pct"] = -1
+        ingest_session(self.db, data, permit, now)
+        view = public_session(self.db, now, False)
+        first, other = view["rows"]
+        self.assertFalse(first.get("screens"))
+        self.assertEqual(first["price"], "10.4")
+        for row in (first, other):
+            self.assertIn("市场硬风险", row["risk_stop"]["reasons"])
+            self.assertFalse(row["formal"])
+        end = save_close(self.db)
+        original, current = list_runs(self.db, end)[0], public_runs(self.db, end, False)[0]
+        row = current["rows"][0]
+        self.assertEqual(original["rows"][0]["status"], "eligible")
+        self.assertEqual((row["original_status"], row["status"], row["notification"]),
+                         ("eligible", "blocked", "风险拦截"))
+        report = public_reviews(self.db, end, False)[0]["rows"][0]
+        self.assertEqual(report["status"], "eligible")
+        self.assertIn("市场硬风险", report["plan"])
+        notice = next(n for n in public_outbox(self.db, end, False)["items"] if n["signal_id"] == row["signal_id"])
+        self.assertEqual(notice["state"], "风险拦截")
+
+    def test_a_distinct_daily_batch_cannot_treat_an_unresolved_stop_as_clearance(self):
+        from tests.test_session_signals import confirmed
+        history(self.db)
+        data, permit, now = confirmed()
+        screen = data["screen"]["payload"]
+        screen["confirmation"]["securities"][A]["riskScore"] = 85
+        ingest_session(self.db, data, permit, now)
+        d, r, p = json.loads(_canonical(list(close_inputs())).replace(BATCH, "other-closing-batch"),
+                             parse_float=Decimal)
+        end = datetime.fromisoformat(r["as_of"])
+        save(self.db, analyze(d, r, end, p), end)
+        report = public_reviews(self.db, end, False)[0]
+        self.assertIsNone(report["session_at"])
+        first, second = report["rows"]
+        self.assertNotIn("screens", first)
+        self.assertNotIn("intraday_signals", first)
+        self.assertIn("既有硬风险", first["plan"])
+        self.assertNotIn("risk_stop", second)
+        live, other = public_runs(self.db, end, False)[0]["rows"]
+        self.assertEqual((live["status"], other["status"]), ("blocked", "eligible"))
+        from tests.test_study import study_fixture
+        from tianshu.study import save_study, public_studies
+        _, study, grant = study_fixture()
+        days = [DAY, "2026-07-08", "2026-07-09"]
+        study.update(mode="daily", start_date=DAY, end_date=DAY, horizons=[2], conditions=[])
+        study["calendar"].update(known_at=end.isoformat(), days={d: True for d in days})
+        grant.update(mode="daily", start_date=DAY, through_date=days[-1], valid_until="2026-07-10T16:00:00+08:00")
+        for day in days[1:]:
+            decision = save_close(self.db, day)
+            for entity in (A, B):
+                study["conditions"].append(dict(source="unit-local", evidence_ref="unit-checked",
+                    entity_id=entity, trade_date=day, known_at=decision.isoformat(), corporate_action=False,
+                    limit="none", trade_status="traded", buyable=True, sellable=True))
+        key, _, _ = save_study(self.db, study, grant, decision)
+        result = public_studies(self.db, decision, False, key)["outcomes"]["rows"]
+        by_key = {r["entity_id"]: r for r in result}
+        self.assertEqual((by_key[A]["status"], by_key[A]["state"], by_key[A]["execution"]),
+                         ("eligible", "mature", "blocked"))
+        self.assertIsNone(by_key[A]["net_pct"])
+        self.assertIn("盘中硬风险", by_key[A]["invalidation_reason"])
+        self.assertEqual(by_key[B]["execution"], "simulated")
+        backup(self.db, self.db.with_suffix(".audit"))
+
     def test_unscreened_quote_shows_only_known_unresolved_daily_holds(self):
         for name in ("合成0", "同码异名"):
             with self.subTest(name=name):
@@ -216,6 +287,9 @@ class SelectionTests(TestCase):
         review = public_reviews(self.db, now, False)[0]["rows"][0]
         self.assertEqual([s["first_price"] for s in review["screens"]], ["10.2", "10.4"])
         self.assertEqual(review["price"], "10")
+        paths = [s["after"] for s in review["screens"]]
+        self.assertEqual([p["close_change_pct"] for p in paths], ["-1.96", "-3.85"])
+        self.assertTrue(all(p["direction"] == "转弱" and p["mae_pct"] is None for p in paths))
         backup(self.db, self.db.with_suffix(".copy"))
 
     def test_incomplete_is_not_a_zero_and_an_identical_publication_cannot_be_renewed(self):

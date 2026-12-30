@@ -50,6 +50,8 @@ function renderTracking(area,data){
       ${current(entry)}
       <p>${esc(entry.trade_date)} · ${mode(batch)}　收盘 ${cash(entry.price)}</p>
       <p>原判 ${badge(entry.status)} ${entry.expired?" · 已过期":""}</p>
+      ${row.sector_warnings?.length?`<p class="warning">板块风险待复核 · ${esc(row.sector_warnings.join(" · "))}</p>`:""}
+      ${row.session_warning?`<p class="warning">${esc(row.session_warning)}</p>`:""}
       ${entry.hold?`<button class="event-hold" data-held-news="${index}">${entry.hold==="block"?"关联风险仍在拦截":"关联事件需复核"} · 查情报 →</button>`:""}
       ${watch?`<p class="muted">${watchText||"未设价格提醒"} · 关注变更 ${esc(stamp(watch.known_at))}</p>`:""}
       ${pos?`<div class="holding-fields">${fields.map(([k,v],j)=>`<div><small>${k}</small><strong class="${j===4?pnl:""}">${v}</strong></div>`).join("")}</div>

@@ -84,7 +84,7 @@ function renderPools(area,data){
       return `<button class="pool-item" data-pool-member="${esc(m.signal_id)}">
         <span><b>${esc(r.name)}</b><small>${esc(code(r))} · ${esc(r.sector)}</small></span>
         <span>${price(r.price)}　<span class="${changeClass(r)}">${esc(r.pct)}%</span></span>
-        ${badge(m.status||r.status)}<small>${esc(m.reasons.join(" · "))}</small></button>`;
+        ${badge(r.risk_stop||r.event_hold?r.status:m.status||r.status)}<small>${esc(m.reasons.join(" · "))}</small></button>`;
     };
     $("pool-members").innerHTML=(members.map(entry).join("")||
       `<p class="empty">${pool.members.length?"当前搜索没有匹配结果":pool.state==="ready"?"本批 0 只命中":"暂无可确认的名单"}</p>`)

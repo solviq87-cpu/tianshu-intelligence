@@ -84,6 +84,69 @@ class HoldingSessionTests(TestCase):
                 self.assertIsNone(item["sellable"])
                 self.assertNotIn("private-", json.dumps(result))
 
+    def test_veto_reaches_unranked_or_unpriced_holdings(self):
+        from pathlib import Path
+        from shutil import copyfile
+        from tempfile import TemporaryDirectory
+        from tests.test_session_signals import A, confirmed, history
+        from tests.test_tracking import tracking_fixture
+        from tianshu.archive import list_runs
+        from tianshu.session_store import ingest_session, public_session
+        from tianshu.tracking import save_tracking, public_tracking
+
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        base = folder / "history.sqlite"
+        history(base)
+        original = list_runs(base, datetime.fromisoformat(stamp("09:00:00")))[0]
+        for case in ("unranked", "quantity"):
+            with self.subTest(case=case):
+                db = folder / (case + ".sqlite")
+                copyfile(base, db)
+                declaration = tracking_fixture(original)
+                data, grant, now = confirmed()
+                p = data["screen"]["payload"]
+                if case == "unranked":
+                    p["confirmation"]["market_risk"]["blocked"] = True
+                    p["quotes"]["items"][0]["speed_pct"] = -1
+                else:
+                    p["confirmation"]["securities"][A]["riskScore"] = 85
+                    declaration["position"].update(quantity=None, sellable=None)
+                save_tracking(db, declaration, datetime.fromisoformat(original["as_of"]))
+                ingest_session(db, data, grant, now)
+                quote = public_session(db, now, False)["rows"][0]
+                result = public_tracking(db, now, False)["intraday"]
+                row, = result["rows"]
+                if case == "unranked":
+                    self.assertNotIn("screens", quote)
+                    self.assertIn("涨速为负", quote["prefilters"][0]["reasons"])
+                    self.assertEqual(row["risks"].count("市场硬风险"), 1)
+                    self.assertEqual(row["price"], quote["price"])
+                else:
+                    self.assertIn("盘中筛选风险拦截", row["risks"])
+                    self.assertNotIn("个股风险分达到85", row["risks"])
+                    self.assertEqual(row["status"], "申报持仓量待核")
+                    self.assertFalse(result["complete"])
+                    self.assertIsNone(result["market_value"])
+                    self.assertIsNone(row["sellable"])
+                    self.assertIsNone(row["weight_pct"])
+
+    def test_unranked_stop_requires_same_holding_and_valid_times(self):
+        items, session, now = example()
+        first, other = session["rows"]
+        stop = dict(entity_id=first["entity_id"], trade_date=DAY, source_time=stamp("09:59:58"),
+                    known_at=stamp("09:59:57"), checked_at=stamp("09:59:59"),
+                    reasons=["板块硬风险", "private-detail", "板块硬风险"])
+        first["risk_stop"] = stop
+        view = holding_view(items, session, now)
+        self.assertEqual(view["rows"][0]["risks"].count("板块硬风险"), 1)
+        self.assertNotIn("private-detail", json.dumps(view))
+        for change in (dict(entity_id=other["entity_id"]), dict(trade_date="2026-07-06"),
+                       dict(source_time=YESTERDAY), dict(known_at=stamp("10:00:01")),
+                       dict(known_at=stamp("09:00:00")), dict(checked_at=stamp("09:59:56"))):
+            with self.subTest(change=change):
+                first["risk_stop"] = stop | change
+                self.assertNotIn("板块硬风险", holding_view(items, session, now)["rows"][0]["risks"])
+
     def test_screen_warning_requires_matching_rank_and_visible_window(self):
         items, session, now = example()
         first, second = session["rows"]
@@ -154,9 +217,33 @@ class HoldingSessionTests(TestCase):
             self.assertEqual(result["items"], original["items"])
             live, = result["intraday"]["rows"]
             self.assertEqual((live["source"], live["price"], live["market_value"]), ("unit-quote", "109", "10900"))
+            self.assertIn("实际撮合低于当日适用前收", live["risks"])
             self.assertTrue(live["timely"])
             self.assertIsNone(live["sellable"])
             self.assertNotIn("intraday", public_tracking(db, now, True))
+
+    def test_low_open_needs_same_day_match_after_declaration_not_an_indication(self):
+        items, session, now = example()
+        first = session["rows"][0]
+        first["prior"] = "10"
+        match = dict(price="9.90", source="本地行情", source_time=stamp("09:25:00"),
+                     received_time=stamp("09:25:02"), valid_until=stamp("09:30:00"))
+        warning = "实际撮合低于当日适用前收"
+        first["auction"] = dict(matched=match, low_open=True)
+        view = holding_view(items, session, now)
+        self.assertIn(warning, view["rows"][0]["risks"])
+        self.assertNotIn(warning, view["rows"][1]["risks"])
+        self.assertEqual(view["rows"][0]["price"], "10.50")
+        first["auction"] = dict(indicative=match, low_open=True)
+        self.assertNotIn(warning, holding_view(items, session, now)["rows"][0]["risks"])
+        for change in (dict(source_time=YESTERDAY), dict(source_time=stamp("09:24:59")),
+                       dict(received_time=stamp("10:00:01")), dict(price="10"), dict(source="synthetic")):
+            with self.subTest(change=change):
+                first["auction"] = dict(matched=match | change, low_open=True)
+                self.assertNotIn(warning, holding_view(items, session, now)["rows"][0]["risks"])
+        first["auction"] = dict(matched=match, low_open=True)
+        items[0]["position"]["recorded_at"] = stamp("09:25:01")
+        self.assertNotIn(warning, holding_view(items, session, now)["rows"][0]["risks"])
 
     def test_distinct_view_explicit_sellable_and_no_mutation(self):
         items, session, now = example()

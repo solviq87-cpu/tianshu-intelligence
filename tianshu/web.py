@@ -146,6 +146,13 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
             if now < parse_timestamp(run["as_of"]):
                 continue
             end = daily_deadline(run["trade_date"], end)
+            for row in run["rows"]:
+                if row.get("risk_stop"):
+                    if row["status"] != "blocked":
+                        row.setdefault("original_status", row["status"])
+                        row["status"] = "blocked"
+                    if row["notification"] in ("待审核", "已入队", "等待复核", "暂停待核"):
+                        row["notification"] = "风险拦截"
             if not licensed:
                 # Legacy decisions are still readable. Their original permits
                 # did not record an enforceable deadline for a live action.

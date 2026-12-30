@@ -1,5 +1,22 @@
 "use strict";
 let reviewSelection;
+function followPrice(hit){
+  const p=hit.after;
+  if(!p)return '<small>首次时点或同口径量价待核，未作后验。</small>';
+  const board=p.first_seal_after==null?"":p.first_seal_after?" · 首封在核实之后":" · 首封不晚于核实，未提前发现";
+  const path=p.mae_pct!=null?"完整分钟最大不利变化 "+esc(p.mae_pct)+"%":
+    p.minutes?"已见不利变化 "+esc(p.observed_adverse_pct)+"%，完整路径待核":"缺后续分钟，最大不利变化待核";
+  return `<small>核实于 ${esc(clock(p.checked_at))} · 至收盘 ${esc(p.direction)} ${esc(p.close_change_pct)}%${board}
+    <br>${path} · 后续整分钟 ${p.minutes} / ${p.expected_minutes}${p.partial_first?"，未计判定所在的残分钟":""}</small>`;
+}
+function reviewComparisons(summary){
+  if(summary.limit_proved==null)return "";
+  const totals=Object.entries(summary.comparisons).map(([kind,n])=>esc(kind)+" "+n+" 只");
+  const count=(n,known)=>known?n+" 只，已核 "+known+" / "+summary.total:"待核";
+  return `<p>收盘涨停 ${count(summary.close_limit,summary.limit_proved)} · 未涨停强势股 ${count(summary.unsealed_strong,summary.strong_checked)}</p>
+    <small>强势股须当日收涨且命中原强势趋势形态。缺少限价或行情冲突的股票不计入。</small>
+    ${totals.length?"<p>"+totals.join(" · ")+"</p>":""}`;
+}
 function frozenMarket(link, names){
   if(!link)return "";
   const m=link.market;
@@ -73,6 +90,7 @@ function renderReview(area,reviews){
         <p>市场情绪 ${r.sentiment===null?"缺证":esc(r.sentiment)+" 分"} · ${r.breadth?"全市场合格覆盖 "+r.breadth.qualified_observed+" / "+r.breadth.universe_size:"未提供全市场分母"}</p>
         ${regimeFacts(r.regime)}
         ${frozenMarket(r.linkage,stockNames)}
+        ${reviewComparisons(c)}
         ${r.indexes.map(i=>`<p>${esc(i.name)}　${esc(i.pct)}%</p>`).join("")}
         <details><summary>板块表现 · ${m.sectors.length} 个</summary>
         ${m.sectors.map(s=>`<p>${esc(s.name)} · 本批等权 ${esc(s.mean_pct)}% · ${s.count} / ${s.size??"分母未知"}</p>`).join("")}</details>`:"无原始盘面复盘"}
@@ -86,20 +104,26 @@ function renderReview(area,reviews){
           "原计划列入复核 "+c.candidates+" 只，次日仍须重新核实风险。":c.applicable_missing?"资料不足，暂无确认复核对象。":"原计划中无可复核对象。"}</p>
         <p>${blocks?"后续有 "+blocks+" 只出现风险或待核事项，原计划暂停适用。":""}</p>
         ${r.next_source?`<small>${esc(r.next_source)} · 源 ${esc(stamp(r.next_source_time))} · 已知 ${esc(stamp(r.next_known_at))}</small>`:""}
-        <p class="muted">未使用次日开盘价，不推算可成交价。</p>
+        <p class="muted">原计划未使用次日开盘价。后续核实的开盘另列，不推算可成交价。</p>
       </section></div>
       <section class="panel data-panel"><div class="section-head"><h2>逐股复盘</h2><small>保留当时入选与未入选原因</small></div>
+      <p class="muted">按首次核实时点对照之后的行情，涨跌幅不代表成交收益或预测概率。</p>
       ${r.rows.map((t,i)=>`<article class="check">
         <div class="section-head"><button class="text-link" data-review-stock="${i}">${esc(t.name||code(t))}　${esc(code(t))} →</button>
           <span>原判 ${t.price?price(t.price)+" 元":"价缺失"}　${badge(t.status)}</span></div>
         <p>${esc(t.reasons.join(" · "))}</p>
         ${t.sector_warnings?.length?"<p>板块联动风险 · "+esc(t.sector_warnings.join(" · "))+"</p>":""}
+        ${t.risk_stop?`<p class="warning">${esc(t.risk_stop.reasons.join(" · "))} · 已知于 ${esc(stamp(t.risk_stop.known_at))}，收盘仍未解除。</p>`:""}
+        ${t.limit_state?`<p>${esc(t.limit_state)}${t.unsealed_strong?" · 未涨停强势股":""}${t.comparison?" · "+esc(t.comparison):""}</p>`:""}
+        ${t.board?`<p>首封 ${esc(clock(t.board.first_at))} · 末封 ${esc(clock(t.board.last_at))} · 开板 ${t.board.breaks} 次 · 收盘封单 ${t.board.seal_shares} 股</p>`:""}
         ${(t.screens||[]).map(s=>`<p>${esc(s.name)} · ${esc(s.phase)}　首次 ${esc(clock(s.first_at))}
-          按 ${price(s.first_price)} 元筛出 · ${esc(s.state)}。收盘原判单独核对。</p>`).join("")}
+          按 ${price(s.first_price)} 元筛出 · ${esc(s.state)}${s.first_source_time?" · 源时 "+esc(clock(s.first_source_time)):""}</p>
+          ${(t.intraday_signals||[]).some(e=>e.phase===s.phase&&e.name===s.name&&e.first_price===s.first_price&&e.first_source_time===s.first_source_time)?"":followPrice(s)}`).join("")}
         ${(t.intraday_signals||[]).map(s=>`<p>盘中信号 ${esc(s.signal_id.slice(0,10))} · 第 ${s.version} 版 · ${esc(s.state)}
           <br>原判 ${esc(clock(s.first_at))} · ${price(s.first_price)} 元 · 低于 ${price(s.invalid_below_cny)} 元失效
-          <br>${esc(s.reasons.join(" · "))}</p>`).join("")}
+          <br>${esc(s.reasons.join(" · "))}</p>${followPrice(s)}`).join("")}
         <p>原计划 · ${esc(t.plan)}${t.event_hold?" · 后续风险待复核，暂停适用":""}</p>
+        ${laterOpening(r.later_openings?.[t.signal_id])}
         <details><summary>当日依据与风险</summary>
           ${(t.screens||[]).map(s=>`<p>${esc(s.name)} · 原第 ${s.first_rank} 名 · ${esc(s.first_reasons.join(" · "))}</p>`).join("")}
           <p>竞价指示 ${t.indicative?price(t.indicative)+" 元":"缺证"} · 撮合 ${t.matched?price(t.matched)+" 元":"缺证"} · 收盘封板 ${t.streak?t.streak+" 板":"未确认"}</p>
@@ -119,4 +143,9 @@ function renderReview(area,reviews){
   $("review-date").onchange=()=>{pick();reviewSelection=key(reviews[index]);};
   $("review-run").onchange=()=>{draw();reviewSelection=key(reviews[index]);};
   pick();
+}
+function laterOpening(open){
+  if(!open)return "";
+  return `<p>后续核验 · ${esc(open.date)} ${open.low_open?"低开":"开盘"} ${price(open.price)} 元
+    · 相对适用前收 ${price(open.prior)} 元 ${esc(open.gap_pct)}%<br><small>${esc(open.basis)} · 留档于 ${esc(stamp(open.known_at))}</small></p>`;
 }

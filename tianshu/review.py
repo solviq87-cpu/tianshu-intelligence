@@ -1,4 +1,4 @@
-"""Freeze the close review with its original decision. No next-day outcome or repricing."""
+"""Freeze the close review. Later observed openings are a separate read-time comparison."""
 
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
@@ -12,7 +12,8 @@ from tools.verify_daily import CHINA
 from .facts import _CLOSURES, _previous, _scheduled_closure
 from .evidence import _sector_history, project_evidence
 from .journal import _checked_runs, _transaction, _utc, daily_deadline
-from .market import overview
+from .market import limit_result, opening_result, overview
+from .outcomes import closing_path
 from .rotation import rotation
 from .events import event_holds
 
@@ -68,10 +69,12 @@ def _intraday(row, reading, cutoff):
             or Decimal(row["prior"]) != Decimal(reading["prior"])):
         return dict(facts, session_status="冲突")
     if reading.get("intraday_signals"):
-        facts["intraday_signals"] = reading["intraday_signals"]
+        facts["intraday_signals"] = [dict(item) for item in reading["intraday_signals"]]
     facts["session_status"] = reading["status"]
+    if reading.get("risk_stop"):
+        facts["risk_stop"] = reading["risk_stop"]
     if reading.get("screens"):
-        facts["screens"] = reading["screens"]
+        facts["screens"] = [dict(item) for item in reading["screens"]]
     bar = row.get("bar", {})
     for kind in ("indicative", "matched"):
         point = reading["auction"].get(kind)
@@ -85,6 +88,8 @@ def _intraday(row, reading, cutoff):
         facts[kind] = point["price"]
         facts[kind + "_at"] = point["source_time"]
         facts[kind + "_source"] = point["source"]
+        if kind == "matched":
+            facts["opening"] = opening_result(point["price"], row["prior"])
     relay = reading["relay"]
     if reading.get("kind") == "close" and reading.get("price") is not None:
         if parse_timestamp(reading["received_time"]) > cutoff:
@@ -93,16 +98,28 @@ def _intraday(row, reading, cutoff):
         if (Decimal(reading["price"]) != close or relay.get("confirmed_close")
                 and "upper_limit" in bar and Decimal(bar["upper_limit"]) != close):
             facts["session_status"] = "冲突"
-        elif relay.get("confirmed_close") is True and relay.get("sealed") is True:
-            facts.update(streak=relay["streak"], relay_at=reading["source_time"], relay_source=reading["source"])
+        elif relay.get("touched") and facts["session_status"] not in ("冲突", "成交额待核"):
+            if (bar.get("upper_limit") and limit_result(bar) == "未触板"
+                    or relay.get("sealed") is False and limit_result(bar) == "收盘涨停"):
+                facts["session_status"] = "冲突"
+            else:
+                required = ("first_at", "last_at", "breaks", "sealed", "seal_shares")
+                if all(k in relay for k in required):
+                    facts["board"] = {k: relay[k] for k in required}
+                if relay.get("confirmed_close") is True and relay.get("sealed") is True:
+                    facts.update(streak=relay["streak"], relay_at=reading["source_time"], relay_source=reading["source"])
     return facts
 
 
 def _session_warning(facts):
+    if facts.get("risk_stop"):
+        return "盘中硬风险未解除，" + "、".join(facts["risk_stop"]["reasons"])
     if facts.get("session_status") == "成交额待核":
         return "缺少同口径封板成交额依据，须复核"
     if facts.get("session_status") in ("风险拦截", "暂停", "冲突"):
         return "盘中风险或证据冲突，须复核"
+    if any(s["state"] == "收盘更正" for s in facts.get("intraday_signals", ())):
+        return "首次量价与日线冲突，盘中信号已更正"
 
 
 def _plan(row, facts, future, timely, hold):
@@ -159,7 +176,40 @@ def _linkage(con, run, holds, instant):
                 attribution=comparison["attribution"])
     if run["mode"] == "daily" and run.get("authorization_until"):
         link["focus_until"] = min(_utc(batch["authorization_until"]) for batch in [run, *prior])
-    return target["market_view"], link, warnings
+    return target, link, warnings
+
+
+def _closing_facts(row, facts, decision):
+    """Separate daily facts from later observations of a previously frozen screen."""
+    bar = row.get("bar", {})
+    if facts["session_status"] in ("冲突", "成交额待核"):
+        return
+    upper = limit_result(bar)
+    if upper:
+        facts["limit_state"] = upper
+        if facts.get("board") and facts["board"]["breaks"] and upper == "触板未封":
+            facts["limit_state"] = "炸板"
+        if upper == "收盘涨停" or Decimal(row["price"]) <= Decimal(row["prior"]):
+            facts["unsealed_strong"] = False
+        else:
+            facts["unsealed_strong"] = next((p["hit"] for p in row.get("patterns", ())
+                                             if p["name"] == "强势趋势形态"), None)
+    if "open" in bar and "opening" not in facts:
+        facts["opening"] = opening_result(bar["open"], row["prior"])
+    if "opening" in facts:
+        facts["opening"].update(price=facts.get("matched") or bar["open"], prior=row["prior"],
+                                basis="开盘撮合" if facts.get("matched") else "收盘日线")
+    if upper == "收盘涨停" or facts.get("unsealed_strong"):
+        facts["comparison"] = {"eligible": "日线入选", "blocked": "硬风险排除",
+                               "observe": "原证据待核", "no_match": "原规则未选，供漏选复核"}[row["status"]]
+        if facts.get("risk_stop"):
+            facts["comparison"] = "盘中硬风险拦截"
+    for item in (*facts.get("screens", ()), *facts.get("intraday_signals", ())):
+        if item.get("state") == "收盘更正" or "first_source_time" not in item:
+            continue
+        path = closing_path(row, item, decision, board=facts.get("board"))
+        if path:
+            item["after"] = path
 
 
 def _frozen_focus(record):
@@ -188,12 +238,21 @@ def _snapshot(run, instant, session, holds=None, *, con=None):
         raise ValueError("次日计划与冻结证据不符")
     timely = run["mode"] != "daily" or instant < _utc(daily_deadline(run["trade_date"], parse_timestamp(run["expires_at"])))
     readings = _session_rows(run, session)
-    market_view, linkage, warnings = _linkage(con, run, holds, instant)
+    stops = {}
+    if con is not None and run["mode"] == "daily":
+        from .session_selection import unresolved_stops
+        stops = unresolved_stops(con, run, decision)
+    projected, linkage, warnings = _linkage(con, run, holds, instant)
     cutoff = parse_timestamp(session["as_of"]) if session else None
     rows = []
-    for row in run["rows"]:
+    for row in projected["rows"]:
         entity = row["entity_id"]
         facts = _intraday(row, readings.get(entity), cutoff)
+        if entity in stops and "risk_stop" not in facts:
+            # A new batch or an expired tape cannot provide a clearance.
+            # Preserve only the unresolved internal hold, not another feed's facts.
+            facts["risk_stop"] = dict(stops[entity], reasons=["既有硬风险缺后续实报与更新依据"])
+        _closing_facts(row, facts, decision)
         if entity in warnings:
             facts["sector_warnings"] = warnings[entity]
         hold = holds.get(row["signal_id"]) if holds else None
@@ -206,7 +265,7 @@ def _snapshot(run, instant, session, holds=None, *, con=None):
     linkage["focus"] = sorted(_frozen_focus(dict(linkage=linkage, rows=rows)))
     sentiment = market.get("scores", {}).get("sentimentScore")
     return _summary(run, rows, "已冻结", instant, future) | dict(
-        market=market_view, linkage=linkage, breadth=run.get("breadth"), indexes=run.get("context", {}).get("indexes", []),
+        market=projected["market_view"], linkage=linkage, breadth=run.get("breadth"), indexes=run.get("context", {}).get("indexes", []),
         sentiment=str(sentiment) if valid_score(sentiment) else None, regime=run.get("regime"),
         session_at=session["as_of"] if session else None,
         session_failures=session["coverage"]["failed"] if session else None)
@@ -221,6 +280,12 @@ def _summary(run, rows, state, instant, future):
     ladder = [dict(streak=n, members=grouped[n]) for n in sorted(grouped, reverse=True)]
     total = len(rows)
     coverage = {status: counts[status] for status in ("eligible", "blocked", "observe", "no_match")}
+    if state == "已冻结":
+        coverage.update(limit_proved=sum("limit_state" in r for r in rows),
+                        close_limit=sum(r.get("limit_state") == "收盘涨停" for r in rows),
+                        strong_checked=sum(r.get("unsealed_strong") is not None for r in rows),
+                        unsealed_strong=sum(r.get("unsealed_strong") is True for r in rows),
+                        comparisons=dict(Counter(r["comparison"] for r in rows if "comparison" in r)))
     coverage.update(total=total, matched=sum(r["matched"] is not None for r in rows),
                     indicative=sum(r["indicative"] is not None for r in rows),
                     relay=sum(map(len, grouped.values())), candidates=sum(r["candidate"] for r in rows),
@@ -293,6 +358,18 @@ def frozen_focus(con, run_id):
     return _frozen_focus(item[1]) if item else set()
 
 
+def session_blocks(con, signal=None):
+    """Unreleased hard vetoes are distinct from a missing or disputed quote."""
+    run_id = None
+    if signal is not None:
+        selected = con.execute("SELECT run_id FROM signals WHERE mode='daily' AND signal_id=?", (signal,)).fetchone()
+        if not selected:
+            return set()
+        run_id = selected[0]
+    return {r["signal_id"] for key, report in _records(con, run_id) if key[0] == "daily"
+            for r in report["rows"] if r.get("risk_stop")}
+
+
 def apply_linkage(con, runs, only=None):
     """Share the frozen risk notes with the decision page and the outbound guard."""
     index = {(r["mode"], r["trade_date"], r["batch_id"]): r for r in runs}
@@ -307,6 +384,8 @@ def apply_linkage(con, runs, only=None):
                 row["sector_warnings"] = original["sector_warnings"]
             if alert := _session_warning(original):
                 row["session_warning"] = alert
+            if original.get("risk_stop"):
+                row["risk_stop"] = original["risk_stop"]
 
 
 def market_watch(con, now, stocks, *, with_deadline=False):
@@ -351,11 +430,42 @@ def market_watch(con, now, stocks, *, with_deadline=False):
     return (watch, deadline if watch else None) if with_deadline else watch
 
 
+def _later_openings(results, plans, now):
+    # Match an explicit plan date to the independently frozen following session.
+    # Never write the later price into a signal, its review rows or the plan.
+    days = {}
+    for report in results:
+        if (report["state"] != "已冻结" or not report.get("captured_at")
+                or _utc(report["captured_at"]) > _utc(now)):
+            continue
+        for row in report["rows"]:
+            key = report["mode"], report["trade_date"], row["entity_id"]
+            days[key] = None if key in days else (report, row)
+    for report, eligible in plans:
+        observed = {}
+        for original in report["rows"]:
+            key = original["entity_id"]
+            if key not in eligible:
+                continue
+            item = days.get((report["mode"], report["next_date"], key))
+            if not item:
+                continue
+            later, actual = item
+            if (actual["name"] != original["name"] or actual.get("session_status") in ("冲突", "成交额待核")
+                    or not actual.get("opening") or _utc(report["as_of"]) >= _utc(later["as_of"])
+                    or _utc(report["captured_at"]) >= _utc(later["captured_at"])):
+                continue
+            observed[original["signal_id"]] = dict(actual["opening"], date=later["trade_date"],
+                                                    known_at=later["captured_at"], signal_id=actual["signal_id"])
+        if observed:
+            report["later_openings"] = observed
+
+
 def public_reviews(db, now, demo):
     """Original plans stay frozen. Expiry is a separate read-time property."""
     if not db.exists():
         return []
-    results = []
+    results, plans = [], []
     with _transaction(db, now) as (con, _):
         records = dict(_records(con))
         holds = event_holds(con, now)
@@ -372,4 +482,9 @@ def public_reviews(db, now, demo):
                     if row["signal_id"] in holds:
                         row["event_hold"] = holds[row["signal_id"]]
             results.append(dict(review, expired=expired))
+            if (review.get("next_date") and run.get("next_session") and review.get("captured_at")
+                    and _utc(review["captured_at"]) <= _utc(now)):
+                plans.append((results[-1], set(run["next_session"]["securities"])))
+    if plans:
+        _later_openings(results, plans, now)
     return results
