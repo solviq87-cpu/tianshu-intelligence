@@ -85,6 +85,63 @@ class CollectionTests(TestCase):
     def cycle(self):
         return run(self.db, self.plan, clock=lambda: self.at, once=True)
 
+    def enable_backup(self, kind):
+        backup = kind + "_fallback"
+        source, upstream = "unit-alt-" + kind, "unit-origin-" + kind
+        self.plan["sources"].extend([source, upstream])
+        routes = self.plan["routes"]
+        routes[backup] = endpoint(routes[kind]["url"] + "_fallback", source, upstream)
+        value = self.values[backup] = deepcopy(self.values[kind])
+        if kind == "daily":
+            value["quote_origin"].update(upstream=upstream, evidence_ref="unit-quote-alt")
+            for packet in value["snapshot"]["observations"]:
+                packet["source"] = source
+        else:
+            value["benchmark"].update(source=source, upstream=upstream, evidence_ref="unit-price-alt")
+        return routes[backup]
+
+    def test_failed_leg_uses_its_own_approved_backup_and_restart_preserves_first_receipt(self):
+        daily = self.enable_backup("daily")
+        reference = self.enable_backup("reference")
+        self.values.update(daily=429, reference=503)
+        with patch("tianshu.auto_close.save", side_effect=ValueError("中断")):
+            self.assertEqual(self.cycle()["close"]["state"], "rejected")
+        first = self.at
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle()["close"]["eligible"], 1)
+        self.assertEqual([k for k, _ in self.calls],
+                         ["context", "daily", "daily_fallback", "reference", "reference_fallback"])
+        decision, = list_runs(self.db, self.at)
+        self.assertEqual(datetime.fromisoformat(decision["as_of"]), first)
+        self.assertEqual((decision["source"], decision["benchmark_source"]),
+                         (daily["source"], reference["source"]))
+        state = Reader(self.db, self.plan, lambda: self.at).state
+        for key in self.plan["routes"].values():
+            self.assertEqual(state["budgets"][key["upstream"]]["count"], 1)
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_backup_never_bypasses_independence_revocation_or_conflict(self):
+        daily = self.enable_backup("daily")
+        ref = self.enable_backup("reference")
+        for upstream in ("unit-secondary", "UNIT-PRIMARY", ref["upstream"]):
+            with patch.dict(daily, upstream=upstream), self.assertRaises(ValueError):
+                self.cycle()
+        with patch.dict(daily, url=ref["url"].replace("/reference", "/./reference")), self.assertRaises(ValueError):
+            self.cycle()
+        self.assertFalse(self.calls)
+        # Revoke at the failed primary request, before the fallback can spend its budget.
+        with patch.dict(self.values, daily=429):
+            run(self.db, self.plan, once=True, clock=lambda: self.at, current=lambda: len(self.calls) < 2)
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily"])
+        self.at += timedelta(seconds=4)
+        with patch.dict(self.values, daily=self.values["daily_fallback"]):
+            self.assertEqual(self.cycle()["close"]["state"], "rejected")
+        self.at += timedelta(seconds=8)
+        self.values["reference"]["closes"]["SZ:stock:990099"] += 1
+        self.assertEqual(self.cycle()["close"]["state"], "conflict")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily", "daily", "daily", "reference"])
+        self.assertFalse(self.db.exists())
+
     def test_background_http_close_freezes_once_and_recovers_partial_response(self):
         ref = self.values["reference"]
         self.values["reference"] = 429

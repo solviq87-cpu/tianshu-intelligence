@@ -4,9 +4,11 @@ from datetime import timedelta
 from decimal import Decimal
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
+from itertools import combinations
 import json
 import os
 from pathlib import Path
+from posixpath import normpath
 import socket
 import stat
 from tempfile import NamedTemporaryFile
@@ -79,7 +81,6 @@ def validate(plan):
         keys.remove("daily_at")
     if "closing_at" in plan:
         _check("daily" in plan["routes"], "收盘封板须有日线来源及单独许可")
-        _independent(plan["routes"]["context"], plan["routes"]["reference"])
         keys.add("closing_at")
     _check(plan.keys() - {"intraday", "study", "events"} == keys and all(plan[k] is True for k in flags)
            and _text(plan["evidence_ref"]) and _text(plan["batch_id"])
@@ -94,7 +95,7 @@ def validate(plan):
     required = {"context"}
     if "daily_at" in keys:
         required.update({"daily", "reference"})
-    optional = set()
+    optional = {"daily_fallback", "reference_fallback"} if "daily" in required else set()
     if "events" in plan:
         from .auto_events import validate_settings as check_subscription
         check_subscription(plan)
@@ -114,8 +115,13 @@ def validate(plan):
         upstream = _source_id(route["upstream"])
         key = (route["daily_limit"], route["min_interval_ms"])
         _check(budgets.setdefault(upstream, key) == key, "同上游请求额度须统一")
-    if "daily" in routes:
-        _independent(routes["daily"], routes["reference"])
+    legs = ("daily", "reference", "daily_fallback", "reference_fallback")
+    for left, right in combinations((routes[k] for k in legs if k in routes), 2):
+        _independent(left, right)
+    if "closing_at" in plan:
+        _independent(routes["context"], routes["reference"])
+        if "reference_fallback" in routes:
+            _independent(routes["context"], routes["reference_fallback"])
     if "fallback" in routes:
         _independent(routes["primary"], routes["fallback"])
 
@@ -123,7 +129,12 @@ def validate(plan):
 def _independent(left, right):
     def names(route):
         return {_source_id(route[k]) for k in ("source", "upstream")}
-    _check(not names(left) & names(right) and left["url"] != right["url"],
+
+    def endpoint(route):
+        url = urlsplit(route["url"])
+        return url.scheme, url.hostname.rstrip("."), url.port or 443, normpath(url.path)
+
+    _check(not names(left) & names(right) and endpoint(left) != endpoint(right),
            "两路不可共用来源、上游或同一请求入口")
 
 
@@ -155,6 +166,8 @@ def _download(url, query, timeout, limit):
         with client.getresponse() as res:
             if res.status == 429:
                 raise ConnectionRefusedError()
+            if res.status in (502, 503, 504):
+                raise OSError("采集服务暂不可用")
             _check(res.status == 200 and res.headers.get_content_type() == "application/json"
                    and not res.getheader("Content-Encoding"), "行情服务未返回可核对的原件")
             lengths = res.headers.get_all("Content-Length", [])
@@ -233,7 +246,12 @@ class Reader:
         _replace(self.path, _canonical(dict(state=self.state, digest=_fingerprint(self.state))).encode())
 
     def request(self, kind, mode, **filters):
+        return self._read_route(kind, mode, filters)[1:]
+
+    def _read_route(self, kind, mode, filters):
         plan = self.plan
+        backup = kind + "_fallback"
+        can_switch = mode == "daily" and kind in ("daily", "reference") and backup in plan["routes"]
         route = plan["routes"][kind]
         url = _endpoint(route, set(plan["sources"]))
         now = self.clock()
@@ -242,6 +260,8 @@ class Reader:
         used = self.state["budgets"].setdefault(key, dict(count=0))
         if (used["count"] >= route["daily_limit"] or "last" in used and
                 now - parse_timestamp(used["last"]) < timedelta(milliseconds=route["min_interval_ms"])):
+            if can_switch:
+                return self._read_route(backup, mode, filters)
             raise ConnectionRefusedError()
         used.update(count=used["count"] + 1, last=_utc(now))
         self.save()
@@ -261,16 +281,29 @@ class Reader:
             end = min(end, parse_timestamp(plan["study"]["grant"]["valid_until"]))
         _check(sent < end, "取数前授权已到期")
         timeout = min(plan["timeout_ms"]/1000, (end - sent).total_seconds())
-        raw = _download(url, query, timeout, plan["max_bytes"])
+        # Only switch when a whole leg is unavailable. Never retry a local
+        # journal failure, invalid document or conflicting price via another source.
+        try:
+            raw = _download(url, query, timeout, plan["max_bytes"])
+        except OSError:
+            if can_switch:
+                return self._read_route(backup, mode, filters)
+            raise
         received = self.clock()
         self._valid(received)
         _check(received >= sent, "行情回应时本机时间回拨")
         if (received - sent).total_seconds() >= timeout:
             raise TimeoutError()
-        return decode(raw), received, raw
+        return kind, decode(raw), received, raw
 
-    def once(self, kind, verify):
+    def once(self, kind, verify, *, with_route=False):
         """Keep an accepted leg across retries, including the first local receipt."""
+        def check(value, received, selected):
+            if with_route:
+                _check(selected in (kind, kind + "_fallback"), "日线原件路径不符")
+                return verify(value, received, self.plan["routes"][selected])
+            return verify(value, received)
+
         path = self.path.with_name(self.path.name + "." + self.day + "." + kind)
         records = self.state["receipts"]
         if kind in records:
@@ -279,11 +312,13 @@ class Reader:
             received = parse_timestamp(records[kind]["at"])
             self._valid(received)
             _check(received <= self.clock(), "原件尚未收到")
-            return verify(decode(raw), received)
+            return check(decode(raw), received, records[kind].get("route", kind))
         query = {"closing": 1} if kind == "context" and "closing_at" in self.plan else {}
-        value, received, raw = self.request(kind, "daily", **query)
-        result = verify(value, received)
+        selected, value, received, raw = self._read_route(kind, "daily", query)
+        result = check(value, received, selected)
         _replace(path, raw)
         records[kind] = dict(at=_utc(received), digest=sha256(raw).hexdigest())
+        if selected != kind:
+            records[kind]["route"] = selected
         self.save()
         return result

@@ -70,14 +70,13 @@ def collect_close(reader, db, required_bytes):
     permit = _rights(reader, "daily") | metadata
     if closing:
         closing["permit"] = permit
-    origin = None
+    quote = {}
 
-    def quotes(data, at):
-        nonlocal origin
+    def quotes(data, at, route):
         snapshot = data["snapshot"]
         origin = data["quote_origin"]
         _check(data.keys() == {"snapshot", "quote_origin"}
-               and origin["upstream"] == routes["daily"]["upstream"]
+               and origin["upstream"] == route["upstream"]
                and snapshot["mode"] == "daily" and at < parse_timestamp(snapshot["expires_at"])
                and snapshot["market"]["trade_date"] == reader.day
                and snapshot["market"]["batch_id"] == plan["batch_id"]
@@ -86,24 +85,25 @@ def collect_close(reader, db, required_bytes):
                and len(snapshot["evidence"]) == len(permit["master"]["securities"])
                and {s["entity_id"] for s in snapshot["evidence"]} == permit["master"]["securities"].keys()
                and len(snapshot["observations"]) == len(snapshot["evidence"])
-               and all(p["source"] == routes["daily"]["source"]
+               and all(p["source"] == route["source"]
                    and parse_timestamp(p["received_time"]) <= at for p in snapshot["observations"]),
                "日线原件与本次请求不符")
+        quote.update(source=route["source"], quote_origin=origin)
         return snapshot
 
-    def benchmark(data, at):
+    def benchmark(data, at, route):
         proof = data["benchmark"]
         _check(data.keys() == {"benchmark", "closes", "reference_closes", "as_of", "session_close"}
-               and all(proof[k] == routes["reference"][k] for k in ("source", "upstream"))
+               and all(proof[k] == route[k] for k in ("source", "upstream"))
                and data["closes"].keys() == data["reference_closes"].keys() == permit["master"]["securities"].keys()
                and proof["trade_date"] == reader.day and parse_timestamp(data["as_of"]) <= at
                and parse_timestamp(proof["received_time"]) <= parse_timestamp(data["as_of"])
                and parse_timestamp(data["session_close"]) == parse_timestamp(permit["calendar"]["session_close"]),
                "核价来源或日期与本次请求不符")
-        return dict(data, source=routes["daily"]["source"], quote_origin=origin, batch_id=permit["batch_id"])
+        return dict(data, **quote, batch_id=permit["batch_id"])
 
     def fetch(kind):
-        return reader.once(kind, {"daily": quotes, "reference": benchmark}[kind])
+        return reader.once(kind, {"daily": quotes, "reference": benchmark}[kind], with_route=True)
 
     def received():
         return max(parse_timestamp(reader.state["receipts"][k]["at"]) for k in ("context", "daily", "reference"))
