@@ -6,6 +6,7 @@ from decimal import Decimal as D
 import json
 from unittest import TestCase
 
+from tianshu.daily_patterns import QuantRanks
 from tianshu.pools import analyze_patterns, project_pools
 
 DAY = "2026-12-29"
@@ -126,6 +127,33 @@ class DailyPools(TestCase):
         bars[-1]["volume"] = "17999"
         self.assertFalse(get(analyzed(bars), "形态", "倍量过左峰"))
         self.assertIsNone(get(analyzed(bars[1:]), "形态", "倍量过左峰"))
+
+    def test_two_day_rank_uses_the_whole_roster_before_cap_filter_and_quarantines_boundary_ties(self):
+        bars = candles()
+        for i, price in ((-10, "11"), (-8, "11"), (-3, "10.1"), (-2, "10.2"), (-1, "10.4")):
+            bars[i].update(open=price, high=price, low=price, close=price)
+            if i != -1:
+                bars[i+1]["prior"] = price
+        small = candles(5)
+        small[-2]["turnover"] = "6"
+        for yesterday, size, n, expected in ((8, 101, 5, True), (4, 101, 5, False), (6, 101, 5, None),
+                                            (8, 102, 5, None), (8, 101, 4, None)):
+            with self.subTest(yesterday=yesterday, size=size, days=n):
+                ranks = QuantRanks()
+                bars[-2]["turnover"] = yesterday
+                target = analyzed(bars)
+                target["patterns"] = analyze_patterns(target, bars, dict(float_cap_cny=5_000_000_000,
+                    profit_pct=80), as_of=CUT, trade_date=DAY, ranks=ranks)
+                run = batch(target)
+                run["breadth"] = dict(qualified_observed=101, universe_size=size)
+                other = analyzed(small)
+                for i in range(100):
+                    row = other | dict(entity_id=f"SH:stock:998{i:03d}", signal_id=f"small-{i}")
+                    row["patterns"] = analyze_patterns(row, small[-n:], dict(float_cap_cny=3_000_000_000),
+                                                       as_of=CUT, trade_date=DAY, ranks=ranks)
+                    run["rows"].append(row)
+                ranks.finish(run, None)
+                self.assertIs(get(target, "量化", "三连阳换手前百"), expected)
 
     def test_quant_negative_is_not_missing_only_when_all_known(self):
         f = {"float_cap_cny": 3_999_999_999}

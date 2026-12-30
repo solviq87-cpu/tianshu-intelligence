@@ -143,7 +143,7 @@ def _session_members(rows, session, name):
 
 
 def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_day=None,
-                  frontier=None, histories=None, wash=None):
+                  frontier=None, histories=None, wash=None, prepared_relay=None):
     """Do not recompute a rule during filtering or promote a candidate to a signal."""
     rows = run["rows"]
     if len({r["entity_id"] for r in rows}) != len(rows) or len({r["signal_id"] for r in rows}) != len(rows):
@@ -168,7 +168,7 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
         from .relay import relay_scan
         archives, annotations = relay_scan(
             run, market["relay"], session=session, member=_member, histories=histories or {},
-            frontier=frontier, model_receipt=market.get("frontier"))
+            frontier=frontier, model_receipt=market.get("frontier"), prepared=prepared_relay)
     else:
         archives, annotations = relay_projections(run, session, relay_reviews, _member)
     values.update(archives)

@@ -292,18 +292,31 @@ def _missing(run, why):
     return {name: ([], len(run["rows"])) for name in names}, {name: dict(reason=why) for name in names}
 
 
-def relay_scan(run, packet, *, session, member, histories, frontier, model_receipt):
-    """Compute both rankings once. Second-to-third never receives an independent slot."""
+def prepare_relay(run, packet, *, session, histories):
+    """Check the closing roster and derive the original mainline once per batch."""
     source = market_receipt(run, packet, RELAY_SCAN_FIELDS)
     breadth = run.get("breadth") or {}
     if not source or not breadth or breadth["universe_size"] != breadth["qualified_observed"]:
-        return _missing(run, "缺当日完整市场覆盖或收盘封板原序")
+        return dict(reason="缺当日完整市场覆盖或收盘封板原序")
     p, rows, seals = source
     boards = _receipts(run, p, rows, seals, session, histories)
     if boards is None:
-        return _missing(run, "缺同批收盘封板、梯队、有效归属或资金原件")
-    height = max((b["streak"] for b in boards.values()), default=0)
+        return dict(reason="缺同批收盘封板、梯队、有效归属或资金原件")
     roles, leaders, themes = _themes(boards)
+    return dict(payload=p, rows=rows, boards=boards, roles=roles, leaders=leaders, themes=themes)
+
+
+def relay_scan(run, packet, *, session, member, histories, frontier, model_receipt, prepared=None):
+    """Compute both rankings once. Second-to-third never receives an independent slot."""
+    if prepared is None:
+        prepared = prepare_relay(run, packet, session=session, histories=histories)
+    if "reason" in prepared:
+        return _missing(run, prepared["reason"])
+    p, rows, boards = prepared["payload"], prepared["rows"], prepared["boards"]
+    _check(p is packet["payload"] and all(rows.get(r["entity_id"]) is r for r in run["rows"]),
+           "接力主线与本批原件不符")
+    roles, leaders, themes = prepared["roles"], prepared["leaders"], prepared["themes"]
+    height = max((b["streak"] for b in boards.values()), default=0)
     exposure = _environment(p["market_inputs"], run["trade_date"]) if p["market_inputs"] is not None else None
     known = parse_timestamp(p["known_at"])
     table = _experience(p["experience"], known)

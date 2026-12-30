@@ -3,8 +3,11 @@
 Independent predicates reviewed against V6_BO @ 9afcee50a5de318aa48b6bfa10e152120ec534f1:
 myrules.js, analysis.js, src/core/{radar-pattern-execution,research-pattern-candidates}.js
 and the steady-up and small-candle selection sections of server.js.
+Cross-sectional quant predicates: server.js 4441–48, 6224–51, 14727–54,
+14808–15, 14851–59, 14910–15 and src/core/candidate-scan-coverage.js 101–116.
 """
 
+from collections import Counter
 from datetime import date
 from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from fractions import Fraction as F
@@ -443,7 +446,7 @@ def _trends(row, bars, f, strong):
     return [trend, steady, candle]
 
 
-def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=None):
+def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=None, ranks=None):
     """Once per frozen daily row. No delivery, qualification or score changes."""
     cutoff = parse_timestamp(as_of) if isinstance(as_of, str) else as_of
     f = features or {}
@@ -476,30 +479,92 @@ def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=N
     patterns.extend((_result("均线粘合突破", ma[1], ma[2]), _result("倍量过左峰", *left), strong))
     trends = _trends(row, bars, f, strong)
     assessments = research(row, bars, f.get("research", []), trade_date, cutoff)
-    return rules + patterns + trends + assessments + _quant(row, bars, f, profit_info)
+    return rules + patterns + trends + assessments + _quant(row, bars, f, profit_info, ranks)
 
-def _quant(row, bars, f, profit_info):
+
+class QuantRanks:
+    """Keep only the observations and pending predicates needed before freezing."""
+
+    def __init__(self):
+        self.rates = {}
+        self.turnover = {}
+        self.sectors = {}
+
+    def finish(self, run, relay):
+        breadth = run.get("breadth") or {}
+        rows = run["rows"]
+        if not (breadth.get("qualified_observed") == breadth.get("universe_size") == len(rows)):
+            return
+        if self.turnover and self.rates.keys() == {row["entity_id"] for row in rows}:
+            ordered = sorted(self.rates.values(), reverse=True)
+            boundary = ordered[min(100, len(ordered)) - 1]
+            tied = len(ordered) > 100 and boundary == ordered[100]
+            for key, rule in self.turnover.items():
+                value = self.rates[key]
+                if tied and value == boundary:
+                    rule["reasons"][-1] = "第 100 名与榜外换手并列，缺原始先后顺序"
+                    continue
+                rule["hit"] = value >= boundary
+                rule["reasons"][-1] = (f"两日平均换手 {value:g}%，全市场 {len(ordered)} 只，"
+                                       f"前百门槛 {boundary:g}%")
+        if not self.sectors or not relay or "boards" not in relay:
+            return
+        boards = relay["boards"]
+        # The source group and the industry may use different classifications.
+        aligned = all(b["group"] == b["sector"] for b in boards.values())
+        counts = Counter(b["sector"] for b in boards.values())
+        context = run.get("context") or {}
+        sizes = Counter(r["sector"] for r in rows)
+        close = parse_timestamp(run["trade_date"] + "T15:00:00+08:00")
+        for key, (sector, reported, rule) in self.sectors.items():
+            if key not in boards and not (context.get("sector_sizes", {}).get(sector) == sizes[sector]
+                    and context.get("membership_at") and parse_timestamp(context["membership_at"]) <= close):
+                continue
+            count = counts[sector]
+            if reported is not None and count != reported:
+                rule["hit"] = None
+                rule["reasons"][-1] = "同板涨停数与已核收盘封板名单冲突"
+                continue
+            if not aligned or not relay["leaders"]:
+                continue
+            hot = sector in relay["leaders"]
+            rule["hit"] = hot and count >= 1
+            rule["reasons"][-1] = f"{sector}同板涨停 {count} 只，{'进入' if hot else '未入'}当日主线前五"
+
+
+def _quant(row, bars, f, profit_info, ranks):
     """Single quantPicksScan predicate set for both candidate and complete views."""
     cap = _positive(f.get("float_cap_cny"))
     today = _positive(row["price"])
     pct = 100 * (today / _positive(row["prior"]) - 1)
     turn = _number(row.get("turnover"))
     rules = []
+    key = row["entity_id"]
+    # Rank the entire observed universe before any name or capital exclusions.
+    if ranks is not None and len(bars) >= 5 and turn is not None and bars[-2]["turnover"] is not None:
+        ranks.rates[key] = (float(turn) + float(bars[-2]["turnover"])) / 2
+
+    excluded = cap is not None and (cap < 4_000_000_000 or re.search(r"^S|^\*ST|退", row["name"], re.I))
 
     def add(title, hit, reason):
         if cap is None:
             reason, hit = "缺流通市值，无法核实 40 亿硬门", None
-        elif cap < 4_000_000_000 or re.search(r"^S|^\*ST|退", row["name"], re.I):
+        elif excluded:
             reason, hit = f"风险简称或流通市值 {_fmt(cap)} 元未过 40 亿硬门", False
         rules.append(_result(title, hit, reason, group="量化"))
+        return rules[-1] if cap and not excluded else None
 
     profit, label = profit_info
     if _all(bars, 90, "pct", "limit_pct") and profit is not None:
         count = sum(_near_limit(bars[-90:], F(3, 10)))
         prerequisite = (all(b["pct"] > 0 for b in bars[-3:]) and 0 < pct <= 7 and profit >= 70 and count >= 2)
-        add("三连阳换手前百", None if prerequisite else False,
-            f"三连涨且当日涨幅 {_fmt(pct)}% ≤ 7%，{label} {_fmt(profit)}% ≥ 70%，"
-            f"90 日近涨停 {count} ≥ 2 次，缺上市天数及全市场两日换手前百")
+        rule = add("三连阳换手前百", None if prerequisite else False,
+                   f"三连涨且当日涨幅 {_fmt(pct)}% ≤ 7%，{label} {_fmt(profit)}% ≥ 70%，"
+                   f"90 日近涨停 {count} ≥ 2 次，连续同股日线已覆盖上市 30 日")
+        if prerequisite and rule:
+            rule["reasons"].append("缺全市场完整两日换手排名")
+            if ranks is not None:
+                ranks.turnover[key] = rule
     else:
         add("三连阳换手前百", None, "缺 90 日涨停窗口、获利盘、上市天数或全市场两日换手排名")
     if len(bars) >= 5 and _all(bars, 2, "volume"):
@@ -526,11 +591,15 @@ def _quant(row, bars, f, profit_info):
         expanding = _mean(bars[-3:], "volume") > _mean(bars[-6:-3], "volume")
         m60 = _mean(bars[-60:], "close")
         candidate = (cap < 50_000_000_000 and turn > 3 and today > F(5, 2)
-                     and today >= F(199, 200) * m60 and expanding and f.get("sector_limit_count") != 0)
-        add("板块放量守六十日线", None if candidate else False,
-            f"市值 {_fmt(cap)} 元须低于 500 亿，换手 {_fmt(turn)}% > 3%，收盘须高于 2.5 元并守住"
-            f"六十日线 {_fmt(m60)} × 0.995，近三日量{'增' if expanding else '未增'}，"
-            "还需同板涨停及原主线热度前五")
+                     and today >= F(199, 200) * m60 and expanding)
+        reported = _count(f.get("sector_limit_count"))
+        rule = add("板块放量守六十日线", None if candidate and reported != 0 else False,
+                   f"市值 {_fmt(cap)} 元须低于 500 亿，换手 {_fmt(turn)}% > 3%，收盘须高于 2.5 元并守住"
+                   f"六十日线 {_fmt(m60)} × 0.995，近三日量{'增' if expanding else '未增'}")
+        if candidate and rule:
+            rule["reasons"].append("同板涨停 0 只，至少 1 只" if reported == 0 else "缺同板涨停或原主线热度前五依据")
+            if ranks is not None:
+                ranks.sectors[key] = (row["sector"], reported, rule)
     else:
         add("板块放量守六十日线", None, "缺六十日线、六日成交量、换手或原主线热度排名")
     if len(bars) >= 21 and _all(bars, 6, "volume") and _mean(bars[-6:-1], "volume") > 0:
