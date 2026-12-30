@@ -83,6 +83,20 @@ class ReserveTests(TestCase):
         item.update(main_inflow_cny=1_000, main_pct=10)
         self.assertEqual(project(*data)[0][0]["signal_id"], "s55")
 
+    def test_fallback_rebuilds_fund_order_before_truncating(self):
+        run, receipt, model, histories = archive(2, 9)
+        p = receipt["payload"]
+        p["current_seals"] = listed([])
+        for i, group in enumerate(p["sectors"]["items"]):
+            group.update(pct=3, main_inflow_cny=i+1)
+            run["rows"][i*2].update(price="10", amount="10000", name="ST合成")
+            group["members"]["items"][0].update(pct=0, streak=0)
+        members, gaps, _ = project(run, receipt, model, histories)
+        self.assertEqual(gaps, 0)
+        self.assertEqual([m["signal_id"] for m in members], [f"s{i}" for i in (17, 15, 13, 11, 9, 7)])
+        p["sectors"]["items"].reverse()
+        self.assertEqual(project(run, receipt, model, histories)[0], members)
+
     def test_hot_branch_and_fallback_use_separate_conditions(self):
         data = archive()
         group = data[1]["payload"]["sectors"]["items"][0]
