@@ -68,7 +68,7 @@ def validate(plan):
                     "timeout_ms", "max_bytes", "routes", "daily_at", "retry_seconds"}
     if "daily" not in plan["routes"] and "intraday" in plan:
         keys.remove("daily_at")
-    _check(plan.keys() - {"intraday", "study"} == keys and all(plan[k] is True for k in flags)
+    _check(plan.keys() - {"intraday", "study", "events"} == keys and all(plan[k] is True for k in flags)
            and _text(plan["evidence_ref"]) and _text(plan["batch_id"])
            and all(type(plan[k]) is int and 0 < plan[k] < 2**31
                    for k in ("timeout_ms", "max_bytes", "retry_seconds"))
@@ -82,6 +82,10 @@ def validate(plan):
     if "daily_at" in keys:
         required.update({"daily", "reference"})
     optional = set()
+    if "events" in plan:
+        from .auto_events import validate_settings as check_subscription
+        check_subscription(plan)
+        required.add("events")
     if "study" in plan:
         _check("daily" in required, "自动学习日报需要已核准的收盘批次")
         required.add("study")
@@ -186,6 +190,8 @@ class Reader:
             else:
                 # Preserve the source cutoffs, per-leg first receipt and quota
                 # audit alongside that day's immutable response bodies.
+                if "event_cursor" in saved:
+                    self.state["event_cursor"] = saved["event_cursor"]
                 archive = self.path.with_name(self.path.name + "." + saved["day"])
                 if archive.exists():
                     _check(decode(private_read(archive)) == record, "历史采集记录冲突")
