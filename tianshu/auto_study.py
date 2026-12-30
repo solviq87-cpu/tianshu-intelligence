@@ -3,10 +3,10 @@ from datetime import time
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, normalized_id
-from .archive import _checked_runs
+from .archive import _checked_runs, _utc
 from .evaluation import _settings
 from .operations import _read, writer
-from .outcomes import _calendar, _conditions, _date, _fees
+from .outcomes import _calendar, _conditions, _date, _fees, calendar_conflict
 from .pipeline import _check, _simulated_source
 from .review import _records
 from .study import _authorize, save_study
@@ -51,14 +51,16 @@ def _closed_at(reader, db, now):
                and review and review["state"] == "已冻结", "未匹配当日自动收盘原判与复盘")
         captured = parse_timestamp(review["captured_at"])
         _check(decision <= captured <= now, "当日复盘时刻不符")
-        return captured
+        observed = con.execute("""SELECT DISTINCT trade_date FROM runs WHERE mode='daily'
+            AND trade_date BETWEEN ? AND ? AND as_of<=?""", (plan["study"]["start_date"], day, _utc(now)))
+        return captured, {date for date, in observed}
 
 
 def collect_study(reader, db, required_bytes):
     """Read only calendar and execution evidence. Never propose or promote a model."""
     start = reader.checked_time()
     settings, grant = _settings_and_grant(reader, start)
-    closed = _closed_at(reader, db, start)
+    closed, observed = _closed_at(reader, db, start)
     route = reader.plan["routes"]["study"]
 
     def verify(data, received):
@@ -72,6 +74,8 @@ def collect_study(reader, db, required_bytes):
         _check(min(days) == settings["start_date"] and max(spec["calendar"]["days"]) == reader.day
                and reader.day in opened and {spec["calendar"]["source"], *(c["source"] for c in spec["conditions"])}
                <= set(reader.plan["sources"]), "研究日历范围或实际来源不符")
+        # Reject before Reader.once retains this response for every retry.
+        _check(not calendar_conflict(spec, observed), "研究日历休市日与冻结交易日冲突")
         _conditions(spec["conditions"], set(opened), received)
         return spec, received
 
