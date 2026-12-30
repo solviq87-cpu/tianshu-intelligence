@@ -1,21 +1,24 @@
-"""Cold-start candidate scan from the verified daily series and ordered roster.
+"""Raw candidate scan from the verified daily series and ordered roster.
 
 Independent calculations for V6_BO 9afcee50, candidate-scan-coverage.js 62–116,
 analysis.js 214–320, 801–851, 1311–1402, 1569–1680, bazi.js 36–394 and
-server.js 5500–5856. No learned adjustments, previous signals or vendor access.
+server.js 5500–5856. Only the verified same-batch frontier model may adjust
+this read-only research projection. No path adjustments or vendor access.
 """
 
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
 from fractions import Fraction
+from math import floor
 import re
 
 from contracts.observation import parse_timestamp
 from .daily_patterns import _bars, _number, _positive, _profit_info
 from .facts import _check, _previous
 from .pool_receipt import identities, sequence
-from .wash import _profile, _rounded, _volumes
+from .frontier import _SCAN, _bins, _predict_scan
+from .volume_profile import _profile, _rounded, _volumes
 
 
 class MissingScan(ValueError):
@@ -231,7 +234,7 @@ def _gate(bars, flow, leaders):
     return dict(dims=dims, stage=stage, gate_tenths=min(cap.get(stage, 1000), total), veto=stage in cap)
 
 
-def _window(row, item, history, day, cutoff):
+def _window(row, item, history, day, cutoff, stats):
     bars = _bars(history[-95:], row, day, cutoff)
     if len(bars) != 95 or any(not b["volume"] or b["turnover"] is None or not b["limit_pct"]
                               or not b["prior"] for b in bars):
@@ -252,15 +255,28 @@ def _window(row, item, history, day, cutoff):
     amount = _need(_positive(row.get("amount")), "缺收盘成交额")
     _check(abs(main) <= 100 and abs(main-flow[-1][0]*100/amount) <= Fraction(1, 200), "主力净占比与成交额冲突")
     profit, _ = _profit_info(bars, {})
+    if stats is not None and not bars[-1]["amount"]:
+        raise MissingScan("缺学习模型实测成交额")
+    prediction = _predict_scan(stats, _bins(_SCAN, bars), 2) if stats is not None else None
     numeric = [{k: float(v) if isinstance(v, Fraction) else v for k, v in b.items()} for b in bars]
-    return numeric, float(profit), float(main), [tuple(map(float, line)) for line in flow]
+    return numeric, float(profit), float(main), [tuple(map(float, line)) for line in flow], prediction
 
 
-def rebuild(run, raw, rows, sealed, histories):
+def rebuild(run, raw, rows, sealed, histories, frontier=None):
     """Publish once for both pools. Lack of model state never implies a cold start."""
-    _check(isinstance(raw, dict) and raw.keys() == {"universe", "model_state"}, "原始扫描字段不符")
-    if raw["model_state"] != "cold":
-        raise MissingScan("仅可复算明确无路径学习调整且尚无模型基线的冷启动，学习态须有同版本模型证据")
+    _check(isinstance(raw, dict) and {"universe", "model_state"} <= raw.keys() <= {
+        "universe", "model_state", "preselection_state"} and raw.get("preselection_state") in (None, "initial"),
+        "原始扫描字段或预选前态不符")
+    mode = raw["model_state"]
+    if mode not in ("cold", "up3-only"):
+        raise MissingScan("学习态缺已批准、可追溯的路径修正依据")
+    stats = None
+    if mode == "up3-only":
+        if not frontier or not frontier["complete"] or _SCAN not in frontier["models"]:
+            raise MissingScan("缺同批全市场扫描模型，不能把未取得模型当冷启动")
+        _check(frontier["day"] == run["trade_date"] and frontier["cutoff"] == parse_timestamp(run["as_of"])
+               and frontier["signals"] == {k: row["signal_id"] for k, row in rows.items()}, "学习模型与精选名册不符")
+        stats = frontier["models"][_SCAN]
     inputs = _need(sequence(raw["universe"]), "缺原始有序全量行情")
     required = {"entity_id", "listed_on", "float_cap_cny", "main_pct", "main_inflow_cny", "funds"}
     _check(all(isinstance(i, dict) and i.keys() == required for i in inputs), "原始扫描须逐股提供原始字段")
@@ -268,7 +284,7 @@ def rebuild(run, raw, rows, sealed, histories):
     roster = prescreen(run["rows"], inputs, day)
     cutoff = parse_timestamp(run["as_of"])
     by_key = {i["entity_id"]: i for i in inputs}
-    data = {k: _window(rows[k], by_key[k], histories.get(k, []), day, cutoff) for k in roster}
+    data = {k: _window(rows[k], by_key[k], histories.get(k, []), day, cutoff, stats) for k in roster}
     leaders = defaultdict(list)
     for k in sealed:
         leaders[rows[k]["sector"]].append(_gain(rows[k]))
@@ -277,9 +293,19 @@ def rebuild(run, raw, rows, sealed, histories):
         return sum(b["turnover"] for b in data[key][0][-2:])
     scored, inflow, positive = [], set(), set()
     for rank, k in enumerate(sorted(roster, key=turnover, reverse=True), 1):
-        bars, profit, main, flow = data[k]
+        bars, profit, main, flow, prediction = data[k]
         entry = _score(bars, rank, profit, main, flow)
         entry["entity_id"] = k
+        if stats is not None:
+            # Model storage columns are observations, limit outcomes, up3 outcomes.
+            # Only score research, never mutate the model or the formal decision.
+            entry["up3_adjustment"] = None
+            if prediction:
+                prob, base, _ = prediction
+                tenths = min(150, max(-70, floor((prob - base)*100*.8*10 + .5)))
+                entry.update(up3_pct=str(_fixed(prob*100)), up3_base_pct=str(_fixed(base*100)),
+                             up3_adjustment=Decimal(tenths)/10,
+                             score=Decimal(min(1000, max(0, 10*entry["score"] + tenths)))/10)
         scored.append(entry)
         if flow[-1][0] > 0:
             positive.add(k)
@@ -299,10 +325,11 @@ def rebuild(run, raw, rows, sealed, histories):
     survivors = []
     for c in chosen[:80]:
         key = c["entity_id"]
-        bars, _, _, flow = data[key]
+        bars, _, _, flow, _ = data[key]
         c.update(_gate(bars, flow, leaders[rows[key]["sector"]]))
         if not c["veto"]:
             survivors.append(c)
     survivors.sort(key=lambda c: (not c["focused"], -c["gate_tenths"], -c["score"], c["entity_id"][-6:]))
     # The original secondary fallback cannot admit unjudged securities.
-    return dict(prescreen=roster, scored=scored, published=survivors[:50], sealed=sealed)
+    return dict(prescreen=roster, scored=scored, published=survivors[:50], sealed=sealed,
+                model_state=mode, initial_preselection=raw.get("preselection_state") == "initial")

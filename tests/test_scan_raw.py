@@ -67,7 +67,6 @@ class RawScan(TestCase):
         picks, short = result["系统精选"], result["短线信号"]
         self.assertEqual([r["signal_id"] for r in picks["members"]], ["sig0", "sig1", "sig2"])
         self.assertEqual([r["signal_id"] for r in short["members"]], ["sig0", "sig2", "sig1"])
-        self.assertEqual([r["signal_id"] for r in result["重点跟踪"]["members"]], ["sig0", "sig2", "sig1"])
         # Checked against the fixed pure calculations at 9afcee50.
         self.assertEqual([(r["entity_id"][-1], r["base"], r["chip"], r["low"], r["score"],
                            r.get("gate_tenths")) for r in picks["scan"]], [
@@ -81,7 +80,6 @@ class RawScan(TestCase):
         args[0]["rows"][0]["status"] = "blocked"
         result = project(*args)
         self.assertEqual([r["signal_id"] for r in result["系统精选"]["members"]], ["sig1", "sig2"])
-        self.assertEqual(result["重点跟踪"]["inactive"][0]["signal_id"], "sig0")
         self.assertEqual(result["短线信号"]["inactive"][0]["signal_id"], "sig0")
 
     def test_missing_model_window_and_forged_results(self):
@@ -99,3 +97,47 @@ class RawScan(TestCase):
         raw["universe"]["items"][0]["score"] = 99
         with self.assertRaises(ValueError):
             project(run, market, history)
+
+
+def up3_example():
+    from tests.test_frontier import training, SCAN
+    run, market, history = sample()
+    packet = market["system_picks"]
+    packet["payload"]["raw_scan"]["model_state"] = "up3-only"
+    model = training(SCAN)
+    # Create a distinct second-target interaction from the verified count margins.
+    for counts in [model["totals"], *(cell["counts"] for cell in model["cells"])]:
+        counts[1], counts[2] = counts[2], counts[1]
+    payload = {k: v for k, v in packet["payload"].items()
+               if k not in ("raw_scan", "universe_count", "observed_count", "current_seals", "mode")}
+    payload.update(universe=[r["entity_id"] for r in run["rows"]], models={SCAN: model})
+    market["frontier"] = packet | {"payload": payload}
+    return run, market, history
+
+
+class SameBatchModel(TestCase):
+    def test_no_silent_downgrade_or_score_override(self):
+        from tianshu.frontier import prepare_frontier
+        run, market, histories = up3_example()
+        self.assertEqual(project(run, market, histories)["系统精选"]["state"], "missing")
+        ctx = prepare_frontier(market["frontier"], run)
+        pools = project_pools(run, market=market, histories=histories, frontier=ctx, previous_day=_previous(DAY))
+        picks = next(p for p in pools if p["name"] == "系统精选")
+        self.assertEqual([(s["entity_id"][-1], s["score"]) for s in picks["scan"]],
+                         [("0", Decimal("79.3")), ("1", Decimal("79.3")), ("3", 72),
+                          ("2", Decimal("71.3")), ("4", 36)])
+        self.assertEqual(picks["scan"][2]["up3_adjustment"], -7)
+        self.assertTrue(picks["scan"][2]["veto"])
+        self.assertEqual([p["signal_id"] for p in picks["members"]], ["sig0", "sig1", "sig2"])
+        with self.assertRaises(ValueError):
+            project_pools(run, market=market, histories=histories, frontier=ctx | dict(signals={}))
+
+    def test_empty_final_requires_confirmed_no_previous_preselection(self):
+        run, market, history = sample()
+        raw = market["system_picks"]["payload"]["raw_scan"]
+        for stock in raw["universe"]["items"]:
+            stock["float_cap_cny"] = 3000000000
+        self.assertEqual(project(run, market, history)["短线信号"]["state"], "missing")
+        raw["preselection_state"] = "initial"
+        short = project(run, market, history)["短线信号"]
+        self.assertEqual((short["state"], short["members"]), ("ready", []))

@@ -71,13 +71,15 @@ def shortline_projection(run, packet, *, previous_day, member, scan=None):
     if p["preselection"] is not None and fallback is None:
         return missing(_NAME, run, "原预选归档不完整")
     names = original or fallback
+    if names is None and scan is not None and scan.get("initial_preselection"):
+        return projection(_NAME, [], member, f"{basis}，{stage}。复算终选为空，已核实当日预选尚未形成", stage=stage)
     if names is None:
         return missing(_NAME, run, "已证实终选为空，缺当日原预选归档")
     _check(fallback is None or len(fallback) <= 12, "原预选超过数量上限")
     _check(all(isinstance(item, dict) and item.keys() == {"entity_id", "streak"} for item in names),
            "须提供有序证券与连板依据")
     _check(identities([i["entity_id"] for i in names]) <= rows.keys(), "候选不在同批全量行情")
-    origin = "规则冷启动终选" if scan is not None else "终选" if original else "预选"
+    origin = "规则复算终选" if scan is not None else "终选" if original else "预选"
     kept = []
     for rank, entry in enumerate(names, 1):
         key, n = entry["entity_id"], _count(entry["streak"])
