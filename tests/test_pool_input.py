@@ -397,6 +397,44 @@ class PoolInputTests(TestCase):
                 else:
                     self.assertIsNone(rule["hit"])
 
+    def test_industry_price_counts_reach_fourteen_without_a_reported_role_or_mean(self):
+        from tests.test_rotation import A, analyzed_linkage, linkage_fixture
+        for case in ("full", "unpriced", "partial", "conflict", "no_index", "flat_index"):
+            with self.subTest(case=case):
+                raw, _ = linkage_fixture(fading=case in ("no_index", "flat_index"))
+                original = analyzed_linkage(raw)
+                ref, data = json.loads(original["frozen_inputs"], parse_float=Decimal)
+                now = datetime.fromisoformat(ref["as_of"])
+                stock = next(e for e in data["evidence"] if e["entity_id"] == A)
+                if case == "unpriced":
+                    # Other checks still show four closes at their upper limit,
+                    # but the full count is unproven when any limit is missing.
+                    del data["evidence"][5]["bar"]["payload"]["upper_limit"]
+                if case == "partial":
+                    data["market"]["context"]["payload"]["sector_sizes"]["甲组"] += 1
+                if case in ("conflict", "flat_index"):
+                    values = {"sector_limit_count": 2} if case == "conflict" else {"sector_pct": 0}
+                    stock["pattern_inputs"] = stock_packet(stock, sector=stock["sector"], values=values)
+                db = self.db.with_suffix("." + case)
+                run = analyze(data, ref, now)
+                save(db, run, now)
+                row = next(r for r in run["rows"] if r["entity_id"] == A)
+                group = public_pools(db, now, True, row["signal_id"], row["snapshot_id"])
+                detail = next(r for r in group["rows"] if r["signal_id"] == row["signal_id"])
+                rules = {r["name"]: r for r in detail["patterns"]}
+                self.assertEqual(rules["板块效应"]["hit"], {"full": True, "flat_index": False}.get(case))
+                reason, = rules["板块效应"]["reasons"]
+                if case == "full":
+                    self.assertIn("6 只中收盘涨停 4 只", reason)
+                    self.assertIn("板块涨幅缺证", reason)
+                if case == "conflict":
+                    self.assertIn("冲突", reason)
+                if case == "no_index":
+                    self.assertIn("收盘涨停 0 只", reason)
+                # Price-only evidence establishes neither a queue nor a seal amount.
+                self.assertIsNone(rules["首板"]["hit"])
+                self.assertIsNone(rules["首板封单"]["hit"])
+
     def test_industry_width_uses_integer_counts_before_display_rounding(self):
         from tianshu.research_rules import research
         data, ref, permit = research_record(DAY)

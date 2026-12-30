@@ -326,8 +326,15 @@ def _fourteen(row, bars, f, ma, left, session, profit_info):
     if move is not None and move < -100:
         raise ValueError("板块涨幅无效")
     sufficient = (hot is not None and hot >= 2) or (move is not None and move >= F(3, 2))
-    add("板块效应", sufficient if sufficient or None not in (hot, move) else None,
-        f"板块涨停 {_fmt(hot)} 只 ≥ 2 或涨幅 {_fmt(move)}% ≥ 1.5%")
+    observed = f.get("industry_limits")
+    if f.get("sector_count_conflict"):
+        add("板块效应", None, f"同日行业收盘涨停 {observed[0]} 只与原报 {hot} 只冲突，须复核")
+    else:
+        count = (f"行业 {observed[1]} 只中收盘涨停 {hot} 只" if observed
+                 else "板块涨停数缺证" if hot is None else f"板块涨停 {hot} 只")
+        change = "板块涨幅缺证" if move is None else f"板块涨幅 {_fmt(move)}%"
+        add("板块效应", sufficient if sufficient or None not in (hot, move) else None,
+            f"{count}（须 ≥ 2 只）或{change}（须 ≥ 1.5%）")
     if auction is not None and cap and opening:
         turn = 100 * auction / cap
         gap = 100 * (opening / prior - 1)
@@ -666,10 +673,13 @@ def _quant(row, bars, f, profit_info, ranks):
         candidate = (cap < 50_000_000_000 and turn > 3 and today > F(5, 2)
                      and today >= F(199, 200) * m60 and expanding)
         reported = _count(f.get("sector_limit_count"))
-        rule = add("板块放量守六十日线", None if candidate and reported != 0 else False,
+        conflict = f.get("sector_count_conflict")
+        rule = add("板块放量守六十日线", None if candidate and (conflict or reported != 0) else False,
                    f"市值 {_fmt(cap)} 元须低于 500 亿，换手 {_fmt(turn)}% > 3%，收盘须高于 2.5 元并守住"
                    f"六十日线 {_fmt(m60)} × 0.995，近三日量{'增' if expanding else '未增'}")
-        if candidate and rule:
+        if candidate and rule and conflict:
+            rule["reasons"].append("同板涨停数与同日行业收盘原件冲突")
+        elif candidate and rule:
             rule["reasons"].append("同板涨停 0 只，至少 1 只" if reported == 0 else "缺同板涨停或原主线热度前五依据")
             if ranks is not None:
                 ranks.sectors[key] = (row["sector"], reported, rule)

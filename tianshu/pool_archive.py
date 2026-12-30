@@ -16,7 +16,7 @@ from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous, 
 from .journal import _checked_runs, _transaction, _utc
 from .pool_filters import RELAY_FIELDS, _board, scan_prefilter
 from .daily_patterns import QuantRanks, _bars
-from .market import _change
+from .market import _change, limit_result
 from .strategy import observed_volume_ratio
 from .movement import closing_move, merge_movements
 from .pools import _member, analyze_patterns, project_pools
@@ -288,12 +288,18 @@ def _industry_counts(run):
     sizes.update({g["name"]: g["size"] for g in groups if g["kind"] == "industry" and applies(g["effective_at"])})
     if not sizes:
         return {}
-    counts, rising = Counter(), Counter()
+    counts, rising, checked, sealed = Counter(), Counter(), Counter(), Counter()
     for row in run["rows"]:
         name = row["sector"]
         counts[name] += 1
-        if name in sizes and _change(row["price"], row["prior"]) > 0:
+        if name not in sizes:
+            continue
+        if _change(row["price"], row["prior"]) > 0:
             rising[name] += 1
+        state = limit_result(row.get("bar", {}))
+        if state is not None:
+            checked[name] += 1
+            sealed[name] += state == "收盘涨停"
     # Non-trading constituents have no daily direction. Counting one as flat
     # or dropping it from the denominator would both change the measure.
     excluded = set()
@@ -305,7 +311,8 @@ def _industry_counts(run):
                 return {}
             excluded.add(normalized_id(sector))
     names = Counter(normalized_id(name) for name in counts)
-    return {name: (rising[name], n) for name, n in sizes.items()
+    return {name: ((rising[name], n), sealed[name] if checked[name] == n else None)
+            for name, n in sizes.items()
             if n == counts[name] and name != "未知" and names[normalized_id(name)] == 1
             and normalized_id(name) not in excluded}
 
@@ -581,6 +588,13 @@ def capture_pools(con, run_id, run, session, instant):
                 bars.append(list(record))
             reading = readings.get(entity)
             features = _features(ev, bar, reading, row, cutoff)
+            width, limits = industries.get(row["sector"], (None, None))
+            if limits is not None:
+                # This is a price count, never an order book or an industry index.
+                reported = features.setdefault("sector_limit_count", limits)
+                features["industry_limits"] = (limits, width[1])
+                if reported != limits:
+                    features["sector_count_conflict"] = True
             if "derived" not in row:
                 volume = ev.get("volume_ratio")
                 if volume is None and "volume_ratio" in row.get("measurements", {}):
@@ -598,7 +612,7 @@ def capture_pools(con, run_id, run, session, instant):
             time = dict(as_of=run["as_of"], trade_date=run["trade_date"])
             comparison = _research_window(window, comparisons, entity) if comparisons else {}
             patterns = analyze_patterns(row, window, features, session_row=reading, ranks=ranks,
-                                        industry_counts=industries.get(row["sector"]), **comparison, **time)
+                                        industry_counts=width, **comparison, **time)
             rows.append(row | {"patterns": patterns})
             details.append(dict(signal_id=row["signal_id"], snapshot_id=row["snapshot_id"],
                                 history_count=len(window), first_date=window[0]["trade_date"] if window else None,
