@@ -4,7 +4,9 @@ function marketWindow(m){
   if(!m.valid)return esc(m.scope)+" 独立名册已过期。";
   const count=esc(m.scope)+" · 独立名册 "+m.total+" 只 · 本批缺 "+m.absent+" 只，范围外 "+m.outside+" 只。";
   if(m.covered_10m==null)return count+"仅在校时有效的当日连续竞价阶段核对十分钟覆盖。";
-  return count+"近十分钟有效 "+m.received_10m+" 只，"+(m.covered_10m?"此窗口收齐，持续轮次待验。":"此窗口未覆盖完整范围。");
+  const cycle=m.market_minutes>10?"设定 "+m.market_minutes+" 分钟，窗口内有效 "+m.received_window+" 只，"+
+    (m.covered_window?"覆盖完整名册。":"未覆盖完整名册。"):"";
+  return count+cycle+"近十分钟有效 "+m.received_10m+" 只，"+(m.covered_10m?"此窗口收齐，持续轮次待验。":"此窗口未覆盖完整范围。");
 }
 function screenLabel(item){
   const scope=esc(item.phase)+" · "+esc(item.name)+" · "+esc(clock(item.captured_at));

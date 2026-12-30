@@ -8,6 +8,7 @@ from .operations import _read, writer
 from .refresh import _latest, refresh_source
 from .session_receipt import _Resume
 from .session import market_phase, _PHASES
+from .session_proof import market_minutes
 from .session_store import ingest_session
 
 
@@ -15,12 +16,13 @@ def validate_settings(plan):
     opts = plan["intraday"]
     start = time.fromisoformat(opts["prepare_at"])
     budget = opts["refresh"]
+    market_minutes(budget)
     _check(opts.keys() - {"clock_policy", "signal_policy"} == {"prepare_at", "refresh", "focus", "tick_seconds",
            "context_seconds", "base_seconds", "trip_after", "probe_size"}
            and start.tzinfo is None and start <= _PHASES[0][0]
            and all(type(opts[k]) is int and 0 < opts[k] <= 86400
                    for k in ("context_seconds", "tick_seconds", "base_seconds", "trip_after", "probe_size"))
-           and budget.keys() == {"limits", "batch_size", "focus_seconds"}
+           and budget.keys() - {"market_minutes"} == {"limits", "batch_size", "focus_seconds"}
            and set(budget["limits"]) == {"event", "focus", "market"}
            and all(type(n) is int and n >= 0 for n in budget["limits"].values())
            and type(budget["batch_size"]) is int and budget["batch_size"] > 0
@@ -55,7 +57,8 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes, resume
             previous, original = resume.read(latest)
             _check(all(original[k] == value for k, value in rights.items())
                    and previous.get("focus", []) == opts["focus"]
-                   and all(previous["refresh"][k] == v for k, v in opts["refresh"].items()),
+                   and market_minutes(previous["refresh"]) == market_minutes(opts["refresh"])
+                   and all(previous["refresh"].get(k) == v for k, v in opts["refresh"].items()),
                    "当日获准批次或预算已变更")
     now = reader.checked_time()
     prior = reader.state.get("session_context")

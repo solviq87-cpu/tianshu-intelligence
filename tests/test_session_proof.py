@@ -64,6 +64,45 @@ class SessionProofTests(TestCase):
         self.assertIsNone(market()["total"])
         self.assertFalse(market()["valid"])
 
+    def test_slower_base_sweep_does_not_widen_clock_or_focus_eligibility(self):
+        snapshot, permit, now = proof_fixture()
+        later = now + timedelta(seconds=2)
+        original = analyze_session(snapshot, permit, later)
+        self.assertIn(C, [e for b in original["refresh"]["batches"] for e in b["entities"]])
+        for minutes in (20, 30, 60):
+            with self.subTest(minutes=minutes):
+                snapshot["refresh"]["market_minutes"] = minutes
+                result = analyze_session(snapshot, permit, later)
+                self.assertEqual(result["rows"], original["rows"])
+                self.assertFalse(result["rows"][2]["timely"])
+                self.assertEqual(result["coverage"]["timely"], original["coverage"]["timely"])
+                market = result["coverage"]["market"]
+                self.assertEqual((market["received_10m"], market["covered_10m"]), (2, False))
+                self.assertEqual((market["market_minutes"], market["received_window"], market["covered_window"]),
+                                 (minutes, 3, True))
+                batches = result["refresh"]["batches"]
+                self.assertNotIn(C, [e for b in batches for e in b["entities"]])
+                self.assertIn(B, [e for b in batches if b["lane"] == "focus" for e in b["entities"]])
+        for k in (True, 0, 15, 600, 30.0):
+            with self.subTest(invalid=k), self.assertRaises(ValueError):
+                snapshot["refresh"]["market_minutes"] = k
+                analyze_session(snapshot, permit, later)
+
+    def test_explicit_market_interval_keeps_expired_print_out_of_coverage_and_event_first(self):
+        snapshot, permit, now = proof_fixture()
+        snapshot["refresh"]["market_minutes"] = 30
+        snapshot["observations"][-1]["payload"]["valid_until"] = ts("09:55:00")
+        result = analyze_session(snapshot, permit, now)
+        self.assertEqual((result["rows"][-1]["status"], result["rows"][-1]["price"]), ("过期", None))
+        self.assertEqual(result["coverage"]["market"]["received_window"], 2)
+        self.assertNotIn(C, [e for b in result["refresh"]["batches"] for e in b["entities"]])
+        move = packet(C, "09:59:59", "move", "合成异动")
+        move["source"], move["payload"]["upstream"] = "unit-quote", "unit-origin"
+        snapshot["observations"].append(move)
+        snapshot["refresh"]["limits"]["event"] = 3
+        result = analyze_session(snapshot, permit, now)
+        self.assertIn(C, [e for b in result["refresh"]["batches"] if b["lane"] == "event" for e in b["entities"]])
+
     def test_no_mismatched_or_reused_evidence(self):
         snapshot, permit, now = proof_fixture()
         for target, change in (

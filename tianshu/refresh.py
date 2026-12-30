@@ -16,6 +16,7 @@ from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, _text
 from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source,
                       _analyze, _trial, market_phase, validate_screen)
+from .session_proof import market_minutes
 from .session_receipt import _decode, _Resume, _refresh_state as _state, last_refresh
 from .session_store import _exists, _other_quotes, _persist
 
@@ -78,12 +79,12 @@ def _circuit(info, policy, now):
     return "试探"
 
 
-def _gap(row, now, focus_seconds=None):
+def _gap(row, now, window, focus_seconds=None):
     # The primary attempt can outlive a quote. Check at dispatch, not at planning.
     # Losing the 15-second signal window alone does not invalidate basic data.
     if row["status"] == "观察":
         age = now - parse_timestamp(row["source_time"])
-        return (now >= parse_timestamp(row["valid_until"]) or age >= timedelta(minutes=10)
+        return (now >= parse_timestamp(row["valid_until"]) or age >= window
                 or (focus_seconds is not None and row["focus"] and age >= timedelta(seconds=focus_seconds)))
     return row["status"] in ("缺失", "过期", "阶段不符")
 
@@ -168,6 +169,7 @@ class _Round:
         self.phase = self.permit["calendar"]["phase"]
         self.view = self._project(self.snapshot, start)
         self.budget = self.snapshot.get("refresh")
+        self.window = timedelta(minutes=market_minutes(self.budget))
         _check(self.budget and self.phase not in ("盘前", "午休", "收盘及盘后")
                and self.phase == market_phase(start), "未提供分组预算或不在已确认的交易阶段")
         self.data = self.data or dict(config=_fingerprint(policy), after=self.budget.get("after", {}),
@@ -472,7 +474,7 @@ class _Round:
             def missing(entity):
                 row = by_id[entity]
                 failed = primary_down or self.data["failed_by"].get(entity) == "primary"
-                if _gap(row, now, focus_seconds if failed else None):
+                if _gap(row, now, self.window, focus_seconds if failed else None):
                     return True
                 # Late focus trades remain observation-only. Other lanes
                 # cannot spend the extra quota for immediate decisions.
@@ -545,7 +547,7 @@ class _Round:
                     packets.append(packet)
                     staged[id(packet)] = key, at.isoformat()
             # A replay with a new receipt cannot fill a gap or prove recovery.
-            if fetch is not None and len(packets) == before and (phase == "试探" or _gap(row, now, focus_seconds)):
+            if fetch is not None and len(packets) == before and (phase == "试探" or _gap(row, now, self.window, focus_seconds)):
                 errors.setdefault(entity, "conflict")
             if phase == "试探" and len(touched) >= self.policy["probe_size"]:
                 break
@@ -630,7 +632,7 @@ class _Round:
         for row in self.view["rows"]:
             e = row["entity_id"]
             if (self.data["failed_by"].get(e) == "primary"
-                    and _gap(row, now)
+                    and _gap(row, now, self.window)
                     and arrivals.get(("fallback", e)) and not arrivals.get(("primary", e))):
                 failures.pop(e, None)
         retired = self.data["retired"]

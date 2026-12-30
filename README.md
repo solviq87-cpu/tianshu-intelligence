@@ -117,7 +117,7 @@ routes.study 按已登记来源取回 trade_date、batch_id、source、upstream�
 
 使用同一个 schedule 进程。没有盘中许可就不配置 intraday。仅获准盘中时省略 daily_at、routes.daily 与 routes.reference，收盘后不发日线请求。无需先运行 session 或 refresh，原有命令仍可作离线核对。
 
-- 在 `intraday` 填写盘前北京时间 prepare_at、定时检查 tick_seconds、名册复核 context_seconds、异常退避基数 base_seconds、熔断次数 trip_after、探测上限 probe_size、起始重点证券数组 focus 和原 refresh 分组预算（limits、batch_size、focus_seconds）。重点间隔 5 至 10 秒，检查间隔不得更长。按实际授权填各路额度和统一超时，可另提供获准的独立 clock_policy。
+- 在 `intraday` 填写盘前北京时间 prepare_at、定时检查 tick_seconds、名册复核 context_seconds、异常退避基数 base_seconds、熔断次数 trip_after、探测上限 probe_size、起始重点证券数组 focus 和原 refresh 分组预算（limits、batch_size、focus_seconds）。重点间隔 5 至 10 秒，检查间隔不得更长。基础市场轮转沿用 10 分钟，可按获准额度在 `intraday.refresh.market_minutes` 明确选 10、20、30 或 60，首次小规模试用可选 30。长周期只改变普通轮转。时效按每股原件独立核对，过期立即退出有效覆盖，工作台同时列出设定周期和近 10 分钟的收齐情况。按实际授权填各路额度和统一超时，可另提供获准的独立 clock_policy。
 - routes 的 primary 为主源，fallback 为可选独立补缺源，moves 为可单独核准来源与上游的异动与市场筛选订阅。context 按 mode=intraday、phase 返回适用交易阶段的 calendar 和 master，可附 market_roster、clock_samples。无独立证据时不确认全市场覆盖或即时资格。程序在阶段切换时重新确认日历名册，午休停止取价。
 - 报价 GET 按证券重复传 entity_id 参数。响应为 v0 数组，去掉 received_time 由本机在完整接收后填入，保留原 source_time。先接异动，按原队列分批，重点和市场重叠时合并。订阅只接异动、重点变化或独立筛选原件，不能代收普通报价。筛选只能关联发布前已实收的同股报价，不能补造缺失价格、时间、全量分母或正式信号。例见 [闭环测试](tests/test_auto_session.py)。真实许可、规模与逐笔时效须另验。
 

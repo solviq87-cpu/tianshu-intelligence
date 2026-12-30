@@ -164,7 +164,9 @@ _FEEDS = (
       "ashare-tencent-route")),
     ("sina", ("sina.com.cn", "sinajs.cn", "sina.cn"),
      ("新浪", "新浪财经", "akshare-sina-minute", "akshare-sina-daily", "easyquotation-sina")),
-    ("tdx", ("tdx.com.cn",), ("通达信", "mootdx", "pytdx", "pytdx-quote-route", "stock-data-hub-pytdx")),
+    ("tdx", ("tdx.com.cn",), ("通达信", "mootdx", "pytdx", "pytdx-quote-route", "stock-data-hub-pytdx",
+      "tdx-tq", "tdx_tq", "tqcenter", "通达信tq", "tdxquant", "tdx-tq-pricevol", "tdx-tq-snapshot")),
+    ("xueqiu", ("xueqiu.com",), ("雪球", "akshare-xq")),
     ("baostock", ("baostock.com",), ()),
     ("fuyao.aicubes.cn", ("fuyao.aicubes.cn", "10jqka.com.cn"),
      ("ths", "同花顺", "同花顺金融", "扶摇", "同花顺扶摇", "hithink", "hithink-financial-api")),
@@ -190,6 +192,18 @@ def _source_id(value):
             raise ValueError("来源域名格式不符") from exc
         if host.endswith("."):
             raise ValueError("来源域名格式不符")
+    # AKShare names the upstream in many exported functions. Its APIs
+    # are not independent checks of their own provider. Preserve the
+    # known pre-rename spellings without treating every AKShare feed alike.
+    api = host.removeprefix("akshare.").removeprefix("ak.")
+    if api == "stock_zh_a_hist":
+        return "eastmoney"
+    if api in ("stock_zh_a_spot", "stock_zh_a_minute", "stock_zh_a_daily"):
+        return "sina"
+    if re.fullmatch(r"stock_[a-z0-9_]+_(em|sina|tx|xq)", api):
+        return {"em": "eastmoney", "tx": "tencent", "sina": "sina", "xq": "xueqiu"}[api.rsplit("_", 1)[-1]]
+    if re.fullmatch(r"(?:tqcenter\.)?tq\.(?:get_[a-z0-9_]+|subscribe_hq|refresh_cache)", host):
+        return "tdx"
     if host in _IDENTITIES:
         return _IDENTITIES[host]
     for key, domains, _ in _FEEDS:

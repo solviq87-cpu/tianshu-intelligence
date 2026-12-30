@@ -287,6 +287,28 @@ class CollectionTests(TestCase):
             current.request("daily", "daily")
         self.assertFalse(self.calls)
 
+    def test_provider_function_renames_cannot_confirm_their_own_quotes(self):
+        from tools.verify_daily import _source_id
+
+        groups = {"eastmoney": ("stock_zh_a_hist", "stock_zh_a_hist_em", "akshare.stock_zh_a_spot_em",
+                                "ak.stock_zh_a_hist_min_em", "stock_changes_em", "stock_zt_pool_em",
+                                "stock_board_industry_name_em"),
+                  "sina": ("stock_zh_a_spot_sina", "stock_zh_a_spot", "stock_zh_a_minute"),
+                  "tdx": ("tdx-tq", "tqcenter", "tq.get_pricevol", "tqcenter.tq.get_market_snapshot"),
+                  "tencent": ("stock_zh_a_spot_tx",), "xueqiu": ("stock_individual_spot_xq",)}
+        routes = self.plan["routes"]
+        for provider, aliases in groups.items():
+            self.plan["sources"].extend((provider, *aliases))
+            for name in aliases:
+                with self.subTest(name=name):
+                    self.assertEqual(_source_id(name), provider)
+                    with patch.dict(routes["daily"], upstream=name), patch.dict(
+                            routes["reference"], upstream=provider), self.assertRaisesRegex(ValueError, "共用"):
+                        validate(self.plan)
+        with patch.dict(routes["daily"], upstream="stock_zh_a_hist_em"), patch.dict(
+                routes["reference"], upstream="stock_zh_a_spot_sina"):
+            validate(self.plan)
+
     def test_same_upstream_interval_waits_without_spending_backup(self):
         self.enable_backup("daily")
         routes = self.plan["routes"]

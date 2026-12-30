@@ -13,7 +13,7 @@ from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _price
 from .facts import _canonical, _check, _fingerprint, _scheduled_closure, _simulated_source, _text
 from .market import _change, _percent, trade_detail, comparable
-from .session_proof import corroborate, validate_policy
+from .session_proof import corroborate, market_minutes, validate_policy
 
 # Ordinary Shanghai / Shenzhen A shares only. The dated calendar must
 # independently confirm an ordinary session and the phase at the cutoff.
@@ -491,7 +491,8 @@ def _refresh(rows, policy, current):
     plan = dict(enabled=False, batches=[], waiting=[], backoff=[], cancelled=[], after={})
     if policy is None or market_phase(current) in ("盘前", "午休", "收盘及盘后"):
         return plan
-    _check(set(policy) <= {"limits", "batch_size", "focus_seconds", "after", "failures", "in_flight"}
+    minutes = market_minutes(policy)
+    _check(set(policy) <= {"limits", "batch_size", "focus_seconds", "market_minutes", "after", "failures", "in_flight"}
            and set(policy["limits"]) == set(_LANES)
            and all(_natural(n) for n in policy["limits"].values())
            and _natural(policy["batch_size"]) and policy["batch_size"]
@@ -537,7 +538,10 @@ def _refresh(rows, policy, current):
             # An old source clock cannot spend the next focus slot twice.
             # A genuinely new event still has its own priority above.
             queues["focus"].append(entity)
-        if row["price"] is None or age >= 600_000:
+        # With an explicitly slower sweep, an expired base print stays
+        # unavailable until its slot. Events and focus keep their own budget.
+        if (age is None or age >= minutes * 60_000 or
+                row["price"] is None and (minutes == 10 or row["status"] != "过期")):
             queues["market"].append(entity)
     chosen = set()
     plan["after"].update(after)

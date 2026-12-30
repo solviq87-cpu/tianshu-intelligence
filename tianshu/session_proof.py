@@ -10,6 +10,13 @@ from .facts import _announcements, _check, _risk, _text, _utc
 from .positions import validate_reentry
 
 
+def market_minutes(budget):
+    """A polling cadence is not a new quote lifetime or a signal deadline."""
+    minutes = 10 if budget is None else budget.get("market_minutes", 10)
+    _check(type(minutes) is int and minutes in (10, 20, 30, 60), "基础轮询须选 10、20、30 或 60 分钟")
+    return minutes
+
+
 def _origin(record, permit, source_check, used):
     for field in ("source", "upstream"):
         value = record[field]
@@ -130,7 +137,9 @@ def corroborate(snapshot, permit, cutoff, current, rows, phase, source_check, pr
         roster = _roster(permit, cutoff, source_check, used)
         used.update(_source_id(permit["market_roster"][k]) for k in ("source", "upstream"))
     proof, bounds = _clock(snapshot, permit, cutoff, current, phase, source_check, used)
-    recent = set()
+    recent, configured = set(), set()
+    minutes = market_minutes(snapshot.get("refresh"))
+    duration = timedelta(minutes=minutes)
     for row in rows:
         row["timely"] = False
         if not bounds or row["price"] is None or row["kind"] not in ("trade", "matched"):
@@ -139,6 +148,8 @@ def corroborate(snapshot, permit, cutoff, current, rows, phase, source_check, pr
         lower, upper = bounds
         if lower < source or upper >= end:
             continue
+        if upper - source <= duration:
+            configured.add(row["entity_id"])
         if upper - source <= timedelta(minutes=10):
             recent.add(row["entity_id"])
         # A current ST print belongs in the complete market tape. Its own
@@ -154,6 +165,9 @@ def corroborate(snapshot, permit, cutoff, current, rows, phase, source_check, pr
     return proof, dict(scope=label, valid=valid, total=len(entities) if valid else None,
                        absent=len(entities - actual) if valid else None,
                        outside=len(actual - entities) if valid else None,
+                       market_minutes=minutes,
+                       received_window=len(entities & configured) if window else None,
+                       covered_window=configured == entities == actual if window else None,
                        received_10m=len(entities & recent) if window else None,
                        covered_10m=recent == entities == actual if window else None)
 
