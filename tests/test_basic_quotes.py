@@ -325,7 +325,7 @@ class BasicTests(TestCase):
 
 
 def quote_hint():
-    return dict(ok=True, endpoint="quote", tier="free", source="multi", elapsed_ms=4100,
+    return dict(ok=True, endpoint="quote", tier="free", tier_name="免费示例", source="multi", elapsed_ms=4100,
                 data=[dict(date="2026-07-07", open="100.00", last="101.00", high="102.00", low="99",
                            volume="10", amount="101000", turnover="1.25"),
                       dict(date="2026-07-06", last="98")])
@@ -333,7 +333,7 @@ def quote_hint():
 
 def breadth_hint():
     row = dict(上涨="14", 下跌="3", 平盘="2", 停牌="1", 涨停="4", 跌停="0", 上涨占比="70%")
-    return dict(ok=True, endpoint="changedist", tier="free", source="multi",
+    return dict(ok=True, endpoint="changedist", tier="free", tier_name="免费示例", source="multi",
                 data="discard this formatting", structured=[row], tables=[[dict(row)]])
 
 
@@ -603,7 +603,7 @@ class HintTests(TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 read(body)
         for flags in (dict(stale=True), dict(stale_age_s=1), dict(degraded=True), dict(ok=1),
-                      dict(tier="pro"), dict(date="2026-07-06"), dict(trade_date="2026-07-06"),
+                      dict(tier="pro"), dict(tier_name=9), dict(tier_name=""), dict(date="2026-07-06"), dict(trade_date="2026-07-06"),
                       dict(retry_after_s=80)):
             for orig in (quote_hint(), breadth_hint()):
                 with self.assertRaises(ValueError):

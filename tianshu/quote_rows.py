@@ -364,12 +364,14 @@ def _distribution(body, day):
 
 
 def read_hint(endpoint, body, raw, received, day, *, entity=None, stock=None):
-    """A local replay only. Do not emit timed quotes or market-risk evidence."""
-    fields = {"ok", "endpoint", "tier", "elapsed_ms", "source", "data", "stale", "degraded", "date"}
+    """Low-frequency observation only. Never emit timed quotes or market-risk evidence."""
+    fields = {"ok", "endpoint", "tier", "tier_name", "elapsed_ms", "source", "data", "stale", "degraded", "date"}
     fields.update({"code"} if endpoint == "quote" else {"structured", "tables", "日期", "交易日"})
     _check(endpoint in ("quote", "changedist") and isinstance(body, dict) and body.keys() <= fields
            and body.get("ok") is True
            and body.get("endpoint") == endpoint and body.get("tier") == "free"
+           and ("tier_name" not in body or isinstance(body["tier_name"], str)
+                and 0 < len(body["tier_name"]) <= 128 and body["tier_name"].isprintable())
            and body.get("stale", False) is False and body.get("degraded", False) is False
            and body.get("date", day) == day and received.astimezone(CHINA).date().isoformat() == day
            and not _scheduled_closure(received.astimezone(CHINA).date())
