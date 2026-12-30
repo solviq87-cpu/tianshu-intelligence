@@ -78,6 +78,11 @@ def _heads(db, now):
                                   ORDER BY recorded_at DESC,rowid DESC LIMIT 1""", (instant,)).fetchone()
             if report:
                 heads["study"] = _fingerprint(report[0])
+        if _exists(con, "shadow_events"):
+            shadow = con.execute("""SELECT seq,digest FROM shadow_events WHERE at<=?
+                                  ORDER BY seq DESC LIMIT 1""", (instant,)).fetchone()
+            if shadow:
+                heads["shadow"] = _fingerprint(list(shadow))
         if _exists(con, "captures"):
             tape = con.execute("""SELECT rowid,digest FROM captures
                 WHERE mode!='synthetic' AND as_of<=? ORDER BY rowid DESC LIMIT 1""",

@@ -131,6 +131,7 @@ async function workspacePage(url,display,refresh=false,saved=null){
     workspaceTimer=null;
     if(url==="/api/session"&&accessState?.heads)accessState.heads.tape=null;
     if(url==="/api/tracking"&&accessState?.heads)accessState.heads.tracking=null;
+    if(url==="/api/shadows"&&accessState?.heads)accessState.heads.shadow=null;
     $("mode").textContent="";
     area.replaceChildren();
     $("caption").textContent="读取失败，请检查本机服务和留档后重试。";
@@ -324,7 +325,8 @@ function followArchive(heads){
     load(!next||keep,null,false,heads);
     return;
   }
-  if(heads.study!==previous?.study && ["learning","outbox"].includes(section)){
+  if((heads.study!==previous?.study && ["learning","outbox"].includes(section)) ||
+     (heads.shadow!==previous?.shadow && section==="shadows")){
     const [,url,display]=pages[section];
     workspacePage(url,display,true);
   }

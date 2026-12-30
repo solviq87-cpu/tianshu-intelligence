@@ -18,6 +18,7 @@ from tianshu.owner import challenge, initialize
 from tianshu.pipeline import _canonical, _fingerprint, _scheduled_closure, analyze
 from tianshu.shadow import (capture_shadow, check_shadows, decide_shadow, propose_shadow, public_shadows,
                             shadow_target, verify_shadow)
+from tianshu.web import _heads
 
 
 def _run(mode, day, i):
@@ -186,8 +187,13 @@ class ShadowTests(unittest.TestCase):
         initialize(self.db, password, now)
         action = "shadow_reject"
         target = shadow_target(self.db, self.key, action, now)
+        before = _heads(self.db, now)
         decide_shadow(self.db, self.key, action, challenge(self.db, password, action, target, now), now)
         self.assertEqual(public_shadows(self.db, now, False)[0]["state"], "已拒绝")
+        after = _heads(self.db, now)
+        self.assertNotEqual(before["shadow"], after["shadow"])
+        self.assertEqual(after, dict(before, shadow=after["shadow"]))
+        self.assertEqual(_heads(self.db, now - timedelta(seconds=1)), before)
         with self.assertRaises(ValueError):
             verify_shadow(self.db, self.key, self.report, now)
 
