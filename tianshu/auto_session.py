@@ -126,8 +126,10 @@ def collect_session(reader, db, rights, validate_context, required_bytes):
             missed = True
     with writer(db, required_bytes=required_bytes):
         stats = refresh_source(db, _controls(reader), fetch, clock=reader.checked_time, events=moves)
-    return dict(state="partial" if missed or stats["rejected"] or stats["cancelled"]
-                or any(b["status"] != "ok" for b in stats["batches"]) else "observed",
+    degraded = (missed or stats["rejected"] or stats["cancelled"] or stats["backoff"]
+                or any(c["state"] != "正常" for c in stats["circuits"].values())
+                or any(b["status"] != "ok" for b in stats["batches"]))
+    return dict(state="partial" if degraded else "observed",
                 phase=phase, accepted=stats["accepted"], rejected=stats["rejected"],
                 screens=stats["screens"], waiting=len(stats["waiting"]), formal=False)
 

@@ -1,6 +1,7 @@
 """Virtual feed requests. No sockets, real data, credentials or user devices."""
 
 from contextlib import closing
+from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 import sqlite3
@@ -9,6 +10,7 @@ from unittest import TestCase
 
 from tests.test_refresh import Clock, controls, seed
 from tests.test_session import A, B, C, DAY, packet, ts
+from tests.test_session_proof import proof_fixture
 from tests.test_session_selection import history, save_close, screen_fixture
 from tianshu.pool_archive import _previous
 from tianshu.refresh import check_refresh, public_refresh, refresh_source
@@ -119,6 +121,28 @@ class ActiveRefreshTests(TestCase):
         result = public_session(self.db, self.clock(), False)
         self.assertEqual([r["price"] for r in result["rows"]], ["109", "104", "104"])
 
+    def test_fallback_rechecks_expiry_and_market_window_after_primary_timeout(self):
+        data, permit, now = proof_fixture()
+        data["focus"] = [A, B, C]
+        data["refresh"].update(batch_size=3, limits=dict(event=0, focus=3, market=3))
+        next(p for p in data["observations"] if p["entity_id"] == A and
+             p["payload"]["kind"] == "trade")["payload"]["valid_until"] = ts("10:00:03")
+        ingest_session(self.db, data, permit, now)
+
+        def fetch(route, ids):
+            if route == "primary":
+                self.clock.time += timedelta(milliseconds=self.policy["timeout_ms"])
+                raise TimeoutError
+            return [self.quote(e, 101, route=route, stamp="10:00:06") for e in ids]
+
+        report = self.process(fetch)
+        # A expired during the attempt. C is outside ten minutes. B is still basic data.
+        self.assertEqual(self.calls, [("primary", [A, B, C]), ("fallback", [A, C])])
+        self.assertTrue(report["coverage"]["market"]["covered_10m"])
+        rows = public_session(self.db, self.clock(), False)["rows"]
+        self.assertEqual([r["price"] for r in rows], ["101", "102", "101"])
+        self.assertFalse(rows[1]["timely"])
+
     def test_no_requests_without_rights_and_no_late_delivery_after_phase_change(self):
         data, permit, now = seed()
         ingest_session(self.db, data, permit, now)
@@ -147,12 +171,22 @@ class ActiveRefreshTests(TestCase):
         data["refresh"]["limits"]["market"] = 0
         ingest_session(self.db, data, permit, now)
         del self.policy["fallback"]
+        self.policy["trip_after"] = 1
+
+        def outage(route, ids):
+            raise TimeoutError
+
+        self.process(outage)
+        self.clock.time += timedelta(seconds=3)
+        self.calls.clear()
 
         def replay(route, ids):
             return [self.quote(B, 102, stamp="09:59:39"), self.quote(B, 103, stamp="09:59:38")]
 
         report = self.process(replay)
         self.assertEqual((self.calls, report["accepted"], report["discarded"]), ([("primary", [B])], 0, 2))
+        self.assertTrue(report["batches"][0]["probe"])
+        self.assertEqual(report["circuits"]["primary"]["state"], "熔断")
         row = public_session(self.db, self.clock(), False)["rows"][1]
         self.assertEqual((row["price"], row["status"], row["received_time"]), (None, "过期", ts("09:59:39")))
         with closing(sqlite3.connect(self.db)) as con:
@@ -196,3 +230,22 @@ class ActiveRefreshTests(TestCase):
         result = public_session(self.db, self.clock(), False)
         self.assertEqual(result["screens"][0]["order"], [A, B])
         self.assertFalse(any(row["screens"][0]["formal"] for row in result["rows"]))
+
+        # A later batch carries a completed scan alongside a newer trade for B.
+        # The scan used the prior receipt, while the current price must advance.
+        self.clock.time = now + timedelta(seconds=4)
+        screen.update(source_time=ts("10:00:02"))
+        screen["payload"]["captured_at"] = screen["source_time"]
+        move = self.quote(B, "异动", kind="move", stamp="10:00:03")
+
+        def combined(route, ids):
+            tick = deepcopy(quotes[1])
+            tick.update(source_time=ts("10:00:03"), received_time=self.clock().isoformat())
+            tick["payload"]["price_cny_unadjusted"] = 11
+            return [tick, screen | dict(received_time=tick["received_time"])]
+
+        report = self.process(combined, [move])
+        self.assertEqual((self.calls[-1], report["screens"], report["rejected"]), (("primary", [B]), 1, 0))
+        row = public_session(self.db, self.clock(), False)["rows"][1]
+        self.assertEqual((row["price"], row["screens"][0]["latest_at"], row["screens"][0]["state"]),
+                         ("11", ts("10:00:02"), "报价已变，待重新筛选"))

@@ -80,6 +80,15 @@ def _circuit(info, policy, now):
     return "试探"
 
 
+def _gap(row, now):
+    # The primary attempt can outlive a quote. Check at dispatch, not at planning.
+    # Losing the 15-second signal window alone does not invalidate basic data.
+    if row["status"] == "观察":
+        return (now >= parse_timestamp(row["valid_until"])
+                or now - parse_timestamp(row["source_time"]) > timedelta(minutes=10))
+    return row["status"] in ("缺失", "过期", "阶段不符")
+
+
 def _read_file(path, clock, timeout):
     # Do not follow links or let a pipe block the rest of an inbox.
     start = clock()
@@ -380,6 +389,13 @@ class _Round:
         if reason:
             return defaultdict(list), None, reason
         arrivals, screen = self._incoming(packets, route, now, requested=entities, since=start)
+        if screen is not None and arrivals:
+            # A completed scan may ride with newer ticks. Bind it to the receipts
+            # already on file before those ticks advance the current projection.
+            captured = parse_timestamp(screen["source_time"])
+            if all(entry[1] > captured for group in arrivals.values() for entry in group):
+                self._screen(screen)
+                screen = None
         return arrivals, screen, None
 
     def _batch(self, lane, route, entities, arrivals, fetch=None):
@@ -390,7 +406,7 @@ class _Round:
             return
         by_id = {r["entity_id"]: r for r in self.view["rows"]}
         if route == "fallback":
-            entities = [e for e in entities if by_id[e]["status"] in ("缺失", "过期", "阶段不符")]
+            entities = [e for e in entities if _gap(by_id[e], now)]
         if phase == "试探" and fetch is not None:
             entities = entities[:self.policy["probe_size"]]
         if not entities:
@@ -423,6 +439,7 @@ class _Round:
                     errors[entity] = failure or "conflict"
                 continue
             touched.append(entity)
+            before = len(packets)
             for _, at, reason, packet, key in candidates:
                 receipts.append(at)
                 self.data["seen"][key] = at.isoformat()
@@ -436,6 +453,9 @@ class _Round:
                             continue
                         self.originals.add(original)
                     packets.append(packet)
+            # A replay with a new receipt cannot fill a gap or prove recovery.
+            if fetch is not None and len(packets) == before and (phase == "试探" or _gap(row, now)):
+                errors.setdefault(entity, "conflict")
             if phase == "试探" and len(touched) >= self.policy["probe_size"]:
                 break
         if not touched:
@@ -497,7 +517,7 @@ class _Round:
         for row in self.view["rows"]:
             e = row["entity_id"]
             if (self.data["failed_by"].get(e) == "primary"
-                    and row["status"] in ("缺失", "过期", "阶段不符")
+                    and _gap(row, now)
                     and arrivals.get(("fallback", e)) and not arrivals.get(("primary", e))):
                 failures.pop(e, None)
         retired = self.data["retired"]
