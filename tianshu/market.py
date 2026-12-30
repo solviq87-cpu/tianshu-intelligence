@@ -17,6 +17,13 @@ def _positive(value, *, zero=False):
     return value
 
 
+def basis_changed(current, previous=None):
+    """A declared action or a jump on the same cumulative adjustment scale."""
+    return bool(current and (current["action"] != "none"
+                or previous and current["series"] == previous["series"]
+                and Decimal(current["factor"]) != Decimal(previous["factor"])))
+
+
 def check_exact_amount(prices, shares, amount):
     """Each distinct open, high, low and close needs at least one traded share."""
     ticks = {Fraction(Decimal(p)) for p in prices}

@@ -104,7 +104,7 @@ def linkage_fixture(fading=False):
     return (chain[2], chain[1]) if fading else (chain[1], chain[0])
 
 
-def analyzed_linkage(run, *, daily=False):
+def analyzed_linkage(run, *, daily=False, switch=None):
     """Submit the same facts through the actual synthetic daily importer."""
     from tests.test_workbench import fixture
     from tianshu.pipeline import analyze
@@ -151,6 +151,10 @@ def analyzed_linkage(run, *, daily=False):
                                               amount=Decimal(row["amount"]), bar=record))
     if daily:
         from datetime import timedelta
+        if switch:
+            permit["sources"].append("unit-other-venue")
+            changed = data["evidence"][0]["bar"] if switch == "bar" else data["market"][switch]
+            changed["payload"]["upstream"] = "unit-other-venue"
         tomorrow = (datetime.fromisoformat(ref["as_of"]).date() + timedelta(days=1)).isoformat()
         data["market"]["next_session"] = packet("CN:market:A",
             calendar=[dict(trade_date=tomorrow, is_open=True)],
@@ -179,6 +183,104 @@ def combined_fixture():
 
 
 class RotationTests(TestCase):
+    def test_late_backfill_and_permission_at_capture_do_not_rewrite_the_original_sector_view(self):
+        from datetime import timedelta
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tianshu.archive import save
+        from tianshu.chart_reader import read_chart
+        from tianshu.review import public_reviews
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        for case in ("in-order", "backfill", "expired", "rotation", "context", "breadth", "bar"):
+            with self.subTest(case=case):
+                db = folder / (case + ".sqlite")
+                switch = case if case in ("rotation", "context", "breadth", "bar") else None
+                newer, older = linkage_fixture(fading=True)
+                current = analyzed_linkage(newer, daily=True, switch=switch)
+                previous = analyzed_linkage(older, daily=True)
+                now = datetime.fromisoformat(current["as_of"]) + timedelta(minutes=2)
+                row = current["rows"][0]
+                def compare():
+                    view = read_chart(db, now, False, row["signal_id"], row["snapshot_id"], sectors=True)
+                    report = public_reviews(db, now, False)[0]["linkage"]
+                    self.assertEqual(view["market"], report["market"])
+                    self.assertEqual(concept(view)["flow_change_cny"], concept(report)["flow_change_cny"])
+                    for private in ("unit-other-venue", "_stock_series", "_market_series"):
+                        self.assertNotIn(private, json.dumps([view, report]))
+                    return view
+
+                if case == "expired":
+                    previous["authorization_until"] = now.isoformat()
+                if case != "backfill":
+                    save(db, previous, datetime.fromisoformat(previous["as_of"]))
+                save(db, current, now)
+                original = compare()
+                if case == "backfill":
+                    save(db, previous, now)
+                    self.assertEqual(compare(), original)
+                if case == "in-order":
+                    self.assertEqual(concept(original)["flow_change_cny"], "-5000")
+                    self.assertEqual(concept(original)["leadership"], "fading")
+                else:
+                    self.assertIsNone(concept(original)["flow_change_cny"])
+                    self.assertIsNone(concept(original)["leadership"])
+                    self.assertIsNone(original["market"]["volume_change_pct"])
+
+    def test_promotion_from_full_price_cohorts_does_not_invent_streak_levels(self):
+        for fading, expected in ((False, "+66.67"), (True, "+0.00")):
+            current, previous = linkage_fixture(fading)
+            for batch in (current, previous):
+                batch["rotation_evidence"]["previous_streaks"] = {}
+            view = rotation(current, [previous])
+            market = view["market"]
+            self.assertEqual(market["promotion_pct"], expected)
+            self.assertEqual(market["ladder"], [])
+            self.assertEqual(market["height"], 0 if fading else None)
+            self.assertFalse(view["focus"])
+            del previous["rows"][0]["bar"]["upper_limit"]
+            self.assertIsNone(rotation(current, [previous])["market"]["promotion_pct"])
+
+    def test_incomparable_reference_or_factor_does_not_promote_the_affected_leader(self):
+        for case in ("reference", "factor", "split"):
+            current, previous = linkage_fixture()
+            first, second = previous["rows"][0], current["rows"][0]
+            first["adjustment"] = dict(series="original", factor="1", action="none",
+                                       previous_trade_date="2026-07-03")
+            second["adjustment"] = dict(series="original", factor="1" if case == "reference" else "2",
+                                        action="split" if case == "split" else "none",
+                                        previous_trade_date=previous["trade_date"])
+            if case != "factor":
+                second.update(prior="5.5", price="6.05")
+                second["bar"].update(open="6.05", high="6.05", low="6.05", close="6.05",
+                                     upper_limit="6.05", lower_limit="4.95", volume="18000000")
+            result = rotation(current, [previous])
+            self.assertFalse(result["focus"])
+            self.assertEqual(result["market"]["sealed"], 4)
+            for key in ("volume_change_pct", "previous_sealed_return_pct", "promotion_pct", "height"):
+                self.assertIsNone(result["market"][key])
+            sector = concept(result)
+            self.assertIsNone(sector["volume_change_pct"])
+            self.assertFalse(sector["observed_roles"])
+            self.assertIsNone(sector["leadership"])
+
+    def test_excess_flows_are_unusable_in_both_the_leader_and_source_views(self):
+        current, previous = linkage_fixture()
+        flows = current["rotation_evidence"]["flows"]
+        amounts = [Decimal(row["amount"]) for row in current["rows"]]
+        flows[0]["net_cny"] = str(sum(amounts[:6]) + 1)
+        flows[1]["net_cny"] = str(-amounts[0] - 1)
+        flows.append(dict(name="CN:market:A", scope="market", net_cny=str(sum(amounts) + 1),
+                          estimated=True, basis="合成估计"))
+        original = deepcopy(current)
+        view = rotation(current, [previous])
+        self.assertEqual(original, current)
+        self.assertEqual({f["name"] for f in view["flows"] if f.get("conflict") and f["net_cny"] is None},
+                         {"合成题材", A, "CN:market:A"})
+        self.assertIsNone(concept(view)["net_cny"])
+        self.assertFalse(view["focus"])
+        flows[0]["net_cny"] = str(sum(amounts[:6]))
+        self.assertEqual(concept(rotation(current, [previous]))["net_cny"], flows[0]["net_cny"])
+
     def test_focus_expires_with_the_earliest_daily_basis(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

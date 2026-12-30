@@ -10,7 +10,7 @@ from statistics import median
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, normalized_id
 from .facts import _previous
-from .market import _change, _percent, _positive, _summary, limit_result, overview
+from .market import _change, _percent, _positive, _summary, basis_changed, limit_result, overview
 from .pool_receipt import sector_roles
 
 
@@ -146,7 +146,7 @@ def _ladder(day, evidence, prior, sealed):
     market.update(height=None, ladder=[], promotion_pct=None)
     if sealed is None:
         return {}
-    counts = evidence.get("previous_streaks", {})
+    counts = {e: n for e, n in evidence.get("previous_streaks", {}).items() if e not in day["basis_gaps"]}
     previous = {e: level for e, level in prior.get("streaks", {}).items() if e in day["linked"]}
     old_boards = prior.get("sealed_ids")
     conflicting = old_boards is not None and any(
@@ -160,7 +160,13 @@ def _ladder(day, evidence, prior, sealed):
     if len(current) == len(rows):
         market["height"] = max(current.values())
     # Require both full daily rosters. A disappearance is not a failed promotion.
-    if old_boards is None or not day["comparable"] or not rows.keys() <= start.keys():
+    if old_boards is None or not day["comparable"]:
+        return current
+    # Two complete close rosters establish overall continuation even when
+    # levels before the first close are unknown. Never infer a level from it.
+    if old_boards:
+        market["promotion_pct"] = _percent(Fraction(len(sealed & old_boards), len(old_boards)))
+    if not rows.keys() <= start.keys():
         return current
     cohorts = defaultdict(list)
     for entity in rows:
@@ -169,9 +175,6 @@ def _ladder(day, evidence, prior, sealed):
     for level, entries in sorted(cohorts.items()):
         market["ladder"].append(dict(level=level, total=len(entries), promoted=sum(entries),
                                      pct=_percent(Fraction(sum(entries), len(entries)))))
-    total = sum(g["total"] for g in market["ladder"])
-    if total:
-        market["promotion_pct"] = _percent(Fraction(sum(g["promoted"] for g in market["ladder"]), total))
     return current
 
 
@@ -206,10 +209,22 @@ def _market(run, view, rows, evidence, prior):
     linked = {e for e in shared if names[e] and names[e] == old_names[e]}
     if linked != shared:
         market["facts"].append("同码证券名称变化或缺失，身份延续待核，暂停跨期比较")
-    switched = {e for e in linked if rows[e].get("quote_source") != prior["rows"][e].get("quote_source")}
+    switched = {e for e in linked if any(rows[e].get(k) != prior["rows"][e].get(k)
+                                         for k in ("quote_source", "_stock_series"))}
     if switched:
         market["facts"].append("逐股行情来源变化，暂停跨期比较")
         linked -= switched
+    gaps = set()
+    for e, row in rows.items():
+        old = prior["rows"][e] if e in linked else {}
+        adj = row.get("adjustment")
+        if (basis_changed(adj, old.get("adjustment"))
+                or old and Decimal(row["prior"]) != Decimal(old["price"])
+                or old and adj and adj["previous_trade_date"] != prior["market"]["trade_date"]):
+            gaps.add(e)
+    if gaps:
+        market["facts"].append("存在权益变动、复权因子或前收断点，暂停相关梯队和跨期比较")
+        linked -= gaps
     comparable = linked == names.keys() == old_names.keys()
     previous = prior["market"] if comparable else {}
     for key, field in (("volume", "volume_change_pct"), ("amount_cny", "amount_change_pct")):
@@ -242,12 +257,12 @@ def _market(run, view, rows, evidence, prior):
     market.update(previous_sealed_return_pct=None, previous_sealed_count=None)
     if timed and prior.get("timed") and complete and comparable and previous_seals is not None:
         market["previous_sealed_count"] = len(previous_seals)
-        if previous_seals and all(Decimal(rows[e]["prior"]) == Decimal(prior["rows"][e]["price"])
-                                  for e in previous_seals):
+        if previous_seals:
             market["previous_sealed_return_pct"] = _percent(
                 sum(changes[e] for e in previous_seals) / len(previous_seals))
     day = dict(market=market, width=width, mean=mean, sealed_ids=sealed_ids,
-               timed=timed, changes=changes, rows=rows, unlinked=shared - linked, verified=verified,
+               timed=timed, changes=changes, rows=rows, unlinked=(shared - linked) | gaps, verified=verified,
+               basis_gaps=gaps,
                names=names, linked=linked, comparable=comparable, trend=trend, trend_name=roles.get("trend"))
     day["streaks"] = _ladder(day, evidence, prior, sealed_ids)
     return day
@@ -266,12 +281,30 @@ def _roles(claims, usable):
                  basis=c["basis"] if usable else "成分、量额有缺失或并列，原角色待核") for c in claims]
 
 
+def _excess(flow, amount):
+    return amount is not None and Decimal(flow["net_cny"]).copy_abs() > Decimal(amount)
+
+
 def _disclosed(flow, amount):
     """Estimates remain in the source panel. Turnover is only an upper bound."""
-    if not flow or flow["estimated"] or amount is None:
+    if not flow or flow["estimated"] or amount is None or _excess(flow, amount):
         return None
-    net = Decimal(flow["net_cny"])
-    return net if net.copy_abs() <= Decimal(amount) else None
+    return Decimal(flow["net_cny"])
+
+
+def _flow_view(day, flows):
+    """Do not present a rejected net flow as an independent fact on the same page."""
+    result = []
+    for flow in flows:
+        scope, name = flow["scope"], flow["name"]
+        if scope == "stock":
+            amount = day["rows"][name].get("amount")
+        elif scope == "market":
+            amount = day["market"]["amount_cny"]
+        else:
+            amount = day["groups"][scope, name]["sector"]["amount_cny"]
+        result.append(dict(flow, net_cny=None, conflict=True) if _excess(flow, amount) else flow)
+    return result
 
 
 def _observed_roles(sector, day, prior, comparable, flows, mean):
@@ -493,7 +526,7 @@ def _history(run, runs):
         if (at.astimezone(CHINA).date() != date.fromisoformat(day)
                 or not at <= verified <= parse_timestamp(newer.get("verified_at", newer["as_of"]))
                 or not rows or len({r["entity_id"] for r in rows}) != len(rows)
-                or any(previous.get(k) != newer.get(k) for k in ("source", "benchmark_source"))
+                or any(previous.get(k) != newer.get(k) for k in ("source", "benchmark_source", "_market_series"))
                 or any((previous.get(k) or {}).get("source") != (newer.get(k) or {}).get("source")
                        for k in ("context", "breadth", "rotation_evidence"))):
             break
@@ -548,4 +581,4 @@ def rotation(run, runs=()):
     risk = _risk(run["rows"])
     return dict(market=day["market"], series=series, sectors=sectors, attribution=source,
                 focus=_focus(sectors, rows) if risk["state"] == "clear" else [],
-                flows=evidence.get("flows", []), etfs=evidence.get("etfs", []), risk=risk)
+                flows=_flow_view(day, evidence.get("flows", [])), etfs=evidence.get("etfs", []), risk=risk)

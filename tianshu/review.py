@@ -147,7 +147,7 @@ def _plan(row, facts, future, timely, hold):
 def _linkage(con, run, holds, instant):
     """Freeze what was knowable at close. A watch never overrides a decision."""
     target = dict(run, rows=[dict(row) for row in run["rows"]])
-    project_evidence(target)
+    project_evidence(target, sectors=True)
     for row in target["rows"]:
         if holds and row["signal_id"] in holds:
             row["event_hold"] = holds[row["signal_id"]]
@@ -359,9 +359,12 @@ def check_reviews(con, only=None):
         pass
 
 
-def frozen_focus(con, run_id):
+def frozen_sector_context(con, run_id, target):
+    """Bound both the approved focus and the chart comparison to this capture."""
     item = next(_records(con, run_id), None)
-    return _frozen_focus(item[1]) if item else set()
+    record = item[1] if item else {}
+    approved = _frozen_focus(record) if item else set()
+    return approved, _sector_history(con, target, access_at=record.get("captured_at"), before_id=run_id)
 
 
 def session_blocks(con, signal=None):

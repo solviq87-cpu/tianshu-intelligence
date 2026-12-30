@@ -56,7 +56,9 @@ def synthetic(inputs):
 
 def history(db, inputs):
     data, ref = synthetic(inputs)
-    run = analyze(data, ref, NOW, None)
+    # Use the same archive as the CLI, including on restored copies. A
+    # stateless replay would silently drop the prior five sessions' volume.
+    run = analyze(data, ref, NOW, None, db=db)
     save(db, run, NOW)
     return run
 
@@ -91,11 +93,13 @@ def daily_batch(samples, market, index):
         quote["entity_id"] = quote["payload"]["entity_id"] = key
         quote["payload"].update(close_cny_unadjusted=close, reference_close_cny=prior)
         ref["closes"][key], ref["reference_closes"][key] = close, prior
-        # The preseal fixture supplies historical volume only. Generate its
-        # synthetic amount at the close and retain the fixture's test turnover.
+        # Only this synthetic preseal history omits amounts. Assign one share
+        # to each OHLC print and the rest to the close, never on a live path.
         volume = int(b["volume"])
+        amount = (D(b["amount"]) if "amount" in b else
+                  sum(D(b[k]) for k in ("open", "high", "low", "close")) + close * (volume - 4))
         stock.update(entity_id=key, name=row["name"], sector=row["sector"], is_st=row.get("is_st", False),
-                     amount=D(b.get("amount", close * volume)), turnover_pct=D(b.get("turnover", 4)),
+                     amount=amount, turnover_pct=D(b.get("turnover", 4)),
                      known_at=ref["as_of"])
         bar = stock["bar"]
         detail = bar["payload"]
@@ -265,7 +269,9 @@ class PoolEntries(TestCase):
         backup(db, restored)
         view, _ = self.verify(db, inputs, {"竞价共振": "009999", "盘中动量": "009999", "洗盘观察": "009999"})
         self.assertNotEqual(view["wash_digest"], previous["wash_digest"])
-        self.assertEqual(view, frozen(restored, history(restored, inputs)))
+        recovered = history(restored, inputs)
+        self.assertIn("volume_ratio", recovered["rows"][0]["derived"])
+        self.assertEqual(view, frozen(restored, recovered))
 
     def relay(self, level):
         db = self.root / f"relay{level}.db"
@@ -279,7 +285,7 @@ class PoolEntries(TestCase):
                 ref["closes"][KEY], ref["reference_closes"][KEY] = close, prior
                 data["evidence"][0]["bar"]["payload"].update(open=prior, close=close, high=close, low=prior,
                                                             upper_limit=10, lower_limit=D("8.18"))
-                data["evidence"][0]["amount"] = int(30_000_000 * close)
+                data["evidence"][0]["amount"] = int(15_000_000 * (prior + close))
                 data["market"]["breadth"]["payload"].update(qualified_flat=int(close == prior),
                                                             qualified_up=int(close > prior))
             history(db, inputs)

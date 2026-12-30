@@ -9,6 +9,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, normalized_id
 from .facts import _check, _fingerprint, _text, _utc
 from .journal import _checked_runs
+from .market import basis_changed
 
 _FIELDS = {"change_id", "signal_id", "mode", "entity_id", "name", "confirmed", "effective_at", "known_at"}
 _PARTS = {"watch", "position"}
@@ -61,13 +62,9 @@ def _basis_changes(quotes):
         prior[key] = run["trade_date"], row
         if not adj:
             continue
-        changed = adj["action"] != "none"
-        if old and adj["previous_trade_date"] == old[0]:
-            prev = old[1].get("adjustment")
-            changed |= Fraction(row["prior"]) != Fraction(old[1]["price"])
-            if prev and adj["series"] == prev["series"]:
-                changed |= Fraction(adj["factor"]) != Fraction(prev["factor"])
-        if changed:
+        preceding = old[1] if old and adj["previous_trade_date"] == old[0] else {}
+        if (basis_changed(adj, preceding.get("adjustment"))
+                or preceding and Fraction(row["prior"]) != Fraction(preceding["price"])):
             changes.setdefault(key, []).append((run["trade_date"], _utc(run["as_of"])))
     return changes
 

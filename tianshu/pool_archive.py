@@ -17,7 +17,7 @@ from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous, 
 from .journal import _checked_runs, _transaction, _utc
 from .pool_filters import RELAY_FIELDS, _board, scan_prefilter
 from .daily_patterns import QuantRanks, _bars
-from .market import SHANGHAI_COMPOSITE, _change, limit_result
+from .market import SHANGHAI_COMPOSITE, _change, basis_changed, limit_result
 from .strategy import observed_volume_ratio
 from .movement import closing_move, merge_movements
 from .pools import _member, analyze_patterns, project_pools
@@ -395,8 +395,11 @@ def _bar_source(con, run_id, *, research=False, measurements=False):
     _check(bool(record), "日线来源批次缺失")
     source, = _checked_runs(con, run_id)
     _read(con, run_id, source, *record)
-    stocks = {r["entity_id"]: (r.get("name"), r["snapshot_id"], r.get("adjustment", {}).get("previous_trade_date"))
-              for r in source["rows"]}
+    stocks = {}
+    for row in source["rows"]:
+        adj = row.get("adjustment")
+        basis = {k: adj[k] for k in ("series", "action", "factor", "previous_trade_date")} if adj else None
+        stocks[row["entity_id"]] = row.get("name"), row["snapshot_id"], basis
     if source.get("session_evidence"):
         _, master = json.loads(source["session_evidence"])
         _check(all(not name or master["securities"][entity]["name"] == name
@@ -433,12 +436,12 @@ def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at
     day, price, entity = run["trade_date"], row["prior"], row["entity_id"]
     through = _utc(run.get("verified_at", run["as_of"]))
     access = _utc(access_at) if access_at is not None else through
-    declared = row.get("adjustment", {}).get("previous_trade_date")
+    adj = row.get("adjustment")
     records = con.execute("""SELECT trade_date,bar,run_id,as_of FROM pool_bars WHERE mode=? AND entity_id=?
                              AND trade_date<? AND as_of<=? ORDER BY trade_date DESC LIMIT ?""",
                           (run["mode"], entity, day, _utc(run["as_of"]), limit))
     for previous, frozen, run_id, as_of in records:
-        if previous != _previous(day) or declared is not None and previous != declared:
+        if previous != _previous(day) or adj and previous != adj["previous_trade_date"]:
             break
         prior = json.loads(frozen)
         if Decimal(prior["close"]) != Decimal(price):
@@ -453,11 +456,16 @@ def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at
         if (verified_at > through or not stocks[entity][0] or stocks[entity][0] != row.get("name")
                 or mode == "daily" and (not until or _utc(until) <= access)):
             break
+        # An undisclosed jump in the same factor series invalidates this
+        # link even when the two rounded reference prices happen to match.
+        previous_adj = stocks[entity][2]
+        if adj and adj["action"] == "none" and basis_changed(adj, previous_adj):
+            break
         if samples is not None and len(samples) < 61:
             samples.append(study or (None, {}))
         if bases is not None and len(bases) < 21:
             bases.append(prior_bases.get(entity))
-        declared = stocks[entity][2]
+        adj = previous_adj
         if mode == "daily":
             prior["authorization_until"] = _utc(until)
         result.append(prior)

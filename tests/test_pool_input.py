@@ -351,6 +351,10 @@ class PoolInputTests(TestCase):
                     self.assertEqual([x["key"] for x in values if x["value"] is None], ["amihud_illiq20_rmb"])
                     self.assertEqual([v["value"] for v in values if v["value"] is not None],
                         [v["value"] for v in measures["values"] if v["key"] != "amihud_illiq20_rmb"])
+                elif case == "factor":
+                    self.assertNotIn("derived", new)
+                    self.assertEqual(proof["history_count"], 1)
+                    self.assertIn("不足", proof["research_values"]["reason"])
                 else:
                     self.assertIn("口径", proof["research_values"]["reason"])
                     for field in ("signal_id", "rules", "risk", "status"):

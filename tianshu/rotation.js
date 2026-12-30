@@ -29,7 +29,7 @@ function showRotation(area,batch,d){
     ["参照指数",m.trend_name?esc(m.trend_name)+" "+pct(m.trend_pct):missing],
     ["大盘相对小盘",pp(m.large_small_pp)],["全市场上涨占比",pct(m.up_pct)],
     ["宽度变化",pp(m.breadth_change_pp)],["成交量变化",pct(m.volume_change_pct)],
-    ["成交额变化",pct(m.amount_change_pct)],["收盘涨停 / 炸板 / 跌停",[m.sealed,m.opened,m.down_limit].map(x=>val(x)).join(" / ")],
+    ["成交额变化",pct(m.amount_change_pct)],["收盘涨停 / 触板未封 / 跌停",[m.sealed,m.opened,m.down_limit].map(x=>val(x)).join(" / ")],
     ["连板高度",val(m.height," 板")],["连板晋级率",pct(m.promotion_pct)],
     ["全市场等权涨跌",pct(m.profit_pct)],
     ["昨涨停股今日平均涨跌",m.previous_sealed_count===0?"昨日无涨停":pct(m.previous_sealed_return_pct)]
@@ -67,7 +67,7 @@ function showRotation(area,batch,d){
     </details>`).join("")}
     <div class="section-head rotation-head"><h2>资金和 ETF</h2><small>成交额与资金净流分列</small></div>
     ${d.flows.map(f=>`<p class="check">${groupName[f.scope]} · ${f.scope==="stock"?stock(f.name):f.scope==="market"?"全市场":esc(f.name)}
-     　${money(f.net_cny,f.estimated)} · ${esc(f.basis)}</p>`).join("")}
+     　${f.conflict?"净流超过同口径成交额，已隔离":money(f.net_cny,f.estimated)} · ${esc(f.basis)}</p>`).join("")}
     ${d.etfs.map(f=>`<p class="check">${esc(f.name)} ${esc(f.code)}　成交额 ${esc(moneyShort(f.amount_cny))} · ${money(f.net_cny,f.estimated)} · ${esc(f.basis)}</p>`).join("")}
     ${!d.etfs.length&&!d.flows.length?'<p class="muted">本批没有可用资金或 ETF 原件。</p>':""}`;
   area.onclick=e=>{

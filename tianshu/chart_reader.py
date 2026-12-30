@@ -6,8 +6,8 @@ from .chart_evidence import chart_series
 from .events import apply_events
 from .market import overview
 from .rotation import rotation
-from .evidence import _sector_history, _trim, project_evidence
-from .review import frozen_focus
+from .evidence import _trim, project_evidence
+from .review import frozen_sector_context
 
 
 def _selected(con, now, demo, signal, snapshot):
@@ -63,16 +63,16 @@ def read_chart(db, now, demo, signal, snapshot, *, period="day", basis="unadjust
         key, target, entity = selected
         runs = [target]
         if sectors:
-            approved = frozen_focus(con, key)
+            approved, history = frozen_sector_context(con, key, target)
             _trim(target)
-            runs.extend(_sector_history(con, target))
+            runs.extend(history)
         else:
             runs.extend(_stock_history(con, target, entity))
         apply_events(con, runs, now, demo)
 
     # Compute the whole same-batch comparison exactly once. No read path
     # returns runs, frozen inputs, source receipts or the underlying indexes.
-    project_evidence(target)
+    project_evidence(target, sectors=sectors)
     if sectors:
         result = rotation(target, runs)
         result["focus"] = [e for e in result["focus"] if e in approved]
