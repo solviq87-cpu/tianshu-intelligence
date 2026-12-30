@@ -5,9 +5,9 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
 from .facts import _check, _fingerprint, _utc
 from .operations import _read, writer
-from .refresh import _latest, refresh_source
+from .refresh import _latest, refresh_source, _Resume
 from .session import market_phase, _PHASES
-from .session_store import _decode, ingest_session
+from .session_store import ingest_session
 
 
 def validate_settings(plan):
@@ -43,7 +43,7 @@ def _controls(reader):
                 evidence_ref=plan["evidence_ref"], batch_id=plan["batch_id"])
 
 
-def _prepare(reader, db, rights, phase, validate_context, required_bytes):
+def _prepare(reader, db, rights, phase, validate_context, required_bytes, resume):
     opts = reader.plan["intraday"]
     previous = None
     if db.exists():
@@ -51,7 +51,7 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes):
             latest = _latest(con)
         if latest and latest[1] == reader.day:
             _check(latest[2] == rights["batch_id"], "当前盘中批次已切换")
-            previous, original = _decode(latest)
+            previous, original = resume.read(latest)
             _check(all(original[k] == value for k, value in rights.items())
                    and previous.get("focus", []) == opts["focus"]
                    and all(previous["refresh"][k] == v for k, v in opts["refresh"].items()),
@@ -97,9 +97,10 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes):
     return True
 
 
-def collect_session(reader, db, rights, validate_context, required_bytes):
+def collect_session(reader, db, rights, validate_context, required_bytes, *, resume=None):
     phase = market_phase(reader.checked_time())
-    if not _prepare(reader, db, rights, phase, validate_context, required_bytes):
+    resume = resume or _Resume()
+    if not _prepare(reader, db, rights, phase, validate_context, required_bytes, resume):
         return dict(state="closed")
     if phase == "盘前":
         return dict(state="prepared", phase=phase)
@@ -144,7 +145,7 @@ def collect_session(reader, db, rights, validate_context, required_bytes):
                 and phase not in ("上午连续竞价", "下午连续竞价")}
     with writer(db, required_bytes=required_bytes):
         stats = refresh_source(db, _controls(reader), fetch, clock=reader.checked_time, events=moves,
-                               inactive=inactive)
+                               inactive=inactive, _resume=resume)
     reader.state.pop("moves_before_quotes", None)
     degraded = (missed or stats["rejected"] or stats["cancelled"] or stats["backoff"]
                 or inactive and stats["waiting"]

@@ -174,22 +174,27 @@ def comparable(a, b, *, later=False):
     """Same tick must agree. Cumulative volume, cash and range cannot shrink."""
     if a is None or b is None:
         return True
-    x, v, cash, allowance = _units(a)
-    y, w, total, margin = _units(b)
-    # Two observations in identical units cannot disagree at the same instant.
-    if v == w:
-        v = w = 0
-    if allowance == margin:
-        allowance = margin = 0
-    if (x-y if later else abs(x-y)) > v+w or (cash-total if later else abs(cash-total)) > allowance+margin:
-        return False
+    if ("volume_unit" in a and a["volume_unit"] == b.get("volume_unit")
+            and a["amount_unit"] == b.get("amount_unit")):
+        # No conversion or display tolerance for values reported in like units.
+        if any(a[k] > b[k] if later else a[k] != b[k] for k in ("volume", "amount")):
+            return False
+    else:
+        x, v, cash, allowance = _units(a)
+        y, w, total, margin = _units(b)
+        if v == w:
+            v = w = 0
+        if allowance == margin:
+            allowance = margin = 0
+        if (x-y if later else abs(x-y)) > v+w or (cash-total if later else abs(cash-total)) > allowance+margin:
+            return False
     for k in ("open_cny", "high_cny", "low_cny", "turnover_pct"):
-        if a.get(k) is not None and b.get(k) is not None:
-            change = Fraction(b[k])-Fraction(a[k])
-            if not later or k == "open_cny":
-                change = -abs(change)
-            elif k == "low_cny":
-                change = -change
-            if change < (-Fraction(1, 200) if k == "turnover_pct" else 0):
-                return False
+        left, right = a.get(k), b.get(k)
+        if left is None or right is None or left == right:
+            continue
+        if k == "turnover_pct":
+            if abs(Fraction(right)-Fraction(left)) <= Fraction(1, 200):
+                continue
+        if not later or k == "open_cny" or (right > left) == (k == "low_cny"):
+            return False
     return True

@@ -104,7 +104,7 @@ def _clock(snapshot, permit, cutoff, current, phase, source_check, used):
     return proof, None
 
 
-def corroborate(snapshot, permit, cutoff, current, rows, phase, source_check):
+def corroborate(snapshot, permit, cutoff, current, rows, phase, source_check, providers):
     """Never rewrite quote times or infer a clock offset from transport delay."""
     if "market_roster" not in permit and "clock_policy" not in permit and "clock_samples" not in snapshot:
         for row in rows:
@@ -113,8 +113,6 @@ def corroborate(snapshot, permit, cutoff, current, rows, phase, source_check):
     used = {_source_id(permit["master"]["source"])}
     if "upstream" in permit["master"]:
         used.add(_source_id(permit["master"]["upstream"]))
-    providers = {p["source"] for p in snapshot["observations"]}
-    providers.update(p["payload"]["upstream"] for p in snapshot["observations"] if p["payload"])
     used.update(map(_source_id, providers))
     if "screen" in snapshot:
         used.update((_source_id(snapshot["screen"]["source"]), _source_id(snapshot["screen"]["payload"]["upstream"])))

@@ -1,15 +1,17 @@
 """Pure projection of one frozen intraday evidence set. No network or orders."""
 
 from functools import lru_cache
+from typing import NamedTuple
 from datetime import datetime, time, timedelta
 from decimal import Context, Decimal, localcontext
+from hashlib import sha256
 from itertools import groupby
 import re
 
 from contracts.daily_eligibility import warning_name
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _price
-from .facts import _check, _fingerprint, _scheduled_closure, _simulated_source, _text
+from .facts import _canonical, _check, _fingerprint, _scheduled_closure, _simulated_source, _text
 from .market import _change, _percent, trade_detail, comparable
 from .session_proof import corroborate, validate_policy
 
@@ -34,6 +36,7 @@ _SCREEN_FIELDS = {"opening": {"opening", "prior_seals"}, "momentum": set(MOMENTU
                   "preseal": {"start", "quotes"}}
 
 
+@lru_cache(maxsize=512)
 def market_phase(at):
     _check(at.utcoffset() is not None, "交易时钟须有时区")
     clock = at.astimezone(CHINA).time()
@@ -45,8 +48,11 @@ def phase_end(at):
     return next(datetime.combine(local.date(), start, CHINA) for start, _ in _PHASES if local.time() < start)
 
 
+_MILLISECOND = timedelta(milliseconds=1)
+
+
 def _millis(delta):
-    return delta // timedelta(milliseconds=1)
+    return delta // _MILLISECOND
 
 
 def _natural(n):
@@ -93,7 +99,7 @@ def validate_screen(snapshot, sources, cutoff):
                "动量筛选时段、板块或名次数量不符")
 
 
-def _scope(snapshot, permit, now):
+def _scope(snapshot, permit, now, cache=None):
     mode, day, batch = (snapshot[k] for k in ("mode", "trade_date", "batch_id"))
     cutoff = parse_timestamp(snapshot["as_of"])
     local = cutoff.astimezone(CHINA)
@@ -127,6 +133,16 @@ def _scope(snapshot, permit, now):
         _source(master["upstream"], sources, mode)
     stocks = master["securities"]
     _check(isinstance(stocks, dict) and stocks, "缺少当日证券范围")
+    if cache is None or cache.stocks is not stocks:
+        _validate_stocks(stocks, mode)
+        if cache is not None:
+            cache.stocks = stocks
+    if "signal_policy" in permit:
+        validate_policy(permit, cutoff, _source)
+    return mode, day, batch, cutoff, sources, stocks
+
+
+def _validate_stocks(stocks, mode):
     for entity, stock in stocks.items():
         _check(re.fullmatch(r"(?:SH:stock:(?:60|68)|SZ:stock:(?:00|30))[0-9]{4}", entity)
                and set(stock) <= {"name", "sector", "trade_status", "is_st", "tradable", "reference_close_cny",
@@ -141,9 +157,6 @@ def _scope(snapshot, permit, now):
             _check(_price(stock["limit_up_cny"]) >= prior, "涨停价与当日前收冲突")
         if "limit_down_cny" in stock:
             _check(_price(stock["limit_down_cny"]) <= prior, "跌停价与当日前收冲突")
-    if "signal_policy" in permit:
-        validate_policy(permit, cutoff, _source)
-    return mode, day, batch, cutoff, sources, stocks
 
 
 def _board(board, at, price, limit, kind):
@@ -206,8 +219,6 @@ def _reading(packet, stock, day, batch, mode, sources, cutoff, *, digest=None):
         _check(prior == stock["reference_close_cny"] and (limit is None or price <= limit)
                and price >= stock.get("limit_down_cny", 0), "行情与当日适用前收或限价冲突")
         info["price"] = str(price)
-        if kind != "indicative":
-            info["pct"] = _percent(_change(price, prior))
         if "trade_detail" in p:
             _check(kind == "trade", "累计成交只适用于连续竞价")
             info["trade_detail"], info["detail_conflict"] = trade_detail(p["trade_detail"], price, stock)
@@ -306,6 +317,8 @@ def _position(stock):
 
 def _focus_history(prices, events, focus):
     """Measure only receipts within a continuous, evidenced focus interval."""
+    if not focus and not events:
+        return []
     changes = iter(e for e in sorted(events, key=lambda e: parse_timestamp(e["received_time"]))
                    if e["kind"] in ("focus_in", "focus_out"))
     change = next(changes, None)
@@ -385,9 +398,25 @@ def _guard_prices(row, prices, history, current):
     row.pop("trade_detail", None)
 
 
-def _row(entity, stock, readings, current, focus, suspected, history):
+@lru_cache(maxsize=8192)
+def _trade_percent(price, prior):
+    return _percent(_change(price, prior))
+
+
+def _row(entity, stock, readings, current, focus, suspected, history, timelines=None):
     prior = stock["reference_close_cny"]
-    events, prices = _timeline(readings, current)
+    # Sorting and reconciling an unchanged sequence is independent of wall time.
+    # Event activation, quote validity and the live risk decision are not.
+    if timelines is not None and readings:
+        previous = timelines.get(entity)
+        if previous and readings is previous[0]:
+            events, prices = [], previous[1]
+        else:
+            events, prices = _timeline(readings, current)
+            if not events:
+                timelines[entity] = readings, prices
+    else:
+        events, prices = _timeline(readings, current)
     intervals = _focus_history(prices, events, focus)
     for event in events:
         if event["kind"] in ("focus_in", "focus_out"):
@@ -446,7 +475,8 @@ def _row(entity, stock, readings, current, focus, suspected, history):
     _guard_prices(row, prices, history, current)
     # Use the same unadjusted reference and rounding as the daily workbench.
     # Indicative auction prices are not executed changes.
-    row["pct"] = info.get("pct") if row["price"] is not None else None
+    row["pct"] = (_trade_percent(row["price"], prior) if row["price"] is not None
+                  and row["kind"] != "indicative" else None)
     if row["auction"].get("low_open"):
         reasons.append("实际撮合低于当日适用前收")
     if row["suspected"]:
@@ -527,11 +557,72 @@ def _refresh(rows, policy, current):
     return plan
 
 
+class _Readings(NamedTuple):
+    packets: list
+    cutoff: datetime
+    groups: dict
+    seen: set
+    delays: list
+    failed: int
+    providers: set
+
+
+def _group(packets, stocks, day, batch, mode, sources, cutoff, cache):
+    """Re-use only a privately held prefix of the identical, verified capture.
+
+    Lists in a published index are immutable. A trial copies the individual
+    groups that it affects, without changing the view of committed evidence.
+    """
+    _check(isinstance(packets, list), "盘中观测须为数组")
+    base = cache.grouped if cache is not None else None
+    if (base and base.cutoff <= cutoff and len(base.packets) <= len(packets)
+            and (base.packets is packets or all(a is b for a, b in zip(base.packets, packets)))):
+        if len(packets) == len(base.packets):
+            return base
+        start, groups, seen = len(base.packets), base.groups.copy(), base.seen.copy()
+        failed, delays, providers = base.failed, base.delays.copy(), base.providers.copy()
+    else:
+        base = None
+        start, groups, seen = 0, {entity: [] for entity in stocks}, set()
+        failed, delays, providers = 0, [], set()
+    for i in range(start, len(packets)):
+        packet = packets[i]
+        entity = packet["entity_id"]
+        _check(entity in stocks, "盘中证券不在名册")
+        saved = cache.receipts.get(id(packet)) if cache is not None else None
+        if saved is not None and saved[0] is packet:
+            _, digest, reading, _ = saved
+            _check(parse_timestamp(packet["received_time"]) <= cutoff, "禁止引用尚未到达的原件")
+        else:
+            raw = _canonical(packet)
+            digest = sha256(raw.encode()).hexdigest()
+            reading = _reading(packet, stocks[entity], day, batch, mode, sources, cutoff, digest=digest)
+            if cache is not None:
+                cache.receipts[id(packet)] = packet, digest, reading, raw
+        if digest in seen:
+            continue
+        seen.add(digest)
+        providers.add(packet["source"])
+        if reading is None:
+            failed += 1
+        else:
+            providers.add(packet["payload"]["upstream"])
+            if base and groups[entity] is base.groups[entity]:
+                groups[entity] = groups[entity].copy()
+            groups[entity].append(reading)
+            delays.append(_millis(reading[1] - reading[0]))
+    delays.sort()
+    index = _Readings(packets, cutoff, groups, seen, delays, failed, providers)
+    if cache is not None:
+        cache.grouped = index
+    return index
+
+
 def analyze_session(snapshot, permit, now, *, decision_time=None, history=None):
     return _analyze(snapshot, permit, now, decision_time=decision_time, history=history)
 
 
-def _analyze(snapshot, permit, now, *, decision_time=None, history=None, receipts=None):
+def _analyze(snapshot, permit, now, *, decision_time=None, history=None, cache=None):
     """Evaluate one complete, immutable local capture at its stated decision time.
 
     The caller supplies the authenticated clock, permission file and snapshot.
@@ -541,7 +632,7 @@ def _analyze(snapshot, permit, now, *, decision_time=None, history=None, receipt
     try:
         _check(set(snapshot) <= {"mode", "trade_date", "batch_id", "as_of", "observations",
                                  "focus", "suspected", "refresh", "clock_samples", "screen"}, "盘中批次含未核验字段")
-        mode, day, batch, cutoff, sources, stocks = _scope(snapshot, permit, now)
+        mode, day, batch, cutoff, sources, stocks = _scope(snapshot, permit, now, cache)
         if "screen" in snapshot:
             validate_screen(snapshot, sources, cutoff)
         current = now if mode == "intraday" else cutoff
@@ -552,38 +643,13 @@ def _analyze(snapshot, permit, now, *, decision_time=None, history=None, receipt
         focus, suspected = (snapshot.get(k, []) for k in ("focus", "suspected"))
         _check(isinstance(focus, list) and isinstance(suspected, list)
                and (set(focus) | set(suspected)) <= stocks.keys(), "重点或疑似异动证券不在当日名册")
-        groups = {entity: [] for entity in stocks}
-        delays = []
-        failed = 0
-        _check(isinstance(snapshot["observations"], list), "盘中观测须为数组")
-        seen = set()
-        for packet in snapshot["observations"]:
-            entity = packet["entity_id"]
-            _check(entity in stocks, "盘中证券不在名册")
-            # Only a live refresh holds this map. Its privately owned, immutable
-            # packets share a single permit. A new round verifies everything again.
-            saved = receipts.get(id(packet)) if receipts is not None else None
-            if saved is not None and saved[0] is packet:
-                _, digest, reading = saved
-                _check(parse_timestamp(packet["received_time"]) <= cutoff, "禁止引用尚未到达的原件")
-            else:
-                digest = _fingerprint(packet)
-                reading = _reading(packet, stocks[entity], day, batch, mode, sources, cutoff, digest=digest)
-                if receipts is not None:
-                    receipts[id(packet)] = packet, digest, reading
-            if digest in seen:
-                continue
-            seen.add(digest)
-            if reading is None:
-                failed += 1
-            else:
-                groups[entity].append(reading)
-                delays.append(_millis(reading[1] - reading[0]))
+        index = _group(snapshot["observations"], stocks, day, batch, mode, sources, cutoff, cache)
         focus, suspected = set(focus), set(suspected)
         history = history or {}
-        rows = [_row(e, stocks[e], groups[e], current, e in focus, e in suspected, history.get(e))
+        timelines = cache.timelines if cache is not None else None
+        rows = [_row(e, stocks[e], index.groups[e], current, e in focus, e in suspected, history.get(e), timelines)
                 for e in sorted(stocks)]
-        proof, market = corroborate(snapshot, permit, cutoff, current, rows, market_phase, _source)
+        proof, market = corroborate(snapshot, permit, cutoff, current, rows, market_phase, _source, index.providers)
         coverage = dict(total=len(rows), market=market,
                         timely=sum(r["timely"] for r in rows) if proof["valid"] else None, available=sum(r["price"] is not None for r in rows),
                         missing=sum(r["status"] == "缺失" for r in rows),
@@ -592,7 +658,7 @@ def _analyze(snapshot, permit, now, *, decision_time=None, history=None, receipt
                         phase_mismatch=sum(r["status"] == "阶段不符" for r in rows),
                         conflict=sum(r["status"] == "冲突" for r in rows),
                         focus=sum(r["focus"] for r in rows), fresh=sum(r["fresh"] for r in rows),
-                        delays_ms=sorted(delays), failed=failed)
+                        delays_ms=index.delays.copy(), failed=index.failed)
         return dict(mode=mode, trade_date=day, batch_id=batch, as_of=snapshot["as_of"],
                     phase=market_phase(current), rows=rows, coverage=coverage, formal=False, time_proof=proof,
                     rules_version=permit["calendar"]["rules_version"],

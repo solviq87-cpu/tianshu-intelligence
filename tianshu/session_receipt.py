@@ -1,19 +1,29 @@
 """Read and verify frozen intraday receipts without invoking any writer or scheduler."""
 
 from decimal import Decimal
+from hashlib import sha256
 import json
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA
+from tools.verify_daily import CHINA, _reject_constant, _unique_object
 from .facts import _check, _fingerprint, _utc
 from .session import _SCREEN_FIELDS, market_phase
 
 
+def _verify_bytes(record):
+    digest, frozen = record[4:]
+    # Every writer hashes the exact canonical text it stores. Verify all
+    # original bytes (including number spelling) before decoding anything.
+    _check(isinstance(frozen, str) and sha256(frozen.encode()).hexdigest() == digest,
+           "盘中留档索引或原件摘要不符")
+
+
 def _decode(record):
+    _verify_bytes(record)
     mode, day, batch, cutoff, digest, frozen = record
-    data, permit = json.loads(frozen, parse_float=Decimal)
-    _check(_fingerprint([data, permit]) == digest and
-           (data["mode"], data["trade_date"], data["batch_id"], _utc(data["as_of"])) ==
+    data, permit = json.loads(frozen, parse_float=Decimal, parse_constant=_reject_constant,
+                              object_pairs_hook=_unique_object)
+    _check((data["mode"], data["trade_date"], data["batch_id"], _utc(data["as_of"])) ==
            (mode, day, batch, cutoff), "盘中留档索引或原件摘要不符")
     return data, permit
 

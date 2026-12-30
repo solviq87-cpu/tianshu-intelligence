@@ -263,3 +263,37 @@ class SessionWorkerTests(TestCase):
         self.assertEqual(only["state"], "待审核")
         received = [k for name, query in self.calls if name == "primary" for k in query["entity_id"]]
         self.assertCountEqual(received, [A, B])
+
+    def test_continuous_worker_checks_bytes_on_every_resume_and_keeps_old_archive_format(self):
+        from contextlib import closing
+        from decimal import Decimal
+        from hashlib import sha256
+        import json
+        import sqlite3
+        from tianshu.refresh import _decode
+
+        results, counts, stop = [], [], Event()
+        self.plan["intraday"]["focus"] = [B]
+        self.plan["intraday"]["refresh"]["focus_seconds"] = 5
+
+        def advance(seconds):
+            self.clock.time += timedelta(seconds=max(6, seconds))
+            counts.append(len(self.calls))
+            if len(counts) == 2:
+                with closing(sqlite3.connect(self.db)) as con:
+                    rows = con.execute("SELECT digest,frozen FROM captures ORDER BY rowid").fetchall()
+                    for digest, frozen in rows:
+                        self.assertEqual(sha256(frozen.encode()).hexdigest(), digest)
+                        self.assertEqual(_canonical(json.loads(frozen, parse_float=Decimal)), frozen)
+                    self.assertGreater(len(rows), 2)
+                    con.execute("UPDATE captures SET frozen=frozen||' ' WHERE rowid=(SELECT max(rowid) FROM captures)")
+                    con.commit()
+            if len(counts) == 3:
+                stop.set()
+
+        with patch.object(stop, "wait", advance), patch("tianshu.refresh._decode", wraps=_decode) as decode:
+            run(self.db, self.plan, clock=self.clock, stop=stop, report=results.append)
+        self.assertEqual(decode.call_count, 1)
+        self.assertEqual(results[-1]["session"]["state"], "rejected")
+        self.assertGreater(counts[1], counts[0])
+        self.assertEqual(counts[2], counts[1])

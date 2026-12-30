@@ -87,10 +87,27 @@ def ingest_session(db, snapshot, permit, now, *, demo=False, on_commit=None, gua
     return _persist(db, snapshot, permit, view, now, on_commit)
 
 
+def _freeze(snapshot, permit, receipts):
+    """Reuse the exact canonical strings just verified for this live append."""
+    def encoded(packet):
+        saved, _, _, raw = receipts[id(packet)]
+        _check(saved is packet, "行情原件与已核验内容不符")
+        return raw
+
+    def field(key):
+        if key == "observations":
+            return "[" + ",".join(map(encoded, snapshot[key])) + "]"
+        return _canonical(snapshot[key])
+
+    body = ",".join(_canonical(k) + ":" + field(k) for k in sorted(snapshot))
+    return "[{" + body + "}," + _canonical(permit) + "]"
+
+
 def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None, append_to=None, on_append=None):
     scope = view["mode"], view["trade_date"], view["batch_id"]
     cutoff = _utc(view["as_of"])
-    frozen = _canonical([snapshot, permit])
+    frozen = (_freeze(snapshot, permit, append_to[2]) if append_to is not None
+              else _canonical([snapshot, permit]))
     digest = sha256(frozen.encode()).hexdigest()
     db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (_transaction(db, now) if connection is None else nullcontext((connection, None))) as (con, _):
@@ -105,10 +122,12 @@ def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None, app
         if append_to is not None:
             # A single refresh owns its decoded parent and appends only new
             # receipts. Check both the DB bytes and the exact retained objects.
-            prior, anchor = append_to
+            prior, anchor, _ = append_to
             old, new = prior["observations"], snapshot["observations"]
             _check(prev and prev[3] == _utc(prior["as_of"]) and cutoff > prev[3]
                    and prev[4] == anchor == sha256(prev[5].encode()).hexdigest()
+                   and all(prior.get(k) is snapshot.get(k) for k in
+                           ("focus", "suspected", "clock_samples", "mode", "trade_date", "batch_id"))
                    and len(new) >= len(old) and all(a is b for a, b in zip(old, new)),
                    "续批原件已变更或回包链不完整")
         elif prev:

@@ -12,7 +12,7 @@ from .facts import _canonical, _check, _fingerprint, _text, _utc
 from . import ths, ths_market, ths_signals, ths_news, ths_dumps
 from .ths_dump_store import needs_increment, read_day
 from .collection_state import RequestPending, _replace, private_read
-from .session import market_phase
+from .session import market_phase, phase_end
 
 HOST = urlsplit(ths.BASE).hostname
 ENDPOINTS = dict(daily=ths.BASE + "prices/historical-batch", primary=ths.BASE + "prices/snapshot",
@@ -176,10 +176,15 @@ def session_prices(reader, entities, phase):
         return []
     stamp = parse_timestamp(item["source_time"])
     _check(market_phase(stamp) == phase, "快照不是本交易阶段的成交")
-    end = min(stamp + timedelta(seconds=opts["valid_seconds"]), parse_timestamp(reader.plan["valid_until"]))
+    end = min(stamp + timedelta(seconds=opts["valid_seconds"]), parse_timestamp(reader.plan["valid_until"]),
+              phase_end(stamp))
     if received >= end:
         return []
+    detail = dict(name=item.get("name"), volume=item["volume_shares"], volume_unit="share",
+                  amount=item["amount_cny"], amount_unit="CNY")
+    detail.update({k: item[k] for k in ("open_cny", "high_cny", "low_cny") if item[k] is not None})
     payload = dict(entity_id=entity, trade_date=reader.day, batch_id=reader.plan["batch_id"],
+                   trade_detail=detail,
                    upstream=HOST, evidence_ref=digest, valid_until=_utc(end), phase=phase, kind="trade",
                    reference_close_cny=item["reference_close_cny"],
                    price_cny_unadjusted=item["price_cny_unadjusted"])
@@ -239,6 +244,7 @@ def _scope(reader, data, entities):
 
 def _stock(reader, ev, bar, tick, origin, scope):
     key = ev["entity_id"]
+    _check(tick.get("name") in (None, ev["name"]), "快照证券简称与当日名册不符")
     _check(tick["price_cny_unadjusted"] == bar["close_cny_unadjusted"] and
            all(tick[k] is not None and tick[k] == bar[k]
                for k in ("open_cny", "high_cny", "low_cny")), "日线与收盘快照四价冲突")

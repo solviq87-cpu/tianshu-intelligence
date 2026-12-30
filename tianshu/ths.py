@@ -215,6 +215,9 @@ def _snapshots(result, data, codes, query, day, received):
                        "快照涨跌幅与原价前收冲突")
             # The batch timestamp is the latest across all requested
             # instruments. It cannot prove individual quote times.
+            if "name" in record:
+                _check(record["name"] is None or _text(record["name"]), "快照简称无效")
+                item["name"] = record["name"]
             item.update(price_cny_unadjusted=last, reference_close_cny=prior, change_cny=change,
                         change_pct=pct,
                         source_time=ready.isoformat() if len(codes) == 1 and ready else None,

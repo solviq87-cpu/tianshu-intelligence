@@ -15,7 +15,7 @@ from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, _text
 from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source,
                       _analyze, market_phase, validate_screen)
-from .session_receipt import _decode, _refresh_state as _state, last_refresh
+from .session_receipt import _decode, _verify_bytes, _refresh_state as _state, last_refresh
 from .session_store import _exists, _other_quotes, _persist
 
 _FAILURES = {"timeout", "rate_limit", "zero_fields", "conflict"}
@@ -146,14 +146,47 @@ def _unpack(item, routes, permit, now):
     return route, entries
 
 
+class _Resume:
+    """Keep one private, verified capture only while its scheduler is alive.
+
+    It never holds a decision. The SQLite record, clock, permit, current roster,
+    signal and risk state are checked on every cycle, including a cache hit.
+    """
+    def __init__(self):
+        self.index = self.stocks = self.grouped = self.originals = None
+        self.receipts, self.timelines = {}, {}
+
+    def read(self, record):
+        if record[:5] == self.index:
+            _verify_bytes(record)
+        else:
+            self.snapshot, self.permit = _decode(record)
+            self.index = record[:5]
+            self.stocks = self.grouped = self.originals = None
+            self.receipts.clear()
+            self.timelines.clear()
+        return self.snapshot, self.permit
+
+    def appended(self, snapshot, digest):
+        self.snapshot = snapshot
+        self.index = (*self.index[:3], _utc(snapshot["as_of"]), digest)
+
+    def discard_trials(self):
+        # A rejected or timed-out trial must not keep growing this cache.
+        packets = self.snapshot["observations"]
+        if len(self.receipts) > len(packets):
+            self.receipts = {id(p): self.receipts[id(p)] for p in packets if id(p) in self.receipts}
+
+
 class _Round:
-    def __init__(self, db, policy, clock):
+    def __init__(self, db, policy, clock, resume=None):
         self.db, self.policy, self.clock = db, policy, clock
         start = clock()
         with _transaction(db, start) as (con, _):
             record = _latest(con)
             _check(record, "请先导入获准当日盘中批次")
-            self.snapshot, self.permit = _decode(record)
+            self.resume = resume or _Resume()
+            self.snapshot, self.permit = self.resume.read(record)
             self.scope = tuple(record[1:3])
             self.capture = record[4]
             self.data, self.digest = _state(con, self.scope)
@@ -161,7 +194,6 @@ class _Round:
             self.history = _other_quotes(con, self.snapshot, self.permit, start)
         self.routes = _routes(policy, self.permit)
         self.phase = self.permit["calendar"]["phase"]
-        self.receipts = {}
         self.view = self._project(self.snapshot, start)
         self.budget = self.snapshot.get("refresh")
         _check(self.budget and self.phase not in ("盘前", "午休", "收盘及盘后")
@@ -179,7 +211,7 @@ class _Round:
 
     def _project(self, snapshot, now):
         # Re-evaluate freshness, policy, clock and risk even for unchanged ticks.
-        return _analyze(snapshot, self.permit, now, history=self.history, receipts=self.receipts)
+        return _analyze(snapshot, self.permit, now, history=self.history, cache=self.resume)
 
     def now(self):
         now = self.clock()
@@ -234,10 +266,13 @@ class _Round:
         # Commit the same verified view, with its digest computed from the
         # exact stored bytes. The transaction rechecks its immutable parent.
         digest = _persist(self.db, snapshot, self.permit, self.view, now, None,
-                          append_to=(self.snapshot, self.capture),
+                          append_to=(self.snapshot, self.capture, self.resume.receipts),
                           on_append=lambda con, key: self._write(con, key, now))
         _check(digest, "本批已经处理")
         self.snapshot, self.capture = snapshot, digest
+        self.resume.appended(snapshot, digest)
+        if self.resume.originals is not None:
+            self.resume.originals.update(_original(p) for p in packets if p["payload"] and p["quality"] == "available")
 
     def _fresh(self, entry, now):
         entity, at, reason, packet, key = entry
@@ -436,9 +471,20 @@ class _Round:
         by_id = {r["entity_id"]: r for r in self.view["rows"]}
         focus_seconds = self.budget["focus_seconds"] if fetch is not None else None
         if route == "fallback":
-            entities = [e for e in entities if _gap(by_id[e], now, focus_seconds
-                if self.data["failed_by"].get(e) == "primary" or
-                _circuit(self.data["circuits"]["primary"], self.policy, now) == "熔断" else None)]
+            primary_down = _circuit(self.data["circuits"]["primary"], self.policy, now) == "熔断"
+
+            def missing(entity):
+                row = by_id[entity]
+                failed = primary_down or self.data["failed_by"].get(entity) == "primary"
+                if _gap(row, now, focus_seconds if failed else None):
+                    return True
+                # Late focus trades remain observation-only. Other lanes
+                # cannot spend the extra quota for immediate decisions.
+                return (fetch is not None and row["focus"] and row["status"] == "观察"
+                        and row.get("kind") == "trade"
+                        and now - parse_timestamp(row["source_time"]) > timedelta(seconds=15))
+
+            entities = [e for e in entities if missing(e)]
         if phase == "试探" and fetch is not None:
             entities = entities[:self.policy["probe_size"]]
         if not entities:
@@ -559,8 +605,10 @@ class _Round:
             self._events(events)
         else:
             self.stats.update(active=True, screens=0)
-            self.originals = {_original(p) for p in self.snapshot["observations"]
-                              if p["payload"] and p["quality"] == "available"}
+            if self.resume.originals is None:
+                self.resume.originals = {_original(p) for p in self.snapshot["observations"]
+                                         if p["payload"] and p["quality"] == "available"}
+            self.originals = self.resume.originals.copy()
             arrivals, screens = self._incoming(events, "primary", self.now())
             for screen in screens:
                 self._screen(screen)
@@ -614,7 +662,7 @@ def _original(packet):
             _fingerprint(p["trade_detail"]) if "trade_detail" in p else None)
 
 
-def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=()):
+def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=(), _resume=None):
     """Run once under the caller's writer lock. The adapter owns I/O and hard timeouts.
 
     fetch(route, entities) returns actual v0 receipts. A primary event subscription
@@ -622,13 +670,16 @@ def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=()):
     """
     _check(db.exists() and callable(fetch), "缺有效盘中批次或已授权采集入口")
     try:
-        cycle = _Round(db, policy, clock or (lambda: datetime.now(timezone.utc)))
+        cycle = _Round(db, policy, clock or (lambda: datetime.now(timezone.utc)), _resume)
         independent = {_source_id(cycle.permit[key][k]) for key in ("clock_policy", "market_roster")
                        if key in cycle.permit for k in ("source", "upstream")}
         origins = [*cycle.routes.values(), policy.get("subscription", {})]
         _check(not any(_source_id(v) in independent for pair in origins for v in pair.values()),
                "行情来源不得复用独立校时或核对名册的上游")
-        return cycle.run(fetch=fetch, events=events, inactive=inactive)
+        try:
+            return cycle.run(fetch=fetch, events=events, inactive=inactive)
+        finally:
+            cycle.resume.discard_trials()
     except RequestPending:
         # The scheduler persists the reader's actual due time across restarts.
         raise

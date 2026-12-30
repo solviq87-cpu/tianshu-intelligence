@@ -392,3 +392,20 @@ class ActiveRefreshTests(TestCase):
         row = public_session(self.db, self.clock(), False)["rows"][1]
         self.assertEqual((row["price"], row["screens"][0]["latest_at"], row["screens"][0]["state"]),
                          ("11", ts("10:00:02"), "报价已变，待重新筛选"))
+
+    def test_only_delayed_focus_trade_is_supplemented_and_older_fallback_cannot_replace_it(self):
+        data, permit, now = seed()
+        data.update(observations=[], focus=[A, B])
+        data["refresh"].update(batch_size=3, limits=dict(event=1, focus=2, market=3))
+        ingest_session(self.db, data, permit, now)
+
+        def fetch(route, ids):
+            if route == "fallback":
+                return [self.quote(A, 101, route=route, stamp="09:59:40")]
+            return [self.quote(e, 104, stamp="10:00:01" if e == B else "09:59:46") for e in ids]
+
+        self.process(fetch)
+        self.assertEqual(self.calls, [("primary", [A, B]), ("fallback", [A]), ("primary", [C])])
+        rows = public_session(self.db, self.clock(), False)["rows"]
+        self.assertEqual([r["price"] for r in rows], ["104"] * 3)
+        self.assertEqual([r["fresh"] for r in rows], [False, True, False])

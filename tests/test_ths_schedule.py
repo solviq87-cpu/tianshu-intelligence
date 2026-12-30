@@ -359,3 +359,22 @@ class NativeSchedule(TestCase):
             self.assertEqual(session_prices(reader, [A], market_phase(self.at)), [])
             self.assertEqual(reader.state["auction"][A]["stage"], stage)
         self.assertEqual(len(self.calls), 2)
+
+    def test_single_timed_snapshot_uses_the_shared_trade_totals_and_phase_end(self):
+        from tianshu.ths_schedule import session_prices
+        from contracts.observation import parse_timestamp
+        data, rights, _ = seed()
+        data["refresh"]["batch_size"] = 1
+        self.plan = live_profile("https://example.invalid/", data, rights)
+        self.enable("primary")
+        self.at = Clock("14:56:58").time
+        body = fixture("snapshot", [A], self.at)
+        body["data"]["item"][0].update(name="合成样本", open_price=None)
+        self.failures["snapshot"] = 200, body
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        packet, = session_prices(reader, [A], "下午连续竞价")
+        details = packet["payload"]["trade_detail"]
+        self.assertEqual(details, dict(name="合成样本", volume=100000, volume_unit="share",
+                                      amount=10200000, amount_unit="CNY", high_cny=102, low_cny=102))
+        self.assertEqual(parse_timestamp(packet["payload"]["valid_until"]), Clock("14:57:00").time)
+        self.assertEqual(self.calls, ["snapshot"])

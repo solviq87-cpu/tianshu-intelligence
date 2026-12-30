@@ -231,9 +231,12 @@ def _market(db, reader, required_bytes, finished):
         if (prior and local < parse_timestamp(prior["next"])
                 and (prior["phase"] == phase or prior["state"] == "closed")):
             return {"session": prior}
+        from .refresh import _Resume
+        if "resume" not in finished:
+            finished["resume"] = _Resume()
         name = "session-" + phase
         job = _execute(reader, name, lambda: collect_session(reader, db, _rights(reader, "intraday"),
-                                                            _context, required_bytes))
+                                                            _context, required_bytes, resume=finished["resume"]))
         current = dict(job, phase=phase)
         current["next"] = _utc(next_tick(plan["intraday"], local, current))
         finished["session"] = current
