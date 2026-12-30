@@ -6,6 +6,18 @@ function poolQuery(batch){
 const poolGroups=[["精选与扫描",0,5],["盘中与短线",5,11],["趋势与形态",11,17],["连板接力",17,22]];
 const poolStates={ready:"本批已判",partial:"部分可判",missing:"待补证据",not_run:"未运行"};
 let poolChoice=1, poolSearch="",poolRow;
+function extendedEvidence(e){
+  if(!e)return "";
+  const n=e.values.length;
+  return `<details class="proof-group"><summary class="section-head"><b>扩展因子 · 仅研究</b>
+    <span>${n} / ${n+e.missing.length} 项有据 ${icon("down")}</span></summary>
+    <p>取原判前十五分钟内实报，按有效分项的权重计算。缺项不补分，不改变正式评分、资格和顺序。</p>
+    ${e.average===null?"":`<p>有效分项加权均分 ${esc(e.average)}</p>`}
+    <p>${e.comparison!==null?`外供研究组合分 ${esc(e.baseline)} 占八成，扩展分占两成，研究对照 ${esc(e.comparison)}`:
+       n<6?"有效项不足六项，暂停组合对照。":"缺同一时点的研究组合原分，暂停组合对照。"}</p>
+    ${e.values.map(v=>`<div class="check"><b>${esc(v.name)}</b><span>${esc(v.score)} 分 · 权重 ${esc(v.weight)}</span></div>`).join("")}
+    ${e.missing.length?`<p class="muted">缺证或过期 · ${esc(e.missing.join("、"))}</p>`:""}</details>`;
+}
 function renderPools(area,data){
   const batch=run;
   if(!data){
@@ -60,13 +72,14 @@ function renderPools(area,data){
         <p>${esc(entry.reasons.join(" · "))}</p>
         ${entry.up3_pct!=null?`<small>次日收涨至少 3% 的独立估计 ${esc(entry.up3_pct)}%</small>`:""}
         <p class="muted">逐股估计不授予入选资格，名单须另核同批全量结果。</p></details>`).join("")}
+      ${extendedEvidence(proof.extended)}
       ${groups.map(group=>{
         const tests=facts.filter(t=>t.group===group),known=tests.filter(t=>t.hit!==null).length;
         const n=tests.filter(t=>t.hit).length;
         return `<details class="proof-group"><summary class="section-head"><b>${esc(group)}</b><span>${
-          known===tests.length?n+" 项满足":known?n+" 项已满足，"+(tests.length-known)+" 项缺证":"待补证据"} ${icon("down")}</span></summary>
+          tests.every(t=>t.risk_blocked)?"原判风险拦截":known===tests.length?n+" 项满足":known?n+" 项已满足，"+(tests.length-known)+" 项缺证":"待补证据"} ${icon("down")}</span></summary>
           ${tests.map(t=>`<div class="check"><b>${esc(t.name)}</b><span class="${t.hit?"hit":"muted"}">${
-            t.hit===null?"待补":t.hit?"满足":"未满足"}</span><p>${esc(t.reasons.join(" · "))}</p></div>`).join("")}</details>`;
+            t.risk_blocked?"风险拦截":t.hit===null?"待补":t.hit?"满足":"未满足"}</span><p>${esc(t.reasons.join(" · "))}</p></div>`).join("")}</details>`;
       }).join("")}`;
   }
   function choose(){

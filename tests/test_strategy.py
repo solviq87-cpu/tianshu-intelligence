@@ -263,7 +263,7 @@ class ObservedResearchTests(unittest.TestCase):
             return [(b["trade_date"], v) for b, v in zip(self.bars[-len(values):], values)] if values else None
         results = research(self.row, self.bars, proofs or [], self.day, self.cutoff,
                            main_inflows=dated(flows), shanghai_closes=dated(index))
-        return next(r for r in results if r["name"] == name)
+        return next(r for r in results if r["group"] == "研究" and r["name"] == name)
 
     def test_net_flow_streak_stops_at_zero_and_never_skips_a_missing_day(self):
         for flows, hit in [

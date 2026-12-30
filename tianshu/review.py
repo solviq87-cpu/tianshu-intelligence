@@ -265,7 +265,8 @@ def _snapshot(run, instant, session, holds=None, *, con=None):
         rows.append(dict(entity_id=entity, signal_id=row["signal_id"], name=row["name"], sector=row["sector"],
                          price=row["price"], status=row["status"], reasons=row["reasons"], risk=row["risk"],
                          hits=[rule["name"] for rule in row["rules"] if rule["hit"] is True],
-                         research=[rule["name"] for rule in row.get("patterns", []) if rule["hit"] is True],
+                         research=[("战法 · " if rule["group"] == "研究战法" else "") + rule["name"]
+                                   for rule in row.get("patterns", []) if rule["hit"] is True],
                          candidate=candidate, plan=plan, **facts))
     linkage["focus"] = sorted(_frozen_focus(dict(linkage=linkage, rows=rows)))
     sentiment = market.get("scores", {}).get("sentimentScore")

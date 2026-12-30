@@ -17,6 +17,7 @@ import re
 
 from contracts.observation import parse_timestamp
 from .facts import _count, complete_traded_scope
+from .market import limit_result
 from .research_rules import research
 
 
@@ -524,6 +525,21 @@ def _trends(row, bars, f, strong):
     return [trend, steady, candle]
 
 
+def _price_streak(history):
+    """Count exact closes at verified limit prices. A missing boundary is not a reset."""
+    streak = 0
+    for record in reversed(history):
+        state = limit_result(record)
+        if state is None:
+            return None
+        if state != "收盘涨停":
+            return streak
+        if _positive(record["high"]) != _positive(record["close"]):
+            return None
+        streak += 1
+    return None
+
+
 def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=None, ranks=None,
                      main_inflows=None, shanghai_closes=None, industry_counts=None):
     """Once per frozen daily row. No delivery, qualification or score changes."""
@@ -565,6 +581,7 @@ def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=N
     trends = _trends(row, bars, f, strong)
     assessments = research(row, bars, f.get("research", []), trade_date, cutoff,
                            frames=(session_row or {}).get("_research_frames"),
+                           price_streak=_price_streak(history) if len(bars) >= 27 else None,
                            closing_board=f.get("closing_board"),
                            raw_ratio=f.get("observed_volume_ratio"), industry_counts=industry_counts,
                            main_inflows=main_inflows, shanghai_closes=shanghai_closes)

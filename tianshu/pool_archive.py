@@ -34,7 +34,7 @@ from .session import MOMENTUM_FIELDS
 from .session_receipt import _decode, reconcile_preseal, reconcile_screen
 from .wash_pool import WASH_POOL_FIELDS, wash_pool_projection
 from .wash import WASH_FIELDS, wash_evidence
-from .research_rules import research_evidence, research_start
+from .research_rules import extended_observations, research_evidence, research_start
 
 
 _FIELDS = {
@@ -245,7 +245,9 @@ def validate_inputs(evidence, close, verified, known, replay):
     if "research" in evidence:
         for packet in evidence["research"]:
             start = research_start(packet["payload"].get("field"), close)
-            _bound_payload(packet, evidence, entity, _RESEARCH, start, verified, known, replay)
+            claim = _bound_payload(packet, evidence, entity, _RESEARCH, start, verified, known, replay)
+            if claim["field"] == "fundFlowScore" and "fundFlowScore" in evidence.get("factors", {}):
+                _check(claim["value"] == evidence["factors"]["fundFlowScore"], "研究资金强度和同批原分冲突")
         research_evidence(evidence["research"], entity, evidence["trade_date"], known)
 
 
@@ -631,6 +633,8 @@ def capture_pools(con, run_id, run, session, instant):
                                 history_count=len(window), first_date=window[0]["trade_date"] if window else None,
                                 history_digest=_fingerprint([v["snapshot_id"] for v in window]),
                                 patterns=patterns, scan=scan_prefilter(row, window, features, **time)))
+            if extended := extended_observations(features["research"], run["trade_date"], cutoff):
+                details[-1]["extended"] = extended
             if reading and reading.get("intraday_signals"):
                 details[-1]["intraday_signals"] = reading["intraday_signals"]
             if "wash" in features:

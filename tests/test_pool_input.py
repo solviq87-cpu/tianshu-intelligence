@@ -97,6 +97,14 @@ def research_packet(stock, field, value, unit):
                         observed_at=stock["bar"]["source_time"], recorded_at=stock["known_at"])
 
 
+def score_packet(stock, field, value, when="15:00:00"):
+    at = stock["trade_date"] + "T" + when + "+08:00"
+    proof = research_packet(stock, field, value, "score")
+    proof.update(source_time=at, received_time=at)
+    proof["payload"].update(observed_at=at, known_at=at, recorded_at=at)
+    return proof
+
+
 def published():
     data, ref, permit = record()
     first = data["evidence"][0]["entity_id"]
@@ -233,6 +241,93 @@ class PoolInputTests(TestCase):
             data, ref, permit = research_record(day, **options)
             save(self.db, analyze(data, ref, NOW, permit, db=self.db), NOW)
 
+    def test_playbooks_are_observations_in_the_original_pool_review_and_study_only(self):
+        from tests.test_study import study_fixture
+        from tianshu.review import public_reviews
+        from tianshu.study import public_studies, save_study
+
+        self.previous(26)
+        data, ref, permit = research_record(DAY, last=True)
+        stock, = data["evidence"]
+        original, = analyze(data, ref, NOW, permit, db=self.db)["rows"]
+        stock["research"] = [score_packet(stock, "moneyPersistenceScore", 70),
+                              score_packet(stock, "fundFlowScore", 65)]
+        with self.assertRaisesRegex(ValueError, "资金强度"):
+            analyze(data, ref, NOW, permit, db=self.db)
+        stock["research"][-1] = score_packet(stock, "fundFlowScore", 80)
+        run = analyze(data, ref, NOW, permit, db=self.db)
+        save(self.db, run, NOW)
+        row, = run["rows"]
+        for field in ("signal_id", "status", "rules", "risk", "reasons"):
+            self.assertEqual(row[field], original[field])
+        view = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
+        self.assertEqual(len(view["pools"]), 22)
+        detail, = view["rows"]
+        self.assertEqual(detail["history_count"], 27)
+        facts = {(f["group"], f["name"]): f["hit"] for f in detail["patterns"]}
+        self.assertTrue(facts["研究战法", "平台放量突破"])
+        self.assertFalse(facts["研究", "平台突破"])
+        self.assertTrue(facts["研究", "资金持续性"] and facts["研究战法", "资金持续性"])
+        review = public_reviews(self.db, NOW, False)[0]["rows"][0]
+        self.assertTrue({"资金持续性", "战法 · 资金持续性", "战法 · 平台放量突破"} <= set(review["research"]))
+        _, spec, grant = study_fixture()
+        spec.update(start_date=DAY, end_date=DAY, horizons=[1], conditions=[])
+        spec["calendar"].update(known_at=ref["as_of"], days={DAY: True})
+        grant.update(start_date=DAY, through_date=DAY, valid_until=permit["valid_until"])
+        key, _, _ = save_study(self.db, spec, grant, NOW)
+        report = public_studies(self.db, NOW, False, key)
+        factors = [f for f in report["evaluation"]["factors"] if f["name"] == "资金持续性"]
+        self.assertEqual({(f["group"], f["hits"]) for f in factors}, {("研究", 1), ("研究战法", 1)})
+        self.assertTrue(all(f["gain_pct"] is None for f in factors))
+        self.assertEqual(verify_archive(self.db)["runs"], 27)
+
+    def test_extended_research_coverage_weights_and_clock_do_not_change_a_daily_decision(self):
+        names = ("sectorHeatScore", "leaderStrengthScore", "auctionQualityScore", "sealQualityScore",
+                 "resealScore", "promotionScore", "moneyPersistenceScore", "chipConcentrationScore",
+                 "overheadSupplyScore", "roeQualityScore", "cashflowQualityScore", "valuationSafetyScore",
+                 "marketBreadthScore", "sentimentCycleScore", "lowVolatilityScore")
+        cases = (
+            ("all", 15, Decimal("56.83"), None, "42.34", "53.93"),
+            ("partial", 5, 40, 100, "100.00", None),
+            ("strong", 6, 40, 100, "100.00", "52.00"),
+            ("weak", 6, 45, 0, "0.00", "36.00"),
+            ("no-base", 6, None, 55, "55.00", None),
+            ("expired", 6, 60, 55, "55.00", None),
+            ("blocked", 6, 40, 100, "100.00", "52.00"),
+        )
+        for name, count, baseline, value, expected, comparison in cases:
+            with self.subTest(name=name):
+                db = self.db.with_name(name + ".db")
+                data, ref, permit = record()
+                stock, = data["evidence"]
+                if name == "blocked":
+                    stock["factors"]["riskScore"] = 85
+                before, = analyze(data, ref, NOW, permit)["rows"]
+                stock["research"] = [score_packet(stock, field, 10 + 5*i if value is None else value, "14:53:00")
+                                     for i, field in enumerate(names[:count])]
+                if name == "expired":
+                    stock["research"][0] = score_packet(stock, names[0], 99, "14:52:59.999")
+                if baseline is not None:
+                    stock["research"].append(score_packet(stock, "ensemble_score", baseline))
+                run = analyze(data, ref, NOW, permit)
+                save(db, run, NOW)
+                row, = run["rows"]
+                self.assertEqual([row[k] for k in ("status", "rules", "reasons", "risk")],
+                                 [before[k] for k in ("status", "rules", "reasons", "risk")])
+                self.assertEqual(row["status"], "blocked" if name == "blocked" else "eligible")
+                query = NOW, False, row["signal_id"], row["snapshot_id"]
+                pool = public_pools(db, *query)
+                scores = pool["rows"][0]["extended"]
+                self.assertEqual((scores["average"], scores["comparison"]), (expected, comparison))
+                self.assertEqual(len(scores["values"]), count - int(name == "expired"))
+                self.assertEqual(len(scores["values"]) + len(scores["missing"]), 15)
+                self.assertNotIn("private-", str(scores))
+                if name == "all":
+                    self.assertEqual([Decimal(v["score"]) for v in scores["values"]], list(range(10, 81, 5)))
+                    copy = db.with_suffix(".backup")
+                    backup(db, copy)
+                    self.assertEqual(public_pools(copy, *query), pool)
+
     def test_local_volume_uses_the_same_decisions_as_research_and_cannot_cross_archives(self):
         self.previous(60)
         data, ref, permit = research_record(DAY, last=True)
@@ -260,9 +355,11 @@ class PoolInputTests(TestCase):
             project_evidence(changed)
         save(self.db, current, NOW)
         pool = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
-        rules = {r["name"]: r for r in pool["rows"][0]["patterns"]}
+        rules = {r["name"]: r for r in pool["rows"][0]["patterns"] if r["group"] == "研究"}
         for name in ("相对强弱RS", "资金持续性", "量价齐升"):
             self.assertIs(rules[name]["hit"], True, rules[name])
+        self.assertIsNone(next(r for r in pool["rows"][0]["patterns"]
+                               if r["group"] == "研究战法" and r["name"] == "资金持续性")["hit"])
         self.assertEqual(verify_archive(self.db)["runs"], 61)
         save(self.db, analyze(data, ref, NOW, permit, db=self.db), NOW)
         data["evidence"][0]["volume_ratio"] = 3
@@ -364,7 +461,7 @@ class PoolInputTests(TestCase):
         save(self.db, current, NOW)
         row, = current["rows"]
         pool = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
-        rules = {r["name"]: r for r in pool["rows"][0]["patterns"]}
+        rules = {r["name"]: r for r in pool["rows"][0]["patterns"] if r["group"] == "研究"}
         self.assertIsNone(rules["资金持续性"]["hit"])
         self.assertIsNone(rules["相对强弱RS"]["hit"])
 
@@ -614,7 +711,7 @@ class PoolInputTests(TestCase):
         save(self.db, stale, boundary)
         row, = stale["rows"]
         pool = public_pools(self.db, boundary, False, row["signal_id"], row["snapshot_id"])
-        flow = next(p for p in pool["rows"][0]["patterns"] if p["name"] == "资金持续性")
+        flow = next(p for p in pool["rows"][0]["patterns"] if p["group"] == "研究" and p["name"] == "资金持续性")
         self.assertIsNone(flow["hit"])
         self.assertEqual(verify_archive(self.db)["runs"], 6)
 

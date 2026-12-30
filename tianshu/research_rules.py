@@ -1,8 +1,9 @@
 """Research hypotheses. No influence on the daily score or signal authority.
 
 Predicates audited against V6_BO at 9afcee50a5de318aa48b6bfa10e152120ec534f1:
-strategies/research36.json, src/strategy/{research36,historical-indicators,
-research36-observation}.js.
+strategies/{research36,research-playbooks,extended-factor-pack}.json,
+src/strategy/{research36,historical-indicators,research36-observation,
+research-playbook-engine,extended-factor-engine}.js.
 """
 
 from datetime import timedelta
@@ -65,7 +66,21 @@ _UNITS = {
     "trading-days": "positive_flow_days flow_coverage_days limit_streak prior_limit_streak days_since_first_board",
     "minutes": "minutes_to_close",
 }
+# The legacy weights are tenths, never formal strategy weights. These scores
+# have no raw-price substitute. Use only their own dated stock observations.
+_EXTENDED = {
+    "sectorHeatScore": ("板块热度", 13), "leaderStrengthScore": ("龙头辨识度", 13),
+    "auctionQualityScore": ("竞价质量", 12), "sealQualityScore": ("封板质量", 12),
+    "resealScore": ("炸板回封", 9), "promotionScore": ("连板晋级质量", 11),
+    "moneyPersistenceScore": ("资金持续性", 12), "chipConcentrationScore": ("筹码集中度", 8),
+    "overheadSupplyScore": ("上方抛压安全度", 8), "roeQualityScore": ("盈利质量", 10),
+    "cashflowQualityScore": ("现金流质量", 10), "valuationSafetyScore": ("估值安全度", 8),
+    "marketBreadthScore": ("市场广度", 10), "sentimentCycleScore": ("情绪周期", 10),
+    "lowVolatilityScore": ("低波动稳健度", 8),
+}
+_POINT_SCORES = {name: label for name, (label, _) in _EXTENDED.items()} | {"fundFlowScore": "资金强度"}
 RESEARCH_FIELDS = {field: unit for unit, keys in _UNITS.items() for field in keys.split()}
+RESEARCH_FIELDS.update(dict.fromkeys(_POINT_SCORES, "score"))
 for _, *conditions in _RULES:
     for condition in conditions:
         field, op, bound = condition.split()
@@ -123,6 +138,8 @@ _AUCTION_FIELDS = frozenset(r.split()[0] for name, *rules in _RULES if name in _
 def research_start(field, close):
     if isinstance(field, str) and field in _AUCTION_FIELDS:
         return close.astimezone(CHINA).replace(hour=9, minute=25)
+    if isinstance(field, str) and field in _POINT_SCORES:
+        return close.astimezone(CHINA).replace(hour=0)
     return close
 
 
@@ -149,7 +166,7 @@ def _valid(value, field):
         return False
     if unit in ("rank", "trading-days"):
         return value == int(value) and int(unit == "rank") <= value < 2**53
-    if unit == "percentile" or field in ("sector_breadth_pct", "rsi14", "ensemble_score"):
+    if unit == "percentile" or field in _POINT_SCORES or field in ("sector_breadth_pct", "rsi14", "ensemble_score"):
         return 0 <= value <= 100
     if field == "sector_strength_change":
         return -100 <= value <= 100
@@ -393,8 +410,138 @@ def _timed_fields(row, bars, proofs, day, frames):
     return opening, late
 
 
+def _score_observations(proofs, day, through, *, recent=False):
+    """Read the raw as-known scores. Receipt time cannot refresh a measurement."""
+    start = parse_timestamp(day + "T00:00:00+08:00")
+    scores = {}
+    for packet in proofs:
+        p = packet["payload"]
+        key = p["field"]
+        if key not in _POINT_SCORES and not (recent and key == "ensemble_score"):
+            continue
+        observed = parse_timestamp(p["observed_at"])
+        if (not start <= observed <= through or parse_timestamp(p["recorded_at"]) > through
+                or parse_timestamp(packet["received_time"]) > through
+                or observed != parse_timestamp(packet["source_time"])
+                or recent and through - observed > timedelta(minutes=15)):
+            continue
+        scores[key] = p["value"]
+    return scores
+
+
+def extended_observations(proofs, day, cutoff):
+    """Research projection on already validated packets. No eligibility or ranking authority."""
+    if not any(p["payload"]["field"] in _EXTENDED for p in proofs):
+        return None
+    scores = _score_observations(proofs, day, cutoff, recent=True)
+    values, missing, total, weight = [], [], Fraction(0), 0
+    for field, (name, units) in _EXTENDED.items():
+        if field not in scores:
+            missing.append(name)
+            continue
+        value = scores[field]
+        total += units * Fraction(value)
+        weight += units
+        values.append(dict(name=name, score=str(value), weight=f"{units / 10:.1f}"))
+
+    def rounded(number):
+        # Scores are nonnegative and bounded by 100. Compare the half-cent
+        # before display conversion, including under a low ambient precision.
+        cents = (number * 100 + Fraction(1, 2)) // 1
+        return f"{cents // 100}.{cents % 100:02d}"
+
+    average = rounded(total / weight) if weight else None
+    # The pre-existing research baseline must have its own point-in-time
+    # evidence. Never extract a number from the daily decision's explanation.
+    baseline = scores.get("ensemble_score")
+    comparison = None
+    if baseline is not None and len(values) >= 6:
+        comparison = rounded((4 * Fraction(baseline) + Fraction(average)) / 5)
+    return dict(values=values, missing=missing, average=average, version="1.0.0",
+                baseline=str(baseline) if baseline is not None else None, comparison=comparison)
+
+
+_PLAYBOOK_RISKS = {
+    "平台放量突破": "防假突破", "多头趋势缩量回踩": "注意趋势反转",
+    "动量加速": "高风险，追高后可能急跌", "低波动与质量共振": "留意财报滞后",
+    "首板质量": "高风险，收在涨停价不证明封单可成交",
+    "一进二承接": "高风险，隔夜跳空或无法成交", "二进三强弱": "高风险，连板波动大",
+    "炸板回封": "高风险，分项评分不能替代分时回封过程",
+    "板块龙头共振": "高风险，题材可能迅速退潮", "资金持续性": "注意资金统计口径差异",
+}
+
+
+def _playbooks(row, bars, technical, proofs, day, streak):
+    """Ten original research hypotheses, separate from the 36 rules and five families."""
+    ready = (len(bars) >= 27 and all(b["volume"] for b in bars[-27:])
+             and {"macd_hist", "volume_ratio", "ma5_over_10", "ma10_over_20", "close_over_10", "rsi14"}
+             <= technical.keys())
+    results = []
+
+    def add(name, tests, *reasons, needs_bars=True):
+        if needs_bars and not ready:
+            hit, reasons = None, ("缺连续 27 根同口径完整日线及指标",)
+        else:
+            hit = None if None in tests else all(tests)
+        item = dict(group="研究战法", name=name, hit=hit, reasons=list(reasons))
+        if hit:
+            item["reasons"].append(_PLAYBOOK_RISKS[name])
+        if row.get("status") == "blocked" or (bars and bars[-1]["volume"] == 0):
+            item.update(hit=None, observed_hit=hit, risk_blocked=True)
+            item["reasons"].insert(0, "原判风险拦截或无成交，不能列作研究候选")
+        results.append(item)
+
+    if ready:
+        price = bars[-1]["close"]
+        highest = max(b["close"] for b in bars[-21:-1])
+        ratio = technical["volume_ratio"]
+        fast = technical["ma5_over_10"] > 1
+        pullback = 1 <= technical["close_over_10"] <= technical["ma5_over_10"] * Fraction(103, 100)
+        hist, rsi = technical["macd_hist"], technical["rsi14"]
+        with localcontext(Context(prec=15)):
+            def shown(v):
+                return str(Decimal(v.numerator) / v.denominator)
+
+            ma10 = price / technical["close_over_10"]
+            ma5 = ma10 * technical["ma5_over_10"]
+            ma20 = ma10 / technical["ma10_over_20"]
+            prices = f"收盘 {shown(price)} 元须高于前二十日最高收盘 {shown(highest)} 元"
+            levels = f"五、十、二十日线 {shown(ma5)}、{shown(ma10)}、{shown(ma20)} 元须依次递减"
+        add("平台放量突破", [price > highest, ratio >= Decimal("1.5")],
+            f"{prices}，量比 {ratio} 须不低于 1.5")
+        add("多头趋势缩量回踩", [fast, technical["ma10_over_20"] > 1, pullback, ratio < 1],
+            f"{levels}，收盘介于十日线与五日线的 1.03 倍之间，量比 {ratio} 须低于 1")
+        add("动量加速", [fast, hist > 0, 55 <= rsi <= 80],
+            f"五日线须高于十日线，MACD 柱 {hist} 须为正，十四日 RSI {rsi} 须在 55 至 80 之间")
+    else:
+        for name in ("平台放量突破", "多头趋势缩量回踩", "动量加速"):
+            add(name, [])
+
+    scores = _score_observations(proofs, day, parse_timestamp(day + "T15:00:00+08:00"))
+    for name, level, checks in (
+        ("低波动与质量共振", None, (("lowVolatilityScore", 70), ("roeQualityScore", 65))),
+        ("首板质量", 1, (("sealQualityScore", 70),)),
+        ("一进二承接", 1, (("auctionQualityScore", 65), ("sectorHeatScore", 65))),
+        ("二进三强弱", 2, (("auctionQualityScore", 70), ("promotionScore", 70))),
+        ("炸板回封", None, (("resealScore", 70), ("sealQualityScore", 70))),
+        ("板块龙头共振", None, (("leaderStrengthScore", 75), ("sectorHeatScore", 70))),
+        ("资金持续性", None, (("moneyPersistenceScore", 70), ("fundFlowScore", 65))),
+    ):
+        tests, reasons = [], []
+        if level:
+            tests.append(streak == level if streak is not None else None)
+            reasons.append(f"截至当日收盘须为 {level} 板，" + ("缺证" if streak is None else f"实核 {streak} 板"))
+        for field, minimum in checks:
+            value = scores.get(field)
+            tests.append(value >= minimum if value is not None else None)
+            reasons.append(f"{_POINT_SCORES[field]} ≥ {minimum} 分，" + (
+                "缺收盘前可知的当日分项" if value is None else f"实报 {value} 分"))
+        add(name, tests, *reasons, needs_bars=level is not None or name == "低波动与质量共振")
+    return results
+
+
 def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_closes=None, raw_ratio=None,
-             industry_counts=None, closing_board=None, frames=None):
+             industry_counts=None, closing_board=None, frames=None, price_streak=None):
     """Return experimental checks only. Missing evidence supersedes a partial score."""
     data = research_evidence(proofs, row["entity_id"], day, cutoff)
     opening, late = _timed_fields(row, bars, proofs, day, frames)
@@ -410,6 +557,11 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
             bars = bars[i:]
             break
     computed = _technical(bars)
+    if closing_board is not None:
+        if price_streak is not None and price_streak != closing_board["streak"]:
+            raise ValueError("连板收盘价序列与当日收盘封板原件冲突")
+        price_streak = closing_board["streak"]
+    playbooks = _playbooks(row, bars, computed, proofs, day, price_streak)
     if closing_board is not None:
         computed.update(limit_streak=closing_board["streak"], sealed_at_close=closing_board["streak"] > 0,
                         seal_turnover_ratio=closing_board["ratio"])
@@ -477,4 +629,4 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
             reasons.append(f"{_explain(rule)}（{detail}）")
         results.append(dict(group="研究", name=name, hit=None if None in outcomes else all(outcomes),
                             reasons=reasons))
-    return results
+    return results + playbooks
