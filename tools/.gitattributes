@@ -1,0 +1,2 @@
+# Preserve the downloadable Windows entry byte-for-byte.
+TS-TQ-Check.cmd -text whitespace=cr-at-eol
