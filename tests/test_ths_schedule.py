@@ -1,5 +1,5 @@
 """Exercise the ordinary scheduler. Only synthetic receipts, fail on all socket I/O."""
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import secrets
@@ -115,6 +115,61 @@ class NativeSchedule(TestCase):
         for p in self.root.rglob("*"):
             if p.is_file() and p != self.key:
                 self.assertNotIn(self.placeholder.encode(), p.read_bytes())
+
+    def _calendar(self, *, agrees=True, limit=False):
+        day = self.at.date()
+        self.plan["financial_api"]["supplements"] = [
+            dict(kind="trading-days", params={}, evidence_ref="isolated-scope")]
+        def download(url, query, timeout, size, *, api_key=None):
+            if url.geturl() != ENDPOINTS["trading-days"]:
+                return self.download(url, query, timeout, size, api_key=api_key)
+            self.assertEqual((api_key, query), (self.placeholder, {}))
+            self.calls.append("calendar")
+            if limit:
+                return 429, b'{"code":4001,"message":"daily_limited"}'
+            at = datetime.fromisoformat(day.isoformat()+"T00:00:00+08:00")
+            dates = [dict(date=day.strftime("%Y%m%d"), date_ms=int(at.timestamp())*1000)] if agrees else []
+            data = dict(item=dates, timestamp=int(self.at.timestamp())*1000, extra="omit-this-field")
+            return 200, json.dumps(dict(code=0, request_id="isolated", message="ok", data=data)).encode()
+        self.enterContext(patch("tianshu.collection._download", download))
+        self.assertEqual(self.cycle(), "waiting")
+        for _ in range(2):
+            self.at += timedelta(milliseconds=500)
+            self.bodies["daily_inputs"]["snapshot"]["evidence"][0]["known_at"] = self.at.isoformat()
+            state = self.cycle()
+        return state
+
+    def test_optional_calendar_shares_budget_and_receipt_across_restarts(self):
+        self.assertEqual(self._calendar(), "new")
+        self.assertEqual(self.cycle(), "complete")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot",
+                                     "calendar", "daily_inputs", "reference"])
+        state = Reader(self.db, self.plan, lambda: self.at).state
+        self.assertEqual(state["budgets"][HOST]["count"], 3)
+        receipt, = (self.root/"runtime").glob("*.proof-*")
+        self.assertNotIn(b"omit-this-field", receipt.read_bytes())
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_disagreeing_calendar_keeps_the_day_open_for_investigation(self):
+        self.assertEqual(self._calendar(agrees=False), "rejected")
+        self.assertFalse(self.db.exists())
+        self.assertNotIn("reference", self.calls)
+
+    def test_supplement_can_pause_the_same_host_before_benchmark(self):
+        self.assertEqual(self._calendar(limit=True), "rate_limit")
+        self.at += timedelta(minutes=1)
+        self.assertEqual(self.cycle(), "rate_limit")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "calendar"])
+
+    def test_no_unknown_or_duplicate_supplement(self):
+        from tianshu.ths_schedule import _queries
+        entry = dict(kind="limit-up-pool", params=dict(date_ms="$midnight_ms"), evidence_ref="isolated")
+        opts = dict(supplements=[entry])
+        (_, params), = _queries(opts, self.at).values()
+        self.assertIs(type(params["date_ms"]), int)
+        for queries in ([entry, entry], [dict(entry, kind="unknown")], [dict(entry, evidence_ref="")]):
+            with self.assertRaises(ValueError):
+                _queries(dict(supplements=queries), self.at)
 
     def test_wrong_source_and_price_conflict_do_not_get_relabelled(self):
         route = self.plan["routes"]["reference"]

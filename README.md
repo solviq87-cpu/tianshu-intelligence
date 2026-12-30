@@ -55,10 +55,20 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 
 适配依据为[官方接口说明](https://github.com/Hithink-Tech-Org/Financial-API/tree/cb8ea21d0a66863ab5824921a38a34d9c58e534f/docs/api)。[合成联调用例](tests/test_ths_schedule.py)只验证程序，实际许可、额度、字段质量和到件时效须另核。先核实允许自动读取、分析、留档和零新增费用，再在上述私有配置中启用。
 
-- 加入 `financial_api`，只含 `key_file`（本人私有目录下 0600 普通文件绝对路径，单行密钥）、`valid_seconds`（按获准时效取 1 至 86400 的整数秒，原 15 秒及时性标准不变）、`auction`（只有获准竞价及盘中主路才设为 true）。密钥仅经白名单 HTTPS 请求头传送，不写入配置正文或命令行。更换密钥后重新核准启动。
+- 加入 `financial_api`，必填 `key_file`（本人私有目录下 0600 普通文件绝对路径，单行密钥）、`valid_seconds`（按获准时效取 1 至 86400 的整数秒，原 15 秒及时性标准不变）、`auction`（只有获准竞价及盘中主路才设为 true）。密钥仅经白名单 HTTPS 请求头传送，不写入配置正文或命令行。更换密钥后重新核准启动。
 - 将 `fuyao.aicubes.cn` 列入 `sources`，相应路由的 `source` 和 `upstream` 均填该域名。日线 `daily.url` 用 `https://fuyao.aicubes.cn/api/a-share/prices/historical-batch`。盘中 `primary.url` 用 `https://fuyao.aicubes.cn/api/a-share/prices/snapshot`，`intraday.refresh.batch_size` 设为 1。平台按自身协议传参。同库日线、快照与竞价共用相同的 `daily_limit` 和正数 `min_interval_ms`，请求发出前记账。请预留其他客户端用量，本库不能核算全账户余额。触发日限额或鉴权拒绝后当日停止向该平台请求。
 - 收盘按同日不复权日线每批至多十只，另需逐股快照，核实北京时间 15 点起的源时刻、适用前收、开高低收、股数与人民币成交额。日线另配已授权的 `routes.daily_inputs`，按通用日线路由返回仅含 `snapshot` 的对象，保留市场、风险及逐股依据等原字段，省略 `observations`。程序用核对后的原件填入报价和缺省的量价数据。仍需 `context` 及独立 `reference`，不可将同平台重复用作核价或备用。等候间隔或重启时复用已收原件。
 - 连续竞价逐股核时。开盘竞价启用后使用同域 `/api/a-share/auction/snapshot` 的 live 与 final，保留原始回包。响应组装时刻不能证明交易所撮合时刻，缺证不出正式信号。
+
+**可选收盘补证**　仅在逐项取得自动采集、使用及留档许可后，给上述日线路由的 `financial_api` 增加 `supplements` 数组。每项由 `kind`、`params`、`evidence_ref` 组成。后一项填写本机的许可索引，严禁填密钥。只取明列的页和窗口，不自动翻页。比如交易日历使用 `{"kind":"trading-days","params":{},"evidence_ref":"本人留存的许可索引"}`。日期参数可用 `$day`（上海日期 YYYY-MM-DD）、`$compact_day`（YYYYMMDD）、`$midnight_ms`（当日上海零点毫秒）。相同查询仅登记一次，额度须涵盖当天报价、补证和重试。
+
+| 字段映射与请求参数 | 适用范围及边界 |
+|---|---|
+| [ths_market](tianshu/ths_market.py) 的 ENDPOINTS、request、parse | 名册、检索、日历、指数目录、成分、快照、单个及批量日线。当前身份不能倒推历史，指数点位不能代作资金流。 |
+| [ths_signals](tianshu/ths_signals.py) | 涨跌停和炸板池、连板梯队、统计、异常监控、异动分析、竞价基准与机会。按实际精度留证，分钟标签和组装时刻均不能证明逐股撮合。 |
+| [ths_news](tianshu/ths_news.py) | 公告列表与解读、快讯、个股分时新闻、指定财务指标和估值。只存所需字段与摘要。原发布方、披露时刻、风险归类与更正仍须独立复核，缺失不代表安全。 |
+
+调度用同一个 Reader、许可、额度和首收记录。补证与日线重合的同日、同股、同口径事实冲突则暂停。缺交易时刻、外部风险覆盖、独立分母、原始策略字段等仍需对应证据。补证不能替代日线核价或直接产生预警。测试中的证券、回包和许可均为合成样例。
 
 ## 隔夜公告和更正
 
