@@ -279,16 +279,16 @@ def _fourteen(row, bars, f, ma, left, session, profit_info):
         raise ValueError("流通市值超过总市值")
     price, prior = _positive(row["price"]), _positive(row["prior"])
     amount, seal = _number(row.get("amount")), _number(f.get("seal_amount_cny"))
+    board = f.get("closing_board")
+    if board is not None:
+        seal, ratio = board["seal"], board["ratio"]
+    else:
+        ratio = seal / amount if amount and seal is not None else None
     auction = _number(f.get("auction_amount_cny"))
     if any(v is not None and v < 0 for v in (amount, seal, auction)):
         raise ValueError("原始金额不能为负")
-    relay = session.get("relay") or {}
     matched = (session.get("auction") or {}).get("matched") or {}
-    proof = relay if relay.get("confirmed_close") is True else {}
-    for key in ("breaks", "streak"):
-        if key in proof and f.get(key) is not None and f[key] != proof[key]:
-            raise ValueError("连板与十四条件的盘后证据冲突")
-    streak, breaks = (_count(proof.get(k, f.get(k))) for k in ("streak", "breaks"))
+    streak, breaks = (_count(f.get(k)) for k in ("streak", "breaks"))
     opening = _positive(f.get("auction_price"))
     if matched:
         confirmed = _positive(matched["price"])
@@ -337,15 +337,16 @@ def _fourteen(row, bars, f, ma, left, session, profit_info):
         add("竞价换手与涨幅", None, "缺撮合开盘价、竞价成交额或流通市值")
     add("竞价红绿柱", *colors)
     yesterday = bars[-2]["amount"] if len(bars) >= 2 else None
-    if cap and yesterday and amount and seal is not None and auction is not None:
-        a, b, c, d = 10000 * auction / cap, 100 * seal / cap, seal / amount, 100 * auction / yesterday
+    if cap and yesterday and ratio is not None and auction is not None:
+        a, b, c, d = 10000 * auction / cap, 100 * seal / cap, ratio, 100 * auction / yesterday
         add("竞流、封流、封成、竞昨", a > 200 and b > 3 and c > 1 and d > 8,
             f"竞流 {_fmt(a)}‱ > 200‱，封流 {_fmt(b)}% > 3%，封成 {_fmt(c)} > 1，竞昨 {_fmt(d)}% > 8%")
     else:
         add("竞流、封流、封成、竞昨", None, "缺竞价额、封单额、流通市值或今昨成交额")
-    if None not in (streak, breaks, seal) and amount:
-        add("首板封单", streak == 1 and breaks == 0 and seal / amount >= F(3, 10),
-            f"连板 {streak} = 1，开板 {breaks} = 0，封单/成交 {_fmt(seal / amount)} ≥ 0.3")
+    if None not in (streak, breaks, ratio):
+        basis = "收盘封单/竞价成交" if board is not None else "封单/成交"
+        add("首板封单", streak == 1 and breaks == 0 and ratio >= F(3, 10),
+            f"连板 {streak} = 1，开板 {breaks} = 0，{basis} {_fmt(ratio)} ≥ 0.3")
     else:
         add("首板封单", None, "缺连板数、开板数、封单额或成交额")
     profit, label = profit_info
@@ -532,9 +533,6 @@ def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=N
         if not isinstance(proof, dict):
             raise ValueError("附加研究材料缺少逐项证据")
         streak = f.get("streak")
-        relay = (session_row or {}).get("relay") or {}
-        if relay.get("confirmed_close") is True:
-            streak = relay["streak"]
         if (streak is not None and (proof.get("field") == "limit_streak" and proof.get("value") != streak
                 or proof.get("field") == "sealed_at_close" and proof.get("value") is not (streak > 0))):
             raise ValueError("研究连板、收盘封板与原始依据冲突")
@@ -550,6 +548,7 @@ def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=N
     patterns.extend((_result("均线粘合突破", ma[1], ma[2]), _result("倍量过左峰", *left), strong))
     trends = _trends(row, bars, f, strong)
     assessments = research(row, bars, f.get("research", []), trade_date, cutoff,
+                           closing_board=f.get("closing_board"),
                            raw_ratio=f.get("observed_volume_ratio"), industry_counts=industry_counts,
                            main_inflows=main_inflows, shanghai_closes=shanghai_closes)
     return rules + patterns + trends + assessments + _quant(row, bars, f, profit_info, ranks)

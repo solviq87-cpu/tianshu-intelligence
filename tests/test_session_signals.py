@@ -552,6 +552,12 @@ class SessionSignalTests(TestCase):
                 self.assertEqual(review["rows"][0]["intraday_signals"][0]["state"],
                                  "收盘确认" if case == "split" else "收盘待核")
                 self.assertEqual(Decimal(row["amount"]), 300_000_000)
+                rules = {p["name"]: p for p in pools["rows"][0]["patterns"]}
+                self.assertIs(rules["首板"]["hit"], True if case == "split" else None)
+                if case == "split":
+                    # 55m / 299,989,000 auction turnover. The 11k after hours
+                    # are not in the denominator (55m / 300m = 0.183333333).
+                    self.assertIn("0.183340056", rules["首板"]["reasons"][-1])
                 self.assertNotIn("_auction_cny", json.dumps([review, pools]))
 
     def test_final_bar_checks_trigger_again_even_without_a_second_tape(self):

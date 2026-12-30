@@ -14,7 +14,7 @@ from tools.verify_daily import CHINA, _exchange_close, _quote_number, normalized
 from .batch import _read as read_archive
 from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous, snapshotter
 from .journal import _checked_runs, _transaction, _utc
-from .pool_filters import RELAY_FIELDS, scan_prefilter
+from .pool_filters import RELAY_FIELDS, _board, scan_prefilter
 from .daily_patterns import QuantRanks, _bars
 from .market import _change
 from .strategy import observed_volume_ratio
@@ -467,7 +467,7 @@ def decision_history(db, now):
         yield calculate if _exists(con) else None
 
 
-def _features(evidence, bar, session_row):
+def _features(evidence, bar, session_row, row, cutoff):
     values = dict(evidence.get("pattern_inputs", {}).get("payload", {}).get("values", {}))
     for key in ("float_cap_cny", "total_cap_cny"):
         if key in bar:
@@ -481,10 +481,19 @@ def _features(evidence, bar, session_row):
         matched = session_row["auction"].get("matched")
         if matched and "open" in bar:
             _check(Decimal(matched["price"]) == Decimal(bar["open"]), "盘中撮合与日线开盘冲突")
-        relay = session_row.get("relay") or {}
-        if relay.get("confirmed_close"):
+        level = _board(row, session_row, cutoff)
+        if level is not None:
+            relay = session_row["relay"]
+            # The session store already compared this amount with the auction
+            # component. Full-day cash can include later after-hours activity.
+            amount = Fraction(relay["amount_cny"])
             seal = Fraction(session_row["price"]) * relay["seal_shares"]
+            _check(amount > 0 and Fraction(session_row["price"]) == Fraction(row["price"]),
+                   "封板收盘与日线冲突")
             _check("seal_amount_cny" not in values or seal == values["seal_amount_cny"], "封单股数与金额冲突")
+            for key, value in (("streak", level), ("breaks", relay["breaks"])):
+                _check(values.setdefault(key, value) == value, "连板与十四条件的盘后证据冲突")
+            values["closing_board"] = dict(seal=seal, ratio=seal / amount, streak=level)
     if "wash" in evidence:
         values["wash"] = evidence["wash"]["payload"]
     values["research"] = evidence.get("research", [])
@@ -547,6 +556,7 @@ def capture_pools(con, run_id, run, session, instant):
                 if verified:
                     session = dict(session, frozen_momentum=verified)
         rows, receipts, details, bars = [], [], [], []
+        cutoff = parse_timestamp(run["as_of"])
         ranks = QuantRanks()
         quant_priors = {}
         for row in run["rows"]:
@@ -570,7 +580,7 @@ def capture_pools(con, run_id, run, session, instant):
                 con.execute("INSERT INTO pool_bars VALUES(?,?,?,?,?,?)", (run_id, *record))
                 bars.append(list(record))
             reading = readings.get(entity)
-            features = _features(ev, bar, reading)
+            features = _features(ev, bar, reading, row, cutoff)
             if "derived" not in row:
                 volume = ev.get("volume_ratio")
                 if volume is None and "volume_ratio" in row.get("measurements", {}):

@@ -343,7 +343,7 @@ def _check(rule, value):
 
 
 def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_closes=None, raw_ratio=None,
-             industry_counts=None):
+             industry_counts=None, closing_board=None):
     """Return experimental checks only. Missing evidence supersedes a partial score."""
     data = research_evidence(proofs, row["entity_id"], day, cutoff)
     observed = parse_timestamp(row["source_time"])
@@ -358,6 +358,9 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
             bars = bars[i:]
             break
     computed = _technical(bars)
+    if closing_board is not None:
+        computed.update(limit_streak=closing_board["streak"], sealed_at_close=closing_board["streak"] > 0,
+                        seal_turnover_ratio=closing_board["ratio"])
     if raw_ratio is not None:
         if ("volume_ratio" in computed and observed_volume_ratio(bars) != raw_ratio
                 or "volume_ratio" in data and data["volume_ratio"][0] != raw_ratio
@@ -399,6 +402,8 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
                     detail += "，相对上证综指" if field.startswith("relative_return_") else "，按订单大小估算"
                 if field == "sector_breadth_pct" and industry_counts is not None:
                     detail += f"%，当日行业上涨 {up}/{size} 只"
+                if field == "seal_turnover_ratio" and closing_board is not None:
+                    detail += "，收盘封单金额除以竞价成交额"
                 detail += "，" + ("满足" if passed else "未满足")
             outcomes.append(passed)
             reasons.append(f"{_explain(rule)}（{detail}）")
