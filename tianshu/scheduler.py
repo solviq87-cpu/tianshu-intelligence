@@ -8,7 +8,7 @@ from threading import Event
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from .facts import _check, _scheduled_closure, _utc
+from .facts import _check, _scheduled_closure, _utc, traded_scope
 from . import background, owner, owner_cli
 from .auto_close import EvidenceConflict, _window, auto_close
 from .auto_events import collect_events, next_events
@@ -68,6 +68,9 @@ def collect_close(reader, db, required_bytes):
     if now < due:
         return dict(state="waiting", next=_utc(due))
     permit = _rights(reader, "daily") | metadata
+    # Both price legs must cover the same predeclared trading subset. Keep
+    # the full point-in-time master intact for authorization and replay.
+    traded = traded_scope(permit["master"])
     if closing:
         closing["permit"] = permit
     quote = {}
@@ -82,9 +85,9 @@ def collect_close(reader, db, required_bytes):
                and snapshot["market"]["batch_id"] == plan["batch_id"]
                and parse_timestamp(snapshot["market"]["known_at"]) <= at
                and all(parse_timestamp(row["known_at"]) <= at for row in snapshot["evidence"])
-               and len(snapshot["evidence"]) == len(permit["master"]["securities"])
-               and {s["entity_id"] for s in snapshot["evidence"]} == permit["master"]["securities"].keys()
-               and len(snapshot["observations"]) == len(snapshot["evidence"])
+               and len(snapshot["evidence"]) == len(snapshot["observations"]) == len(traded)
+               and {s["entity_id"] for s in snapshot["evidence"]} == traded.keys()
+               and {s["entity_id"] for s in snapshot["observations"]} == traded.keys()
                and all(p["source"] == route["source"]
                    and parse_timestamp(p["received_time"]) <= at for p in snapshot["observations"]),
                "日线原件与本次请求不符")
@@ -95,7 +98,7 @@ def collect_close(reader, db, required_bytes):
         proof = data["benchmark"]
         _check(data.keys() == {"benchmark", "closes", "reference_closes", "as_of", "session_close"}
                and all(proof[k] == route[k] for k in ("source", "upstream"))
-               and data["closes"].keys() == data["reference_closes"].keys() == permit["master"]["securities"].keys()
+               and data["closes"].keys() == data["reference_closes"].keys() == traded.keys()
                and proof["trade_date"] == reader.day and parse_timestamp(data["as_of"]) <= at
                and parse_timestamp(proof["received_time"]) <= parse_timestamp(data["as_of"])
                and parse_timestamp(data["session_close"]) == parse_timestamp(permit["calendar"]["session_close"]),
@@ -107,7 +110,7 @@ def collect_close(reader, db, required_bytes):
         if kind == "daily" and "financial_api" in plan:
             from .ths_schedule import native_route, daily_quote
             if native_route(plan, kind):
-                load = lambda: daily_quote(reader, permit["master"]["securities"])
+                load = lambda: daily_quote(reader, traded)
         return reader.once(kind, {"daily": quotes, "reference": benchmark}[kind], with_route=True, load=load)
 
     def received():

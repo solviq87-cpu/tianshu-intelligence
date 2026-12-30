@@ -14,7 +14,7 @@ def validate_settings(plan):
     opts = plan["intraday"]
     start = time.fromisoformat(opts["prepare_at"])
     budget = opts["refresh"]
-    _check(opts.keys() - {"clock_policy"} == {"prepare_at", "refresh", "focus", "tick_seconds",
+    _check(opts.keys() - {"clock_policy", "signal_policy"} == {"prepare_at", "refresh", "focus", "tick_seconds",
            "context_seconds", "base_seconds", "trip_after", "probe_size"}
            and start.tzinfo is None and start <= _PHASES[0][0]
            and all(type(opts[k]) is int and 0 < opts[k] <= 86400
@@ -72,6 +72,8 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes):
     permit = dict(rights, calendar=data["calendar"], master=data["master"])
     if "clock_policy" in opts:
         permit["clock_policy"] = opts["clock_policy"]
+    if "signal_policy" in opts and opts["signal_policy"]["trade_date"] == reader.day:
+        permit["signal_policy"] = opts["signal_policy"]
     if "market_roster" in data:
         permit["market_roster"] = data["market_roster"]
     snapshot = dict(previous) if previous else dict(mode="intraday", trade_date=reader.day,
@@ -134,7 +136,7 @@ def collect_session(reader, db, rights, validate_context, required_bytes):
                 or any(b["status"] != "ok" for b in stats["batches"]))
     return dict(state="partial" if degraded else "observed",
                 phase=phase, accepted=stats["accepted"], rejected=stats["rejected"],
-                screens=stats["screens"], waiting=len(stats["waiting"]), formal=False)
+                screens=stats["screens"], waiting=len(stats["waiting"]), formal=stats["formal"])
 
 
 def next_tick(opts, start, job):

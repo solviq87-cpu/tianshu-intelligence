@@ -22,7 +22,7 @@ from .system_picks import SYSTEM_PICKS_FIELDS
 from .reserve import RESERVE_FIELDS
 from .auction import AUCTION_FIELDS
 from .session import MOMENTUM_FIELDS
-from .session_receipt import _decode, reconcile_screen
+from .session_receipt import _decode, reconcile_preseal, reconcile_screen
 from .wash_pool import WASH_POOL_FIELDS, wash_pool_projection
 from .wash import WASH_FIELDS, wash_evidence
 from .research_rules import research_evidence
@@ -362,13 +362,25 @@ def capture_pools(con, run_id, run, session):
         frontier = prepare_frontier(source.get("frontier"), run)
         histories, samples, sources, movements = {}, {}, {}, {}
         raw_scan = "raw_scan" in source.get("system_picks", {}).get("payload", {})
+        candidates = source.get("momentum", {}).get("payload", {}).get("candidates")
+        raw_tie = isinstance(candidates, dict) and "raw_scan" in candidates
         raw_preseal = "snapshots" in source.get("preseal", {}).get("payload", {})
         _closing_facts(source, evidence)
+        unavailable = False
+        if "preseal" in source and run["mode"] == "daily":
+            verified = reconcile_preseal(con, run, source["preseal"], available=bool(session))
+            if verified is None:
+                unavailable = True
+                source = {k: v for k, v in source.items() if k != "preseal"}
+            elif verified:
+                session = dict(session, verified_preseal=verified)
         if "momentum" in source:
             _verify_intraday(con, run, source["momentum"], session)
         if session and ("momentum" in source or "auction" in source):
             if "auction" in source:
-                reconcile_screen(con, session, source["auction"], "opening", run["as_of"])
+                verified = reconcile_screen(con, session, source["auction"], "opening", run["as_of"])
+                if verified:
+                    session = dict(session, frozen_opening=verified)
             if "momentum" in source:
                 verified = reconcile_screen(con, session, source["momentum"], "momentum", run["as_of"])
                 if verified:
@@ -385,7 +397,7 @@ def capture_pools(con, run_id, run, session):
             current = _bar(run, row, bar)
             window = prior_bars(con, run, row, sources=sources) + [current] if current else []
             if raw_scan or raw_preseal or any(k in source for k in ("reserve", "auction", "momentum", "relay")):
-                histories[entity] = window[-95:] if raw_scan else window[-61:]
+                histories[entity] = window[-95:] if raw_scan or raw_tie else window[-61:]
             if current:
                 record = (run["mode"], entity, run["trade_date"], _utc(run["as_of"]), _canonical(current))
                 con.execute("INSERT INTO pool_bars VALUES(?,?,?,?,?,?)", (run_id, *record))
@@ -407,6 +419,8 @@ def capture_pools(con, run_id, run, session):
                                 history_count=len(window), first_date=window[0]["trade_date"] if window else None,
                                 history_digest=_fingerprint([v["snapshot_id"] for v in window]),
                                 patterns=patterns, scan=scan_prefilter(row, window, features, **time)))
+            if reading and reading.get("intraday_signals"):
+                details[-1]["intraday_signals"] = reading["intraday_signals"]
             if "wash" in features:
                 details[-1]["wash"] = wash_evidence(row, window, features, **time)
                 features["wash_fact"] = details[-1]["wash"]
@@ -430,6 +444,9 @@ def capture_pools(con, run_id, run, session):
                               wash=(wash, annotations), prepared_relay=relay, quant_priors=quant_priors,
                               frontier=frontier, histories=histories,
                               previous_day=_prior_day(con, run, source.get("shortline")))
+        if unavailable:
+            preseal = next(p for p in pools if p["name"] == "封板前哨")
+            preseal.update(state="missing", reason="原盘中扫描未齐或已过授权窗口，不能事后覆盖")
         merge_movements(scored, pools, movements)
         pools = frontier_pools(frontier, run, details, pools)
         document = dict(version=_POOL_VERSION, as_of=run["as_of"], rows=details, pools=pools,

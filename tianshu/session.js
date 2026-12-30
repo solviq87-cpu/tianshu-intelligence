@@ -8,13 +8,14 @@ function marketWindow(m){
 }
 function screenLabel(item){
   const scope=esc(item.phase)+" · "+esc(item.name)+" · "+esc(clock(item.captured_at));
-  return scope+(item.count==null?" · 待补，"+esc(item.gap):" · 当时筛出 "+item.count+" 只");
+  const excluded=item.excluded_suspended?" · 停牌排除 "+item.excluded_suspended+" 只":"";
+  return scope+excluded+(item.count==null?" · 待补，"+esc(item.gap):" · 当时筛出 "+item.count+" 只");
 }
 function screenPanel(data){
   if(!data.screens?.length)return "";
   const stocks=new Map(data.rows.map(row=>[row.entity_id,row]));
-  return `<section class="panel data-panel"><div class="section-head"><h2>盘中筛选</h2><small>只列候选</small></div>
-    <p class="muted">按当时原件排序。筛出后仍须核对独立触发条件、风险和有效窗口，不能据此交易。</p>
+  return `<section class="panel data-panel"><div class="section-head"><h2>盘中筛选</h2><small>${data.screens.some(s=>s.count==null)?"部分扫描待核 · ":""}${data.rows.filter(r=>r.formal).length} 只信号有效</small></div>
+    <p class="muted">按原件排序。量价同时触发、风险及有效期均通过后进入本机待审。同一信号的后续变化保留原判。</p>
     ${data.screens.map(s=>`<p><b>${screenLabel(s)}</b></p>
       ${s.order.map(key=>{
         const stock=stocks.get(key);
@@ -35,7 +36,7 @@ function sessionEvidence(row){
   const earlier=row.previous_quote;
   if(earlier)fields.push(["前批较新报价",price(earlier.price)+" 元 · "+esc(earlier.source)+" · 源 "+
     esc(clock(earlier.source_time))+" · 接收 "+esc(clock(earlier.received_time))+" · 仅供对照"]);
-  if(row.price!=null)fields.push(["证据时效",row.timely?"核对时已校时且在 15 秒内，仍待规则和风险核实":"仅供基础观察"]);
+  if(row.price!=null)fields.push(["证据时效",row.timely?"核对时已校时且在 15 秒内":"仅供基础观察"]);
   if(auction.indicative)fields.push(["竞价指示",price(auction.indicative.price)+" 元 · "+esc(clock(auction.indicative.source_time))+" · 仅供观察"]);
   if(auction.matched)fields.push(["开盘撮合",price(auction.matched.price)+" 元 · 相对前收 "+esc(auction.gap_pct)+"%"]);
   if(relay.touched){
@@ -49,7 +50,26 @@ function sessionEvidence(row){
   for(const e of row.screens||[]){
     fields.push([esc(e.name),esc(e.phase)+" · 首次 "+esc(clock(e.first_at))+" · "+price(e.first_price)+" 元 · 原第 "+e.first_rank+" 名"],
       ["原依据",esc(e.first_reasons.join(" · "))],["本次核对",esc(clock(e.latest_at))+" · "+esc(e.state)]);
+    const proof=e.confirmation;
+    if(proof){
+      if(proof.price_cny)fields.push(["原触发条件","价格至少 "+price(proof.price_cny)+" 元，累计成交至少 "+
+        proof.minimum_shares+" 股。实报 "+proof.volume_shares+" 股，低于 "+price(proof.invalid_below_cny)+" 元失效。"]);
+      const coverage={clear:"已核",block:"拦截",unknown:"待核"};
+      if(proof.coverage){
+        fields.push(["风险核对",["市场","板块","公告"].map((name,i)=>name+" "+
+          (coverage[proof.coverage[["market","sector","announcement"][i]]]||"待核")).join(" · ")+
+          " · 个股风险分 "+esc(proof.risk_score??"缺失")]);
+      }
+      fields.push(["实报成交",yuan(proof.amount_cny)+" · 换手 "+(proof.turnover_pct==null?"缺失":esc(proof.turnover_pct)+"%")],
+        ["量价与风险",esc(proof.reasons.join(" · "))]);
+    }
     if(e.rank!=null&&e.latest_at!==e.first_at)fields.push(["最新依据","第 "+e.rank+" 名 · "+esc(e.reasons.join(" · "))]);
+  }
+  for(const s of row.intraday_signals||[]){
+    fields.push(["盘中信号 "+esc(s.signal_id.slice(0,10)),esc(s.phase)+" · 第 "+s.version+" 版 · "+esc(s.state)],
+      ["首次判断",esc(stamp(s.first_at))+" · "+price(s.first_price)+" 元 · 规则 "+esc(s.rule_version)],
+      ["变化依据",esc(s.reasons.join(" · "))+" · 低于 "+price(s.invalid_below_cny)+" 元失效"]);
+    if(s.formal)fields.push(["本机待审","有效至 "+esc(stamp(s.expires_at))+" · 不会自动发送"]);
   }
   for(const e of row.prefilters||[])fields.push([esc(e.name),esc(e.phase)+" · "+esc(e.reasons.join(" · "))]);
   const kinds={move:"异动",focus_in:"加入重点",focus_out:"退出重点"};
@@ -88,7 +108,7 @@ function sessionRows(rows,open,daily){
   return rows.map(r=>`<details data-entity="${esc(r.entity_id)}" ${open.has(r.entity_id)?"open":""}>
       <summary class="session-row"><span><b>${esc(r.name)}</b><small>${esc(code(r))}</small></span>
       <span>${r.price===null?"—":price(r.price)}<small>前收 ${price(r.prior)}</small></span>
-      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":""}${esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
+      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":""}${r.formal?"信号有效":esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
       ${icon("down")}</summary><dl>${sessionEvidence(r)}</dl>
       ${daily.has(r.entity_id)?`<button class="text-link" data-session-daily="${esc(r.entity_id)}">查看同批日线判定 →</button>`:""}</details>`).join("");
 }
@@ -101,7 +121,7 @@ function renderSession(area,data){
   }
   const c=data.coverage, plan=data.refresh, live=data.mode==="intraday";
   $("mode").textContent=sessionMode(data);
-  $("caption").textContent=data.phase+" · 批次 "+stamp(data.as_of)+" · "+(live?"核对于 ":"按原时点核对 ")+clock(data.checked_at)+" · 仅供观察";
+  $("caption").textContent=data.phase+" · 批次 "+stamp(data.as_of)+" · "+(live?"核对于 ":"按原时点核对 ")+clock(data.checked_at)+(data.formal?" · 有效信号已入本机待审":" · 暂无有效信号");
   const lanes={event:"事件优先",focus:"重点轮转",market:"基础覆盖"};
   const delays=c.delays_ms;
   const daily=sessionDaily(data);

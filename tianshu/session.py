@@ -4,12 +4,12 @@ from datetime import datetime, time, timedelta
 from decimal import Context, Decimal, localcontext
 from itertools import groupby
 import re
-import unicodedata
 
+from contracts.daily_eligibility import warning_name
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _price
 from .facts import _check, _fingerprint, _scheduled_closure, _simulated_source, _text
-from .session_proof import corroborate
+from .session_proof import corroborate, validate_policy
 
 # Ordinary Shanghai / Shenzhen A shares only. The dated calendar must
 # independently confirm an ordinary session and the phase at the cutoff.
@@ -28,13 +28,19 @@ _LANES = ("event", "focus", "market")
 MOMENTUM_FIELDS = ("captured_at", "board", "max_items", "quotes", "sectors", "scan_seals", "stages", "candidates")
 _SCREEN_COMMON = {"trade_date", "batch_id", "entity_id", "upstream", "evidence_ref", "known_at",
                   "mode", "kind", "captured_at", "valid_until", "universe_count", "observed_count"}
-_SCREEN_FIELDS = {"opening": {"opening", "prior_seals"}, "momentum": set(MOMENTUM_FIELDS)}
+_SCREEN_FIELDS = {"opening": {"opening", "prior_seals"}, "momentum": set(MOMENTUM_FIELDS),
+                  "preseal": {"start", "quotes"}}
 
 
 def market_phase(at):
     _check(at.utcoffset() is not None, "交易时钟须有时区")
     clock = at.astimezone(CHINA).time()
     return next((label for start, label in reversed(_PHASES) if clock >= start), "盘前")
+
+
+def phase_end(at):
+    local = at.astimezone(CHINA)
+    return next(datetime.combine(local.date(), start, CHINA) for start, _ in _PHASES if local.time() < start)
 
 
 def _millis(delta):
@@ -56,7 +62,7 @@ def validate_screen(snapshot, sources, cutoff):
     validate_observation(packet)
     p = packet["payload"]
     _check(packet["quality"] == "available" and packet["entity_id"] == "CN:market:A"
-           and p["kind"] in _SCREEN_FIELDS and p.keys() == _SCREEN_COMMON | _SCREEN_FIELDS[p["kind"]]
+           and p["kind"] in _SCREEN_FIELDS and p.keys() - {"confirmation"} == _SCREEN_COMMON | _SCREEN_FIELDS[p["kind"]]
            and p["entity_id"] == packet["entity_id"] and _text(p["evidence_ref"])
            and all(p[k] == snapshot[k] for k in ("mode", "trade_date", "batch_id")),
            "盘中筛选原件须同用途、同日同批，不能含收盘或其他字段")
@@ -68,6 +74,9 @@ def validate_screen(snapshot, sources, cutoff):
            "盘中筛选源、实收、知悉或有效时点不符")
     if p["kind"] == "opening":
         _check(market_phase(at) == "开盘撮合", "指示价和连续竞价不能替代开盘撮合")
+    elif p["kind"] == "preseal":
+        _check(market_phase(at) in _ALLOWED["trade"] and p["start"] in ("cold-continuous", "continue"),
+               "封板前哨须在连续竞价阶段从有证初态或本机前一帧接续")
     else:
         size = p["max_items"]
         _check(_natural(size), "数量和连板数须为非负整数")
@@ -86,7 +95,7 @@ def _scope(snapshot, permit, now):
            "用途、交易日或批次时刻不符")
     if mode == "intraday":
         _check(local.date() == now.astimezone(CHINA).date(), "跨日仅允许获准历史回放")
-    _check(set(permit) - {"clock_policy", "market_roster"} == {"mode", "trade_date", "batch_id", "sources", "evidence_ref",
+    _check(set(permit) - {"clock_policy", "market_roster", "signal_policy"} == {"mode", "trade_date", "batch_id", "sources", "evidence_ref",
                            "local_analysis_and_archive", "valid_until", "calendar", "master"}
            and (permit["mode"], permit["trade_date"], permit["batch_id"]) == (mode, day, batch)
            and (mode == "synthetic" or permit["local_analysis_and_archive"] is True)
@@ -124,6 +133,8 @@ def _scope(snapshot, permit, now):
             _check(_price(stock["limit_up_cny"]) >= prior, "涨停价与当日前收冲突")
         if "limit_down_cny" in stock:
             _check(_price(stock["limit_down_cny"]) <= prior, "跌停价与当日前收冲突")
+    if "signal_policy" in permit:
+        validate_policy(permit, cutoff, _source)
     return mode, day, batch, cutoff, sources, stocks
 
 
@@ -343,8 +354,7 @@ def _row(entity, stock, readings, current, focus, suspected, history):
     paused = stock["trade_status"] != "active" or not stock["tradable"]
     if paused:
         reasons.append("停牌、临停或不可交易")
-    name = "".join(unicodedata.normalize("NFKC", stock["name"]).split()).upper()
-    warning = stock["is_st"] or re.match(r"(?:XD|XR|DR)?(?:S\*?ST|\*+ST|ST)", name) or "退市" in name or name.endswith("退")
+    warning = stock["is_st"] or warning_name(entity, stock["name"]) or stock["name"].strip().endswith("退")
     if warning:
         reasons.append("风险警示或退市整理")
     position = _position(stock)

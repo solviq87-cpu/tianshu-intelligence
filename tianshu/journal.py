@@ -79,6 +79,8 @@ def _transaction(db: Path, now: datetime, *, notice_deadlines=None):
             tables = {name for kind, name, _ in schema if kind == "table"}
             if "notice_topics" in tables:
                 con.execute("UPDATE notice_topics SET expired=1 WHERE expired=0 AND expires_at<=?", (instant,))
+            if "session_signals" in tables:
+                con.execute("UPDATE session_signals SET expired=1 WHERE expired=0 AND cap<=?", (instant,))
             if {"news_events", "notice_events"} <= tables:
                 expire_changes(con, instant, notice_deadlines)
             # A rejected preview or dispatch must not undo an observed expiry.

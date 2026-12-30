@@ -69,6 +69,9 @@ function renderReview(area,reviews){
         <p>${esc(t.reasons.join(" · "))}</p>
         ${(t.screens||[]).map(s=>`<p>${esc(s.name)} · ${esc(s.phase)}　首次 ${esc(clock(s.first_at))}
           按 ${price(s.first_price)} 元筛出 · ${esc(s.state)}。收盘原判单独核对。</p>`).join("")}
+        ${(t.intraday_signals||[]).map(s=>`<p>盘中信号 ${esc(s.signal_id.slice(0,10))} · 第 ${s.version} 版 · ${esc(s.state)}
+          <br>原判 ${esc(clock(s.first_at))} · ${price(s.first_price)} 元 · 低于 ${price(s.invalid_below_cny)} 元失效
+          <br>${esc(s.reasons.join(" · "))}</p>`).join("")}
         <p>原计划 · ${esc(t.plan)}${t.event_hold?" · 后续风险待复核，暂停适用":""}</p>
         <details><summary>当日依据与风险</summary>
           ${(t.screens||[]).map(s=>`<p>${esc(s.name)} · 原第 ${s.first_rank} 名 · ${esc(s.first_reasons.join(" · "))}</p>`).join("")}

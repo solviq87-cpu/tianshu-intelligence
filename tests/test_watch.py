@@ -1,15 +1,20 @@
 """Local-only, fictitious declaration and timed observations."""
 from contextlib import closing
 from datetime import datetime, timedelta
+from decimal import Decimal, localcontext
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
-from tests.test_session import A, packet
+from tests.test_session import A, BATCH, packet
 from tests.test_session_proof import proof_fixture
 from tests.test_tracking import sample, tracking_fixture
 from tianshu.archive import backup, save
+from tianshu.facts import _canonical
+from tianshu.positions import reentry_ready
 from tianshu.session_store import ingest_session
 from tianshu.tracking import public_tracking, save_tracking
 
@@ -44,6 +49,101 @@ class WatchTests(TestCase):
 
     def alerts(self, db=None):
         return [a for a in public_tracking(db or self.db, self.now, False)["alerts"] if a.get("intraday")]
+
+    def policy(self):
+        # Fictitious measurements only; production has no default time or band.
+        return dict(version="private-reentry", evidence_ref="private-measurement",
+                    measured_at=self.now.isoformat(), cooldown_seconds=4, hysteresis_cny=Decimal("2.00"))
+
+    def revise(self, policy):
+        change = self.change | dict(change_id="new", effective_at=self.now.isoformat(),
+                                   known_at=self.now.isoformat(), watch=self.change["watch"] | {"reentry": policy})
+        del change["position"]
+        save_tracking(self.db, change, self.now)
+
+    def test_unmeasured_chatter_and_batch_switch_do_not_rearm_one_direction(self):
+        for price in (107, 108, 107, 108):
+            self.step(price)
+        self.assertEqual(len(self.alerts()), 1)
+        for price in (107, 108):
+            self.now += timedelta(seconds=1)
+            current = tick(self.snapshot, self.now, price)
+            self.snapshot, self.permit = json.loads(json.dumps([current, self.permit]).replace(BATCH, "next"))
+            ingest_session(self.db, self.snapshot, self.permit, self.now)
+        self.assertEqual(len(self.alerts()), 1)
+        with closing(sqlite3.connect(self.db)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM watch_ticks WHERE kind='suppressed_above'")
+                             .fetchone()[0], 2)
+
+    def test_measured_crossing_requires_cooldown_and_a_new_excursion_after_a_denial(self):
+        self.revise(self.policy())
+        # The first retreat reaches the band too soon. The second is too shallow.
+        for price in (105, 108, 106, 108, 107, 108, 106, 107):
+            self.step(price)
+        self.assertEqual(len(self.alerts()), 1)
+        restored = self.db.with_name("restore.sqlite")
+        backup(self.db, restored)
+        self.step(108)
+        ingest_session(restored, self.snapshot, self.permit, self.now)
+        self.assertEqual(self.alerts(), self.alerts(restored))
+        for price in (100, 101, 100, 102, 100):
+            self.step(price)
+        alerts = self.alerts()
+        self.assertEqual([a["kind"] for a in alerts], ["below", "below", "above", "above"])
+        self.assertEqual(len({a["alert_id"] for a in alerts}), 4)
+        self.assertNotIn("private-", json.dumps(public_tracking(self.db, self.now, False)))
+
+    def test_conflict_clears_a_prior_reset_but_not_the_last_trigger(self):
+        self.revise(self.policy())
+        for price in (107, 108, 105):
+            self.step(price)
+        self.step(106, at=self.now)
+        self.step(107)
+        self.step(108)
+        self.assertEqual(len(self.alerts()), 1)
+        self.step(106)
+        self.step(108)
+        self.assertEqual(len(self.alerts()), 2)
+
+    def test_delayed_receipts_cannot_shorten_either_clock(self):
+        self.revise(self.policy())
+        start = self.now
+        self.step(107)
+        self.now += timedelta(seconds=2)
+        self.step(108, at=start + timedelta(seconds=2))  # first alert at local second 4
+        self.step(106)
+        self.step(108)  # 4 source seconds, only 2 local
+        self.assertEqual(len(self.alerts()), 1)
+        self.step(106)
+        self.now += timedelta(seconds=1)
+        self.step(108, at=start + timedelta(seconds=8))  # second alert at local second 9
+        self.step(106)
+        self.now += timedelta(seconds=2)
+        self.step(108, at=start + timedelta(seconds=11))  # 4 local seconds, only 3 source
+        self.assertEqual(len(self.alerts()), 2)
+
+    def test_rule_validation_and_exact_currency_and_clock_boundaries(self):
+        for bad in (None, dict(), self.policy() | {"hysteresis_cny": 0}, self.policy() | {"version": "未知"},
+                    self.policy() | {"cooldown_seconds": True}, self.policy() | {"evidence_ref": " "},
+                    self.policy() | {"measured_at": (self.now + timedelta(seconds=1)).isoformat()}):
+            with self.subTest(policy=bad), self.assertRaises(ValueError):
+                self.revise(bad)
+        with localcontext() as ctx:
+            ctx.prec = 4
+            at = self.now + timedelta(seconds=4)
+            self.assertTrue(reentry_ready(self.policy(), "above", 108, self.now, 106, at))
+            self.assertFalse(reentry_ready(self.policy(), "above", 108, self.now, "106.000000000001", at))
+            early = at - timedelta(microseconds=1)
+            self.assertFalse(reentry_ready(self.policy(), "below", 100, self.now, 102, early))
+
+    def test_existing_crossing_is_preserved_but_does_not_repeat_on_upgrade(self):
+        # Emulate the previous quote-only serialization, including its original digest.
+        with patch("tianshu.watch._canonical", side_effect=lambda data: _canonical(data["sample"])):
+            self.step(107)
+            self.step(108)
+        self.step(107)
+        self.step(108)
+        self.assertEqual(len(self.alerts()), 1)
 
     def test_replays_and_restart_retain_each_distinct_crossing_without_external_actions(self):
         self.assertEqual(self.alerts(), [])

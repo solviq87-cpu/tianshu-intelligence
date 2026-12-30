@@ -10,6 +10,7 @@ import stat
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _reject_constant, _source_id, _unique_object
+from .collection_state import RequestPending
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, _text
 from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source,
@@ -190,7 +191,9 @@ class _Round:
             _check(previous == (current,), "读取期间已更换盘中批次，不写入迟到结果")
         _check(_latest(con)[4] == expected and _state(con, self.scope)[1] == self.digest,
                "本机调度期间当前批次或记录已切换")
-        self.stats.update(checked_at=now.isoformat(), coverage=self.view["coverage"], circuits={
+        from .session_selection import apply_signals
+        apply_signals(con, self.view, now)
+        self.stats.update(formal=self.view["formal"], checked_at=now.isoformat(), coverage=self.view["coverage"], circuits={
             k: dict(state=_circuit(v, self.policy, now), consecutive=v["consecutive"],
                     reason=v["reason"], source=self.routes[k]["source"]) for k, v in self.data["circuits"].items()})
         self.data.update(capture=expected, checked_at=now.isoformat(), summary=self.stats)
@@ -321,7 +324,7 @@ class _Round:
         arrivals, events, screens = defaultdict(list), [], []
         if not isinstance(packets, (list, tuple)):
             self.stats["rejected"] += 1
-            return arrivals, None
+            return arrivals, []
         pair = self.routes[route]
         requested = set(requested)
         for packet in packets:
@@ -334,6 +337,7 @@ class _Round:
                 if packet["entity_id"] == "CN:market:A":
                     _check(route == "primary" and _millis(now - receipt) < self.policy["timeout_ms"],
                            "原筛选来源或时效不符")
+                    _check(isinstance(payload.get("kind"), str), "缺少原筛选类型")
                     screens.append(packet)
                     continue
                 item = dict(pair, trade_date=self.scope[0], batch_id=self.scope[1],
@@ -354,15 +358,28 @@ class _Round:
             except _MALFORMED:
                 self.stats["rejected"] += 1
         self._events(events)
-        if len(screens) > 1:
-            self.stats["rejected"] += len(screens)
-        return arrivals, screens[0] if len(screens) == 1 else None
+        # Different strategies can arrive with the very same print. Preserve
+        # receipt order, rejecting conflicting copies of a single publication.
+        groups = defaultdict(list)
+        for item in screens:
+            groups[item["payload"]["kind"], _utc(item["source_time"])].append(item)
+        accepted = []
+        for copies in groups.values():
+            if any(item != copies[0] for item in copies[1:]):
+                self.stats["rejected"] += len(copies)
+            else:
+                accepted.append(copies[0])
+                self.stats["discarded"] += len(copies) - 1
+        return arrivals, accepted
 
     def _pull(self, fetch, route, entities):
         start = self.now()
         reason, packets = None, []
         try:
             packets = fetch(route, entities.copy())
+        except RequestPending:
+            # The reader has not issued a request. No failure, fallback or probe.
+            raise
         except ConnectionRefusedError:
             reason = "rate_limit"
         except OSError:
@@ -375,16 +392,18 @@ class _Round:
         if reason == "timeout":
             self.stats["cancelled"] += len(entities)
         if reason:
-            return defaultdict(list), None, reason
-        arrivals, screen = self._incoming(packets, route, now, requested=entities, since=start)
-        if screen is not None and arrivals:
+            return defaultdict(list), [], reason
+        arrivals, screens = self._incoming(packets, route, now, requested=entities, since=start)
+        current = []
+        for screen in screens:
             # A completed scan may ride with newer ticks. Bind it to the receipts
             # already on file before those ticks advance the current projection.
             captured = parse_timestamp(screen["source_time"])
-            if all(entry[1] > captured for group in arrivals.values() for entry in group):
+            if arrivals and all(entry[1] > captured for group in arrivals.values() for entry in group):
                 self._screen(screen)
-                screen = None
-        return arrivals, screen, None
+            else:
+                current.append(screen)
+        return arrivals, current, None
 
     def _batch(self, lane, route, entities, arrivals, fetch=None):
         now = self.now()
@@ -400,7 +419,7 @@ class _Round:
         if not entities:
             return
         if fetch is not None:
-            arrivals, screen, failure = self._pull(fetch, route, entities)
+            arrivals, screens, failure = self._pull(fetch, route, entities)
             now = self.now()
         touched, errors, packets, receipts = [], {}, [], []
         for entity in entities:
@@ -448,6 +467,10 @@ class _Round:
                 break
         if not touched:
             return
+        if fetch is not None and route == "primary":
+            # A subsequent wait must resume after the last attempted group,
+            # never after the planned end of the queue.
+            self.data["after"] = self.data["after"] | {lane: touched[-1]}
         if packets:
             trial = self.snapshot | dict(as_of=now.isoformat(), observations=self.snapshot["observations"] + packets)
             try:
@@ -484,8 +507,9 @@ class _Round:
             received_time=max(receipts).isoformat() if receipts else None,
             oldest_age_ms=_millis(now-min(receipts)) if receipts else None))
         self._commit(packets, now)
-        if fetch is not None and screen is not None:
-            self._screen(screen)
+        if fetch is not None:
+            for screen in screens:
+                self._screen(screen)
 
     def run(self, inbox=None, *, fetch=None, events=()):
         if fetch is None:
@@ -495,8 +519,8 @@ class _Round:
             self.stats.update(active=True, screens=0)
             self.originals = {_original(p) for p in self.snapshot["observations"]
                               if p["payload"] and p["quality"] == "available"}
-            arrivals, screen = self._incoming(events, "primary", self.now())
-            if screen is not None:
+            arrivals, screens = self._incoming(events, "primary", self.now())
+            for screen in screens:
                 self._screen(screen)
         now = self.now()
         self.view = analyze_session(self.snapshot, self.permit, now, history=self.history)
@@ -513,20 +537,29 @@ class _Round:
                    if e not in retired or parse_timestamp(until) > parse_timestamp(retired[e])}
         schedule = self.budget | dict(after=self.data["after"], failures=failures, in_flight=pending)
         plan = _refresh(self.view["rows"], schedule, now)
-        self.data["after"] = plan["after"]
+        if fetch is None:
+            self.data["after"] = plan["after"]
         retired.update(dict.fromkeys(plan["cancelled"], now.isoformat()))
         self.stats.update(waiting=plan["waiting"], backoff=plan["backoff"], cancelled=len(plan["cancelled"])
                           + self.stats["cancelled"])
         selected = {entity for batch in plan["batches"] for entity in batch["entities"]}
-        for batch in plan["batches"]:
-            for route in self.routes:
+        deferred = None
+        try:
+            for batch in plan["batches"]:
                 entities = [e for e in batch["entities"] if e not in plan["cancelled"]]
-                self._batch(batch["lane"], route, entities, arrivals, fetch)
+                for route in self.routes:
+                    self._batch(batch["lane"], route, entities, arrivals, fetch)
+        except RequestPending as wait:
+            deferred = wait
+        else:
+            self.data["after"] = plan["after"]
         covered = {entity for batch in self.stats["batches"] for entity in batch["entities"]}
         self.stats["waiting"] = sorted(set(plan["waiting"]) | (selected - covered))
         final = self.now()
         self.view = analyze_session(self.snapshot, self.permit, final, history=self.history)
         self._commit([], final)
+        if deferred is not None:
+            raise deferred
         return self.stats
 
 
@@ -551,6 +584,9 @@ def refresh_source(db, policy, fetch, *, clock=None, events=()):
         _check(not any(_source_id(v) in independent for pair in cycle.routes.values() for v in pair.values()),
                "行情来源不得复用独立校时或核对名册的上游")
         return cycle.run(fetch=fetch, events=events)
+    except RequestPending:
+        # The scheduler persists the reader's actual due time across restarts.
+        raise
     except (KeyError, OSError, TypeError, AttributeError, ArithmeticError, RecursionError) as exc:
         raise ValueError("主动采集参数或回包不符") from exc
 

@@ -122,8 +122,8 @@ async function workspacePage(url,display,refresh=false,saved=null){
     // Do not stretch a server deadline in data saver mode. The daily timer
     // already reloads this view if it is due first.
     const due=started+data?.refresh_after_ms;
-    if(url==="/api/outbox" && Number.isFinite(due) && due<nextRead){
-      const delay=Math.min(2147483647,Math.max(1,due-Date.now()));
+    if((url==="/api/outbox"||url==="/api/session") && Number.isFinite(due) && due<nextRead){
+      const delay=Math.min(interval>0?interval:2147483647,Math.max(1,due-Date.now()));
       workspaceTimer=setTimeout(()=>workspacePage(url,display,true),delay);
     }else if(interval>0)workspaceTimer=setTimeout(()=>workspacePage(url,display,true),conserve()?interval*3:interval);
   }catch{
@@ -340,6 +340,7 @@ function followArchive(heads,resume=null){
   const changed=heads.tape!==previous?.tape;
   if(section==="home")refreshLaterPrices?.(changed);
   if(section==="overview"&&(changed||recheckPulse))summarizeSession(run);
+  if(changed&&section==="outbox")workspacePage("/api/outbox",renderOutbox,true);
   if(changed&&!workspaceTimer){
     if(section==="session")workspacePage("/api/session",renderSession,true);
     if(section==="lookup"&&lookupScope==="session")render(rememberPage());

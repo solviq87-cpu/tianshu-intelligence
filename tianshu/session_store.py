@@ -6,7 +6,7 @@ from decimal import Decimal
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
 from .journal import _transaction, _utc
-from .facts import _canonical, _check, _fingerprint
+from .facts import _canonical, _check, _fingerprint, traded_scope
 from .session import _EVENTS, _reading, analyze_session
 from .session_receipt import _decode, last_refresh
 
@@ -108,6 +108,8 @@ def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None):
                 return False
             prior, rights = _decode(prev)
             _check(cutoff > prev[3], "拒绝用较早盘中批次覆盖新记录")
+            _check(rights.get("signal_policy") == permit.get("signal_policy"),
+                   "同批不能事后补设、改写或删除盘中触发与失效依据")
             # A new capture is cumulative. A missing response cannot delete a
             # previous conflict, a halt or the reason for leaving a focus list.
             _check(set(map(_fingerprint, prior["observations"])) <=
@@ -139,10 +141,13 @@ def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None):
                 view = analyze_session(snapshot, permit, now, history=history)
         con.execute("INSERT INTO captures VALUES(?,?,?,?,?,?)",
                     (*scope, cutoff, digest, _canonical([snapshot, permit])))
+        screen = None
         if "screen" in snapshot:
             from .session_selection import capture_screen
-            capture_screen(con, snapshot, permit, view, now, digest)
+            screen = capture_screen(con, snapshot, permit, view, now, digest)
         if view["mode"] == "intraday":
+            from .session_selection import update_signals
+            update_signals(con, snapshot, permit, view, screen, now, digest)
             from .watch import capture_watch
             capture_watch(con, view, now, digest)
         if on_commit is not None:
@@ -165,7 +170,13 @@ def capture_closing(con, db, run, now, *, packet, received, upstream, permit):
     rows = {row["entity_id"]: row for row in run["rows"]}
     daily = permit["master"]["securities"]
     stocks = master["securities"]
-    _check(stocks.keys() >= daily.keys() == rows.keys(), "收盘名册缺少本批证券")
+    _check(stocks.keys() >= daily.keys() and traded_scope(permit["master"]).keys() == rows.keys(),
+           "收盘名册缺少本批证券")
+    for key in daily.keys() - rows.keys():
+        _check(not stocks[key]["tradable"]
+               and (daily[key]["trade_status"] != "suspended" or stocks[key]["trade_status"] == "suspended")
+               and all(stocks[key][k] == daily[key][k] for k in ("name", "sector", "is_st")),
+               "未交易证券与收盘名册矛盾")
     rights = dict(permit, mode="intraday", calendar=calendar, master=master)
     data = dict(mode="intraday", trade_date=day, batch_id=batch, observations=[])
     if _exists(con):
@@ -178,7 +189,7 @@ def capture_closing(con, db, run, now, *, packet, received, upstream, permit):
                    and all(old[k] == rights[k] for k in rights if k not in ("calendar", "master"))
                    and parse_timestamp(old["master"]["known_at"]) <= parse_timestamp(master["known_at"]),
                    "当日盘中批次、规则、许可或名册时序不一致")
-            for key in ("market_roster", "clock_policy"):
+            for key in ("market_roster", "clock_policy", "signal_policy"):
                 if key in old:
                     rights[key] = old[key]
             data.pop("screen", None)
@@ -195,7 +206,7 @@ def capture_closing(con, db, run, now, *, packet, received, upstream, permit):
     seen = set()
     for item in items:
         key, p = item["entity_id"], item["payload"]
-        _check(key not in seen and "received_time" not in item and item["quality"] == "available"
+        _check(key in rows and key not in seen and "received_time" not in item and item["quality"] == "available"
                and item["source"] == calendar["source"] and p["upstream"] == upstream
                and p["kind"] == "close" and p["price_cny_unadjusted"] == Decimal(rows[key]["price"])
                and parse_timestamp(p["valid_until"]) > cutoff, "收盘来源、价格、时效或封板记录冲突")

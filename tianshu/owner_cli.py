@@ -49,6 +49,10 @@ def confirm_tracking(db, data):
     if "watch" in data:
         watch = data["watch"]
         print("关注" if watch["active"] else "取消关注", "上穿", watch["above"], "下穿", watch["below"])
+        if policy := watch.get("reentry"):
+            print("盘中同向重入需冷却", policy["cooldown_seconds"], "秒，反向价差至少", policy["hysteresis_cny"], "元")
+        elif watch["above"] is not None or watch["below"] is not None:
+            print("未设置实测重入参数，同日同向不重复提醒，穿越已设的反向阈值后另计。")
     if "position" in data:
         pos = data["position"]
         print("状态", {"held": "持有", "closed": "已平仓", "unknown": "待核"}[pos["status"]],

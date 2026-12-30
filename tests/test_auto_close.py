@@ -2,18 +2,21 @@
 from contextlib import closing
 from copy import deepcopy
 from datetime import timedelta
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.test_collection import inputs
 from tests.test_review import with_next
 from tianshu.archive import list_runs
 from tianshu.auto_close import auto_close
 from tianshu.operations import operations_status, verify_archive
 from tianshu.outbox import public_outbox
 from tianshu.review import public_reviews
+from tianshu.scheduler import run as schedule
 
 
 class AutomaticCloseTests(TestCase):
@@ -32,6 +35,93 @@ class AutomaticCloseTests(TestCase):
 
     def collect(self, **options):
         return auto_close(self.db, self.permit, self.fetch, clock=lambda: self.now, **options)
+
+    def mixed_master(self):
+        data, ref = self.sources["daily"], self.sources["reference"]
+        stocks = self.permit["master"]["securities"]
+        normal, = stocks
+        warning, suspended, empty = "SZ:stock:990098", "SZ:stock:990097", "SZ:stock:990096"
+        stocks[warning] = dict(stocks[normal], name="ST合成", is_st=True)
+        stocks[suspended] = dict(stocks[normal], name="合成甲", trade_status="suspended", tradable=False)
+        stocks[empty] = dict(stocks[normal], name="合成乙", trade_status="no_trade", tradable=False,
+                             volume_shares=0, amount_cny=0, evidence_ref="unit-zero-volume")
+        quote = deepcopy(data["observations"][0])
+        quote["entity_id"] = quote["payload"]["entity_id"] = warning
+        quote["payload"]["close_cny_unadjusted"] = ref["closes"][warning] = 98
+        ref["reference_closes"][warning] = 100
+        data["observations"].append(quote)
+        data["evidence"].append(dict(data["evidence"][0], entity_id=warning, name="ST合成", is_st=True))
+        market = data["market"]
+        del market["scores"]["breadthScore"]
+        breadth = market["breadth"] = deepcopy(market["next_session"])
+        facts = breadth["payload"]
+        del facts["calendar"], facts["securities"]
+        facts.update(evidence_ref="unit-market-scope", universe_size=10, qualified_observed=8,
+                     qualified_up=4, qualified_down=4, qualified_flat=0)
+        return normal, warning, suspended, empty
+
+    def test_daily_scheduler_preserves_exclusions_and_independent_market_denominator(self):
+        normal, warning, suspended, empty = self.mixed_master()
+        plan, replies, at = inputs("https://example.invalid/")
+        ref = self.sources["reference"]
+        replies["context"]["master"] = self.permit["master"]
+        replies["daily"]["snapshot"] = self.sources["daily"]
+        replies["reference"].update(closes=ref["closes"], reference_closes=ref["reference_closes"])
+
+        def download(url, *_):
+            kind = url.path[1:]
+            self.requests.append(kind)
+            return json.dumps(replies[kind]).encode()
+
+        with patch("tianshu.collection._download", download):
+            def cycle():
+                return schedule(self.db, plan, once=True, clock=lambda: at)["close"]
+
+            self.assertEqual(cycle()["state"], "new")
+            self.assertEqual(cycle()["state"], "complete")
+        self.assertEqual(self.requests, ["context", "daily", "reference"])
+        saved, = list_runs(self.db, at)
+        self.assertEqual(json.loads(saved["session_evidence"])[1], self.permit["master"])
+        self.assertEqual({r["entity_id"]: r["reason"] for r in saved["excluded"]},
+                         {suspended: "停牌", empty: "全天无成交"})
+        self.assertEqual({r["entity_id"]: (r["status"], r["notification"]) for r in saved["rows"]},
+                         {normal: ("eligible", "待审核"), warning: ("blocked", "不发送")})
+        self.assertEqual((saved["breadth"]["qualified_observed"], saved["breadth"]["universe_size"]), (8, 10))
+        review, = public_reviews(self.db, at, False)
+        self.assertEqual(review["coverage"]["total"], 2)
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_exclusion_requires_its_own_proof_before_collection(self):
+        _, _, suspended, empty = self.mixed_master()
+        master = self.permit["master"]
+        for entity, change in ((suspended, {"tradable": True}), (empty, {"amount_cny": 1}),
+                               (empty, {"volume_shares": False}), (empty, {"evidence_ref": ""}),
+                               (empty, {"trade_status": "unknown"})):
+            with self.subTest(change=change), patch.dict(master["securities"][entity], change):
+                with self.assertRaises(ValueError):
+                    self.collect()
+        with patch.dict(master, known_at="2026-09-30T14:59:59+08:00"), self.assertRaises(ValueError):
+            self.collect()
+        self.assertFalse(self.requests)
+        self.assertFalse(self.db.exists())
+
+    def test_traded_stock_cannot_disappear_or_be_replaced_by_an_exclusion(self):
+        _, warning, _, empty = self.mixed_master()
+        for failure in ("omit", "substitute", "reference", "coverage"):
+            data, ref = deepcopy((self.sources["daily"], self.sources["reference"]))
+            if failure == "omit":
+                data["observations"].pop()
+                data["evidence"].pop()
+                del ref["closes"][warning], ref["reference_closes"][warning]
+            elif failure == "substitute":
+                data["observations"][-1]["entity_id"] = empty
+            elif failure == "reference":
+                ref["closes"][empty] = ref["reference_closes"][empty] = 100
+            else:
+                data["market"]["breadth"]["payload"]["universe_size"] = 8
+            with self.subTest(failure=failure), self.assertRaises(ValueError):
+                auto_close(self.db, self.permit, {"daily": data, "reference": ref}.__getitem__, clock=lambda: self.at)
+        self.assertFalse(self.db.exists())
 
     def test_commit_selects_freezes_review_and_never_repeats_source_reads(self):
         original = deepcopy(self.sources)

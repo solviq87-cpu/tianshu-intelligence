@@ -84,8 +84,9 @@ class SystemPicks(TestCase):
                 candidate[key] = None
                 self.assertEqual(selected(*data)[:2], ([], 6))
         run, packet, short = fixture(90)
-        packet["payload"]["candidates"]["items"][0]["name"] = run["rows"][0]["name"] = "*ST样本"
-        self.assertEqual(selected(run, packet, short)[:2], ([], 0))
+        for name in ("*ST样本", "ＤＲ*ST样本"):
+            packet["payload"]["candidates"]["items"][0]["name"] = run["rows"][0]["name"] = name
+            self.assertEqual(selected(run, packet, short)[:2], ([], 0))
 
     def test_only_a_reconciled_zero_is_zero(self):
         run, packet, short = fixture()

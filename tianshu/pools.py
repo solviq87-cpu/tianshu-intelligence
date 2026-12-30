@@ -63,7 +63,7 @@ def _quant(rows, priors, at):
             change = Fraction(row["price"]) / Fraction(row["prior"]) - 1
             count = len(reasons)
             parts = facts[0].get("score_adjustments")
-            member = _member(row, reasons) | dict(formal=False, hits=count)
+            member = _member(row, reasons) | dict(hits=count)
             if parts:
                 from .auction import smooth_score
                 raw = count * 20 + float(change * 100) + sum(parts.values())
@@ -99,7 +99,7 @@ def _fourteen(rows):
             continue
         rate = (200 * count + known) // (2 * known)
         item = _member(row, [f"满足 {count} 项，可判定 {known} 项，命中率 {rate}%", *names])
-        matches.append((count, rate, item | dict(hits=count, known=known, rate=rate, formal=False)))
+        matches.append((count, rate, item | dict(hits=count, known=known, rate=rate)))
     matches.sort(key=lambda item: (-item[0], -item[1], item[2]["entity_id"][-6:]))
     return [m for _, _, m in matches[:12]], gaps
 
@@ -107,7 +107,7 @@ def _fourteen(rows):
 def _trend(rows, name, roster=None):
     """V6_BO server.js 3590–91, 6130–31, 6185–98. Never rank by signal score."""
     hits, gaps = [], 0
-    if roster is not None and name != "稳态上行":
+    if roster is not None:
         index = {row["entity_id"]: row for row in rows}
         rows = [index[key] for key in roster]
     for row in rows:
@@ -116,7 +116,7 @@ def _trend(rows, name, roster=None):
             gaps += 1
         elif matches[0]["hit"] is True:
             fact = matches[0]
-            member = _member(row, fact["reasons"]) | dict(formal=False)
+            member = _member(row, fact["reasons"])
             turnover = Fraction(fact.get("two_day_turnover", "0"))
             if name == "趋势轨道":
                 key = (-fact["trend_score"], -fact["flow_rank"], -turnover)
@@ -133,7 +133,7 @@ def _trend(rows, name, roster=None):
     return [m for _, m in hits[:limit]], gaps
 
 
-def _session_members(rows, session, name):
+def _session_members(rows, session, name, cutoff):
     source = {r["entity_id"]: r for r in session["rows"]}
     if len(source) != len(session["rows"]):
         raise ValueError("盘中证据重复")
@@ -160,11 +160,18 @@ def _session_members(rows, session, name):
         focused = name == "重点跟踪"
         kinds = ("focus_in", "focus_out") if focused else ("move",)
         events = [e for e in item["events"] if e["kind"] in kinds]
-        reasons = [f"{e['source_time']} {e['reason']}（{'有效' if e['active'] else '已失效'}）" for e in events]
-        if focused and item["focus"]:
-            hits.append(_member(row, reasons or ["本批已核关注名单"]))
-        elif not focused and events:
-            hits.append(_member(row, reasons))
+        # A session may predate the closing batch. Never prolong a trigger or
+        # revive an earlier focus_in after a later exit or expired re-entry.
+        valid = [e["active"] is True and bool(e.get("valid_until")) and cutoff < parse_timestamp(e["valid_until"])
+                 for e in events]
+        reasons = [f"{e['source_time']} {e['reason']}（{'有效' if ok else '已失效'}）"
+                   for e, ok in zip(events, valid)]
+        if (focused and item["focus"]) or (not focused and events):
+            member = _member(row, reasons or ["本批已核关注名单"])
+            current = (bool(valid) and valid[-1] and events[-1]["kind"] == "focus_in") if focused else any(valid)
+            member["active"] = (current and row["status"] == "eligible" and item.get("status") == "观察"
+                                and bool(item.get("valid_until")) and cutoff < parse_timestamp(item["valid_until"]))
+            hits.append(member)
         elif not focused:
             # A quote alone cannot establish a complete no-event history.
             gaps += 1
@@ -185,17 +192,18 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
     matches, gaps = _quant(rows, quant_priors or {}, run.get("as_of"))
     values["量化发现"] = matches[:50], gaps
     values["全部命中"] = matches, gaps
-    use_union = scan is not None and "flow_gate" in market["system_picks"]["payload"]["raw_scan"]
-    if not use_union:
+    # A standalone per-stock assessment has no scan scope. Once a raw scan
+    # is supplied, its missing gates cannot widen that scope to every row.
+    if scan is None:
         values["十四条件"] = _fourteen(rows)
-    for name in ("趋势轨道", "稳态上行", "小阳线"):
-        values[name] = _trend(rows, name, scan.get("prescreen") if scan else None)
+    values["稳态上行"] = _trend(rows, "稳态上行")
     if session is not None:
+        cutoff = parse_timestamp(run["as_of"])
         if (any(session[k] != run[k] for k in ("mode", "trade_date", "batch_id"))
-                or parse_timestamp(session["as_of"]) > parse_timestamp(run["as_of"])):
+                or parse_timestamp(session["as_of"]) > cutoff):
             raise ValueError("盘中池与日线的用途、交易日、批次或截止时间不符")
         for name in ("异动轨迹", "重点跟踪", "涨停图谱"):
-            values[name] = _session_members(rows, session, name)
+            values[name] = _session_members(rows, session, name, cutoff)
 
     if market and "relay" in market:
         if relay_reviews:
@@ -207,6 +215,13 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
     else:
         archives, annotations = relay_projections(run, session, relay_reviews, _member)
     values.update(archives)
+    roster = scan.get("prescreen") if scan is not None else None
+    for name in ("趋势轨道", "小阳线"):
+        if scan is not None and roster is None:
+            values[name] = [], len(rows)
+            annotations[name] = dict(reason="缺同批完整初筛名单，不能直接按逐股结果入池")
+        else:
+            values[name] = _trend(rows, name, roster)
     if scan is not None:
         # market.js:986 uses dashboard-view.js:422, not the owner's watch list.
         # Keep manual focus visible separately in the same session.
@@ -253,12 +268,13 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
             if field == "system_picks":
                 options["shortline"] = market.get("shortline")
             additions, labels = project(run, market[field], member=_member, **options)
-            breadth = run.get("breadth") or {}
-            if not breadth or breadth["qualified_observed"] != breadth["universe_size"]:
+            # market_receipt has already reconciled the traded set to the
+            # independent denominator. A standalone receipt cannot replace it.
+            if not run.get("breadth"):
                 additions, labels = missing(name, run, "本批尚未对齐全市场合格覆盖，未出完整名单")
             values.update(additions)
             annotations.update(labels)
-    if use_union:
+    if scan is not None:
         from .fourteen_scope import scope
         ids = None
         if ("published" in scan and "补涨链" in values and not values["补涨链"][1]

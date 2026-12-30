@@ -26,6 +26,8 @@ function renderMarket(batch){
     metric("风险拦截",v.blocked+" 只","观察 "+v.observed+" 只")+
     metric("收盘涨停 / 触板未封",v.limit_count?v.sealed+" / "+v.opened:"—",v.limit_count?"涨停价覆盖 "+v.limit_count+" 只":"无涨停价依据")+
     '</section></div>'+
+    (batch.excluded?.length?'<details class="panel data-panel"><summary>未进入当日核价的证券 · '+batch.excluded.length+' 只</summary>'+
+      batch.excluded.map(x=>'<p>'+esc(x.name)+' · '+esc(code(x))+' · '+esc(x.reason)+'</p>').join("")+'</details>':"")+
     (c?.indexes.length?'<section class="panel indexes">'+c.indexes.map(i=>metric(i.name,price(i.close)+" · "+i.pct+"%",moneyShort(i.amount))).join("")+'</section>':"")+
     '<section class="panel sector-panel"><div class="section-head"><h2>板块表现</h2><small>本批成分等权 · 不外推至全板块</small></div>'+
     (c?'<p class="muted">成分生效 '+esc(stamp(c.membership_at))+' · '+attribution(c)+'</p>':'')+

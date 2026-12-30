@@ -3,15 +3,19 @@
 from contextlib import closing
 from copy import deepcopy
 from datetime import timedelta
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
+from contracts.observation import parse_timestamp
 from tests.test_refresh import Clock, controls, seed
 from tests.test_session import A, B, C, DAY, packet, ts
 from tests.test_session_proof import proof_fixture
 from tests.test_session_selection import history, save_close, screen_fixture
+from tianshu.collection_state import RequestPending
 from tianshu.pool_archive import _previous
 from tianshu.refresh import check_refresh, public_refresh, refresh_source
 from tianshu.session_store import ingest_session, public_session
@@ -81,6 +85,130 @@ class ActiveRefreshTests(TestCase):
         self.assertEqual((stats["accepted"], stats["rejected"], stats["batches"][0]["status"]),
                          (3, 1, "zero_fields"))
         self.assertEqual(public_refresh(self.db, self.clock(), False), stats)
+
+    def test_scheduled_wait_preserves_prior_receipts_and_retries_the_unattempted_symbol_first(self):
+        data, permit, now = seed()
+        data.update(observations=[], focus=[])
+        data["refresh"].update(batch_size=1, limits=dict(market=2, focus=1, event=1))
+        ingest_session(self.db, data, permit, now)
+        due = self.clock.time + timedelta(milliseconds=500)
+
+        def wait(route, ids):
+            if ids == [A]:
+                return [self.quote(A)]
+            raise RequestPending(due)
+
+        with self.assertRaises(RequestPending) as caught:
+            self.process(wait)
+        self.assertEqual(caught.exception.due, due)
+        self.assertEqual(self.calls, [("primary", [A]), ("primary", [B])])
+        stats = public_refresh(self.db, self.clock(), False)
+        self.assertEqual((stats["accepted"], stats["waiting"], stats["backoff"]), (1, [B, C], []))
+        self.assertEqual([b["status"] for b in stats["batches"]], ["ok"])
+        self.assertTrue(all(c["consecutive"] == 0 for c in stats["circuits"].values()))
+        self.assertEqual([r["price"] for r in public_session(self.db, self.clock(), False)["rows"]],
+                         ["101", None, None])
+        self.clock.time = due
+        self.calls.clear()
+        self.assertEqual(self.process(lambda r, ids: [self.quote(ids[0])])["accepted"], 2)
+        self.assertEqual(self.calls, [("primary", [B]), ("primary", [C])])
+
+    def native_plan(self):
+        from tests.test_auto_session import live_profile
+        from tianshu.ths_schedule import ENDPOINTS, HOST
+
+        data, permit, _ = seed()
+        data.update(focus=[])
+        data["refresh"].update(batch_size=1, limits=dict(event=0, focus=0, market=3))
+        plan = live_profile("https://offline.invalid/", data, permit)
+        plan["financial_api"] = dict(key_file="/not-read", valid_seconds=600, auction=False)
+        plan["routes"]["primary"].update(url=ENDPOINTS["primary"], source=HOST, upstream=HOST, min_interval_ms=500)
+        plan["sources"].append(HOST)
+        return plan, permit
+
+    def test_native_wait_obeys_shared_budget_and_survives_restart_before_deadline(self):
+        from tianshu.collection import Reader
+        from tianshu.scheduler import run
+        from tianshu.ths_schedule import HOST
+
+        plan, permit = self.native_plan()
+        reader = Reader(self.db, plan, self.clock)
+        last = self.clock.time
+        reader.state["budgets"][HOST] = dict(count=1, last=last.isoformat())
+        reader.save()
+
+        def metadata(url, *args, **kw):
+            self.assertEqual(url.path, "/context")
+            return json.dumps({k: permit[k] for k in ("calendar", "master")}).encode()
+
+        with (patch("tianshu.collection._download", side_effect=metadata) as calls,
+              patch("tianshu.ths_schedule.credential", side_effect=AssertionError)):
+            for _ in range(2):
+                job = run(self.db, plan, clock=self.clock, once=True)["session"]
+                self.assertEqual(job["state"], "waiting")
+                self.assertEqual(parse_timestamp(job["next"]), last + timedelta(milliseconds=500))
+            self.assertEqual(calls.call_count, 1)
+        self.assertEqual(Reader(self.db, plan, self.clock).state["budgets"][HOST]["count"], 1)
+        stats = public_refresh(self.db, self.clock(), False)
+        self.assertEqual((stats["batches"], stats["waiting"], stats["backoff"]), ([], [A, B, C], []))
+
+    def test_spent_native_quota_is_not_a_short_interval_wait(self):
+        from tianshu.collection import Reader
+        from tianshu.scheduler import run
+        from tianshu.ths_schedule import HOST
+
+        plan, permit = self.native_plan()
+        del plan["routes"]["fallback"]
+        plan["intraday"]["trip_after"] = 1
+        reader = Reader(self.db, plan, self.clock)
+        used = plan["routes"]["primary"]["daily_limit"]
+        reader.state["budgets"][HOST] = dict(count=used, last=self.clock.time.isoformat())
+        reader.save()
+        metadata = json.dumps({k: permit[k] for k in ("calendar", "master")}).encode()
+        with (patch("tianshu.collection._download", return_value=metadata) as calls,
+              patch("tianshu.ths_schedule.credential", side_effect=AssertionError)):
+            job = run(self.db, plan, clock=self.clock, once=True)["session"]
+        self.assertEqual((job["state"], calls.call_count), ("partial", 1))
+        self.assertEqual(Reader(self.db, plan, self.clock).state["budgets"][HOST]["count"], used)
+        stats = public_refresh(self.db, self.clock(), False)
+        self.assertEqual(stats["batches"][0]["status"], "rate_limit")
+        self.assertEqual(stats["circuits"]["primary"]["state"], "熔断")
+
+    def test_one_generic_batch_preserves_source_clocks_and_local_receipt(self):
+        from tests.test_auto_session import live_profile, wire
+        from tianshu.scheduler import run
+
+        snapshot, permit, _ = proof_fixture()
+        snapshot.update(focus=[])
+        snapshot["refresh"].update(batch_size=3, limits=dict(market=3, focus=1, event=1))
+        plan = live_profile("https://offline.invalid/", snapshot, permit)
+        del plan["routes"]["fallback"]
+        stamps = ("10:00:01", "09:59:00", "09:55:00")
+
+        def fetch(url, query, *args):
+            if url.path == "/context":
+                context = {k: permit[k] for k in ("calendar", "master", "market_roster")}
+                return json.dumps(dict(context, clock_samples=snapshot["clock_samples"])).encode()
+            self.assertEqual((url.path, query["entity_id"]), ("/primary", [A, B, C]))
+            values = [wire(self.quote(k, stamp=t)) for k, t in zip(query["entity_id"], stamps)]
+            if bad:
+                values[1]["source_time"] = None
+                values[2]["received_time"] = ts("10:00:01")
+            return json.dumps(values).encode()
+
+        for bad in (False, True):
+            db = self.db.with_name(f"generic-{bad}.sqlite")
+            with patch("tianshu.collection._download", side_effect=fetch) as calls:
+                job = run(db, plan, clock=self.clock, once=True)["session"]
+            self.assertEqual(calls.call_count, 2)
+            self.assertEqual((job["accepted"], job["rejected"]), (1, 2) if bad else (3, 0))
+            view = public_session(db, self.clock(), False)
+            self.assertEqual(view["coverage"]["market"]["covered_10m"], not bad)
+            self.assertEqual(view["coverage"]["timely"], 1)
+            if not bad:
+                self.assertEqual([r["source_time"] for r in view["rows"]], list(map(ts, stamps)))
+                self.assertEqual(len({r["received_time"] for r in view["rows"]}), 1)
+            self.assertFalse(view["formal"])
 
     def test_rate_limit_backoff_and_small_probe_use_original_scheduler_after_restart(self):
         data, permit, now = seed()

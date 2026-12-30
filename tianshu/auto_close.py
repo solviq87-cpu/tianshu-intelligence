@@ -6,11 +6,11 @@ from pathlib import Path
 from time import perf_counter_ns
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, STOCK, _source_id, normalized_id
+from tools.verify_daily import CHINA, _source_id, normalized_id
 from .archive import _checked_runs, daily_deadline, save
 from .evidence import project_evidence
 from .operations import _read, batch_guard, record_timings
-from .facts import _canonical, _check, _scheduled_closure, _simulated_source
+from .facts import _canonical, _check, _scheduled_closure, _simulated_source, traded_scope
 from .pipeline import _authorize, analyze
 from .pool_archive import check_pools
 from .review import _records
@@ -44,14 +44,7 @@ def _window(permit, now):
     for item in (calendar, master):
         _check(item["trade_date"] == permit["trade_date"] and item["source"] in permit["sources"]
                and parse_timestamp(item["known_at"]) <= now, "日历或名册尚未核准")
-    stocks = master["securities"]
-    _check(isinstance(stocks, dict) and stocks, "未提供本批证券名册")
-    for entity, stock in stocks.items():
-        _check(STOCK.fullmatch(entity)
-               and stock.keys() == {"name", "sector", "trade_status", "is_st", "tradable"}
-               and normalized_id(stock["name"]) and normalized_id(stock["sector"])
-               and type(stock["is_st"]) is bool and type(stock["tradable"]) is bool
-               and stock["trade_status"] == "traded", "本批证券身份或交易状态未核实")
+    traded_scope(master)
     return end
 
 

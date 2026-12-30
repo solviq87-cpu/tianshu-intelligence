@@ -12,6 +12,7 @@ from .notice_queue import (_LABELS, _entries, _present, capture_reviews, check_o
                            create_queue, record_change)
 from .notice_binding import TOPICS, action_id, active_binding, claimed_actions
 from . import notice_topics
+from .session_receipt import signal_chain
 
 _TRANSITIONS = {"派发中": {"accepted": "网关受理", "failed": "失败", "unknown": "状态未知"},
                 "网关受理": {"receipt": "实收证据已核", "failed": "失败", "unknown": "状态未知"},
@@ -115,11 +116,12 @@ def public_outbox(db, now, demo):
                 item["origin"] = origin
             latest[signal] = item
             result["items"].append(item)
+        result["items"].extend(_session_items(con, instant, steps))
         result["items"].extend(notice_topics.public_items(con, instant, binding, holds, claims, steps, legacy))
         result["items"].sort(key=lambda r: (r["known_at"], r["version"]), reverse=True)
         # Daily signals and their revisions already refresh with the stock view.
         # Only this page needs the local binding and optional subscription cutoffs.
-        due = [r["expires_at"] for r in result["items"] if "topic_id" in r
+        due = [r["expires_at"] for r in result["items"] if ("topic_id" in r or r.get("intraday"))
                and r["state"] in ("待审核", "已入队") and r["expires_at"] > instant]
         if binding:
             due.append(binding["valid_until"])
@@ -213,3 +215,35 @@ def _transition(con, signal_id, version, operation, now, policy=None, *, proof=N
     con.execute("UPDATE notice_status SET state=?,updated=?,proof=? WHERE event=?",
                 (next_state, instant, digest, event))
     return next_state
+
+
+def _session_items(con, instant, steps):
+    """Local review only. Never resolve an intraday key through a daily send route."""
+    latest = {}
+    items = []
+    rollback = False
+    if con.execute("SELECT 1 FROM sqlite_master WHERE name='capture_clock'").fetchone():
+        seen = con.execute("SELECT seen FROM capture_clock WHERE id=1").fetchone()
+        rollback = seen and seen[0] > instant
+    for s in signal_chain(con):
+        key = s["signal_id"]
+        if key in latest:
+            latest[key]["state"] = "已撤回" if s["kind"] in ("withdrawal", "risk") else "已被更新"
+        if s["known_at"] > instant:
+            continue
+        expired = s["expired"] or instant >= s["expires_at"]
+        state = "已过期" if expired else "暂停待核" if s["kind"] == "review" else "待审核"
+        if rollback and not expired:
+            state = "暂停待核"
+        if s["status"] == "收盘确认" and not expired:
+            state = "已复核"
+        details = {k: s[k] for k in ("entity_id", "trade_date", "version", "known_at", "expires_at", "reasons", "price")}
+        first = s["first"]
+        item = dict(details, signal_id=key, intraday=True, kind="盘中重新触发" if s["kind"] == "recovery" else "盘中" + _LABELS[s["kind"]], state=state,
+                    change=s["status"], first_price=first["price"], first_at=first["checked_at"],
+                    phase=first["phase"], name=first["security"], first_reasons=first["reasons"],
+                    invalid_below_cny=first["decision"]["invalid_below_cny"],
+                    last_state=None, timings=public_steps(steps.get(s["event"], {}), instant))
+        latest[key] = item
+        items.append(item)
+    return items

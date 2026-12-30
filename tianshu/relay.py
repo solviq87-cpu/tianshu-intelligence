@@ -293,9 +293,8 @@ def _missing(run, why):
 
 def prepare_relay(run, packet, *, session, histories):
     """Check the closing roster and derive the original mainline once per batch."""
-    source = market_receipt(run, packet, RELAY_SCAN_FIELDS)
-    breadth = run.get("breadth") or {}
-    if not source or not breadth or breadth["universe_size"] != breadth["qualified_observed"]:
+    source = market_receipt(run, packet, RELAY_SCAN_FIELDS, require_breadth=True)
+    if not source:
         return dict(reason="缺当日完整市场覆盖或收盘封板原序")
     p, rows, seals = source
     boards = _receipts(run, p, rows, seals, session, histories)

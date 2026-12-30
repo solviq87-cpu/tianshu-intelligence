@@ -16,6 +16,7 @@ from math import floor, fsum
 import re
 
 from contracts.observation import parse_timestamp
+from .facts import _count, complete_traded_scope
 from .research_rules import research
 
 
@@ -38,12 +39,6 @@ def _positive(x):
     if value is not None and value <= 0:
         raise ValueError("市值、参考前收和价格必须为正")
     return value
-
-
-def _count(x):
-    if x is not None and (type(x) is not int or not 0 <= x < 2**53):
-        raise ValueError("数量和连板数须为非负整数")
-    return x
 
 
 def _fmt(v):
@@ -565,11 +560,12 @@ class QuantRanks:
         self.sectors = {}
 
     def finish(self, run, relay):
-        breadth = run.get("breadth") or {}
         rows = run["rows"]
-        if not (breadth.get("qualified_observed") == breadth.get("universe_size") == len(rows)):
+        if not complete_traded_scope(run):
             return
-        if self.turnover and self.rates.keys() == {row["entity_id"] for row in rows}:
+        # Two-day turnover ranks require a rate for the entire universe.
+        # A non-trading day cannot stand in for a reported zero turnover.
+        if self.turnover and not run.get("excluded") and self.rates.keys() == {row["entity_id"] for row in rows}:
             ordered = sorted(self.rates.values(), reverse=True)
             boundary = ordered[min(100, len(ordered)) - 1]
             tied = len(ordered) > 100 and boundary == ordered[100]

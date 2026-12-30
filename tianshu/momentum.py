@@ -16,12 +16,14 @@ from fractions import Fraction
 from math import exp, log10
 import re
 
+from contracts.daily_eligibility import warning_name
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _quote_number
 from .facts import _check, _previous, _text
 from .auction import _Missing, _adjust, _need, _ordered, _points, smooth_score
+from .candidate_scan import MissingScan, intraday_scan, observed_bar
 from .daily_patterns import _count, _number, _positive
-from .pool_receipt import identities, market_receipt, missing, projection, sequence
+from .pool_receipt import identities, market_receipt, missing, projection, reviewed_members, sequence
 from .reserve import _reported_pct
 from .session import MOMENTUM_FIELDS, market_phase
 from .system_picks import _published
@@ -90,7 +92,8 @@ def momentum_prefilter(item, board, cap_yi):
     gem = bool(_GEM.fullmatch(key))
     main = bool(_MAIN.fullmatch(key))
     checks = ((board in ("all", "main") and main or board in ("all", "gem") and gem, "不在原扫描板块"),
-              (not re.search(r"^S|^\*ST|退", item["name"], re.I), "简称触发排除"),
+              (not (warning_name(key, item["name"]) or re.search(r"^S|^\*ST|退", item["name"], re.I)),
+               "简称触发排除"),
               (2 <= item["pct"] < 8, "涨幅不在 2% 至不足 8%"),
               (item["speed_pct"] >= 0, "涨速为负"),
               (2 <= item["turnover_pct"] <= 15, "换手不在 2% 至 15%"),
@@ -166,7 +169,7 @@ def _tie_break(candidate, main, count, gap, turn):
     return int(_rounded(min(97., max(5., (1 / (1 + exp(-logit)))*100)), 0))
 
 
-def _rank(item, cap_yi, heat, candidates, stamp):
+def _rank(item, cap_yi, heat, candidates, stamp, *, provisional=False):
     order, values, seals = heat
     name = item["sector"]
     count = seals[name]
@@ -194,6 +197,8 @@ def _rank(item, cap_yi, heat, candidates, stamp):
         candidate = candidates.get(item["entity_id"])
         tie = _tie_break(candidate, main, count, gap, turn)
         source = "原候选归档" if candidate is not None else "原阶段证实非候选，依原中性项"
+        if provisional:
+            source = "同批原始量价资金复算，未收盘" if candidate else "同批复算非候选，依原中性项，未收盘"
         note = f"同分排序值 {tie}（{source}，非实测概率）"
     sector = f"封板 {count} 只" if count else "资金前二十五" if name in order[:25] else "非资金前二十五"
     why = [f"涨幅 {pct}%，涨速 {speed}%，换手 {turn}%，成交 {amount/1e8:.2f} 亿元",
@@ -223,9 +228,7 @@ def _adjust_at_capture(data, top, rows, quotes, histories):
             next_day = bar["trade_date"]
         q = quotes[key]
         price = q["price_cny"]
-        current = dict(entity_id=key, trade_date=day, as_of=q["source_time"], prior=q["reference_close_cny"],
-                       open=q["open_cny"], high=q["high_cny"], low=q["low_cny"], close=price,
-                       amount=q["amount_cny"], turnover=q["turnover_pct"], volume=q["volume_shares"])
+        current = observed_bar(q, day)
         windows[key] = [*earlier, current]
         at_scan = dict(entity_id=key, price=price, prior=current["prior"], amount=current["amount"],
                        turnover=current["turnover"])
@@ -252,15 +255,26 @@ def momentum_ranking(data, rows, live, histories, filters):
         if decision["hit"]:
             shortlist.append((item, cap))
     heat = _sector_order(data, quotes, capture)
-    candidates = (None if data["stages"] is data["candidates"] is None
-                  else _pool(data, rows, quotes, capture))
-    ranked = [_rank(item, cap, heat, candidates, stamp) for item, cap in shortlist]
+    receipt = data["candidates"]
+    provisional = isinstance(receipt, dict) and "raw_scan" in receipt
+    gap = "盘中平滑分并列，缺同刻候选阶段与同分排序依据"
+    if provisional:
+        _check(receipt.keys() == {"raw_scan"} and data["stages"] is None,
+               "盘中同分复算不能同时提供已有扫描阶段或终榜")
+        try:
+            candidates = intraday_scan(receipt["raw_scan"], quotes, histories or {}, data["trade_date"], stamp)
+        except MissingScan as exc:
+            # No secondary ranking is needed when the applicable scores differ.
+            candidates, gap = None, f"盘中平滑分并列，{exc}"
+    else:
+        candidates = None if data["stages"] is receipt is None else _pool(data, rows, quotes, capture)
+    ranked = [_rank(item, cap, heat, candidates, stamp, provisional=provisional) for item, cap in shortlist]
     if candidates is None:
         ranked.sort(key=lambda t: -t[0])
         # Include a tie straddling the cut. A lower tie cannot affect the
         # subsequent chip/volume adjustment, which runs on the top only.
         if any(a[0] == b[0] for a, b in zip(ranked[:limit], ranked[1:])):
-            raise _Missing("盘中平滑分并列，缺同刻候选阶段与同分排序依据")
+            raise _Missing(gap)
     else:
         ranked.sort(key=lambda t: (-t[0], -t[1]))
     results = _adjust_at_capture(data, ranked[:limit], rows, quotes, histories)
@@ -268,15 +282,13 @@ def momentum_ranking(data, rows, live, histories, filters):
 
 
 def momentum_projection(run, packet, *, member, histories=None, session=None):
-    """Research-only reconstruction. The original publication resolves all ties."""
+    """Research reconstruction using frozen or same-scan secondary sort evidence."""
     if packet is None:
         return {}, {}
     filters = []
     try:
-        data, rows, _ = _need(market_receipt(run, packet, MOMENTUM_FIELDS), "缺同批完整原件或事后对账")
-        breadth = run.get("breadth") or {}
-        if not breadth.get("universe_size") == breadth.get("qualified_observed") == len(rows):
-            raise _Missing("盘中名册未与完整合格分母核对")
+        data, rows, _ = _need(market_receipt(run, packet, MOMENTUM_FIELDS, require_breadth=True),
+                              "缺同批完整原件或事后对账")
         stamp, board, limit = data["captured_at"], data["board"], _count(data["max_items"])
         _check(parse_timestamp(stamp) < parse_timestamp(packet["source_time"]), "动量时点晚于对账时刻")
         live = {}
@@ -294,7 +306,8 @@ def momentum_projection(run, packet, *, member, histories=None, session=None):
                 (row["name"], row["sector"], _positive(row["prior"])) ==
                 (live[k]["name"], live[k]["sector"], _positive(live[k]["prior"])) for k, row in rows.items()),
                 "动量原筛选与收盘名册不符")
-            results = [(rows[e["entity_id"]], e["reasons"]) for e in frozen["entries"]]
+            results = reviewed_members([(rows[e["entity_id"]], e["reasons"]) for e in frozen["entries"]],
+                                       frozen, live)
             filters = [dict(signal_id=rows[k]["signal_id"], **result) for k, result in frozen["filters"].items()]
             count = sum(f["hit"] for f in filters)
         else:

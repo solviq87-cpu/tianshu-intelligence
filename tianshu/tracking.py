@@ -201,7 +201,7 @@ def _declaration(state, part, name):
     if not change:
         return None
     value = {k: str(v) if k in ("above", "below", "cost") and v is not None else v
-             for k, v in change[part].items()}
+             for k, v in change[part].items() if k != "reentry"}
     if change["name"] != name:
         if value.get("status") == "closed":
             return None

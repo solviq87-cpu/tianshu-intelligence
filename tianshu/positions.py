@@ -1,11 +1,13 @@
 """Shared owner declarations, price crossings and portfolio valuation. Read-only storage access."""
 
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP, localcontext
+from fractions import Fraction
 import json
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import normalized_id
-from .facts import _check, _fingerprint
+from .facts import _check, _fingerprint, _text
 
 _FIELDS = {"change_id", "signal_id", "mode", "entity_id", "name", "confirmed", "effective_at", "known_at"}
 _PARTS = {"watch", "position"}
@@ -27,6 +29,33 @@ def _money(value):
            and number.adjusted() <= 256, "金额无效或超出可核算范围")
 
 
+def validate_reentry(policy, at: datetime):
+    """Require a dated measurement and explicit parameters. Never supply defaults."""
+    _check(isinstance(policy, dict) and policy.keys() == {
+        "version", "evidence_ref", "measured_at", "cooldown_seconds", "hysteresis_cny"}
+        and _text(policy["version"]) and _text(policy["evidence_ref"])
+        and at.utcoffset() is not None and parse_timestamp(policy["measured_at"]) <= at,
+        "重入规则缺少当时已知的版本或实测依据")
+    seconds, band = policy["cooldown_seconds"], policy["hysteresis_cny"]
+    _money(band)
+    _check(type(seconds) is int and 0 < seconds < 2 ** 53 and band is not None and band > 0,
+           "须明确实测冷却秒数与正值迟滞价差（元）")
+
+
+def reentry_ready(policy, direction, threshold, previous_at, reset_price, current_at):
+    """After validation, require both elapsed time and a witnessed opposite move."""
+    if policy is None or reset_price is None:
+        return False
+    _check(direction in ("above", "below") and previous_at.utcoffset() is not None
+           and current_at.utcoffset() is not None, "重入方向或时区不符")
+    elapsed = current_at.astimezone(timezone.utc) - previous_at.astimezone(timezone.utc)
+    if elapsed.days * 86400 + elapsed.seconds < policy["cooldown_seconds"]:
+        return False
+    # Compare exact units even when the ambient decimal precision is low.
+    move = Fraction(Decimal(threshold)) - Fraction(Decimal(reset_price))
+    return (move if direction == "above" else -move) >= Fraction(policy["hysteresis_cny"])
+
+
 def _validate(data, now, *, by_date=False):
     key = "trade_date" if by_date else "signal_id"
     fields = (_FIELDS - {"signal_id"}) | {key}
@@ -39,13 +68,17 @@ def _validate(data, now, *, by_date=False):
            "生效、获知或当前时刻不符")
     if "watch" in data:
         watch = data["watch"]
-        _check(isinstance(watch, dict) and watch.keys() == {"active", "above", "below"}
+        _check(isinstance(watch, dict) and watch.keys() - {"reentry"} == {"active", "above", "below"}
                and type(watch["active"]) is bool, "关注或价格提醒字段不符")
         high, low = watch["above"], watch["below"]
         for level in (high, low):
             _money(level)
             _check(level is None or watch["active"] and level > 0, "未关注或提醒价无效")
         _check(high is None or low is None or high > low, "上穿价须高于下穿价")
+        if "reentry" in watch:
+            _check(watch["active"] and (high is not None or low is not None),
+                   "没有有效价格提醒，不能设置重入规则")
+            validate_reentry(watch["reentry"], parse_timestamp(data["effective_at"]))
     if "position" in data:
         pos = data["position"]
         _check(isinstance(pos, dict) and pos.keys() == {"cost", "quantity", "status", "sellable"}

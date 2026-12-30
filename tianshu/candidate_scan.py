@@ -13,9 +13,10 @@ from fractions import Fraction
 from math import floor
 import re
 
+from contracts.daily_eligibility import warning_name
 from contracts.observation import parse_timestamp
 from .daily_patterns import _bars, _number, _positive, _profit_info
-from .facts import _check, _previous
+from .facts import _check, _previous, _text
 from .pool_receipt import identities, sequence
 from .frontier import _SCAN, _bins, _predict_scan
 from .volume_profile import _profile, _rounded, _volumes
@@ -61,7 +62,8 @@ def prescreen(rows, receipts, day):
         bar_cap = _positive((row.get("bar") or {}).get("float_cap_cny"))
         _check(bar_cap is None or bar_cap == cap, "初筛流通市值与日线冲突")
         name = row["name"]
-        if (re.search(r"^(?:S|\*ST)|退", name, re.I) or "N" in name or "C " in name or age < 30
+        if (warning_name(key, name) or re.search(r"^(?:S|\*ST)|退", name, re.I)
+                or "N" in name or "C " in name or age < 30
                 or key[-6:].startswith(("30", "68")) or cap < 4_000_000_000):
             continue
         turn = _need(_number(row.get("turnover")), "缺全量换手")
@@ -249,10 +251,14 @@ def _window(row, item, history, day, cutoff, stats):
     for raw, bar in zip(flows, bars[-3:]):
         _check(isinstance(raw, dict) and raw.keys() == {"trade_date", *fields}
                and raw["trade_date"] == bar["trade_date"], "资金窗口与本批日期冲突")
-        flow.append(tuple(_need(_number(raw[k]), "三日大单资金缺证") for k in fields))
+        values = tuple(_need(_number(raw[k]), "三日大单资金缺证") for k in fields)
+        if bar["amount"] is not None:
+            _check(all(abs(n) <= bar["amount"] for n in values), "资金净额超出对应交易日成交额")
+        flow.append(values)
     _check(flow[-1][0] == _number(item["main_inflow_cny"]), "当日主力净额与三日窗口冲突")
     main = _need(_number(item["main_pct"]), "主力净占比缺证")
-    amount = _need(_positive(row.get("amount")), "缺收盘成交额")
+    amount = _need(_positive(row.get("amount")), "缺本次成交额")
+    _check(all(abs(n) <= amount for n in flow[-1]), "资金净额超出当日成交额")
     _check(abs(main) <= 100 and abs(main-flow[-1][0]*100/amount) <= Fraction(1, 200), "主力净占比与成交额冲突")
     profit, _ = _profit_info(bars, {})
     if stats is not None and not bars[-1]["amount"]:
@@ -262,7 +268,51 @@ def _window(row, item, history, day, cutoff, stats):
     return numeric, float(profit), float(main), [tuple(map(float, line)) for line in flow], prediction
 
 
-def rebuild(run, raw, rows, sealed, histories, frontier=None):
+def observed_bar(q, day):
+    """An unfinished candle, never persisted as a closing record."""
+    return dict(entity_id=q["entity_id"], trade_date=day, as_of=q["source_time"],
+                prior=q["reference_close_cny"], open=q["open_cny"], high=q["high_cny"],
+                low=q["low_cny"], close=q["price_cny"], amount=q["amount_cny"],
+                turnover=q["turnover_pct"], volume=q["volume_shares"], limit_pct=q["limit_pct"])
+
+
+def intraday_scan(raw, quotes, histories, day, stamp):
+    """Resolve a momentum tie from the same observed prices, never a later publication."""
+    _check(isinstance(raw, dict) and raw.keys() == {"model_state", "known_at", "evidence_ref", "universe"}
+           and _text(raw["evidence_ref"]), "盘中原始扫描须有当批依据，不接受候选评分")
+    cutoff = parse_timestamp(stamp)
+    known = parse_timestamp(raw["known_at"])
+    _check(known <= cutoff and all(parse_timestamp(q["received_time"]) <= known for q in quotes.values()),
+           "盘中原始扫描须在全部实收后、筛选前可知")
+    items = _need(sequence(raw["universe"]), "缺盘中有序初筛名册")
+    _check(all(isinstance(i, dict) and i.keys() == {"entity_id", "listed_on", "funds"} for i in items),
+           "盘中名册只接收证券、上市日及原始三日资金")
+    keys = identities([i["entity_id"] for i in items])
+    _check(keys <= quotes.keys(), "盘中原始扫描存在异股")
+    if keys != quotes.keys():
+        raise MissingScan("盘中初筛名册不完整")
+    if raw["model_state"] != "cold":
+        raise MissingScan("缺盘中同刻模型前态，不可替换为冷启动")
+    inputs, rows, sealed = [], {}, set()
+    for item in items:
+        key = item["entity_id"]
+        q = quotes[key]
+        if q["seal_shares"]:
+            sealed.add(key)
+        bar = observed_bar(q, day)
+        rows[key] = dict(entity_id=key, name=q["name"], sector=q["sector"], bar=bar,
+                         price=bar["close"], prior=bar["prior"], amount=bar["amount"], turnover=bar["turnover"])
+        inputs.append(dict(item, main_inflow_cny=q["main_net_cny"], main_pct=q["main_pct"],
+                           float_cap_cny=q["float_cap_cny"]))
+    run = dict(trade_date=day, as_of=stamp, rows=list(rows.values()))
+    request = dict(model_state="cold", universe=dict(items=inputs, count=len(inputs)))
+    result = rebuild(run, request, rows, sealed, histories, provisional=True)
+    # Never expose provisional daily paths or focus decisions as a publication.
+    return {c["entity_id"]: (float(c["score"]), float(c["profit_ratio"]), c["zt90"])
+            for c in result["published"]}
+
+
+def rebuild(run, raw, rows, sealed, histories, frontier=None, *, provisional=False):
     """Publish once for both pools. Lack of model state never implies a cold start."""
     _check(isinstance(raw, dict) and {"universe", "model_state"} <= raw.keys() <= {
         "universe", "model_state", "preselection_state", "flow_gate"} and raw.get("preselection_state") in (None, "initial"),
@@ -284,7 +334,18 @@ def rebuild(run, raw, rows, sealed, histories, frontier=None):
     roster = prescreen(run["rows"], inputs, day)
     cutoff = parse_timestamp(run["as_of"])
     by_key = {i["entity_id"]: i for i in inputs}
-    data = {k: _window(rows[k], by_key[k], histories.get(k, []), day, cutoff, stats) for k in roster}
+    data = {}
+    for k in roster:
+        history = histories.get(k, [])
+        if provisional:
+            # Reconciliation may include today's actual close. Discard it before
+            # selecting the preceding 94 completed sessions, including on replay.
+            end = -1 if history and history[-1]["trade_date"] == day else len(history)
+            earlier = history[:end][-94:]
+            _check(all(b.get("entity_id") == k and b.get("price_basis", "unadjusted") == "unadjusted"
+                       and b.get("as_of") for b in earlier), "盘中同分历史身份、价基或时点不符")
+            history = [*earlier, rows[k]["bar"]]
+        data[k] = _window(rows[k], by_key[k], history, day, cutoff, stats)
     leaders = defaultdict(list)
     for k in sealed:
         leaders[rows[k]["sector"]].append(_gain(rows[k]))

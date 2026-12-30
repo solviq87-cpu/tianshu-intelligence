@@ -20,7 +20,7 @@ import re
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, normalized_id
-from .facts import _previous
+from .facts import _previous, complete_traded_scope
 from .daily_patterns import _bars, _kd_series, _near_limit
 from .pool_filters import scan_order
 
@@ -166,8 +166,7 @@ def prepare_frontier(packet, run):
     _check(isinstance(universe, list) and universe and all(isinstance(k, str) for k in universe)
            and len(universe) == len(set(universe)) == len(index) == len(run["rows"])
            and index.keys() == set(universe) and len(set(index.values())) == len(index), "原扫描顺序或名册不符")
-    breadth = run.get("breadth") or {}
-    complete = breadth.get("universe_size") == breadth.get("qualified_observed") == len(universe)
+    complete = complete_traded_scope(run)
     models = p["models"]
     _check(isinstance(models, dict) and models and models.keys() <= _AXES.keys(), "缺适用原模型")
     return dict(ordered=tuple(universe), signals=index, cutoff=cutoff, day=run["trade_date"], complete=complete,

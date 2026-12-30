@@ -5,9 +5,10 @@ import re
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, normalized_id
-from .facts import _check, _fingerprint, _utc
+from .facts import _canonical, _check, _fingerprint, _utc
 from .journal import _checked_runs, _header
 from .notice_binding import TOPICS, active_binding
+from .session_receipt import signal_chain, signals_exist
 from .notice_log import _identity, append_step, change_reference, create_steps, traces
 
 _LABELS = {"selection": "首次入选", "risk": "风险变化", "review": "风险待核实",
@@ -120,6 +121,7 @@ def _entries(con):
 def check_outbox(con):
     """Validate any extension on the candidate backup. Legacy reviews remain valid."""
     if not _present(con):
+        _check(not signals_exist(con), "盘中信号缺少待审队列")
         return
     if con.execute("""SELECT 1 FROM notice_events e LEFT JOIN reviews v ON v.signal=e.signal
                       WHERE e.signal IS NOT NULL AND v.signal IS NULL LIMIT 1""").fetchone():
@@ -274,8 +276,15 @@ def check_topics(con):
     if not exists:
         _check(not con.execute("SELECT 1 FROM notice_events WHERE signal IS NULL").fetchone(), "通知来源缺失")
         return
-    _check(not con.execute("""SELECT 1 FROM notice_events e LEFT JOIN notice_topics t ON e.id=t.event
-          WHERE (e.signal IS NULL)=(t.event IS NULL) LIMIT 1""").fetchone(), "通知必须且只能关联一个业务来源")
+    extra = bool(signals_exist(con))
+    join = " LEFT JOIN session_signals a ON a.event=e.id" if extra else ""
+    count = "(e.signal IS NOT NULL)+(t.event IS NOT NULL)" + ("+(a.event IS NOT NULL)" if extra else "")
+    _check(not con.execute("SELECT 1 FROM notice_events e LEFT JOIN notice_topics t ON e.id=t.event"
+                           + join + " WHERE " + count + "<>1 LIMIT 1").fetchone(),
+           "通知必须且只能关联一个业务来源")
+    if extra:
+        for _ in signal_chain(con, verify=True):
+            pass
     last = {}
     for row in con.execute("""SELECT t.*,e.version,e.kind,e.known_at,e.digest,j.target,r.mode,r.trade_date,r.as_of
            FROM notice_topics t LEFT JOIN notice_events e ON e.id=t.event
@@ -299,3 +308,58 @@ def check_topics(con):
             linked = con.execute("SELECT 1 FROM close_reviews WHERE run_id=? AND digest=?", (batch, origin)).fetchone()
         _check(linked, "可选通知缺少对应的原始事实")
         last[key] = v, at
+
+
+def record_session(con, now, *, day, batch, entity, key, prior, kind, until, details):
+    """Use the same logical owner, event, step and job as daily notices. Review only."""
+    _check(con.in_transaction, "盘中判断与待审任务须在原写入事务内")
+    at, end = _utc(now), _utc(until)
+    _check((not prior and kind == "selection" and at < end)
+           or (prior and prior["signal_id"] == key and prior["known_at"] <= at
+               and prior["batch_id"] == batch and kind != "selection"), "盘中变更与原判不符")
+    if not signals_exist(con):
+        _enable(con, at)
+        con.execute("""CREATE TABLE session_signals(
+             event INTEGER PRIMARY KEY REFERENCES notice_events(id), signal_id TEXT NOT NULL,
+             version INTEGER NOT NULL, trade_date TEXT NOT NULL, batch_id TEXT NOT NULL, entity_id TEXT NOT NULL,
+             expires_at TEXT NOT NULL, expired INTEGER NOT NULL CHECK(expired IN (0,1)), frozen TEXT NOT NULL,
+             cap TEXT NOT NULL CHECK(cap<=expires_at), cap_proof TEXT NOT NULL, UNIQUE(signal_id,version))""")
+    version = prior["version"] + 1 if prior else 1
+    raw = _canonical(details)
+    identity = key, version, day, batch, entity, end
+    digest = _fingerprint([prior and prior["digest"], *identity, kind, at, raw])
+    event = _add(con, None, version, kind, digest, at, at)
+    con.execute("INSERT INTO session_signals VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (event, *identity, int(end <= at), raw, end, _fingerprint([digest, end])))
+
+
+def restrict_session(con, prior, now, end):
+    """A revised authorization or clock may shorten an existing review, never renew it."""
+    cap = _utc(end)
+    if cap < prior["expires_at"]:
+        con.execute("""UPDATE session_signals SET cap=?,cap_proof=?,expired=max(expired,?)
+                       WHERE event=? AND cap>?""",
+                    (cap, _fingerprint([prior["digest"], cap]), int(cap <= _utc(now)), prior["event"], cap))
+
+
+def revise_session(con, now, prior, kind, origin, status, reasons, *, price=None, until=None, **extra):
+    first = prior["first"]
+    details = dict(first=first, origin=origin, status=status, reasons=reasons, price=price, **extra)
+    end = min(_utc(until or first["authorized_until"]), first["authorized_until"])
+    record_session(con, now, day=prior["trade_date"], batch=prior["batch_id"], entity=prior["entity_id"],
+                   key=prior["signal_id"], prior=prior, kind=kind, until=end, details=details)
+
+
+def session_hold(con, now, entity, hold, digest, permission):
+    """An official hold suspends pending opportunities immediately, even between ticks."""
+    if not signals_exist(con):
+        return
+    day = now.astimezone(CHINA).date().isoformat()
+    latest = {s["signal_id"]: s for s in signal_chain(con, day) if s["entity_id"] == entity}
+    for prior in latest.values():
+        if prior["status"] in ("风险撤回", "收盘撤回") or (prior["kind"] == "review" and hold != "block"):
+            continue
+        hard = hold == "block"
+        revise_session(con, now, prior, "risk" if hard else "review", {"news": digest},
+                       "风险撤回" if hard else "暂停待核", ["公告硬风险" if hard else "公告待核"],
+                       until=permission)

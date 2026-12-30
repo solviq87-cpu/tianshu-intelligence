@@ -145,7 +145,7 @@ def main():
             added = ingest_session(args.db, payload, rights, datetime.now(timezone.utc),
                                    guarded=True, required_bytes=args.required_bytes)
             maintenance.timings(args.db, {"session": [(perf_counter_ns()-started)/1e6]})
-            print(("盘中观测已留档" if added else "既有盘中观测未重复写入") + "，仅供观察。")
+            print(("盘中观测已留档" if added else "既有盘中观测未重复写入") + "。资格与失效请查看盘中筛选，未发送通知。")
         elif args.command == "backup":
             args.destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             backup(args.source, args.destination)

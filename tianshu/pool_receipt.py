@@ -10,14 +10,17 @@ from collections import defaultdict
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import STOCK
 from .daily_patterns import _count, _positive
-from .facts import _bound_payload, _check
+from .facts import _bound_payload, _check, complete_traded_scope
 
 
 MARKET_FIELDS = ("mode", "universe_count", "observed_count", "current_seals")
 
 
 def _member(row, reasons):
+    # A research hit has no lifecycle or notification authority by itself.
+    # Stateful projections can attach their own, independently verified state.
     return dict(entity_id=row["entity_id"], signal_id=row["signal_id"], status=row["status"],
+                formal=False, active=False,
                 reasons=list(reasons) + (row["reasons"] if row["status"] != "eligible" else []))
 
 
@@ -38,7 +41,7 @@ def identities(items):
     return set(items)
 
 
-def market_receipt(run, packet, fields):
+def market_receipt(run, packet, fields, *, require_breadth=False):
     validate_observation(packet)
     if packet["quality"] != "available":
         return None
@@ -54,13 +57,16 @@ def market_receipt(run, packet, fields):
     if sealed is None or None in (observed, universe):
         return None
     _check(max(len(run["rows"]), observed) <= universe and universe > 0, "全市场原始覆盖数量冲突")
-    if observed < universe or len(run["rows"]) != universe:
+    if observed != len(run["rows"]):
         return None
-    if (run.get("breadth") or {}).get("universe_size", universe) != universe:
+    if run.get("breadth") or run.get("excluded") or require_breadth:
+        if not complete_traded_scope(run) or run["breadth"]["universe_size"] != universe:
+            return None
+    elif universe != observed:
         return None
     rows = {r["entity_id"]: r for r in run["rows"]}
     upper = identities(sealed)
-    _check(len(rows) == universe and upper <= rows.keys(), "同批证券重复或封板名册不符")
+    _check(len(rows) == observed and upper <= rows.keys(), "同批证券重复或封板名册不符")
     for key, row in rows.items():
         limit = _positive((row.get("bar") or {}).get("upper_limit"))
         if limit is not None:
@@ -106,12 +112,40 @@ def missing(name, run, reason):
     return {name: ([], len(run["rows"]))}, {name: dict(reason=reason)}
 
 
+def reviewed_members(results, frozen, live):
+    """A separate close verdict cannot clear a veto on the original screen."""
+    if not frozen:
+        return results
+    hits = {hit["entity_id"]: hit for hit in frozen["entries"]}
+    checked = []
+    for row, why in results:
+        key = row["entity_id"]
+        assessment = hits.get(key, {}).get("decision", {})
+        veto = frozen.get("veto", {}).get(key, [])
+        status, reasons = row["status"], row["reasons"]
+        if status != "blocked":
+            if veto or assessment.get("status") == "blocked":
+                status, reasons = "blocked", veto or assessment["reasons"]
+            elif key in hits:
+                reading = live.get(key, {})
+                linked = {e["signal_id"] for e in reading.get("screens", [])
+                          if "signal_id" in e and e["phase"] == frozen["phase"] and e["name"] == frozen["name"]}
+                change = next((s for s in reading.get("intraday_signals", []) if s["signal_id"] in linked), None)
+                if change and change["state"] in ("风险撤回", "已撤回", "收盘撤回", "收盘更正"):
+                    status, reasons = "blocked", [change["state"], *change["reasons"]]
+                elif assessment.get("status") != "eligible":
+                    status, reasons = "observe", assessment.get("reasons") or ["缺盘中即时确认依据"]
+                elif not change or change["state"] != "收盘确认":
+                    status, reasons = "observe", change["reasons"] if change else ["未取得同一信号的收盘确认"]
+        checked.append((dict(row, status=status, reasons=reasons), why))
+    return checked
+
+
 def projection(name, results, member, reason, **facts):
     """Apply preserved risk status only after ranking. No filling vacated slots."""
-    active, inactive = [], []
+    members, inactive = [], []
     for row, why in results:
         item = member(row, why)
-        blocked = row["status"] == "blocked"
-        item.update(formal=False, active=not blocked)
-        (inactive if blocked else active).append(item)
-    return {name: (active, 0)}, {name: dict(reason=reason, inactive=inactive, **facts)}
+        item.update(formal=False, active=row["status"] == "eligible")
+        (inactive if row["status"] == "blocked" else members).append(item)
+    return {name: (members, 0)}, {name: dict(reason=reason, inactive=inactive, **facts)}

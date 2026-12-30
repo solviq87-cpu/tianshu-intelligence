@@ -1,0 +1,711 @@
+"""Fictional receipts and a virtual clock through the real local writer. Never send."""
+from contextlib import closing
+from copy import deepcopy
+from datetime import datetime, timedelta
+from decimal import Decimal
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from tests.test_events import event_fixture
+from tests.test_session import A, B, BATCH, DAY, packet, ts
+from tests.test_session_selection import close_inputs, history, screen_fixture, save_close
+from tianshu.archive import backup, list_runs, save
+from tianshu.events import ingest_events
+from tianshu.facts import _canonical, _fingerprint
+from tianshu.outbox import public_outbox
+from tianshu.pipeline import analyze
+from tianshu.pool_archive import public_pools
+from tianshu.review import public_reviews
+from tianshu.session_store import ingest_session, public_session
+
+
+def observed(when, kind="trade", value=10):
+    tick = packet(A, when, kind, value)
+    tick["source"], tick["payload"]["upstream"] = "unit-quote", "unit-origin"
+    if kind == "trade":
+        tick["payload"]["reference_close_cny"] = 10
+    return tick
+
+
+def confirmed(opening=False, reentry=False):
+    data, grant, now = screen_fixture(opening)
+    screen = data["screen"]["payload"]
+    quote = data["observations"][0]
+    scope = dict(trade_date=DAY, batch_id=BATCH, source="unit-book", valid_until=ts("15:00:00"))
+    level = dict(price_cny=Decimal("10.2" if opening else "10.4"), volume_shares=1 if opening else 20_000_000,
+                 invalid_below_cny=Decimal("10.1"))
+    rule = dict(scope, version="local-1", known_at=ts("09:00:00"), evidence_ref="private-original-levels",
+                levels={screen["kind"]: {A: level}})
+    if reentry:
+        rule["reentry"] = dict(version="measured-1", measured_at=ts("08:15:00"), evidence_ref="private-measures",
+                               cooldown_seconds=4, hysteresis_cny=Decimal("0.4"))
+    grant["signal_policy"] = rule
+    risk = dict(covered=True, blocked=False, reason="合成核验范围内未触发")
+    detail = dict(entity_id=A, sector="样本行业", evidence_ref="private-stock-risk",
+                  source_time=quote["source_time"], riskScore=21, sector_risk=dict(risk),
+                  announcements=dict(source="unit-book", covered=True, items=[]))
+    if opening:
+        detail["turnover_pct"] = 1
+    else:
+        # Unequal raw scores require no historical candidate ordering.
+        screen.update(candidates=None, stages=None)
+        screen["quotes"]["items"][0]["speed_pct"] = 1
+        data["observations"].append(observed("09:59:50", "move", "合成同批异动"))
+    screen["confirmation"] = dict(scope, market_risk=dict(risk), known_at=screen["captured_at"],
+                                  upstream="unit-origin", evidence_ref="private-market-risk", securities={A: detail})
+    return data, grant, now
+
+
+def preseal_frame():
+    data, grant, now = confirmed()
+    # A real trade receipt and raw aggregate quote. No caller-supplied event,
+    # ranking, prior board list or closing result is accepted by this entry.
+    data["observations"].pop()
+    p = data["screen"]["payload"]
+    for name in ("board", "max_items", "sectors", "scan_seals", "stages", "candidates"):
+        p.pop(name)
+    p.update(kind="preseal", start="cold-continuous")
+    for quote in p["quotes"]["items"]:
+        quote.pop("prior")
+        quote.update(big_net_cny=0, super_net_cny=0, is_st=False, tradable=True,
+                     speed_pct=3, float_cap_cny=5_000_000_000)
+    second = data["observations"][1]
+    second["payload"]["price_cny_unadjusted"] = 11
+    p["quotes"]["items"][1].update(price_cny=11, high_cny=11, pct=10, seal_shares=5_000_000,
+                                     observation_id=_fingerprint(second))
+    levels = grant["signal_policy"]["levels"]
+    levels["preseal"] = levels.pop("momentum")
+    return data, grant, now
+
+
+def simultaneous():
+    first, grant, instant = preseal_frame()
+    later, _, _ = confirmed()
+    levels = grant["signal_policy"]["levels"]
+    levels["momentum"] = deepcopy(levels["preseal"])
+    first["observations"].append(later["observations"][-1])
+    later["observations"] = deepcopy(first["observations"])
+    p = later["screen"]["payload"]
+    p["scan_seals"] = dict(count=1, items=[B])
+    for q, original in zip(p["quotes"]["items"], first["screen"]["payload"]["quotes"]["items"]):
+        q.update({k: v for k, v in original.items() if k in q})
+    return first, grant, instant, later
+
+
+def preseal_close(frames):
+    raw, ref, grant = close_inputs()
+    first = raw["evidence"][0]["bar"]["payload"]
+    first.update(open=10, close=11)
+    raw["observations"][0]["payload"]["close_cny_unadjusted"] = ref["closes"][A] = 11
+    breadth = raw["market"]["breadth"]
+    breadth["payload"].update(qualified_flat=1, qualified_up=1)
+    shots = []
+    for frame in frames:
+        p = frame["screen"]["payload"]
+        quotes = deepcopy(p["quotes"])
+        for q in quotes["items"]:
+            q.pop("observation_id")
+        shots.append(dict(captured_at=p["captured_at"], quotes=quotes))
+    packet = deepcopy(breadth)
+    packet["payload"] = {k: packet["payload"][k] for k in
+                         ("batch_id", "trade_date", "entity_id", "upstream", "evidence_ref", "known_at")}
+    packet["payload"].update(mode="daily", universe_count=2, observed_count=2,
+                             current_seals=dict(count=1, items=[A]),
+                             snapshots=dict(start="cold-continuous", scans=dict(count=len(shots), items=shots)))
+    raw["market"]["preseal"] = packet
+    return raw, ref, grant
+
+
+def tick(data, when, price):
+    next_data = deepcopy(data)
+    next_data.pop("screen", None)
+    next_data["as_of"] = ts(when)
+    next_data["observations"].append(observed(when, value=price))
+    return next_data, datetime.fromisoformat(ts(when))
+
+
+def repeat(data, when):
+    next_data = deepcopy(data)
+    stamp = ts(when)
+    next_data["as_of"] = stamp
+    screen = next_data["screen"]
+    screen.update(source_time=stamp, received_time=stamp)
+    p = screen["payload"]
+    p.update(captured_at=stamp, known_at=stamp)
+    p["confirmation"]["known_at"] = stamp
+    return next_data, datetime.fromisoformat(stamp)
+
+
+def pending(db, now):
+    return [i for i in public_outbox(db, now, False)["items"] if i.get("intraday")]
+
+
+class SessionSignalTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.base = Path(tmp.name) / "history.db"
+        history(cls.base)
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "trial.db"
+        shutil.copyfile(self.base, self.db)
+
+    def test_raw_preseal_persists_first_trigger_cooldown_and_later_veto(self):
+        data, grant, now = preseal_frame()
+        self.assertTrue(ingest_session(self.db, data, grant, now))
+        view = public_session(self.db, now, False)
+        self.assertEqual(view["screens"][0]["count"], 1, view["screens"])
+        signal, = view["rows"][0]["intraday_signals"]
+        self.assertTrue(signal["formal"])
+        self.assertIn("起涨", signal["first_reasons"][0])
+        self.assertNotIn("preseal_state", json.dumps(view))
+        later, at = repeat(data, "10:00:01")
+        with self.assertRaisesRegex(ValueError, "重置"):
+            ingest_session(self.db, later, grant, at)
+        restored = self.db.with_name("new.db")
+        backup(self.db, restored)
+        later["screen"]["payload"]["start"] = "continue"
+        self.assertTrue(ingest_session(restored, later, grant, at))
+        view = public_session(restored, at, False)
+        self.assertEqual(view["screens"][0]["count"], 0)
+        self.assertEqual(view["rows"][0]["intraday_signals"], [signal])
+        self.assertEqual(len(pending(restored, at)), 1)
+        veto, at = repeat(later, "10:00:02")
+        veto["screen"]["payload"]["confirmation"]["market_risk"]["blocked"] = True
+        self.assertTrue(ingest_session(restored, veto, grant, at))
+        current, = public_session(restored, at, False)["rows"][0]["intraday_signals"]
+        self.assertEqual((current["signal_id"], current["version"], current["state"]),
+                         (signal["signal_id"], 2, "风险撤回"))
+
+    def test_real_writer_atomic_eligibility_dedup_expiry_and_backup(self):
+        data, grant, now = confirmed()
+        with patch("tianshu.notice_queue.append_step", side_effect=ValueError("中断")):
+            with self.assertRaisesRegex(ValueError, "中断"):
+                ingest_session(self.db, data, grant, now)
+        self.assertIsNone(public_session(self.db, now, False))
+        self.assertEqual(pending(self.db, now), [])
+        self.assertTrue(ingest_session(self.db, data, grant, now))
+        self.assertFalse(ingest_session(self.db, data, grant, now))
+        a, b = public_session(self.db, now, False)["rows"]
+        self.assertTrue(a["formal"] and a["screens"][0]["formal"])
+        self.assertFalse(b["formal"])
+        self.assertNotIn("private-", json.dumps(a))
+        current, = a["intraday_signals"]
+        self.assertEqual(current["first_price"], "10.4")
+        second, later = repeat(data, "10:00:01")
+        ingest_session(self.db, second, grant, later)
+        notice, = pending(self.db, later)
+        self.assertEqual((notice["signal_id"], notice["state"], notice["version"]),
+                         (current["signal_id"], "待审核", 1))
+        self.assertEqual(notice["timings"]["queued"], notice["known_at"])
+        self.assertEqual(public_outbox(self.db, later, True)["items"], [])
+        dest = self.db.with_name("checked.db")
+        backup(self.db, dest)
+        self.assertEqual(pending(dest, later), [notice])
+        last = now + timedelta(seconds=4, microseconds=998500)
+        self.assertTrue(public_session(self.db, last, False)["formal"])
+        stale = last + timedelta(microseconds=1)
+        state = public_session(self.db, stale, False)
+        self.assertFalse(state["formal"])
+        self.assertEqual(state["rows"][0]["price"], "10.4")
+        self.assertEqual(pending(self.db, stale)[0]["state"], "已过期")
+        self.assertEqual(pending(self.db, later)[0]["state"], "已过期")
+
+    def test_same_stock_price_and_volume_are_both_required_and_cannot_override_risk(self):
+        for field, expected in (("price", "no_match"), ("volume", "no_match"), ("move", "observe"),
+                                ("market", "blocked"), ("sector", "blocked"), ("announcement", "blocked"),
+                                ("coverage", "observe"), ("score", "blocked"), ("missing", "observe"),
+                                ("timeout", "observe"), ("same_quote", "reject"), ("wrong_batch", "reject"),
+                                ("wrong_stock", "reject"), ("future", "reject"), ("external", "reject")):
+            with self.subTest(field=field):
+                db = self.db.with_name(field + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed()
+                level = grant["signal_policy"]["levels"]["momentum"][A]
+                risk = data["screen"]["payload"]["confirmation"]
+                one = risk["securities"][A]
+                if field == "price":
+                    level["price_cny"] += Decimal(".01")
+                elif field == "volume":
+                    level["volume_shares"] += 1
+                elif field == "move":
+                    data["observations"].pop()
+                elif field == "market":
+                    risk["market_risk"]["blocked"] = True
+                elif field == "sector":
+                    one["sector_risk"]["blocked"] = True
+                elif field == "announcement":
+                    one["announcements"].update(covered=False, items=[dict(entity_id=A, title="合成风险",
+                        published_at=ts("09:00:00"), known_at=ts("09:59:59"), blocked=True)])
+                elif field == "score":
+                    one["riskScore"] = 85
+                elif field == "missing":
+                    one.pop("riskScore")
+                elif field == "coverage":
+                    one["announcements"]["covered"] = False
+                elif field == "timeout":
+                    risk["valid_until"] = ts("10:00:00.001")
+                elif field == "same_quote":
+                    one["source_time"] = ts("09:59:51")
+                elif field == "wrong_batch":
+                    risk["batch_id"] = "foreign"
+                elif field == "wrong_stock":
+                    one["entity_id"] = B
+                elif field == "future":
+                    risk["known_at"] = ts("10:00:01")
+                elif field == "external":
+                    one["eligible"] = True
+                if expected == "reject":
+                    with self.assertRaises(ValueError):
+                        ingest_session(db, data, grant, now)
+                else:
+                    ingest_session(db, data, grant, now)
+                    row = public_session(db, now, False)["rows"][0]
+                    self.assertFalse(row["formal"])
+                    self.assertEqual(row["screens"][0]["confirmation"]["status"], expected)
+                self.assertEqual(pending(db, now), [])
+
+    def test_new_price_withdrawal_and_independent_close_review_preserve_original(self):
+        data, grant, now = confirmed()
+        ingest_session(self.db, data, grant, now)
+        second, later = tick(data, "10:00:01", 10)
+        ingest_session(self.db, second, grant, later)
+        changed, original = pending(self.db, later)
+        self.assertEqual(changed["signal_id"], original["signal_id"])
+        self.assertEqual((changed["version"], changed["change"], original["state"]), (2, "已撤回", "已撤回"))
+        closing_at = save_close(self.db)
+        latest = pending(self.db, closing_at)[0]
+        self.assertEqual((latest["version"], latest["change"], latest["first_price"]), (3, "收盘撤回", "10.4"))
+        review = next(r for r in public_reviews(self.db, closing_at, False) if r["trade_date"] == DAY)["rows"][0]
+        seen, = review["intraday_signals"]
+        self.assertEqual(seen["state"], "收盘撤回")
+        self.assertEqual(seen["signal_id"], original["signal_id"])
+        backup(self.db, self.db.with_name("restored.db"))
+
+    def test_official_hold_between_quotes_vetoes_a_pending_selection(self):
+        data, grant, now = confirmed()
+        ingest_session(self.db, data, grant, now)
+        original = list_runs(self.db, now)[0]
+        batch, rights = event_fixture(original)
+        later = now + timedelta(seconds=1)
+        ingest_events(self.db, batch, rights, later)
+        change, first = pending(self.db, later)
+        self.assertEqual(change["change"], "风险撤回")
+        self.assertEqual(first["state"], "已撤回")
+        self.assertFalse(public_session(self.db, later, False)["formal"])
+        backup(self.db, self.db.with_name("risk.db"))
+
+    def test_reentry_needs_post_reset_event_cooldown_and_hysteresis(self):
+        for label, pos, price, new_move, measured in (
+                ("ok", "10:00:05", 10, "10:00:04", True),
+                ("band", "10:00:05", Decimal("10.01"), "10:00:04", True),
+                ("early", "10:00:04", 10, "10:00:03", True),
+                ("previous", "10:00:05", 10, None, True),
+                ("second-dip", "10:00:05", 10, "10:00:04.8", True),
+                ("old-event", "10:00:09", 10, "10:00:04", True),
+                ("same", "10:00:05", 10, "10:00:01", True),
+                ("no_policy", "10:00:05", 10, "10:00:04", False)):
+            with self.subTest(case=label):
+                db = self.db.with_name(label + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed(reentry=measured)
+                data["observations"].append(observed("09:59:59", "move", "原回撤前的另一异动"))
+                ingest_session(db, data, grant, now)
+                lower, stamp = tick(data, "10:00:01", price)
+                ingest_session(db, lower, grant, stamp)
+                if label in ("second-dip", "old-event"):
+                    rebound, _ = tick(lower, "10:00:03", Decimal("10.4"))
+                    lower, stamp = tick(rebound, "10:00:04.5", 10)
+                    ingest_session(db, lower, grant, stamp)
+                fresh, later = repeat(data, pos)
+                trade = observed(pos, value=Decimal("10.4"))
+                fresh["observations"] = lower["observations"] + [trade]
+                if new_move:
+                    fresh["observations"].append(observed(new_move, "move", "新异动原件"))
+                p = fresh["screen"]["payload"]
+                p["quotes"]["items"][0].update(source_time=ts(pos), received_time=ts(pos),
+                                                observation_id=_fingerprint(trade))
+                # B is also required for the complete ranking. Do not let its
+                # first quote age beyond fifteen seconds during the cooldown.
+                other = deepcopy(fresh["observations"][1])
+                other.update(source_time=ts(pos), received_time=ts(pos))
+                fresh["observations"].append(other)
+                p["quotes"]["items"][1].update(source_time=ts(pos), received_time=ts(pos),
+                                                observation_id=_fingerprint(other))
+                p["sectors"]["items"][0].update(source_time=ts(pos), received_time=ts(pos))
+                p["confirmation"]["securities"][A]["source_time"] = ts(pos)
+                ingest_session(db, fresh, grant, later)
+                changes = pending(db, later)
+                expected = label == "ok"
+                self.assertEqual(changes[0]["version"], 3 if expected else 2)
+                self.assertEqual(len({i["signal_id"] for i in changes}), 1)
+                self.assertEqual(public_session(db, later, False)["formal"], expected)
+                if expected:
+                    backup(db, db.with_suffix(".backup"))
+
+    def test_final_bar_checks_trigger_again_even_without_a_second_tape(self):
+        for choice, status in (("withdraw", "收盘撤回"), ("keep", "收盘确认"), ("conflict", "收盘更正")):
+            with self.subTest(choice=choice):
+                db = self.db.with_name(choice + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed()
+                if choice == "keep":
+                    grant["signal_policy"]["levels"]["momentum"][A].update(
+                        price_cny=10, invalid_below_cny=Decimal("9.9"))
+                ingest_session(db, data, grant, now)
+                raw, ref, permission = close_inputs()
+                if choice == "conflict":
+                    raw["evidence"][0]["bar"]["payload"]["high"] = Decimal("10.3")
+                end = datetime.fromisoformat(ref["as_of"])
+                run = analyze(raw, ref, end, permission)
+                save(db, run, end)
+                save(db, run, end)
+                latest, initial = pending(db, end)
+                self.assertEqual((latest["change"], latest["version"], initial["first_price"]), (status, 2, "10.4"))
+                reviewed = public_reviews(db, end, False)[0]["rows"][0]
+                self.assertEqual(reviewed["intraday_signals"][0]["state"], status)
+                self.assertEqual(reviewed["status"], run["rows"][0]["status"])
+
+    def test_a_same_quote_cannot_be_promoted_by_replaying_or_mutating_the_policy(self):
+        data, grant, now = confirmed()
+        ingest_session(self.db, data, grant, now)
+        second, later = repeat(data, "10:00:02")
+        grant["signal_policy"]["version"] = "changed"
+        with self.assertRaises(ValueError):
+            ingest_session(self.db, second, grant, later)
+        with closing(sqlite3.connect(self.db)) as con, con:
+            con.execute("UPDATE session_signals SET frozen=replace(frozen,'10.4','10.5')")
+        with self.assertRaises(ValueError):
+            public_outbox(self.db, later, False)
+        with self.assertRaises(ValueError):
+            backup(self.db, self.db.with_name("invalid.db"))
+
+    def test_low_opening_amount_blocks_even_with_a_rank_and_full_scope(self):
+        data, grant, now = confirmed(opening=True)
+        ingest_session(self.db, data, grant, now)
+        row = public_session(self.db, now, False)["rows"][0]
+        self.assertFalse(row["formal"])
+        self.assertIn("成交额不足500万元", row["screens"][0]["confirmation"]["reasons"])
+        self.assertEqual(pending(self.db, now), [])
+
+    def test_current_batch_can_restrict_but_never_extend_review(self):
+        for cause in ("market", "right", "absent", "clock", "quote", "risk", "new_size", "late_conflict"):
+            with self.subTest(cause=cause):
+                db = self.db.with_name(cause + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed()
+                ingest_session(db, data, grant, now)
+                next_data, later = repeat(data, "10:00:01")
+                end = ts("10:00:02")
+                if cause == "market":
+                    grant["market_roster"].update(known_at=ts("10:00:00"), valid_until=end)
+                if cause == "right":
+                    grant["valid_until"] = end
+                if cause == "clock":
+                    sample = next_data["clock_samples"][0]
+                    next_data["clock_samples"].append(dict(sample, evidence_ref="later",
+                        local_time=ts("10:00:00"), reference_time=ts("10:00:00.001"),
+                        known_at=ts("10:00:01"), valid_until=end))
+                if cause == "risk":
+                    next_data["screen"]["payload"]["confirmation"]["valid_until"] = end
+                if cause == "new_size":
+                    p = next_data["screen"]["payload"]
+                    p["max_items"] += 1
+                    p["confirmation"]["securities"][A]["announcements"]["covered"] = False
+                if cause in ("absent", "quote", "late_conflict"):
+                    next_data, later = tick(data, "10:00:01", Decimal("10.4"))
+                    if cause == "absent":
+                        grant["market_roster"].update(entities=[A, B, "SH:stock:609998"], known_at=ts("10:00:00"))
+                    if cause == "quote":
+                        next_data["observations"][-1]["payload"]["valid_until"] = end
+                    if cause == "late_conflict":
+                        next_data["observations"].append(dict(observed("09:59:50"), received_time=ts("10:00:01")))
+                ingest_session(db, next_data, grant, later)
+                after = now + timedelta(seconds=3)
+                self.assertFalse(public_session(db, after, False).get("formal"))
+                self.assertIn(pending(db, after)[0]["state"], ("已过期", "暂停待核"))
+
+    def test_mid_batch_drop_then_rally_is_not_erased_and_risk_still_reaches_owner(self):
+        data, grant, now = confirmed(reentry=True)
+        ingest_session(self.db, data, grant, now)
+        bounced, instant = tick(data, "10:00:02", Decimal("10.4"))
+        bounced["observations"].append(observed("10:00:01", value=10))
+        ingest_session(self.db, bounced, grant, instant)
+        item = pending(self.db, instant)[0]
+        self.assertEqual((item["change"], item["price"]), ("已撤回", "10"))
+        batch, rights = event_fixture(list_runs(self.db, instant)[0])
+        instant += timedelta(seconds=1)
+        ingest_events(self.db, batch, rights, instant)
+        self.assertEqual(pending(self.db, instant)[0]["change"], "风险撤回")
+        self.assertFalse(public_session(self.db, instant, False)["formal"])
+
+    def test_distinct_matching_and_continuous_windows_keep_separate_originals(self):
+        opening, grant, at = confirmed(opening=True)
+        data, later_permission, now = confirmed()
+        first = opening["screen"]["payload"]["opening"]["items"][0]
+        for key in ("volume_shares", "amount_cny", "main_net_cny"):
+            first[key] *= 100
+        grant["signal_policy"]["levels"].update(later_permission["signal_policy"]["levels"])
+        ingest_session(self.db, opening, grant, at)
+        self.assertTrue(public_session(self.db, at, False)["formal"])
+        data["screen"]["payload"]["quotes"]["items"][0]["open_cny"] = Decimal("10.2")
+        data["observations"][:0] = opening["observations"]
+        data["clock_samples"][:0] = opening["clock_samples"]
+        later_permission["signal_policy"] = grant["signal_policy"]
+        ingest_session(self.db, data, later_permission, now)
+        old, new = public_session(self.db, now, False)["rows"][0]["intraday_signals"]
+        self.assertEqual((old["state"], new["state"]), ("已过期", "有效"))
+        self.assertNotEqual(old["signal_id"], new["signal_id"])
+        self.assertEqual([s["state"] for s in pending(self.db, now)], ["待审核", "已过期"])
+        backup(self.db, self.db.with_name("both.db"))
+
+    def test_two_compatible_scans_share_one_opportunity_not_their_original_reasons(self):
+        first, grant, instant, later = simultaneous()
+        later, at = repeat(later, "10:00:01")
+        ingest_session(self.db, first, grant, instant)
+        bad = deepcopy(later)
+        bad["screen"]["payload"]["quotes"]["items"][0]["turnover_pct"] += 1
+        with self.assertRaisesRegex(ValueError, "同股同刻"):
+            ingest_session(self.db, bad, grant, at)
+        ingest_session(self.db, later, grant, at)
+        row = public_session(self.db, at, False)["rows"][0]
+        a, b = row["screens"]
+        self.assertTrue(a["formal"] and b["formal"])
+        self.assertEqual(a["signal_id"], b["signal_id"])
+        self.assertNotEqual(a["first_reasons"], b["first_reasons"])
+        notice, = pending(self.db, at)
+        self.assertEqual((notice["signal_id"], notice["version"]), (a["signal_id"], 1))
+
+    def test_original_preseal_frames_cannot_be_replaced_and_preserve_veto_on_close(self):
+        first, grant, at = preseal_frame()
+        ingest_session(self.db, first, grant, at)
+        second, at = repeat(first, "10:00:01")
+        second["screen"]["payload"]["start"] = "continue"
+        second["screen"]["payload"]["confirmation"]["market_risk"]["blocked"] = True
+        ingest_session(self.db, second, grant, at)
+        third, at = repeat(second, "10:00:02")
+        p = third["screen"]["payload"]
+        trade = observed("10:00:02", value=11)
+        third["observations"].append(trade)
+        p["confirmation"]["securities"][A]["source_time"] = ts("10:00:02")
+        p["quotes"]["items"][0].update(source_time=ts("10:00:02"), received_time=ts("10:00:02"),
+            price_cny=11, high_cny=11, pct=10, seal_shares=5_000_000, amount_cny=211_000_000,
+            volume_shares=21_000_000, observation_id=_fingerprint(trade))
+        ingest_session(self.db, third, grant, at)
+        self.assertEqual(public_session(self.db, at, False)["screens"][0]["count"], 0)
+        raw, ref, permit = preseal_close([first, second, third])
+        end = datetime.fromisoformat(ref["as_of"])
+        for change in ("drop", "backfill", "replace", "speed"):
+            with self.subTest(change=change):
+                bad = deepcopy(raw)
+                payload = bad["market"]["preseal"]["payload"]
+                scans = payload["snapshots"]["scans"]
+                if change == "drop":
+                    scans["items"].pop(1)
+                    scans["count"] -= 1
+                elif change == "backfill":
+                    scans["items"].append(dict(scans["items"][-1], captured_at=ts("10:00:03")))
+                    scans["count"] += 1
+                elif change == "replace":
+                    del payload["snapshots"]
+                    payload["events"] = dict(count=0, items=[])
+                else:
+                    scans["items"][0]["quotes"]["items"][0]["speed_pct"] = 0
+                with self.assertRaisesRegex(ValueError, "前哨"):
+                    save(self.db, analyze(bad, ref, end, permit), end)
+        run = analyze(raw, ref, end, permit)
+        save(self.db, run, end)
+        owner = run["rows"][0]
+        result = public_pools(self.db, end, False, owner["signal_id"], owner["snapshot_id"])
+        pool = next(p for p in result["pools"] if p["name"] == "封板前哨")
+        self.assertEqual((pool["state"], pool["warned_count"], pool["members"]), ("ready", 1, []))
+        self.assertEqual(pool["lifecycle"][0]["revoked_at"], ts("10:00:01"))
+        self.assertFalse(pool["inactive"][0]["active"])
+        notices = pending(self.db, end)
+        self.assertEqual([n["change"] for n in notices], ["收盘撤回", "风险撤回", "有效"])
+        self.assertEqual(len({n["signal_id"] for n in notices}), 1)
+        self.assertEqual(result["rows"][0]["intraday_signals"][0]["signal_id"], notices[0]["signal_id"])
+        backup(self.db, self.db.with_name("closed.db"))
+
+
+    def test_supporting_quote_and_renewed_risk_coverage_also_have_deadlines(self):
+        for case in ("dependency", "gap", "stale", "wrong_time", "clock", "legacy"):
+            with self.subTest(case=case):
+                db = self.db.with_name(case + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = preseal_frame() if case != "legacy" else confirmed()
+                p = data["screen"]["payload"]
+                if case == "clock":
+                    p["confirmation"]["source"] = grant["clock_policy"]["source"]
+                    with self.assertRaisesRegex(ValueError, "独立"):
+                        ingest_session(db, data, grant, now)
+                    continue
+                if case == "legacy":
+                    legacy = screen_fixture()[0]["screen"]["payload"]
+                    p.update(stages=legacy["stages"], candidates=legacy["candidates"])
+                if case == "dependency":
+                    other = data["observations"][1]
+                    other.update(source_time=ts("09:59:45"))
+                    p["quotes"]["items"][1].update(source_time=other["source_time"],
+                                                    observation_id=_fingerprint(other))
+                ingest_session(db, data, grant, now)
+                if case in ("dependency", "legacy"):
+                    self.assertEqual(pending(db, now), [])
+                    self.assertFalse(public_session(db, now, False)["formal"])
+                    continue
+                self.assertTrue(public_session(db, now, False)["formal"])
+                second, at = repeat(data, "10:00:01")
+                p = second["screen"]["payload"]
+                p["start"] = "continue"
+                risk = p["confirmation"]
+                if case == "gap":
+                    risk["securities"][A]["announcements"]["covered"] = False
+                if case == "wrong_time":
+                    risk["securities"][A]["source_time"] = ts("09:59:45")
+                    with self.assertRaisesRegex(ValueError, "时点不符"):
+                        ingest_session(db, second, grant, at)
+                    continue
+                if case == "stale":
+                    risk["valid_until"] = ts("10:00:01.002")
+                ingest_session(db, second, grant, at)
+                later = at + timedelta(seconds=1)
+                self.assertFalse(public_session(db, later, False)["formal"])
+                self.assertEqual(pending(db, later)[0]["state"], "已过期" if case == "stale" else "暂停待核")
+
+    def test_clearing_the_same_print_does_not_erase_a_veto_and_sector_is_shared(self):
+        for case in ("sector", "stock", "market", "score", "missing"):
+            with self.subTest(case=case):
+                db = self.db.with_name(case + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed(True)
+                p = data["screen"]["payload"]
+                for field in ("volume_shares", "amount_cny", "main_net_cny"):
+                    p["opening"]["items"][0][field] *= 100
+                clear, later = repeat(data, "09:26:01")
+                sec = p["confirmation"]["securities"]
+                sec[B] = dict(deepcopy(sec[A]), entity_id=B)
+                if case == "missing":
+                    sec[A]["announcements"]["covered"] = False
+                elif case == "sector":
+                    sec[B]["sector_risk"]["blocked"] = True
+                elif case == "market":
+                    p["confirmation"]["market_risk"]["blocked"] = True
+                else:
+                    sec[B if case == "stock" else A]["riskScore"] = 85
+                ingest_session(db, data, grant, now)
+                self.assertEqual(public_session(db, now, False)["formal"], case == "stock")
+                clear["screen"]["payload"]["confirmation"]["known_at"] = p["confirmation"]["known_at"]
+                ingest_session(db, clear, grant, later)
+                self.assertEqual(len(pending(db, later)), int(case == "stock"))
+
+    def test_later_market_or_sector_veto_even_if_a_new_batch_omits_the_earlier_stock(self):
+        for cause in ("market", "sector", "scope"):
+            with self.subTest(cause=cause):
+                db = self.db.with_name(cause + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed(True)
+                q = data["screen"]["payload"]["opening"]["items"][0]
+                for field in ("volume_shares", "amount_cny", "main_net_cny"):
+                    q[field] *= 100
+                ingest_session(db, data, grant, now)
+                next_data, later = repeat(data, "09:26:01")
+                risk = next_data["screen"]["payload"]["confirmation"]
+                if cause == "market":
+                    risk["market_risk"]["blocked"] = True
+                if cause == "sector":
+                    risk["securities"][A]["sector_risk"]["blocked"] = True
+                second, permission = json.loads(
+                    _canonical([next_data, grant]).replace(A, "SH:stock:609998").replace(BATCH, "other-batch"),
+                    parse_float=Decimal)
+                for q, original in zip(second["screen"]["payload"]["opening"]["items"], second["observations"]):
+                    q["observation_id"] = _fingerprint(original)
+                ingest_session(db, second, permission, later)
+                latest = next(n for n in pending(db, later) if n["entity_id"] == A)
+                self.assertEqual(latest["change"], "暂停待核" if cause == "scope" else "风险撤回")
+                backup(db, db.with_suffix(".backup"))
+
+    def test_suspension_never_fakes_full_quote_coverage_or_keeps_a_contradicted_hit(self):
+        data, grant, now = confirmed()
+        suspended = "SH:stock:609998"
+        master = grant["master"]["securities"]
+        master[suspended] = dict(master[B], trade_status="suspended", tradable=False)
+        master[B]["is_st"] = True
+        grant["market_roster"]["entities"].append(suspended)
+        data["screen"]["payload"]["universe_count"] = 3
+        ingest_session(self.db, data, grant, now)
+        view = public_session(self.db, now, False)
+        self.assertFalse(view["coverage"]["market"]["covered_10m"])
+        self.assertEqual(view["screens"][0]["excluded_suspended"], 1)
+        warning = next(r for r in view["rows"] if r["entity_id"] == B)
+        self.assertEqual(warning["status"], "风险拦截")
+        self.assertFalse(warning["formal"] or warning["timely"])
+        self.assertTrue(view["formal"])
+        raw, ref, rights = close_inputs()
+        rights["master"]["securities"][A].update(trade_status="suspended", tradable=False)
+        del ref["closes"][A], ref["reference_closes"][A]
+        del raw["observations"][0], raw["evidence"][0]
+        raw["market"]["breadth"]["payload"].update(qualified_observed=1, qualified_flat=1)
+        end = datetime.fromisoformat(ref["as_of"])
+        run = analyze(raw, ref, end, rights)
+        save(self.db, run, end)
+        current, first = pending(self.db, end)
+        self.assertEqual(current["change"], "收盘撤回")
+        self.assertIn("停牌", current["reasons"][0])
+        self.assertEqual(first["signal_id"], current["signal_id"])
+        backup(self.db, self.db.with_name("exclusion.db"))
+
+    def test_close_momentum_reuses_intraday_outcome_without_overwriting_the_daily_decision(self):
+        for condition in ("veto", "price", "gap", "confirmed"):
+            with self.subTest(condition=condition):
+                db = self.db.with_name(condition + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed()
+                packet = data["screen"]
+                p = packet["payload"]
+                p["quotes"]["items"][0]["open_cny"] = Decimal("10.2")
+                if condition == "veto":
+                    p["confirmation"]["securities"][A]["riskScore"] = 85
+                elif condition == "gap":
+                    p["confirmation"]["securities"][A]["announcements"]["covered"] = False
+                elif condition == "confirmed":
+                    grant["signal_policy"]["levels"]["momentum"][A].update(
+                        price_cny=10, invalid_below_cny=Decimal("9.9"))
+                ingest_session(db, data, grant, now)
+                if condition == "price":
+                    next_data, later = tick(data, "10:00:01", 10)
+                    ingest_session(db, next_data, grant, later)
+                daily, ref, permission = close_inputs()
+                end = datetime.fromisoformat(ref["as_of"])
+                for key in ("kind", "valid_until", "confirmation"):
+                    p.pop(key)
+                for q in p["quotes"]["items"]:
+                    q.pop("observation_id")
+                p.update(mode="daily", upstream="unit-partition", current_seals=dict(count=0, items=[]),
+                         known_at=ref["as_of"])
+                packet.update(source_time=ref["as_of"], received_time=ref["as_of"], source="unit-bars")
+                daily["market"]["momentum"] = packet
+                run = analyze(daily, ref, end, permission)
+                with patch("tianshu.momentum.momentum_ranking", side_effect=AssertionError):
+                    save(db, run, end)
+                daily_row = run["rows"][0]
+                self.assertEqual(daily_row["status"], "eligible")
+                result = public_pools(db, end, False, daily_row["signal_id"], daily_row["snapshot_id"])
+                pool = next(p for p in result["pools"] if p["name"] == "盘中动量")
+                self.assertEqual(pool["state"], "ready")
+                members = {i["entity_id"]: i for i in pool["members"]}
+                if condition in ("veto", "price"):
+                    self.assertNotIn(A, members)
+                    self.assertIn(A, [i["entity_id"] for i in pool["inactive"]])
+                else:
+                    self.assertEqual(members[A]["active"], condition == "confirmed")
+                self.assertFalse(members[B]["active"])
+                self.assertFalse(any(i["formal"] for i in members.values()))

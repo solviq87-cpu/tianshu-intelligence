@@ -27,6 +27,76 @@ def _read_screen(key, digest, frozen, proof):
     return json.loads(frozen)
 
 
+def check_aggregates(con, p, quotes):
+    """Momentum and preseal consume the same tape, including after a restart."""
+    if p["mode"] != "intraday":
+        return
+    records = con.execute("""SELECT s.*,c.digest,c.frozen FROM session_screens s JOIN captures c
+            USING(mode,trade_date,batch_id,as_of) WHERE s.mode=? AND s.trade_date=? AND s.batch_id=?
+            AND s.kind IN ('momentum','preseal') ORDER BY s.as_of DESC""",
+            (p["mode"], p["trade_date"], p["batch_id"]))
+    for record in records:
+        if _read_screen(record[:6], record[8], *record[6:8])["count"] is None:
+            continue
+        original, _ = _decode((*record[:4], *record[8:]))
+        old = {q["entity_id"]: q for q in original["screen"]["payload"]["quotes"]["items"]}
+        for item in quotes:
+            q = old.get(item["entity_id"])
+            if not q:
+                continue
+            before, current = parse_timestamp(q["source_time"]), parse_timestamp(item["source_time"])
+            same = ("price_cny", "high_cny", "low_cny", "volume_shares", "amount_cny",
+                    "seal_shares", "turnover_pct", "main_pct", "main_net_cny", "speed_pct", "float_cap_cny")
+            _check(before <= current and q["open_cny"] == item["open_cny"]
+                   and q["upper_limit_cny"] == item["upper_limit_cny"]
+                   and q["high_cny"] <= item["high_cny"] and q["low_cny"] >= item["low_cny"]
+                   and q["amount_cny"] <= item["amount_cny"] and q["volume_shares"] <= item["volume_shares"]
+                   and (before < current or all(q[k] == item[k] for k in same)),
+                   "盘中累计量价倒退或同股同刻原件冲突")
+        break
+
+
+def reconcile_preseal(con, run, packet, *, available):
+    """A close may not discard, change, or backfill the live prefix of a cold scan."""
+    if not _screens_exist(con) or run["mode"] != "daily":
+        return ()
+    scope = run["trade_date"], run["batch_id"], _utc(run["as_of"])
+    if not available:
+        # Do not read expired originals. Their existence prevents a substitute
+        # history from being promoted as a new independent cold start.
+        existing = con.execute("""SELECT 1 FROM session_screens WHERE mode='intraday' AND trade_date=?
+                AND batch_id=? AND as_of<=? AND kind='preseal' LIMIT 1""", scope).fetchone()
+        return None if existing else ()
+    records = con.execute("""SELECT s.*,c.digest,c.frozen FROM session_screens s JOIN captures c
+            USING(mode,trade_date,batch_id,as_of) WHERE s.mode='intraday' AND s.trade_date=?
+            AND s.batch_id=? AND s.as_of<=? AND s.kind='preseal' ORDER BY s.as_of""",
+            scope)
+    from .preseal import _Missing, _segments
+    shots = None
+    verified = []
+    for index, record in enumerate(records):
+        if shots is None:
+            _check("snapshots" in packet["payload"], "不可用事件归档替换本机前哨快照")
+            try:
+                start, shots = _segments(run, packet["payload"]["snapshots"])
+            except _Missing:
+                return ()
+            _check(start == "cold-continuous", "前哨冷启动依据与盘中留存不符")
+        screen = _read_screen(record[:6], record[8], *record[6:8])
+        if _utc(screen["checked_at"]) > _utc(run["as_of"]) or screen["count"] is None:
+            return None
+        original, _ = _decode((*record[:4], *record[8:]))
+        p = original["screen"]["payload"]
+        for quote in p["quotes"]["items"]:
+            quote.pop("observation_id")
+        _check(index < len(shots) and shots[index] == dict(captured_at=p["captured_at"], quotes=p["quotes"]),
+               "前哨收盘快照与原盘中时点或量价不符")
+        verified.append(dict(at=p["captured_at"], events=screen["preseal_events"],
+                             veto=screen.get("veto", {}), entries=screen["entries"]))
+    _check(shots is None or len(verified) == len(shots), "不可在本机前哨留档之后追加未验证的快照")
+    return tuple(verified)
+
+
 def reconcile_screen(con, session, packet, kind, cutoff):
     """Require a matching close receipt to agree with the original scan."""
     if not session or not _screens_exist(con):
@@ -74,3 +144,88 @@ def last_refresh(con, record, permit, now):
             and record[1] == now.astimezone(CHINA).date().isoformat()):
         return data["summary"]
     return None
+
+
+def signals_exist(con):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_signals'").fetchone()
+
+
+def signal_key(day, entity, phase):
+    # Compatible observations share the outward key. The batch and rule are
+    # checked on every transition and may never substitute for original evidence.
+    return _fingerprint(["intraday", entity, day, phase])
+
+
+def signal_chain(con, day=None, *, verify=False):
+    """Read the one local queue. A later event can only append to its original window."""
+    if not signals_exist(con):
+        return
+    query = """SELECT a.*,e.kind,e.known_at,e.digest,e.version,j.target,t.at,d.event
+                FROM session_signals a LEFT JOIN notice_events e ON a.event=e.id
+                LEFT JOIN notice_jobs j ON j.event=a.event
+                LEFT JOIN notice_steps t ON t.event=a.event AND t.stage='queued'
+                LEFT JOIN notice_status d ON d.event=a.event"""
+    if day:
+        query += " WHERE a.trade_date=?"
+    last = {}
+    for row in con.execute(query + " ORDER BY a.event", (day,) if day else ()):
+        event, key, version, trade, batch, entity, end, expired, raw, cap, proof = row[:11]
+        kind, at, digest, seq, owner, queued, sent = row[11:]
+        data = json.loads(raw)
+        prior = last.get(key)
+        first = data["first"]
+        _check(key == signal_key(trade, entity, first["phase"]) and seq == version
+               and (version == 1 and kind == "selection" and not prior
+                    or prior and version == prior["version"] + 1 and prior["known_at"] <= at
+                    and prior["first"] == first and prior["batch_id"] == batch and kind != "selection")
+               and owner == "owner" and sent is None and at == queued == _utc(at) and _utc(end) == end
+               and kind in ("selection", "risk", "review", "withdrawal", "correction", "recovery")
+               and expired in (0, 1) and (expired or at < cap) and _utc(cap) == cap <= end
+               and proof == _fingerprint([digest, cap])
+               and digest == _fingerprint([prior and prior["digest"], *row[1:7], kind, at, raw]),
+               "盘中信号版本、待审任务或原始判断不一致")
+        if verify:
+            _verify_origin(con, trade, batch, entity, version, data, at, end)
+        last[key] = dict(data, event=event, signal_id=key, version=version, trade_date=trade, batch_id=batch,
+                         entity_id=entity, expires_at=cap, expired=bool(expired), kind=kind, known_at=at, digest=digest)
+        yield last[key]
+
+
+def _verify_origin(con, day, batch, entity, version, data, at, end):
+    origin = data["origin"]
+    if "capture" in origin:
+        record = con.execute("""SELECT c.digest,s.kind,s.captured_at,s.frozen,s.digest FROM captures c
+             LEFT JOIN session_screens s USING(mode,trade_date,batch_id,as_of)
+             WHERE c.mode='intraday' AND c.trade_date=? AND c.batch_id=? AND c.as_of=?""",
+                             (day, origin["batch"], origin["as_of"])).fetchone()
+        _check(record and record[0] == origin["capture"] and origin["as_of"] <= at, "盘中变更缺同批原观测")
+        if version == 1 or data["status"] == "有效":
+            _check(record[1] and batch == origin["batch"], "触发信号缺同批筛选")
+            key = ("intraday", day, batch, origin["as_of"], *record[1:3])
+            screen = _read_screen(key, record[0], *record[3:])
+            hit = next((e for e in screen["entries"] if e["entity_id"] == entity), None)
+            _check(hit and hit["decision"]["status"] == "eligible" and _utc(screen["checked_at"]) == at
+                   and hit["decision"]["expires_at"] == end and hit["price"] == data["price"]
+                   and hit["observation_id"] == data["observation_id"]
+                   and hit["decision"]["volume_shares"] == data["volume_shares"]
+                   and hit["decision"]["amount_cny"] == data["amount_cny"]
+                   and (version != 1 or (hit["decision"] == data["first"]["decision"]
+                        and hit["reasons"] == data["first"]["reasons"] and screen["phase"] == data["first"]["phase"])),
+                   "盘中信号与原命中、量价或时效不符")
+    elif "exclusion" in origin:
+        record = con.execute("""SELECT frozen FROM runs WHERE mode='daily' AND trade_date=?
+                AND batch_id=? AND as_of<=?""", (day, batch, at)).fetchone()
+        _check(record and data["status"] == "收盘撤回" and any(
+            r["entity_id"] == entity and _fingerprint(r) == origin["exclusion"]
+            for r in json.loads(record[0]).get("excluded", [])), "盘中收盘撤回缺当日停牌或无成交原件")
+    elif "news" in origin:
+        _check(con.execute("""SELECT 1 FROM news_events e JOIN signals s
+                ON s.signal_id=e.signal_id AND s.mode=e.mode WHERE e.mode='daily' AND e.digest=?
+                AND s.entity_id=? AND e.imported_at=?""", (origin["news"], entity, at)).fetchone(),
+               "风险变更缺原事件")
+    else:
+        record = con.execute("""SELECT r.frozen FROM runs r JOIN signals s ON r.id=s.run_id
+                WHERE r.mode='daily' AND r.trade_date=? AND r.batch_id=? AND s.entity_id=?
+                AND s.signal_id=? AND r.as_of<=?""", (day, batch, entity, origin["close"], at)).fetchone()
+        _check(record and any(r["snapshot_id"] == origin["snapshot"] and r["entity_id"] == entity
+                              for r in json.loads(record[0])["rows"]), "盘中收盘复核缺同股同批原判")

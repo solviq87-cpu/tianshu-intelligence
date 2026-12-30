@@ -6,12 +6,11 @@ src/core/dashboard-view.js 407–426, server.js 5553–5607, 5852–5908
 src/core/candidate-scan-coverage.js 220–302.
 """
 
-import re
-
-from contracts.observation import parse_timestamp
+from contracts.daily_eligibility import warning_name
+from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA
 from .daily_patterns import _fmt, _number, _positive
-from .facts import _check, _text
+from .facts import _bound_payload, _check, _text
 from .pool_receipt import identities, market_receipt, missing, projection, sequence
 from .shortline import SHORTLINE_FIELDS
 from .candidate_scan import MissingScan, rebuild
@@ -70,23 +69,70 @@ def _original(entry, row, day, source, ref):
     # A present, empty list is affirmative evidence of no recorded path.
     if (not paths or entry["risk_blocked"] or not entry["can_open"] or not entry["source_confirmed"]
             or not entry["tradable"] or not entry["evidence_complete"]
-            or re.search(r"^(?:S\*?ST|\*+\s*ST|ST)|退市", row["name"].strip(), re.I)):
+            or warning_name(row["entity_id"], row["name"])):
         return False, score
     return True, score
 
 
+def _earlier_preselection(run, packet, rows, original):
+    """Audit a separately frozen publication. Never infer it from a later scan."""
+    from .session import market_phase
+
+    validate_observation(original)
+    if original["quality"] != "available":
+        return None
+    start = parse_timestamp(run["trade_date"] + "T00:00:00+08:00")
+    cutoff = parse_timestamp(packet["source_time"])
+    data = _bound_payload(original, run, "CN:market:A", ("mode", "stages", "preselection"),
+                          start, cutoff, cutoff, False)
+    _check(original["source"] == packet["source"] and data["upstream"] == packet["payload"]["upstream"]
+           and data["mode"] == run["mode"] and parse_timestamp(data["known_at"]) < cutoff
+           and parse_timestamp(data["known_at"]).astimezone(CHINA).date().isoformat() == run["trade_date"],
+           "原预选来源、用途或形成时点不符")
+    stages, items = sequence(data["stages"]), sequence(data["preselection"])
+    if stages is None or items is None or (published := _published(stages, rows)) is None:
+        return None
+    fields = {"entity_id", "name", "quote_at", "price_cny", "evidence_ref"}
+    _check(len(items) <= 12 and all(isinstance(i, dict) and i.keys() == fields for i in items)
+           and identities([i["entity_id"] for i in items]) == published.keys(),
+           "预选须与完整逐股阶段一致，不接收评分或连板结论")
+    source = parse_timestamp(original["source_time"])
+    for item in items:
+        key = item["entity_id"]
+        row = rows[key]
+        quote = parse_timestamp(item["quote_at"])
+        price, bar = _positive(item["price_cny"]), row.get("bar") or {}
+        phase = market_phase(quote)
+        _check(item["name"] == row["name"] and item["evidence_ref"] == published[key]
+               and start <= quote <= source and price
+               and phase in ("开盘撮合", "上午连续竞价", "下午连续竞价", "收盘及盘后")
+               and (phase != "开盘撮合" or price == _positive(bar.get("open")))
+               and (phase != "收盘及盘后" or price == _positive(row["price"])),
+               "原预选与同批证券、报价、日期或逐股凭据冲突")
+        if bar.get("low") is None or bar.get("high") is None:
+            return None
+        _check(_positive(bar["low"]) <= price <= _positive(bar["high"]), "原预选报价超出同股当日区间")
+    return dict(items=items, known_at=data["known_at"])
+
+
 def compute_scan(run, packet, histories, *, frontier=None):
-    receipt = market_receipt(run, packet, ("raw_scan",))
-    breadth = run.get("breadth") or {}
-    if receipt is None or any(breadth.get(k) != len(run["rows"]) for k in ("qualified_observed", "universe_size")):
+    receipt = market_receipt(run, packet, ("raw_scan",), require_breadth=True)
+    if receipt is None:
         return {"missing": "缺原始扫描的同批完整市场对账"}
     data, rows, sealed = receipt
     if any(parse_timestamp(row["source_time"]) > parse_timestamp(packet["source_time"]) for row in rows.values()):
         raise ValueError("初筛原始行情晚于扫描时点")
+    raw = data["raw_scan"]
+    prior = raw.get("preselection_state") if isinstance(raw, dict) else None
+    if isinstance(prior, dict):
+        raw = {k: v for k, v in raw.items() if k != "preselection_state"}
     try:
-        return rebuild(run, data["raw_scan"], rows, sealed, histories, frontier)
+        result = rebuild(run, raw, rows, sealed, histories, frontier)
     except MissingScan as exc:
         return {"missing": str(exc)}
+    if isinstance(prior, dict):
+        result["preselection"] = _earlier_preselection(run, packet, rows, prior)
+    return result
 
 
 def _computed(run, scan, member):
@@ -100,7 +146,8 @@ def _computed(run, scan, member):
         row = rows[key]
         risk = row.get("risk") or []
         # An unknown review cannot be inferred from a successful technical scan.
-        if len(risk) != 3 or any(r[1] not in ("clear", "block") for r in risk):
+        if (len(risk) != 3 or {r[0] for r in risk} != {"市场", "板块", "公告"}
+                or any(r[1] not in ("clear", "block") for r in risk)):
             return missing(_NAME, run, "缺市场、板块或公告风险核验")
         if not item["paths"] or any(r[1] == "block" for r in risk):
             continue
@@ -123,7 +170,7 @@ def system_picks_projection(run, packet, *, member, shortline=None, scan=None):
         return {}, {}
     if scan is not None:
         return _computed(run, scan, member)
-    receipt = market_receipt(run, packet, SYSTEM_PICKS_FIELDS)
+    receipt = market_receipt(run, packet, SYSTEM_PICKS_FIELDS, require_breadth=True)
     if receipt is None:
         return missing(_NAME, run, "缺当日全体名册与同批原件")
     p, rows, sealed = receipt
@@ -151,9 +198,6 @@ def system_picks_projection(run, packet, *, member, shortline=None, scan=None):
         allowed, score = result
         if allowed:
             qualified.append((-score, key[-6:], row, [f"原终选综合分 {_fmt(score)}", *entry["paths"][:3]]))
-    breadth = run.get("breadth") or {}
-    if breadth.get("qualified_observed") != len(rows) or breadth.get("universe_size") != len(rows):
-        return missing(_NAME, run, "缺同批完整市场覆盖对账")
     qualified.sort(key=lambda item: item[:2])
     return projection(_NAME, [(row, why) for _, _, row, why in qualified[:3]], member,
                       "原候选通过同日风险与可开核验后按原综合分取前三，同分按代码升序。仅供研究")
