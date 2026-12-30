@@ -12,11 +12,72 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _price
 from .facts import _simulated_source, _text
 from .session import _ALLOWED, _natural, market_phase
+from .session_receipt import signal_key
 from .positions import _values
 
 
 def _day(at):
     return at.astimezone(CHINA).date().isoformat()
+
+
+def _selection_warning(quote, session, position, now):
+    """Project only verified screen decisions and the current signal revision.
+
+    A quote can change or become unavailable without lifting a hard veto. Never
+    copy diagnostic text or turn a withdrawn signal into a price or sell order.
+    """
+    day, phase, entity = session["trade_date"], session.get("phase"), quote["entity_id"]
+    try:
+        cutoff, checked = (parse_timestamp(session[k]) for k in ("as_of", "checked_at"))
+        effective, known, recorded = (parse_timestamp(position[k]) for k in ("effective_at", "known_at", "recorded_at"))
+        if not (effective <= known <= recorded <= cutoff <= checked <= now and _day(cutoff) == day
+                and market_phase(cutoff) == phase == market_phase(now)):
+            return None
+        if quote.get("source_time"):
+            stamp = parse_timestamp(quote["source_time"])
+            if not (recorded <= stamp <= parse_timestamp(quote["received_time"]) <= cutoff and _day(stamp) == day):
+                return None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    key = signal_key(day, entity, phase)
+    signal = max((s for s in quote.get("intraday_signals") or () if isinstance(s, dict) and s.get("signal_id") == key
+                  and s.get("phase") == phase and _natural(s.get("version")) and s["version"]),
+                 key=lambda s: s["version"], default=None)
+    withdrawn = None
+    if signal:
+        try:
+            first, at, end = (parse_timestamp(signal[k]) for k in ("first_at", "known_at", "expires_at"))
+            if (recorded <= first <= at <= checked <= now < end and _day(first) == day
+                    and market_phase(first) == market_phase(at) == phase):
+                if signal["formal"] is True and signal["state"] == "有效":
+                    return None
+                if signal["formal"] is False and signal["state"] == "风险撤回":
+                    return "盘中信号因风险撤回"
+                if signal["formal"] is False and signal["state"] == "已撤回":
+                    withdrawn = "盘中信号已撤回"
+        except (KeyError, TypeError, ValueError):
+            pass
+
+    for screen in quote.get("screens") or ():
+        if (not isinstance(screen, dict) or screen.get("phase") != phase or "signal_id" in screen
+                or not _natural(screen.get("rank")) or not screen["rank"]
+                or not isinstance(screen.get("confirmation"), dict)
+                or screen["confirmation"].get("status") != "blocked"):
+            continue
+        for scope in session.get("screens") or ():
+            try:
+                if (any(scope[k] != screen[k] for k in ("phase", "version", "name"))
+                        or scope["captured_at"] != screen["latest_at"]
+                        or scope["order"][screen["rank"]-1] != entity):
+                    continue
+                at, seen, end = (parse_timestamp(scope[k]) for k in ("captured_at", "checked_at", "valid_until"))
+                if (recorded <= at <= cutoff and at <= seen <= checked <= now < end
+                        and _day(at) == day and market_phase(at) == phase):
+                    return "盘中筛选风险拦截"
+            except (IndexError, KeyError, TypeError, ValueError):
+                continue
+    return withdrawn
 
 
 def _reading(row, item, session, readings, now):
@@ -38,6 +99,9 @@ def _reading(row, item, session, readings, now):
     quote = readings[0]
     if quote.get("name") != item["name"]:
         return "证券名称不一致"
+    if quote.get("intraday_signals") or quote.get("screens"):
+        if warning := _selection_warning(quote, session, position, now):
+            row["risks"].append(warning)
     status = quote.get("status")
     if status != "观察":
         return "盘中" + status if status in ("暂停", "过期", "冲突", "阶段不符", "风险拦截") else "盘中价格缺失"
