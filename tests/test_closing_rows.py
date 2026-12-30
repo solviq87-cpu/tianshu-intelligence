@@ -13,6 +13,7 @@ from tests.test_collection import endpoint, feeds, inputs
 from tests.test_workbench import exchange_fixture
 from tianshu.archive import backup, list_runs
 from tianshu.collection import Reader, validate
+from tianshu.chart_reader import read_chart
 from tianshu.operations import verify_archive
 from tianshu.review import public_reviews
 from tianshu.scheduler import run
@@ -223,6 +224,86 @@ class CloseWireTests(TestCase):
                 self.assertEqual(self.cycle()["state"], "conflict")
                 self.assertFalse(self.db.exists())
 
+    def add_szse(self):
+        data, ref, rights = exchange_fixture("SZSE")
+        stock, = data["evidence"]
+        key = stock["entity_id"]
+        self.snapshot["evidence"].append(stock)
+        self.replies["context"]["master"]["securities"].update(rights["master"]["securities"])
+        for k in ("closes", "reference_closes"):
+            self.replies["reference"][k].update(ref[k])
+        self.plan["sources"].append("SZSE")
+        self.routes["daily_fallback"] = endpoint(self.url+"daily_fallback", "SZSE", "SZSE") | dict(
+            format="szse-close", batch_size=10)
+        self.replies["daily_fallback"] = data["observations"][0]["raw_close"]
+        return key
+
+    def test_mixed_venues_are_requested_once_and_keep_real_attribution_through_charts(self):
+        self.profile()
+        key = self.add_szse()
+        self.assertEqual(self.cycle()["state"], "new")
+        self.assertEqual([(k, q["entity_id"]) for k,q in self.calls if "entity_id" in q],
+                         [("daily", [self.entity]), ("daily_fallback", [key])])
+        report, = public_runs(self.db, self.at, False)
+        self.assertEqual(report["quote_sources"], ["SSE", "SZSE"])
+        for item in report["rows"]:
+            expected = "SZSE" if item["entity_id"] == key else "SSE"
+            self.assertEqual(item["quote_source"], expected)
+            chart = read_chart(self.db, self.at, False, item["signal_id"], item["snapshot_id"])
+            self.assertEqual(chart["points"][0]["close_source"], expected)
+        self.assertNotIn("evidence_ref", json.dumps(report))
+        ref, doc = json.loads(list_runs(self.db, self.at)[0]["frozen_inputs"])
+        origins = ref["quote_origin"]["origins"]
+        self.assertEqual(set(origins), {self.entity, key})
+        for wrong in (dict(origins[key], source="SSE"), dict(origins[key], upstream="unit-secondary"),
+                      dict(origins[key], evidence_ref=ref["benchmark"]["evidence_ref"])):
+            bad = deepcopy(ref)
+            bad["quote_origin"]["origins"][key] = wrong
+            with self.assertRaises(ValueError):
+                verify_daily(bad, doc["observations"], require_independent=True)
+
+    def test_only_the_outstanding_stock_switches_on_transport_failure(self):
+        self.profile()
+        self.publication(self.csv_reply("daily_fallback"))
+        first, raw = self.add_second()
+        self.replies["daily"] = lambda q: raw if first in q["entity_id"] else 503
+        original = self.replies["reference"]
+        self.replies["reference"] = 503
+        self.assertEqual(self.cycle()["state"], "unavailable")
+        self.replies["reference"] = original
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle()["state"], "new")
+        self.assertEqual([(k, q["entity_id"]) for k,q in self.calls if "entity_id" in q],
+                         [("daily", [first, self.entity]), ("daily", [self.entity]),
+                          ("daily_fallback", [self.entity])])
+        rows = public_runs(self.db, self.at, False)[0]["rows"]
+        self.assertEqual({r["entity_id"]: r["quote_source"] for r in rows},
+                         {first: "SSE", self.entity: "BaoStock"})
+        self.assertEqual(len(public_reviews(self.db, self.at, False)[0]["rows"]), 2)
+
+    def test_mixed_reference_preserves_each_venue_and_cannot_reuse_a_quote_upstream(self):
+        self.profile()
+        key = self.add_szse()
+        for k in ("daily", "daily_fallback"):
+            ref = k.replace("daily", "reference")
+            self.routes[ref] = dict(self.routes.pop(k), url=self.url+ref)
+            self.replies[ref] = self.replies.pop(k)
+        self.routes["daily"] = endpoint(self.url+"daily", "unit-local", "unit-primary")
+        self.routes.pop("daily_inputs")
+        self.snapshot["observations"] = [dict(schema_version=0, entity_id=e, quality="available",
+            source="unit-local", source_time=DAY+"T15:00:00+08:00", received_time=self.at.isoformat(),
+            payload=dict(entity_id=e, batch_id=self.plan["batch_id"], trade_date=DAY, trade_status="traded",
+                         close_cny_unadjusted=11, reference_close_cny=10)) for e in (self.entity, key)]
+        self.replies["daily"] = dict(snapshot=self.snapshot, quote_origin=dict(upstream="unit-primary",
+                                                                           evidence_ref="unit-row"))
+        self.assertEqual(self.cycle()["state"], "new")
+        rows = public_runs(self.db, self.at, False)[0]["rows"]
+        self.assertEqual({r["entity_id"]: r["benchmark_clock"]["source"] for r in rows},
+                         {self.entity: "SSE", key: "SZSE"})
+        self.routes["daily"].update(upstream="SZSE")
+        with self.assertRaises(ValueError):
+            validate(self.plan)
+
     def test_date_and_auction_close_cannot_certify_final_turnover(self):
         self.profile()
         payload = self.publication(self.csv_reply())
@@ -254,3 +335,62 @@ class CloseWireTests(TestCase):
         self.assertEqual(parse_timestamp(row["received_time"]), receipt)
         self.assertEqual([k for k, _ in self.calls].count("daily"), 1)
         self.assertEqual(Reader(self.db, self.plan, lambda: self.at).state["budgets"]["baostock"]["count"], 1)
+
+    def test_disjoint_wait_keeps_other_venue_and_rechecks_all_parts_before_replay(self):
+        self.profile()
+        key = self.add_szse()
+        self.routes["daily"]["min_interval_ms"] = 1000
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        reader.state["budgets"]["sse"] = dict(count=1, last=self.at.isoformat())
+        reader.save()
+        self.assertEqual(self.cycle()["state"], "waiting")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily_fallback"])
+        self.assertEqual(self.calls[-1][1]["entity_id"], [key])
+        self.at += timedelta(seconds=2)
+        self.replies["reference"] = 503
+        self.assertEqual(self.cycle()["state"], "unavailable")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily_fallback", "daily",
+                                                      "daily_inputs", "reference"])
+        raw, = reader.path.parent.glob("*.daily_fallback-part-*")
+        raw.write_bytes(raw.read_bytes() + b" ")
+        self.at += timedelta(seconds=10)
+        self.assertEqual(self.cycle()["state"], "rejected")
+        self.assertEqual(len(self.calls), 5)
+        self.assertFalse(self.db.exists())
+
+
+class ProvenanceTests(TestCase):
+    def test_all_sources_must_exist_at_historical_decision_and_paths_remain_private(self):
+        from tests.test_session_selection import close_inputs
+        from tianshu.pipeline import analyze
+        from tianshu.archive import save
+        data, ref, grant = close_inputs()
+        data["mode"] = grant["mode"] = "historical"
+        data["decision_at"] = ref["as_of"]
+        ref["as_of"] = DAY + "T15:20:00+08:00"
+        now = parse_timestamp(ref["as_of"])
+        left, right = sorted(ref["closes"])
+        first, known, later, last = (DAY + t + "+08:00" for t in
+                                     ("T15:00:00", "T15:01:00", "T15:10:00", "T15:11:00"))
+        ref["benchmark"].update(source="SSE", upstream="SSE", source_time=first, known_at=known,
+            received_time=last, clocks={left: dict(source_time=first, received_time=known),
+                                        right: dict(source_time=later, received_time=last)},
+            origins={left: dict(source="SSE", upstream="SSE", evidence_ref="proof-a"),
+                     right: dict(source="SZSE", upstream="SZSE", evidence_ref="proof-b")})
+        private = "https://warehouse.example.invalid/local/quote-archive"
+        grant["sources"] += ["SSE", "SZSE", private, "unit-third"]
+        ref["quote_origin"]["origins"] = {
+            left: dict(source=ref["source"], upstream=ref["quote_origin"]["upstream"], evidence_ref="q1"),
+            right: dict(source=private, upstream="unit-third", evidence_ref="q2")}
+        next(p for p in data["observations"] if p["entity_id"] == right)["source"] = private
+        with self.assertRaisesRegex(ValueError, "逐股核价"):
+            analyze(data, ref, now, grant)
+        ref["benchmark"]["clocks"][right]["source_time"] = known
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "history.db"
+            save(db, analyze(data, ref, now, grant), now)
+            run, = public_runs(db, now, False)
+            self.assertNotIn(private, json.dumps(run))
+            row = next(r for r in run["rows"] if r["entity_id"] == right)
+            self.assertEqual(row["quote_source"], "来源详见本机留档")
+            self.assertEqual(row["benchmark_clock"]["received_time"], last)

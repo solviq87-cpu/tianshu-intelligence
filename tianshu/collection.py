@@ -288,7 +288,7 @@ class Reader:
     def request(self, kind, mode, **filters):
         return self._read_route(kind, mode, filters)[1:]
 
-    def _read_route(self, kind, mode, filters, *, native=None, switch=True):
+    def _read_route(self, kind, mode, filters, *, native=None, switch=True, slot=None):
         plan = self.plan
         backup = kind + "_fallback"
         can_switch = (switch and native is None and mode == "daily" and kind in ("daily", "reference")
@@ -375,7 +375,7 @@ class Reader:
             # A delivered but invalid document must never become a usable
             # alternate just because the primary quota expires on retry.
             pins = self.state.setdefault("pinned_legs", {})
-            _check(pins.setdefault(leg, kind) == kind, "已到件的来源不允许切换")
+            _check(pins.setdefault(slot or leg, kind) == kind, "已到件的来源不允许切换")
             self.save()
         return kind, raw if route.get("format") in _RAW else decode(raw), received, raw
 
@@ -389,18 +389,35 @@ class Reader:
 
         path = self.path.with_name(self.path.name + "." + self.day + "." + kind)
         records = self.state["receipts"]
+        def parts():
+            # A normalized leg cannot outlive the raw receipts it depends on.
+            prefixes = (kind + "-part-", kind + "_fallback-part-")
+            if kind == "daily":
+                prefixes += ("ths-", "proof-", "daily_inputs")
+            return {key: entry for key, entry in records.items() if key.startswith(prefixes)}
+
         if kind in records:
             raw = private_read(path)
             _check(sha256(raw).hexdigest() == records[kind]["digest"], "采集原件摘要不符")
             received = parse_timestamp(records[kind]["at"])
             self._valid(received)
             _check(received <= self.clock(), "原件尚未收到")
+            if with_route and load:
+                original = parts()
+                if "parts_digest" in records[kind]:
+                    _check(_fingerprint(original) == records[kind]["parts_digest"], "原件分组索引不符")
+                for key, part in original.items():
+                    _check("/" not in key and parse_timestamp(part["at"]) <= received, "分组首收时刻或标识不符")
+                    part_path = self.path.with_name(self.path.name + "." + self.day + "." + key)
+                    _check(sha256(private_read(part_path)).hexdigest() == part["digest"], "分组原件摘要不符")
             return check(raw if binary else decode(raw), received, records[kind].get("route", kind))
         query = {"closing": 1} if kind == "context" and "closing_at" in self.plan else {}
         selected, value, received, raw = load() if load else self._read_route(kind, "daily", query)
         result = check(value, received, selected)
         _replace(path, raw)
         records[kind] = dict(at=_utc(received), digest=sha256(raw).hexdigest())
+        if with_route and load:
+            records[kind]["parts_digest"] = _fingerprint(parts())
         if selected != kind:
             records[kind]["route"] = selected
         self.save()

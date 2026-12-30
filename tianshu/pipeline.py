@@ -102,6 +102,9 @@ def _authorize(data, reference, permit, day, now, cutoff):
         return
     sources.update((reference["quote_origin"]["upstream"], reference["benchmark"]["source"],
                     reference["benchmark"]["upstream"]))
+    for proof in (reference["quote_origin"], reference["benchmark"]):
+        for origin in proof.get("origins", {}).values():
+            sources.update((origin["source"], origin["upstream"]))
     _check(not any(map(_simulated_source, sources)), "禁止将合成或模拟输入改标为真实或历史数据")
     # The operator must verify the underlying agreement outside the program.
     _check(isinstance(permit, dict) and normalized_id(permit.get("evidence_ref"))
@@ -338,6 +341,7 @@ def _run(data, ref, now, permit):
             "entity_id": entity, "name": ev["name"], "sector": ev["sector"],
             "signal_id": _fingerprint([data["mode"], entity, day.isoformat(), "close"]),
             "snapshot_id": key.snapshot_id, "source_time": obs["source_time"],
+            **({"quote_source": obs["source"]} if "origins" in ref.get("quote_origin", {}) else {}),
             "received_time": obs["received_time"], "status": result.status,
             **chart,
             **({"measurements": measurements} if measurements else {}),

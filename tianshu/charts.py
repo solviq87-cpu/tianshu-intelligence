@@ -213,9 +213,9 @@ def _days(observations, period, notes):
             raise ValueError("日线量价不属于所选交易日或判定时点")
         history[day] = {**{k: bar.get(k) for k in ("open", "high", "low", "volume")},
                         "close": close, "amount": stock.get("amount"),
-                        "time": stock["source_time"], "close_source": _source(run["source"]),
+                        "time": stock["source_time"], "close_source": _source(stock.get("quote_source", run["source"])),
                         "close_received_time": stock["received_time"],
-                        "source": _source(bar.get("source") or run["source"]),
+                        "source": _source(bar.get("source") or stock.get("quote_source", run["source"])),
                         "source_time": source_time,
                         "received_time": bar.get("received_time") or stock["received_time"]}
     points, previous = [], None

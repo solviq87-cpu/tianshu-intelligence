@@ -206,19 +206,55 @@ def feed_host(host):
     return key if key in _IDENTITIES.values() else None
 
 
+def _attribution(source, origin, entities):
+    """A mixed batch must name the actual provider and receipt of every security."""
+    lead = source, origin["upstream"]
+    for value in lead:
+        normalized_id(value)
+    labels = {lead}
+    receipts = {normalized_id(origin["evidence_ref"])}
+    if "origins" in origin:
+        table = origin["origins"]
+        if (not isinstance(table, dict) or not isinstance(entities, dict) or table.keys() != entities.keys()):
+            raise ValueError("分组来路未逐股覆盖原证券范围")
+        labels.clear()
+        for key, item in table.items():
+            if (not isinstance(key, str) or not isinstance(item, dict)
+                    or item.keys() != {"source", "upstream", "evidence_ref"}):
+                raise ValueError("逐股来源、上游或原件索引缺失")
+            pair = item["source"], item["upstream"]
+            if not all(isinstance(v, str) for v in pair):
+                raise ValueError("逐股来源或上游格式错误")
+            venue = {"sse": "SH:stock:60", "szse": "SZ:stock:00"}.get(_source_id(pair[1]))
+            if venue and not key.startswith(venue):
+                raise ValueError("原表与证券交易所不符")
+            labels.add(pair)
+            receipts.add(normalized_id(item["evidence_ref"]))
+        if len(labels) != 2 or lead not in labels:
+            raise ValueError("分组摘要和实际来源不符")
+    partners = set()
+    for pair in labels:
+        names = set(map(_source_id, pair))
+        if names & partners:
+            raise ValueError("备用来源与主来源共用上游")
+        partners.update(names)
+    return partners, receipts
+
+
 def _verify_origins(reference, day, end, cutoff):
     primary, other = reference["quote_origin"], reference["benchmark"]
     common = {"upstream", "evidence_ref"}
-    if (not isinstance(primary, dict) or primary.keys() != common
-            or not isinstance(other, dict) or other.keys() - {"clocks"} != common | {
+    if (not isinstance(primary, dict) or primary.keys() - {"origins"} != common
+            or not isinstance(other, dict) or other.keys() - {"clocks", "origins"} != common | {
                 "source", "batch_id", "trade_date", "source_time", "received_time", "known_at"}):
         raise ValueError("行情或独立核价来源字段缺失或多余")
-    primary_ids = {_source_id(reference["source"]), _source_id(primary["upstream"])}
-    other_ids = {_source_id(other["source"]), _source_id(other["upstream"])}
+    if "origins" in other and "clocks" not in other:
+        raise ValueError("分组核价必须保留逐股源端和接收时刻")
+    primary_ids, quote_refs = _attribution(reference["source"], primary, reference["closes"])
+    other_ids, other_refs = _attribution(other["source"], other, reference["closes"])
     if primary_ids & other_ids:
         raise ValueError("行情与核价基准为同源或共用上游")
-    if (normalized_id(primary["evidence_ref"]) == normalized_id(other["evidence_ref"])
-            or normalized_id(reference["batch_id"]) == normalized_id(other["batch_id"])):
+    if quote_refs & other_refs or normalized_id(reference["batch_id"]) == normalized_id(other["batch_id"]):
         raise ValueError("核价不能复用待验批次或同一份原始证据")
     try:
         source = parse_timestamp(other["source_time"])
@@ -240,7 +276,10 @@ def _verify_origins(reference, day, end, cutoff):
             if not isinstance(clock, dict) or clock.keys() != {"source_time", "received_time"}:
                 raise ValueError("逐股核价时刻字段不符")
             t, at = parse_timestamp(clock["source_time"]), parse_timestamp(clock["received_time"])
-            if not end <= t <= at <= received or t.astimezone(CHINA).date().isoformat() != day:
+            # A historical file may arrive later. No constituent may have
+            # originated after the instant this evidence was declared knowable.
+            if (not end <= t <= at <= received or t > known
+                    or t.astimezone(CHINA).date().isoformat() != day):
                 raise ValueError("逐股核价交易日或时刻冲突")
             stamps.append(t)
             arrivals.append(at)
@@ -398,21 +437,29 @@ def verify_daily(reference, observations, *, require_independent=False):
     if not isinstance(observations, list):
         raise ValueError("待核对行情必须是数组")
     verified = {}
+    primary = reference.get("quote_origin", {})
     for record in observations:
         row, measures = record, {}
+        origin = primary
+        if "origins" in primary:
+            if not isinstance(record, dict) or not isinstance(record.get("entity_id"), str):
+                raise ValueError("分组原件缺少证券身份")
+            origin = primary["origins"].get(record["entity_id"])
+            if origin is None:
+                raise ValueError("分组原件证券不在本批范围")
         if isinstance(record, dict) and "raw_close" in record:
             try:
                 row, measures = _exchange_close(record)
             except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
                 raise ValueError("收盘原表字段缺失或类型不符") from exc
             if ("quote_origin" in reference and
-                    _source_id(reference["quote_origin"]["upstream"]) != _source_id(row["source"])):
+                    _source_id(origin["upstream"]) != _source_id(row["source"])):
                 raise ValueError("收盘原表上游不符")
         try:
             validate_observation(row)
         except ValueError as exc:
             raise ValueError("行情数据包字段、状态或时间有误") from exc
-        if row["quality"] != "available" or row["source"] != reference["source"]:
+        if row["quality"] != "available" or row["source"] != origin.get("source", reference["source"]):
             raise ValueError("行情不可用或来源不符")
         key = row["entity_id"]
         quote = row["payload"]

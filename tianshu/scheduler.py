@@ -67,8 +67,9 @@ def collect_close(reader, db, required_bytes):
     due = datetime.combine(now.date(), time.fromisoformat(plan["daily_at"]), CHINA)
     # The closing print remains at 15:00. Wait for the actual final volume
     # window before freezing a raw day bar or independent exchange table.
-    if reader.day >= "2026-07-06" and ("format" in routes["daily"] or "format" in routes["reference"]
-                                      or "daily_inputs" in routes and "financial_api" in plan):
+    raw_close = any("format" in routes.get(k, {}) for k in
+                    ("daily", "daily_fallback", "reference", "reference_fallback"))
+    if reader.day >= "2026-07-06" and (raw_close or "daily_inputs" in routes and "financial_api" in plan):
         due = max(due, datetime.combine(now.date(), time(15, 30), CHINA))
     if now < due:
         return dict(state="waiting", next=_utc(due))
@@ -81,10 +82,21 @@ def collect_close(reader, db, required_bytes):
     quote = {}
     daily = None
 
+    def suppliers(kind, proof):
+        if "origins" not in proof:
+            return
+        approved = {(routes[k]["source"], routes[k]["upstream"])
+                    for k in (kind, kind+"_fallback") if "format" in routes.get(k, {})}
+        origins = proof["origins"]
+        _check(isinstance(origins, dict) and origins.keys() == traded.keys() and len(approved) == 2
+               and {(v["source"], v["upstream"]) for v in origins.values()} == approved,
+               "逐股收盘来路必须逐一绑定获准的原表路由")
+
     def quotes(data, at, route):
         nonlocal daily
         snapshot = data["snapshot"]
         origin = data["quote_origin"]
+        suppliers("daily", origin)
         _check(data.keys() == {"snapshot", "quote_origin"}
                and origin["upstream"] == route["upstream"]
                and snapshot["mode"] == "daily" and at < parse_timestamp(snapshot["expires_at"])
@@ -95,7 +107,7 @@ def collect_close(reader, db, required_bytes):
                and len(snapshot["evidence"]) == len(snapshot["observations"]) == len(traded)
                and {s["entity_id"] for s in snapshot["evidence"]} == traded.keys()
                and {s["entity_id"] for s in snapshot["observations"]} == traded.keys()
-               and all(p["source"] == route["source"]
+               and all(p["source"] == origin.get("origins", {}).get(p["entity_id"], route)["source"]
                    and parse_timestamp(p["received_time"]) <= at for p in snapshot["observations"]),
                "日线原件与本次请求不符")
         daily = snapshot
@@ -104,6 +116,7 @@ def collect_close(reader, db, required_bytes):
 
     def benchmark(data, at, route):
         proof = data["benchmark"]
+        suppliers("reference", proof)
         _check(data.keys() == {"benchmark", "closes", "reference_closes", "as_of", "session_close"}
                and all(proof[k] == route[k] for k in ("source", "upstream"))
                and data["closes"].keys() == data["reference_closes"].keys() == traded.keys()

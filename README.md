@@ -66,7 +66,7 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 
 同一 `schedule` 也能直接解析下列回包。只有供方允许机读和本地留档，且获准的交付地址接受上述 GET 参数时才填写 `format`。未配置时仍使用原 v0 合同。程序不代登录、不内置抓取地址。来源名或封装库不同不能证明数据独立，额度、最短间隔和限流等待按实际供应方共同执行。
 
-- 收盘路由在原字段上加 `batch_size` 和 `format`，按 `entity_id` 分组。沪深主板盘后原表分别用 `sse-close`、`szse-close`，对应来源 `SSE`、`SZSE`，原表可单条或数组。支持日线或独立核价，保留各股原时刻。原件少股时保留已验条目，重启只补缺口。隔离用例见 [收盘入口](tests/test_closing_rows.py)。
+- 收盘路由在原字段上加 `batch_size` 和 `format`，按 `entity_id` 分组。沪深主板盘后原表分别用 `sse-close`、`szse-close`，对应来源 `SSE`、`SZSE`，原表可单条或数组。支持日线或独立核价，保留各股原时刻。原件少股时保留已验条目，重启只补缺口。同一侧的主备均为上述原表时，沪深各只拉所覆盖的证券，两地额度独立。若同一证券有两种获准格式（如沪市原表与下述日线 CSV），仅在网络不可达或服务限额时转交未到件分组。已收件的矛盾不会换源洗掉。混合批次的 `quote_origin.origins` 或 `benchmark.origins` 以证券标识记录来源、上游和原件索引，独立核价的 `clocks` 保留逐股的源端时刻和首次接收时刻。隔离用例见 [收盘入口](tests/test_closing_rows.py)。
 - `baostock-day` 用于已获准的未复权日线 CSV，实际上游为 `BaoStock`。保留日期、证券代码、开高低收、适用前收、股数、元、交易状态和复权标志，换手为空仍缺失。CSV 日期不能当源时间，不能代替独立核价。
 - 原格式日线须配 `daily_inputs`，返回去掉 observations 的 `snapshot`，保留市场与个股原始依据。CSV 还须带逐股 `publications`，每份 v0 发布证据绑定同股、同日、同批、实际来源和上游、原件 `raw_sha256` 和 `evidence_ref`。自 2026-07-06 起还需确认 `trading_scope` 为 `full_day` 及 15:30 起的实际发布时间。禁止用下载时刻或预计收盘时间代填。
 - 日线使用明确的当天最终口径。15:00 的收盘价格与盘后成交合计分开核对。分钟和封板优先核对同口径的竞价分项，分项缺失不从日总数倒推。

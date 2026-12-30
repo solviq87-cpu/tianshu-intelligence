@@ -44,7 +44,7 @@ function recordSummary(batch){
   return ["共 "+batch.rows.length+" 只",verdict,"拦截 "+count(batch,"blocked")+" 只",note].filter(Boolean).join(" · ");
 }
 const mode = r => r.mode==="synthetic"?"合成样例":r.mode==="historical"?"历史回放":r.catalog_only?"日线留档":r.expired?"历史留档":"盘后日线";
-const origin = r => r.mode==="synthetic"?"合成数据":r.source;
+const origin = r => r.mode==="synthetic"?"合成数据":r.quote_sources?.join("、")||r.source;
 const tabNames = ["策略依据", "风险审核", "行情证据", "图表", "情报"];
 const attribution = proof => proof ? esc(proof.source)+(proof.known_at?" · 可知于 "+esc(stamp(proof.known_at)):"") : "原留档未记录来源";
 function riskEvidence(r,name,reason){
@@ -249,8 +249,8 @@ function renderDetails(){
   } else if(tab===3){
     renderChart(run,r);
   } else {
-    const values={"数据用途":mode(run),"行情来源":origin(run),"交易日期":run.trade_date,"报价时间":stamp(r.source_time),"接收时间":stamp(r.received_time),"判定时间":stamp(run.as_of),
-      ...(run.benchmark_source?{"核价来源":run.benchmark_source,"核价源时间":stamp(r.benchmark_clock?.source_time??run.benchmark_time)}:{}),
+    const values={"数据用途":mode(run),"行情来源":r.quote_source??origin(run),"交易日期":run.trade_date,"报价时间":stamp(r.source_time),"接收时间":stamp(r.received_time),"判定时间":stamp(run.as_of),
+      ...(run.benchmark_source?{"核价来源":r.benchmark_clock?.source??run.benchmark_source,"核价源时间":stamp(r.benchmark_clock?.source_time??run.benchmark_time)}:{}),
       ...(run.benchmark_received?{"核价接收":stamp(r.benchmark_clock?.received_time??run.benchmark_received),"整批核价可知":stamp(run.benchmark_known)}:{}),
       ...(run.verified_at?{"核验时间":stamp(run.verified_at)}:{}),
       "价格口径":"人民币元 · 不复权","原规则版本":run.version,"通知状态":r.notification};
