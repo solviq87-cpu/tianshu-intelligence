@@ -244,7 +244,7 @@ def last_refresh(con, record, permit, now, *, basic=None, schedule=None, hints=N
             # Failures and cursors can advance without a new price capture.
             schedule.update(after=data["after"], failures=data["failures"])
         if progress is not None:
-            progress.update({k: data[k] for k in ("market_sweep", "move_checks") if k in data})
+            progress.update({k: data[k] for k in ("market_sweep", "move_checks", "level_checks") if k in data})
         if basic is not None and data.get("basic_rows") and data.get("basic_scope") == _fingerprint(
                 [permit["master"]["securities"], permit["calendar"]["phase"]]):
             basic.update(data["basic_rows"])

@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from tianshu.archive import backup
 from tianshu.session_store import ingest_session, public_session, session_for_run
 
-from tianshu.session import analyze_session, market_phase
+from tianshu.session import _refresh, analyze_session, market_phase
 
 
 A, B, C = "SH:stock:609999", "SZ:stock:009997", "SZ:stock:009998"
@@ -77,7 +77,131 @@ def live_batch(key, clock, *ticks):
     return data, permit, now
 
 
+def level_watch_fixture():
+    """Fictional Sina-format wire rows and a previously authorised price/volume level."""
+    from tests.test_quote_rows import text_row
+    from tests.test_session_proof import proof_fixture
+    from tianshu.quote_rows import packets
+    data, permit, now = proof_fixture()
+    raw = b"\n".join(text_row(e, sina=True, patch={0: s["name"], 8: "2000000", 9: "204000000"})
+                     for e, s in permit["master"]["securities"].items())
+    prints = packets("sina-quote", raw, [A, B, C], DAY, BATCH, "unit-quote", "unit-origin", now, 60)
+    data.update(observations=prints, focus=[], suspected=[], refresh=dict(
+        limits=dict(event=1, focus=1, market=3), batch_size=3, focus_seconds=5, market_at=["10:00", "13:15"]))
+    point = dict(price_cny=102, volume_shares=2_000_000, invalid_below_cny=100)
+    permit["signal_policy"] = dict(trade_date=DAY, batch_id=BATCH, source="unit-book", version="original-1",
+                                   known_at=ts("09:00:00"), valid_until=ts("11:30:00"),
+                                   evidence_ref="private-approved-level", levels={"momentum": {A: point}})
+    return data, permit, now
+
+
 class SessionTests(unittest.TestCase):
+    def test_observed_levels_are_one_expiring_request_for_evidence_only(self):
+        data, permit, now = level_watch_fixture()
+        levels = permit["signal_policy"]["levels"]
+        levels["preseal"] = deepcopy(levels["momentum"])
+        early = analyze_session(data, permit, now + timedelta(seconds=4))
+        self.assertEqual(early["refresh"]["batches"], [])
+        instant = now + timedelta(seconds=5)
+        view = analyze_session(data, permit, instant)
+        a, b, c = view["rows"]
+        self.assertEqual([l["kind"] for l in a["level_watch"]["levels"]], ["momentum", "preseal"])
+        self.assertEqual(view["refresh"]["batches"], [dict(lane="focus", entities=[A])])
+        self.assertEqual([r["entity_id"] for r in view["rows"] if r.get("level_watch")], [A])
+        self.assertFalse(a["focus"] or a["events"] or a.get("screens") or a["formal"] or view["formal"])
+        self.assertNotIn("screen", data)
+        end = datetime.fromisoformat(a["level_watch"]["expires_at"])
+        self.assertEqual(end, now + timedelta(seconds=12, microseconds=998501))
+        self.assertTrue(_refresh(view["rows"], data["refresh"], end - timedelta(microseconds=1))["batches"])
+        self.assertFalse(_refresh(view["rows"], data["refresh"], end)["batches"])
+        self.assertNotIn("level_watch", analyze_session(data, permit, end)["rows"][0])
+        for role in ("focus", "priority"):
+            with self.subTest(role=role):
+                b[role] = True
+                plan = _refresh(view["rows"], data["refresh"], instant)
+                self.assertEqual(plan["batches"], [dict(lane="focus", entities=[B])])
+                self.assertEqual(plan["waiting"], [A])
+                b[role] = False
+        c["events"] = [dict(kind="move", active=True, source_time=ts("09:59:59"))]
+        self.assertEqual(_refresh(view["rows"], data["refresh"], instant)["batches"],
+                         [dict(lane="event", entities=[C]), dict(lane="focus", entities=[A])])
+
+    def test_level_discovery_uses_only_exact_same_stock_evidence_and_approved_budget(self):
+        for case in ("price", "volume", "low_cash", "lot", "rounded_cash", "bare", "older", "warning", "conflict",
+                     "no_limit", "no_clock", "no_roster", "late_policy", "expired", "opening", "no_budget"):
+            with self.subTest(case=case):
+                data, permit, now = level_watch_fixture()
+                stock = permit["master"]["securities"][A]
+                policy = permit["signal_policy"]
+                point = policy["levels"]["momentum"][A]
+                tick = data["observations"][0]
+                detail = tick["payload"]["trade_detail"]
+                if case == "price":
+                    point["price_cny"] = 103
+                elif case == "volume":
+                    point["volume_shares"] += 1
+                elif case == "low_cash":
+                    point.update(volume_shares=30_000)
+                    detail.update(volume=30_000, amount=3_060_000)
+                elif case == "lot":
+                    point.update(volume_shares=20_000)
+                    detail.update(volume=20_000, volume_unit="lot")
+                elif case == "rounded_cash":
+                    detail.update(amount=20_400, amount_unit="wan_cny")
+                elif case == "bare":
+                    tick["payload"].pop("trade_detail")
+                elif case in ("older", "conflict"):
+                    extra = deepcopy(tick)
+                    if case == "older":
+                        extra["source_time"] = ts("09:59:59")
+                        extra["payload"].pop("trade_detail")
+                    else:
+                        extra["payload"]["price_cny_unadjusted"] = 103
+                    data["observations"].append(extra)
+                elif case == "warning":
+                    stock["is_st"] = True
+                elif case == "no_limit":
+                    stock.pop("limit_down_cny")
+                elif case == "no_clock":
+                    data.pop("clock_samples")
+                elif case == "no_roster":
+                    permit.pop("market_roster")
+                elif case == "late_policy":
+                    policy["known_at"] = ts("09:59:59")
+                elif case == "expired":
+                    policy["valid_until"] = ts("10:00:04")
+                elif case == "opening":
+                    policy["levels"]["opening"] = policy["levels"].pop("momentum")
+                else:
+                    data["refresh"]["limits"]["focus"] = 0
+                view = analyze_session(data, permit, now + timedelta(seconds=5))
+                self.assertFalse(any(r.get("level_watch") for r in view["rows"]))
+                self.assertFalse(any(b["lane"] == "focus" for b in view["refresh"]["batches"]))
+                self.assertFalse(view["formal"])
+
+    def test_level_cannot_borrow_volume_from_the_previous_batch_or_advance_the_focus_clock(self):
+        from decimal import Decimal
+        from tianshu.pipeline import _canonical
+        data, permit, now = level_watch_fixture()
+        data["refresh"].pop("market_at")
+        data["refresh"]["focus_seconds"] = 8
+        # A two-second source lag doesn't move the first follow-up two seconds earlier.
+        for seconds in (6, 7, 8):
+            plan = analyze_session(data, permit, now + timedelta(seconds=seconds))["refresh"]
+            self.assertEqual(bool(plan["batches"]), seconds == 8)
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp) / "quotes"
+            ingest_session(db, data, permit, now)
+            self.assertIn("level_watch", public_session(db, now, False)["rows"][0])
+            data, permit = json.loads(_canonical([data, permit]).replace(BATCH, "second-batch"), parse_float=Decimal)
+            data["observations"][0]["payload"].pop("trade_detail")
+            data["as_of"] = ts("10:00:01")
+            ingest_session(db, data, permit, now + timedelta(seconds=1))
+            view = public_session(db, now + timedelta(seconds=8), False)
+            self.assertTrue(view["rows"][0]["timely"])
+            self.assertNotIn("level_watch", view["rows"][0])
+            self.assertFalse(view["refresh"]["batches"])
+
     def test_across_batches_newer_source_is_kept_separate_conflicts_isolated_and_replay_cannot_replace_live(self):
         with TemporaryDirectory() as tmp:
             db = Path(tmp) / "quotes"

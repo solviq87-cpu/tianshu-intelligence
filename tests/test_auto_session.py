@@ -1,4 +1,4 @@
-"""Whole worker, real loopback HTTP and fictitious trading clock. No inbox or session import."""
+"""Whole worker, real loopback HTTP and fictitious trading clock. No external requests."""
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +10,7 @@ from contracts.observation import parse_timestamp
 from tests.test_active_refresh import opening_source
 from tests.test_collection import feeds, inputs, endpoint
 from tests.test_refresh import Clock, seed
-from tests.test_session import A, B, C, packet, ts
+from tests.test_session import A, B, C, level_watch_fixture, packet, ts
 from tianshu.pipeline import _canonical
 from tianshu.scheduler import run
 from tianshu.session_store import public_session
@@ -33,6 +33,111 @@ def live_profile(url, snapshot, permit):
     if "clock_policy" in permit:
         plan["intraday"]["clock_policy"] = permit["clock_policy"]
     return plan
+
+
+class SectorPriorityTests(TestCase):
+    def test_replaced_grant_cancels_prepared_level_check_before_request(self):
+        from tests.test_refresh import controls
+        from tianshu.refresh import _Round
+        from tianshu.session_store import ingest_session
+        db = Path(self.enterContext(TemporaryDirectory())) / "local.sqlite"
+        data, grant, now = level_watch_fixture()
+        ingest_session(db, data, grant, now)
+        clock = Clock("10:00:05")
+        prepared = _Round(db, controls(), clock)
+        self.assertTrue(prepared.view["rows"][0]["level_watch"])
+        updated = data | dict(as_of=ts("10:00:05.1"))
+        ingest_session(db, updated, grant | dict(valid_until=ts("10:00:06")), parse_timestamp(updated["as_of"]))
+        clock.time += timedelta(seconds=2)
+        with self.assertRaisesRegex(ValueError, "盘中批次已变化"):
+            prepared.run(fetch=lambda *_: self.fail("已撤回授权，不得再补证"))
+
+    def test_slow_personal_batch_rechecks_authority_and_new_events_before_sector_followup(self):
+        from tests.test_events import event_fixture
+        from tests.test_refresh import controls
+        from tests.test_rotation import analyzed_linkage, linkage_fixture
+        from tianshu.archive import save
+        from tianshu.events import ingest_events
+        from tianshu.pipeline import analyze
+        from tianshu.refresh import refresh_source
+        from tianshu.session_store import ingest_session
+
+        for case in ("unchanged", "expired", "event", "personal"):
+            with self.subTest(case=case), TemporaryDirectory() as tmp:
+                db = Path(tmp) / "local.sqlite"
+
+                def licensed(data, ref, at, permit):
+                    if case in ("expired", "personal"):
+                        permit["valid_until"] = ts("10:00:01")
+                    return analyze(data, ref, at, permit)
+
+                with patch("tianshu.pipeline.analyze", licensed):
+                    prior = analyzed_linkage(linkage_fixture()[1], daily=True)
+                save(db, prior, parse_timestamp(prior["as_of"]))
+                data, grant, now = seed()
+                data.update(observations=[], focus=[A, B] if case == "personal" else [B], suspected=[])
+                data["refresh"].update(batch_size=1, limits=dict(focus=2, market=0, event=0), after={"focus": A})
+                grant["master"]["securities"][A].update(name="合成609999", sector="甲组", reference_close_cny=11,
+                                                        limit_down_cny=10, limit_up_cny=12)
+                ingest_session(db, data, grant, now)
+                calls, clock, policy = [], Clock("10:00:00"), controls()
+                policy.pop("fallback")
+
+                def fetch(route, entities):
+                    e, = entities
+                    calls.append(e)
+                    if e == B:
+                        clock.time += timedelta(seconds=2)
+                        if case == "event":
+                            batch, permit = event_fixture(prior)
+                            batch["events"][0].update(entity_id=A, sector="甲组")
+                            ingest_events(db, batch, permit, clock())
+                    price = 11 if e == A else 100
+                    q = packet(e, "10:00:01", "trade", price)
+                    q.update(source="unit-quote", received_time=clock().isoformat())
+                    q["payload"].update(upstream="unit-origin", reference_close_cny=price)
+                    return [q]
+
+                result = refresh_source(db, policy, fetch, clock=clock)
+                self.assertEqual(calls, [B, A] if case in ("unchanged", "personal") else [B])
+                self.assertEqual(result["accepted"], len(calls))
+                self.assertNotIn(A, result["waiting"])
+                row = public_session(db, clock(), False)["rows"][0]
+                self.assertEqual(bool(row.get("sector_watch")), case == "unchanged")
+                self.assertEqual(row.get("event_hold") == "block", case == "event")
+
+    def test_same_round_hard_veto_stops_only_the_automatic_watch(self):
+        from tests.test_refresh import controls
+        from tests.test_rotation import analyzed_linkage, linkage_fixture
+        from tests.test_session_signals import preseal_frame
+        from tianshu.archive import save
+        from tianshu.refresh import refresh_source
+        from tianshu.session_store import ingest_session
+        db = Path(self.enterContext(TemporaryDirectory())) / "local.sqlite"
+        _, source = linkage_fixture()
+        # Match the intraday fixture's identity and previous close exactly.
+        for row in source["rows"]:
+            if row["sector"] == "甲组":
+                row.update(sector="样本行业")
+            if row["entity_id"] == A:
+                row.update(name="合成0", price="10", prior="9.09", amount="60000000")
+                row["bar"].update(open="10", high="10", low="10", close="10", upper_limit="10", lower_limit="8.18")
+        sizes = source["context"]["sector_sizes"]
+        sizes["样本行业"] = sizes.pop("甲组")
+        prior = analyzed_linkage(source, daily=True)
+        save(db, prior, parse_timestamp(prior["as_of"]))
+        data, grant, now = preseal_frame()
+        data.update(focus=[])
+        data["refresh"]["limits"].update(event=0, market=0, focus=1)
+        screen = data.pop("screen")
+        screen["payload"]["confirmation"]["securities"][A]["riskScore"] = 85
+        ingest_session(db, data, grant, now)
+        self.assertEqual(public_session(db, now, False)["refresh"]["batches"], [dict(lane="focus", entities=[A])])
+        clock = Clock("10:00:00")
+        result = refresh_source(db, controls(), lambda *_: self.fail("风险已到，不能继续补取"),
+                                clock=clock, events=[screen])
+        self.assertEqual((result["screens"], result["rejected"]), (1, 0))
+        self.assertFalse(public_session(db, clock(), False)["rows"][0].get("sector_watch"))
 
 
 class SessionWorkerTests(TestCase):
@@ -69,6 +174,80 @@ class SessionWorkerTests(TestCase):
 
     def cycle(self):
         return run(self.db, self.plan, clock=self.clock, once=True)
+
+    def test_sector_uses_spare_budget_only_for_the_next_same_named_security(self):
+        from tests.test_rotation import analyzed_linkage, linkage_fixture
+        from tianshu.archive import save
+        from tianshu.review import market_watch
+        from tianshu.operations import _read
+        from tianshu.session_store import _apply_priorities
+        from tianshu.session import _refresh
+        _, prior = linkage_fixture()
+        run = analyzed_linkage(prior, daily=True)
+        save(self.db, run, parse_timestamp(run["as_of"]))
+        stocks = self.permit["master"]["securities"]
+        stocks[A].update(name="合成609999", sector="甲组", reference_close_cny=11,
+                         limit_up_cny=12, limit_down_cny=10)
+        with _read(self.db) as con:
+            self.assertEqual(market_watch(con, self.clock(), stocks), {A})
+            for change in (dict(name="更名"), dict(sector="换组"), dict(reference_close_cny=10),
+                           dict(is_st=True), dict(tradable=False), dict(trade_status="suspended")):
+                with self.subTest(change=change), patch.dict(stocks[A], change):
+                    self.assertFalse(market_watch(con, self.clock(), stocks))
+            self.assertFalse(market_watch(con, self.clock()+timedelta(days=1), stocks))
+
+        def primary(query):
+            self.assertEqual(query["entity_id"], [A])
+            receipt = self.quote(A, 11)
+            receipt["payload"]["reference_close_cny"] = 11
+            return [receipt]
+
+        intraday = self.plan["intraday"]
+        intraday["focus"] = []
+        intraday["refresh"]["limits"].update(event=0, market=0, focus=1)
+        self.values["primary"] = primary
+        self.assertEqual(self.cycle()["session"]["accepted"], 1)
+        self.assertEqual([q["entity_id"] for k, q in self.calls if k == "primary"], [[A]])
+        view = public_session(self.db, self.clock(), False)
+        rows = {r["entity_id"]: r for r in view["rows"]}
+        self.assertTrue(rows[A]["sector_watch"])
+        self.assertFalse(rows[A]["focus"] or rows[A]["formal"] or rows[B].get("priority"))
+        self.assertFalse(view["refresh"]["batches"])
+        self.assertFalse(self.cycle()["session"]["accepted"])
+        self.assertEqual(len([k for k, _ in self.calls if k == "primary"]), 1)
+        rows[A].update(age_ms=20000, price=None)
+        rows[C]["focus"] = True
+        scheduled = _refresh(list(rows.values()), intraday["refresh"], self.clock()+timedelta(seconds=20))
+        self.assertEqual(scheduled["batches"], [{"lane": "focus", "entities": [C]}])
+        for vetoes, holds in (({A: ["risk"]}, {}), ({}, {A: "block"})):
+            row = {k: v for k, v in rows[A].items() if k not in ("priority", "sector_watch")}
+            row["level_watch"] = {"expires_at": ts("10:00:14")}
+            _apply_priorities([row], (set(), {A}, vetoes, holds, self.clock()+timedelta(seconds=30)), self.clock())
+            self.assertFalse(row.get("priority") or row.get("sector_watch") or row.get("level_watch"))
+
+    def test_untracked_level_uses_one_existing_focus_slot_per_source_print_across_restarts(self):
+        data, self.permit, _ = level_watch_fixture()
+        self.samples = data["clock_samples"]
+        self.plan = live_profile(self.url, data, self.permit)
+        self.plan["intraday"]["signal_policy"] = self.permit["signal_policy"]
+        self.plan["routes"].pop("fallback")
+        # Simulate a provider repeating exactly the same quote with a later receipt.
+        self.values["primary"] = lambda q: _canonical(
+            [wire(p) for p in data["observations"] if p["entity_id"] in q["entity_id"]]).encode()
+        for at, expected in (("10:00:00", 1), ("10:00:04", 1), ("10:00:05.1", 2),
+                             ("10:00:09", 2), ("10:00:12", 2), ("10:00:14", 2)):
+            with self.subTest(at=at):
+                self.clock = Clock(at)
+                self.cycle()
+                self.assertEqual([q["entity_id"] for k, q in self.calls if k == "primary"], [[A, B, C], [A]][:expected])
+                view = public_session(self.db, self.clock(), False)
+                row = view["rows"][0]
+                self.assertFalse(view["formal"] or row["formal"] or row["focus"] or row.get("screens"))
+                self.assertFalse(view["refresh"]["batches"])
+                if at == "10:00:00":
+                    self.assertEqual(row["level_watch"]["volume_shares"], 2_000_000)
+                if at == "10:00:14":
+                    self.assertNotIn("level_watch", row)
 
     def test_fixed_sweeps_skip_missed_slots_and_only_fill_gaps_once_across_restarts(self):
         self.plan["intraday"]["focus"] = []

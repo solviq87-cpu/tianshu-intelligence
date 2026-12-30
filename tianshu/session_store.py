@@ -1,16 +1,18 @@
 """Local intraday snapshots. Only the inspected projection can leave this module."""
 
 from contextlib import nullcontext
+from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
 from threading import Lock
+from typing import NamedTuple
 import json
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close, _independent_exchange
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, traded_scope
-from .session import _EVENTS, _reading, analyze_session, _analyze, _priority, _refresh
+from .session import _EVENTS, _reading, analyze_session, _already_tracked, _analyze, _priority, _refresh
 from .session_receipt import _decode, _freeze, _Resume, last_refresh
 
 
@@ -409,6 +411,48 @@ def _tracked(con, now, stocks):
     return {key for key, history in changes.items() if _active(_state(history, at, stocks[key]["name"]))}
 
 
+class _Priorities(NamedTuple):
+    tracked: set
+    sectors: set
+    risks: dict
+    holds: dict
+    sector_until: datetime | None
+
+
+def _priorities(con, now, permit, *, viewer=False):
+    """Only the current licensed roster can receive an existing focus slot."""
+    from .review import market_watch
+    from .session_selection import _holds, _risk_history
+    stocks = permit["master"]["securities"]
+    risks, _ = _risk_history(con, permit, _utc(now))
+    holds = {} if viewer else _holds(con, permit, now)
+    sectors, until = market_watch(con, now, stocks, with_deadline=True)
+    return _Priorities(_tracked(con, now, stocks), sectors, risks, holds, until)
+
+
+def _apply_priorities(rows, priorities, now):
+    tracked, sectors, risks, holds, until = priorities
+    changed = False
+    for row in rows:
+        entity = row["entity_id"]
+        if row.pop("sector_watch", False):
+            # Recheck only an inferred priority. Manual focus, positions and
+            # active moves keep their own right to refresh a risky security.
+            row.pop("priority", None)
+            changed = True
+        paused = (entity in risks or entity in holds or row.get("event_hold")
+                  or row["status"] in ("暂停", "冲突", "风险拦截")
+                  or any(e["kind"] == "focus_out" and e["active"] for e in row["events"]))
+        if entity in tracked:
+            row["priority"] = True
+        elif not paused and entity in sectors and until and now < until and not _already_tracked(row):
+            row["sector_watch"] = row["priority"] = True
+        if row.get("priority") or paused and row.get("level_watch"):
+            row.pop("level_watch", None)
+            changed = True
+    return changed
+
+
 def session_at(con, now, demo, *, cache=None):
     """Use the caller's transaction for a consistent current projection."""
     record = _current(con, now, demo)
@@ -432,12 +476,9 @@ def session_at(con, now, demo, *, cache=None):
     result["last_refresh"] = last
     from .session_selection import apply_screens
     apply_screens(con, result, now if data["mode"] == "intraday" else parse_timestamp(result["as_of"]))
-    tracked = _tracked(con, now, rights["master"]["securities"]) if data["mode"] == "intraday" else ()
-    if tracked:
-        for row in result["rows"]:
-            if row["entity_id"] in tracked:
-                row["priority"] = True
-    if tracked or basic or schedule:
+    changed = data["mode"] == "intraday" and _apply_priorities(
+        result["rows"], _priorities(con, now, rights, viewer=True), now)
+    if changed or basic or schedule:
         budget = data.get("refresh")
         result["refresh"] = _refresh(result["rows"], budget | schedule if budget else budget,
                                      now, basic=basic, timed=bool(last and last.get("timed_priority")), progress=progress)

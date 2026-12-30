@@ -51,6 +51,15 @@ function sessionEvidence(row){
   if(earlier)fields.push(["前批较新报价",price(earlier.price)+" 元 · "+esc(earlier.source)+" · 源 "+
     esc(clock(earlier.source_time))+" · 接收 "+esc(clock(earlier.received_time))+" · 仅供对照"]);
   if(row.price!=null)fields.push(["证据时效",row.timely?"核对时已校时且在 15 秒内":"仅供基础观察"]);
+  if(row.sector_watch)fields.push(["板块重点","上一交易日强势板块前排，已核今日名册。仅用现有重点余量复核行情。"]);
+  if(row.level_watch){
+    const watch=row.level_watch;
+    for(const level of watch.levels){
+      const name=level.kind==="momentum"?"盘中动量":"封板前哨";
+      fields.push([name+" · 量价待核","原条件为 "+price(level.price_cny)+" 元及 "+esc(level.minimum_shares)+
+        " 股，实报 "+price(row.price)+" 元、累计 "+esc(watch.volume_shares)+" 股。仅按现有配额补证，筛选和风险待核。"]);
+    }
+  }
   if(auction.indicative)fields.push(["竞价指示",price(auction.indicative.price)+" 元 · "+esc(clock(auction.indicative.source_time))+" · 仅供观察"]);
   if(auction.matched)fields.push(["开盘撮合",price(auction.matched.price)+" 元 · 相对前收 "+esc(auction.gap_pct)+"%"]);
   if(relay.touched){
@@ -123,7 +132,7 @@ function sessionRows(rows,open,daily,lazy=false){
       <summary class="session-row"><span><b>${esc(r.name)}</b><small>${esc(code(r))}</small></span>
       <span>${r.basic?`基础观察 ${price(r.basic.value)} · ${esc(r.basic.pct)}%`:r.price===null?"—":price(r.price)}${r.pct==null?"":` <b class="${changeClass(r)}">${esc(r.pct)}%</b>`}
         <small>前收 ${price(r.prior)}${r.basic?" · 源时刻缺失":r.price===null?"":r.kind==="indicative"?" · 指示价":r.timely?" · 已核时":" · 仅观察"}</small></span>
-      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":r.priority?"优先刷新 · ":""}${r.formal?"信号有效":r.basic?"仅供核对":esc(r.status)}<small>${r.age_ms==null?"无源时间":"核对时距源 "+(r.age_ms/1000)+" 秒"}</small></span>
+      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":r.sector_watch?"板块重点 · ":r.priority?"优先刷新 · ":r.level_watch?"量价待核 · ":""}${r.formal?"信号有效":r.basic?"仅供核对":esc(r.status)}<small>${r.age_ms==null?"无源时间":"核对时距源 "+(r.age_ms/1000)+" 秒"}</small></span>
       ${icon("down")}</summary><dl>${!lazy||open.has(r.entity_id)?sessionEvidence(r):""}</dl>
       ${daily.has(r.entity_id)?`<button class="text-link" data-session-daily="${esc(r.entity_id)}">查看同批日线判定 →</button>`:""}</details>`).join("");
 }
@@ -144,6 +153,7 @@ function watchSessionExpiry(data,elapsed,repaint){
   if(data.distribution_hint)pending.push({distribution:true,due:deadline(data.distribution_hint.display_until)});
   for(const row of data.rows){
     if(row.basic)pending.push({row,due:deadline(row.basic.display_until)});
+    if(row.level_watch)pending.push({row,watch:true,due:deadline(row.level_watch.expires_at)});
     for(const signal of row.intraday_signals||[]){
       if(!signal.formal)continue;
       pending.push({row,signal,due:deadline(signal.expires_at)});
@@ -152,11 +162,16 @@ function watchSessionExpiry(data,elapsed,repaint){
   pending.sort((a,b)=>b.due-a.due);
   function check(later){
     const age=elapsed();
+    const expiredWatch=new Set();
     let changed=false;
     while(pending.length&&pending.at(-1).due<=age){
-      const {row,signal,distribution}=pending.pop();
+      const {row,signal,distribution,watch}=pending.pop();
       if(!signal){
         if(distribution)delete data.distribution_hint;
+        else if(watch){
+          delete row.level_watch;
+          if(!row.focus&&!row.priority)expiredWatch.add(row.entity_id);
+        }
         else{
           delete row.basic;
           data.coverage.untimed=Math.max(0,data.coverage.untimed-1);
@@ -173,6 +188,12 @@ function watchSessionExpiry(data,elapsed,repaint){
       }
       row.formal=row.intraday_signals.some(s=>s.formal);
       changed=true;
+    }
+    if(expiredWatch.size){
+      for(const batch of data.refresh.batches){
+        if(batch.lane==="focus")batch.entities=batch.entities.filter(e=>!expiredWatch.has(e));
+      }
+      data.refresh.batches=data.refresh.batches.filter(b=>b.entities.length);
     }
     if(changed){
       data.formal=data.rows.some(r=>r.formal);
@@ -209,6 +230,7 @@ function renderSession(area,data,elapsed){
   const lanes={event:"事件优先",focus:"重点轮转",market:"基础覆盖"};
   const delays=c.delays_ms;
   const daily=sessionDaily(data);
+  const watch=data.rows.filter(r=>r.level_watch);
   const open=new Set(area.dataset.scopeRef===data.session_scope?
     [...area.querySelectorAll("details[open]")].map(e=>e.dataset.entity):[]);
   area.dataset.scopeRef=data.session_scope;
@@ -227,6 +249,7 @@ function renderSession(area,data,elapsed){
     ${screenPanel(data)}
     <div class="panel data-panel" data-session-rows><div class="section-head"><h2>竞价、封板与异动</h2>
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>
+    ${watch.length?`<p>量价待核 · 仅供观察　${watch.map(r=>`<button type="button" class="text-link" data-screen-stock="${esc(r.entity_id)}">${esc(r.name)} · ${esc(code(r))} →</button>`).join(" ")}</p>`:""}
     ${sessionRows(data.rows,open,daily,true)}</div>
     <div class="panel data-panel"><div class="section-head"><h2>刷新安排</h2><small>按本批预算核算，页面本身不采集行情</small></div>
     ${plan.market_at?`<p>基础轮转按北京时间 ${plan.market_at.map(esc).join("、")} 安排。重点间隔设为 ${esc(plan.focus_seconds)} 秒。实际覆盖与时效以逐股回包为准。</p>`:""}

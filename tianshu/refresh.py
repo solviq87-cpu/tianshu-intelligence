@@ -14,12 +14,12 @@ from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _reject_constant, _source_id, _unique_object
 from .collection_state import BASIC, HINT_WINDOW, RequestPending
 from .journal import _transaction, _utc
-from .facts import _canonical, _check, _fingerprint, _text
+from .facts import _canonical, _check, _fingerprint, _previous, _text
 from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source, _priority, _market_slot,
                       _analyze, _pending_move, _timeline, _trial, market_phase, validate_screen)
 from .session_proof import market_minutes
 from .session_receipt import _decode, _Resume, _refresh_state as _state, last_refresh
-from .session_store import _exists, _other_quotes, _persist, _tracked
+from .session_store import _apply_priorities, _exists, _other_quotes, _persist, _priorities
 
 _FAILURES = {"timeout", "rate_limit", "zero_fields", "conflict"}
 _ROUTES = ("primary", "fallback")
@@ -96,7 +96,7 @@ def _gap(row, now, window, focus_seconds=None):
     if row["status"] == "观察":
         age = now - parse_timestamp(row["source_time"])
         return (now >= parse_timestamp(row["valid_until"]) or age >= window
-                or (focus_seconds is not None and _priority(row) and age >= timedelta(seconds=focus_seconds)))
+                or (focus_seconds is not None and _priority(row, now) and age >= timedelta(seconds=focus_seconds)))
     return row["status"] in ("缺失", "过期", "阶段不符")
 
 
@@ -180,7 +180,9 @@ class _Round:
             if "signal_policy" in self.permit:
                 from .session_selection import _current, signal_anchors
                 self.anchors = signal_anchors(_current(con, self.scope[0]), self.scope[1], market_phase(start))
-            self.tracked = _tracked(con, start, self.permit["master"]["securities"])
+            self.priorities = _priorities(con, start, self.permit)
+            if self.priorities.sectors or self.permit.get("signal_policy"):
+                self.watch_revision = self._watch_revision(con, start)
         self.routes = _routes(policy, self.permit)
         self.phase = self.permit["calendar"]["phase"]
         self.view = self._project(self.snapshot, start)
@@ -210,11 +212,37 @@ class _Round:
     def _project(self, snapshot, now):
         # Re-evaluate freshness, policy, clock and risk even for unchanged ticks.
         view = _analyze(snapshot, self.permit, now, history=self.history, cache=self.resume)
-        if self.tracked:
-            for row in view["rows"]:
-                if row["entity_id"] in self.tracked:
-                    row["priority"] = True
+        _apply_priorities(view["rows"], self.priorities, now)
         return view
+
+    def _watch_revision(self, con, now):
+        from .events import _has_events
+        # Both sources are append-only. Do not decode a whole daily run or
+        # the event history for each stock in a long, unchanged sweep.
+        events = con.execute("""SELECT max(rowid) FROM news_events WHERE mode='daily' AND imported_at<=?""",
+                             (_utc(now),)).fetchone()[0] if _has_events(con) else None
+        daily = con.execute("""SELECT max(id) FROM runs WHERE mode='daily' AND trade_date=?""",
+                            (_previous(self.scope[0]),)).fetchone()[0] if self.priorities.sectors else None
+        return events, daily
+
+    def _check_watches(self, rows, now):
+        from .batch import _read
+        pending = [r for r in rows if r.get("sector_watch") or r.get("level_watch")]
+        if not pending:
+            return now
+        with _read(self.db) as con:
+            now = self.now()
+            self._check_clock(con, now)
+            latest = con.execute("""SELECT digest FROM captures WHERE mode='intraday'
+                                    ORDER BY as_of DESC,rowid DESC LIMIT 1""").fetchone()
+            _check(latest == (self.capture,), "盘中批次已变化，暂停按原依据补证")
+            revision = self._watch_revision(con, now)
+            if revision != self.watch_revision:
+                self.priorities = _priorities(con, now, self.permit)
+                self.watch_revision = revision
+        now = self.now()
+        _apply_priorities(pending, self.priorities, now)
+        return now
 
     def now(self):
         now = self.clock()
@@ -288,6 +316,11 @@ class _Round:
                           append_to=(self.snapshot, self.capture, self.resume.receipts),
                           on_append=lambda con, key: self._write(con, key, now))
         _check(digest, "本批已经处理")
+        if screen is not None:
+            # A new scan can veto subsequent batches of this very round.
+            from .session_selection import _risk_history
+            risks, _ = _risk_history(con, self.permit, _utc(now))
+            self.priorities = self.priorities._replace(risks=risks)
         self.snapshot, self.capture = snapshot, digest
         self.resume.appended(snapshot, digest)
         if self.resume.originals is not None:
@@ -473,8 +506,7 @@ class _Round:
                 self.stats["discarded"] += len(copies) - 1
         return arrivals, accepted
 
-    def _pull(self, fetch, route, entities):
-        start = self.now()
+    def _pull(self, fetch, route, entities, start):
         reason, packets = None, []
         try:
             packets = fetch(route, entities.copy())
@@ -586,7 +618,7 @@ class _Round:
                     return True
                 # Late focus trades remain observation-only. Other lanes
                 # cannot spend the extra quota for immediate decisions.
-                return (fetch is not None and _priority(row) and row["status"] == "观察"
+                return (fetch is not None and _priority(row, now) and row["status"] == "观察"
                         and row.get("kind") == "trade"
                         and now - parse_timestamp(row["source_time"]) > timedelta(seconds=15))
 
@@ -595,9 +627,16 @@ class _Round:
             entities = entities[:self.policy["probe_size"]]
         if not entities:
             return
+        if lane == "focus":
+            # Use the same request clock for permission, eligibility and timeout.
+            now = self._check_watches((by_id[e] for e in entities), self.now())
+            entities = [e for e in entities if _priority(by_id[e], now)]
+            if not entities:
+                return
         basic = None
         if fetch is not None:
-            arrivals, screens, failure, basic = self._pull(fetch, route, entities)
+            start = now if lane == "focus" else self.now()
+            arrivals, screens, failure, basic = self._pull(fetch, route, entities, start)
             if self.full_table and route == "primary":
                 # One upstream export per round, even on timeout or malformed data.
                 self.bulk_attempted = True
@@ -753,6 +792,12 @@ class _Round:
                     failures.pop(entity, None)
                     self.data["failed_by"].pop(entity, None)
             self.stats["accepted"] += len(packets)
+            if lane == "focus" and fetch is not None and not hint_only:
+                # Count this attempt against the original source print, not
+                # the response. A restart cannot spend the same watch again.
+                for entity in touched:
+                    if by_id[entity].get("level_watch"):
+                        self.data.setdefault("level_checks", {})[entity] = by_id[entity]["source_time"]
             if lane == "event" and fetch is not None and (route == "fallback" or "fallback" not in self.routes):
                 # One priority attempt per live move. A lagging or empty
                 # reply stays unconfirmed; the ordinary focus clock resumes.
@@ -783,7 +828,7 @@ class _Round:
         scope = _fingerprint([stocks, self.phase])
         if self.data.get("hint_scope") != scope:
             self.data.update(hint_scope=scope, hints={})
-        now = self.now()
+        now = self._check_watches((r for r in self.view["rows"] if r["status"] == "缺失"), self.now())
         hints = self.data["hints"]
         for key in list(hints):
             if now >= parse_timestamp(hints[key]["display_until"]):
@@ -859,7 +904,10 @@ class _Round:
         if fetch is not None and schedule["limits"]["focus"]:
             interval = timedelta(seconds=schedule["focus_seconds"])
             for row in self.view["rows"]:
-                if row["status"] == "暂停" or not _priority(row):
+                if row["status"] == "暂停" or not _priority(row, now):
+                    continue
+                checked = self.data.get("level_checks", {}).get(row["entity_id"])
+                if row.get("level_watch") and checked and parse_timestamp(checked) >= parse_timestamp(row["source_time"]):
                     continue
                 due = now + interval
                 if row.get("price") and row["entity_id"] not in selected:
@@ -898,9 +946,14 @@ class _Round:
         except RequestPending as wait:
             deferred = wait
         covered = {entity for batch in self.stats["batches"] for entity in batch["entities"]}
-        outstanding = set(plan["waiting"]) | (selected - covered)
+        unfilled = selected - covered
+        if unfilled:
+            focus = {e for b in plan["batches"] if b["lane"] == "focus" for e in b["entities"]}
+            unfilled -= {r["entity_id"] for r in self.view["rows"]
+                         if r["entity_id"] in focus and not _priority(r, self.last)}
+        outstanding = set(plan["waiting"]) | unfilled
         if self.full_table and self.data["basic_rows"]:
-            priority = {r["entity_id"] for r in self.view["rows"] if timed and _priority(r)}
+            priority = {r["entity_id"] for r in self.view["rows"] if timed and _priority(r, self.last)}
             outstanding -= {e for e, v in self.data["basic_rows"].items()
                             if e not in priority and parse_timestamp(v["display_until"]) > self.last}
         self.stats["waiting"] = sorted(outstanding)
