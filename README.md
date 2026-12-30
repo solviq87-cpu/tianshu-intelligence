@@ -46,6 +46,10 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 - 来源按应用 JSON 合同返回数据。context 提供原授权格式中的 calendar 和 master，休市仅回 calendar。daily 提供 snapshot 和 quote_origin，支持原有日线快照内沪深收盘原表。独立 reference 提供原核对表的 session_close、as_of、closes、reference_closes、benchmark。各自须有真实原件、上游及接收证据。主源不能决定独立基准价格。远端不能声明本机获准。
 - 本机首次收齐时间用于当日判定。任一路缺证或冲突不出正式结果。通过后原规则、风险、选股、收盘复盘和具备依据的次日计划一同冻结。超时或限流按预算补缺，完整原件冲突暂停本批核实。当日重启沿用同一配置和原库。不要删除、替换或随业务库回滚同目录 runtime 下的私有额度和到件记录。按许可保管及到期处理原件、摘要和时刻。
 
+有权随收盘名册接收封板原件时，另设 `closing_at`，须在北京时间 15 点起、daily_at 之前。届时只提前发出当日 context 请求，附 `closing=1`，日线时刻复用该次名册。响应可同时给出 `closing`，包含原盘中格式的收盘日历 calendar、名册 master 和 observations。日历须含当日规则版本及收盘阶段。观测只接同日同批、同来源和上游的 close，不填 received_time，本机记首次实收。若接力榜已在本机收到封板前生成，不能倒填接力依据。见[从日线回包到复盘及接力池](tests/test_relay.py)。
+
+程序沿用已有盘中原件，将核准的收盘观测、选股与复盘一起提交。价格、适用前收、证券身份、封板成交额或限价冲突时整批拒绝。没有提供收盘原件时沿用原路径，缺封板证据的股票不会仅凭盘中触及涨停计入梯队。
+
 ## 隔夜公告和更正
 
 仅获准持续读取关联事件时配置 routes.events 与 events。后者含起日 start_date、北京时间 start_at（含）、end_at（不含）、间隔 interval_seconds、官方来源 official_sources（空数组或仅列该路获准的官方来源）。原有日线批次名在同一来源订阅期内保持一致。阶段切换、午休和非交易日不代替公告时段。没有相应的当日或既往原判，程序不拉取该订阅。

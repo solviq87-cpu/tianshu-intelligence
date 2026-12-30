@@ -77,6 +77,10 @@ def validate(plan):
                     "timeout_ms", "max_bytes", "routes", "daily_at", "retry_seconds"}
     if "daily" not in plan["routes"] and "intraday" in plan:
         keys.remove("daily_at")
+    if "closing_at" in plan:
+        _check("daily" in plan["routes"], "收盘封板须有日线来源及单独许可")
+        _independent(plan["routes"]["context"], plan["routes"]["reference"])
+        keys.add("closing_at")
     _check(plan.keys() - {"intraday", "study", "events"} == keys and all(plan[k] is True for k in flags)
            and _text(plan["evidence_ref"]) and _text(plan["batch_id"])
            and all(type(plan[k]) is int and 0 < plan[k] < 2**31
@@ -276,7 +280,8 @@ class Reader:
             self._valid(received)
             _check(received <= self.clock(), "原件尚未收到")
             return verify(decode(raw), received)
-        value, received, raw = self.request(kind, "daily")
+        query = {"closing": 1} if kind == "context" and "closing_at" in self.plan else {}
+        value, received, raw = self.request(kind, "daily", **query)
         result = verify(value, received)
         _replace(path, raw)
         records[kind] = dict(at=_utc(received), digest=sha256(raw).hexdigest())

@@ -86,7 +86,7 @@ def _completed(db, permit, now):
         return _result("complete", run)
 
 
-def auto_close(db, permit, fetch, *, clock, required_bytes=None, decision_time=None):
+def auto_close(db, permit, fetch, *, clock, required_bytes=None, decision_time=None, closing=None):
     """Collect today's close and independent reference, then use the ordinary atomic write.
 
     decision_time is the local first time *both* inputs were available. A resumed
@@ -133,7 +133,7 @@ def auto_close(db, permit, fetch, *, clock, required_bytes=None, decision_time=N
         with batch_guard(db, "run", run, now, required_bytes=required_bytes) as state:
             stamp = clock()
             _check(now <= stamp < end, "写入前时钟回拨或已过期")
-            save(db, run, stamp)
+            save(db, run, stamp, closing=closing)
         finished = perf_counter_ns()
         try:
             record_timings(db, {"load": [(loaded-begin)/1e6], "analyze": [(analyzed-loaded)/1e6],

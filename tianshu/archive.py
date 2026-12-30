@@ -108,7 +108,7 @@ def _transaction(db: Path, now: datetime, *, notice_deadlines=None):
         raise ValueError("留档数据或数据库异常") from exc
 
 
-def save(db: Path, run: dict, now: datetime) -> None:
+def save(db: Path, run: dict, now: datetime, *, closing=None) -> None:
     """Atomically freeze a complete batch and create eligible daily reviews."""
     with _transaction(db, now) as (con, instant):
         mode, day, batch, as_of, end = _header(run)
@@ -131,6 +131,9 @@ def save(db: Path, run: dict, now: datetime) -> None:
             return
         if mode == "daily" and "authorization_until" in run and instant >= _utc(run["authorization_until"]):
             raise ValueError("本批日线授权已到期，不新增留档或待审记录")
+        if closing:
+            from .session_store import capture_closing
+            capture_closing(con, db, run, now, **closing)
         run_id = con.execute(
             "INSERT INTO runs(mode,trade_date,batch_id,as_of,frozen) VALUES(?,?,?,?,?)",
             (*key, as_of, frozen),

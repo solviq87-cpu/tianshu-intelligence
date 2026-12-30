@@ -46,8 +46,14 @@ def collect_close(reader, db, required_bytes):
     plan = reader.plan
     routes = plan["routes"]
 
+    closing = {}
+
     def context(data, at):
         _context(reader, data, at)
+        if "closing" in data:
+            _check("closing_at" in plan and data["calendar"]["is_open"] and isinstance(data["closing"], dict),
+                   "收盘封板未获准或无有效原件")
+            closing.update(packet=data.pop("closing"), received=at, upstream=routes["context"]["upstream"])
         _check(data.keys() == ({"calendar", "master"} if data["calendar"]["is_open"] else {"calendar"}),
                "收盘日历或名册字段异常")
         if data["calendar"]["is_open"]:
@@ -57,7 +63,13 @@ def collect_close(reader, db, required_bytes):
     metadata = reader.once("context", context)
     if not metadata["calendar"]["is_open"]:
         return dict(state="closed")
+    now = reader.checked_time().astimezone(CHINA)
+    due = datetime.combine(now.date(), time.fromisoformat(plan["daily_at"]), CHINA)
+    if now < due:
+        return dict(state="waiting", next=_utc(due))
     permit = _rights(reader, "daily") | metadata
+    if closing:
+        closing["permit"] = permit
     origin = None
 
     def quotes(data, at):
@@ -96,7 +108,8 @@ def collect_close(reader, db, required_bytes):
     def received():
         return max(parse_timestamp(reader.state["receipts"][k]["at"]) for k in ("context", "daily", "reference"))
 
-    return auto_close(db, permit, fetch, clock=reader.checked_time, required_bytes=required_bytes, decision_time=received)
+    return auto_close(db, permit, fetch, clock=reader.checked_time, required_bytes=required_bytes,
+                      decision_time=received, closing=closing)
 
 
 def _close_at(plan):
@@ -104,6 +117,10 @@ def _close_at(plan):
         return time(15)
     at = time.fromisoformat(plan["daily_at"])
     _check(at.tzinfo is None and at >= time(15), "自动收盘时刻须为北京时间 15 点或以后")
+    if "closing_at" in plan:
+        earlier = time.fromisoformat(plan["closing_at"])
+        _check(earlier.tzinfo is None and time(15) <= earlier < at, "封板实收须在收盘后、日线核对前")
+        return earlier
     return at
 
 
