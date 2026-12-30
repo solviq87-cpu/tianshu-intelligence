@@ -56,6 +56,22 @@ def _calendar(calendar, now):
     return known, cutoff.isoformat(), days, segments
 
 
+def calendar_conflict(spec, frozen_days):
+    """An explicit closure cannot erase an observed trading day from a holding period."""
+    calendar = spec["calendar"]["days"]
+    observed = {d for d in frozen_days if d >= spec["start_date"]}
+    conflict = min((d for d in observed if calendar.get(d) is False), default=None)
+    if conflict is None:
+        return False
+    # A calendar can extend beyond the last cohort's longest requested label.
+    # Missing dates are still handled separately as gaps, never filled from quotes.
+    last = max((d for d in observed if d <= spec["end_date"]), default=None)
+    if last is None:
+        return False
+    elapsed = sum(opened for day, opened in calendar.items() if last < day < conflict)
+    return elapsed < max(spec["horizons"])
+
+
 def _conditions(entries, days, now):
     result = {}
     _check(isinstance(entries, list), "交易条件须逐日列明")
@@ -364,6 +380,7 @@ def evaluate_outcomes(runs, spec, now):
     conditions = _conditions(spec.get("conditions", []), set(calendar[2]), now)
     costs = _fees(spec.get("costs", {}))
     quotes = _index(runs, mode, now)
+    _check(not calendar_conflict(spec, (day for _, day in quotes)), "研究日历休市日与冻结交易日冲突")
     entries = [quotes[key] for key in sorted(quotes, key=lambda x: (x[1], x[0]))
                if start <= _date(key[1]) <= end]
     rows = [_label(entry, n, calendar, quotes, conditions, costs)

@@ -8,7 +8,7 @@ from tools.verify_daily import CHINA, normalized_id
 from .archive import _checked_runs, _transaction, _utc
 from .evaluation import evaluate_factors
 from .events import events_for_connection, check_events
-from .outcomes import evaluate_outcomes
+from .outcomes import calendar_conflict, evaluate_outcomes
 from .pipeline import _canonical, _check, _fingerprint, _simulated_source
 from . import pool_archive
 
@@ -201,6 +201,11 @@ def check_studies(con):
             _read(con, row)
 
 
+def conflicting_report(report):
+    # Only use the original inputs. A later import must not change an older report.
+    return calendar_conflict(report["spec"], (item["trade_date"] for item in report["inputs"]))
+
+
 def public_studies(db, now, demo, report_id=None):
     """The client receives no permit, file reference, raw calendar, declarations or evidence."""
     if demo or not db.exists():
@@ -218,7 +223,10 @@ def public_studies(db, now, demo, report_id=None):
             return None
         report = _read(con, row)
         spec = report["spec"]
-        return dict(id=row[0], mode=row[1], recorded_at=row[2], start_date=spec["start_date"],
-                    end_date=spec["end_date"], settings=spec["evaluation"],
+        identity = dict(id=row[0], mode=row[1], recorded_at=row[2], start_date=spec["start_date"],
+                        end_date=spec["end_date"])
+        if conflicting_report(report):
+            return dict(identity, calendar_conflict=True)
+        return dict(identity, settings=spec["evaluation"],
                     costs={k: str(v) if v is not None else None for k, v in spec["costs"].items()},
                     outcomes=report["outcomes"], evaluation=report["evaluation"])

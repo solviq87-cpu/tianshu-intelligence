@@ -37,6 +37,10 @@ function factorReport(f){
     </details>`).join("")}`;
 }
 function showResearch(area,report){
+  if(report.calendar_conflict){
+    area.innerHTML='<p class="empty panel">研究日历将已留档的交易日标为休市，持有期和收益无法核实。原报告已保留，请核对日历后重新生成。</p>';
+    return;
+  }
   const {outcomes:o,evaluation:e,settings:s,costs}=report,c=o.counts;
   const measure=(k,v,h)=>`<div><small>${k}</small><strong>${v}</strong><small>${h}</small></div>`;
   const bps=key=>costs[key]==null?"缺证":esc(costs[key])+" 基点";

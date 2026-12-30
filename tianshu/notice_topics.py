@@ -283,10 +283,11 @@ def _announcement(con, origin, run, known):
 
 
 def _learning(con, origin, run):
-    from .study import _read
+    from .study import _read, conflicting_report
     stored = con.execute("""SELECT id,mode,recorded_at,frozen,digest FROM study_reports WHERE id=?""",
                          (origin,)).fetchone()
     report = _read(con, stored)
+    _check(not conflicting_report(report), "研究日历休市日与冻结交易日冲突，暂停转发")
     stats = report["outcomes"]["counts"]
     _check(stored[1] == "daily" and stats["mature"] and any(
            r["trade_date"] == run["trade_date"] and r["batch_id"] == run["batch_id"]

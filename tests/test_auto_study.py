@@ -102,6 +102,22 @@ class ScheduledStudyTests(TestCase):
         result = collect_study(r, self.db, None)
         self.assertEqual(result, dict(state="new", total=9, mature=0, simulated=0))
 
+    def test_false_holiday_cannot_move_fridays_label_to_monday_or_poison_retry(self):
+        r = self.reader
+        corrected = deepcopy(r.response)
+        r.response["calendar"]["days"]["2020-01-03"] = False
+        del r.response["conditions"][0]
+        with self.assertRaisesRegex(ValueError, "休市日与冻结交易日冲突"):
+            collect_study(r, self.db, None)
+        self.assertIsNone(r.first)
+        self.assertEqual(public_studies(self.db, r.now, False), [])
+
+        r.response = corrected
+        self.assertEqual(collect_study(r, self.db, None)["total"], 9)
+        item, = public_studies(self.db, r.now, False)
+        first = public_studies(self.db, r.now, False, item["id"])["outcomes"]["rows"][0]
+        self.assertEqual((first["exit_date"], first["gross_pct"]), ("2020-01-03", "0.00000000"))
+
     def test_expiry_during_evaluation_rolls_back_report_only(self):
         r = self.reader
         until = r.now + timedelta(seconds=1)

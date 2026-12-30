@@ -127,6 +127,19 @@ class StudyTests(unittest.TestCase):
                          ("unknown", None, None, None))
         self.assertIn("身份延续待核", row["reason"])
 
+    def test_closure_conflict_only_inside_the_observed_holding_window(self):
+        # Friday matures this one-session cohort. Monday's mark is outside it.
+        self.spec["horizons"] = [1]
+        self.spec["conditions"].pop()
+        self.spec["calendar"]["days"]["2020-01-06"] = False
+        key, _, counts = save_study(self.db, self.spec, self.grant, self.now)
+        self.assertEqual(counts["mature"], 1)
+        original = public_studies(self.db, self.now, False, key)
+        self.spec["horizons"] = [2]
+        with self.assertRaisesRegex(ValueError, "休市日与冻结交易日冲突"):
+            save_study(self.db, self.spec, self.grant, self.now)
+        self.assertEqual(public_studies(self.db, self.now, False, key), original)
+
     def test_unauthorized_data_and_future_analysis_never_write_a_report(self):
         for edit in ({"mode": "daily"}, {"sources": []}, {"through_date": "2020-01-03"},
                      {"valid_until": self.now.isoformat()}, {"local_analysis_and_archive": False}):
