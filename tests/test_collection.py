@@ -299,12 +299,14 @@ class CollectionTests(TestCase):
                                 "stock_concept_fund_flow_hist", "stock_main_fund_flow", "stock_market_fund_flow",
                                 "stock_sector_fund_flow_hist", "stock_sector_fund_flow_rank",
                                 "stock_sector_fund_flow_summary", "index_zh_daily_em", "stock_em_ggcg",
+                                "ak.index_zh_a_hist()", "index_zh_hist_em", "stock_profit_forecast",
                                 "ak.stock_zh_a_hist_min_em", "stock_changes_em", "stock_zt_pool_em",
                                 "stock_board_industry_name_em", "akshare.stock_zh_a_spot_em()",
                                 "akshare.stock.quote.stock_hist_em.stock_zh_a_hist_em",
                                 "stock_zh_a_hist_em()", "akshare-spot-em", "akshare-day-em", "eastmoney-clist"),
                   "sina": ("stock_zh_a_spot_sina", "stock_zh_a_spot", "stock_zh_a_minute",
-                           "stock_zh_kcb_spot", "stock_zh_kcb_daily", "stock_zh_index_daily", "index_zh_spot_sina"),
+                           "stock_zh_kcb_spot", "stock_zh_kcb_daily", "stock_zh_index_daily", "index_zh_spot_sina",
+                           "stock_restricted_shares"),
                   "sse": ("stock_sse_deal_daily", "stock_deal_daily_sse"),
                   "szse": ("stock_szse_summary", "stock_summary_szse"),
                   "cninfo": ("stock_hold_change_cninfo", "stock_share_change_all_cninfo"),
@@ -314,7 +316,9 @@ class CollectionTests(TestCase):
                                        "stock_fund_flow_concept", "stock_fund_flow_industry",
                                        "stock_fund_flow_individual_ths", "stock_fund_flow_concept_ths",
                                        "stock_fund_flow_big_deal_ths", "akshare.stock_fund_flow_industry_ths()"),
-                  "tencent": ("stock_zh_a_spot_tx", "stock_zh_a_tick_tx_js"), "xueqiu": ("stock_individual_spot_xq",)}
+                  "tencent": ("stock_zh_a_spot_tx", "stock_zh_a_tick_tx_js", "stock_zh_ah_daily",
+                              "stock_zh_ah_name", "stock_zh_ah_spot"),
+                  "xueqiu": ("stock_individual_spot_xq",)}
         routes = self.plan["routes"]
         for provider, aliases in groups.items():
             self.plan["sources"].extend((provider, *aliases))
@@ -340,6 +344,22 @@ class CollectionTests(TestCase):
         saved = Reader(self.db, self.plan, lambda: self.at).state["budgets"]
         self.assertEqual(saved, {"eastmoney": dict(count=7, last=self.at.isoformat()),
                                  "fuyao.aicubes.cn": dict(count=9, paused=True)})
+
+    def test_pre_rename_index_pause_cannot_be_evaded_by_switching_to_the_new_label(self):
+        self.plan["sources"].extend(["index_zh_hist_em", "index_zh_a_hist"])
+        routes = self.plan["routes"]
+        routes["daily"]["upstream"] = "index_zh_hist_em"
+        with patch.dict(routes["reference"], upstream="index_zh_a_hist"), self.assertRaisesRegex(ValueError, "共用"):
+            validate(self.plan)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        reader.state["budgets"] = {"index_zh_a_hist": dict(count=12, paused=True),
+                                  "index_zh_hist_em": dict(count=1)}
+        reader.save()
+        recovered = Reader(self.db, self.plan, lambda: self.at)
+        self.assertEqual(recovered.state["budgets"], {"eastmoney": dict(count=13, paused=True)})
+        with self.assertRaises(ConnectionRefusedError):
+            recovered.request("daily", "daily")
+        self.assertFalse(self.calls)
 
     def test_same_upstream_interval_waits_without_spending_backup(self):
         self.enable_backup("daily")

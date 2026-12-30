@@ -200,7 +200,8 @@ def _source_id(value):
     api = function.rsplit(".", 1)[-1] if function.startswith(("akshare.", "ak.")) else function
     # In the 1.20.45 rename table the two word orders refer to different
     # providers. Persisted budgets and raw evidence may still use either.
-    if api in {"stock_zh_a_hist", "stock_individual_fund_flow", "stock_individual_fund_flow_rank",
+    if api in {"stock_zh_a_hist", "index_zh_a_hist", "stock_profit_forecast",
+               "stock_individual_fund_flow", "stock_individual_fund_flow_rank",
                "stock_concept_fund_flow_hist", "stock_main_fund_flow", "stock_market_fund_flow",
                "stock_sector_fund_flow_hist", "stock_sector_fund_flow_rank", "stock_sector_fund_flow_summary"}:
         return "eastmoney"
@@ -208,9 +209,10 @@ def _source_id(value):
                "stock_fund_flow_industry", "stock_fund_flow_big_deal"}:
         return "fuyao.aicubes.cn"
     if api in {"stock_zh_a_spot", "stock_zh_a_minute", "stock_zh_a_daily", "stock_zh_a_cdr_daily",
-               "stock_zh_kcb_spot", "stock_zh_kcb_daily", "stock_zh_index_daily", "stock_zh_index_spot"}:
+               "stock_zh_kcb_spot", "stock_zh_kcb_daily", "stock_zh_index_daily", "stock_zh_index_spot",
+               "stock_restricted_shares"}:
         return "sina"
-    if api == "stock_zh_a_tick_tx_js":
+    if api in {"stock_zh_a_tick_tx_js", "stock_zh_ah_daily", "stock_zh_ah_name", "stock_zh_ah_spot"}:
         return "tencent"
     match = (re.fullmatch(r"(?:stock|index)_[a-z0-9_]+_(em|sina|tx|xq|ths|sse|szse|cninfo)", api)
              or re.fullmatch(r"stock_(em|sina|sse|szse)_[a-z0-9_]+", api))
