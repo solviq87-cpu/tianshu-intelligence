@@ -149,32 +149,43 @@ function renderLookup(area,saved){
   match();
   if(lookupScope==="session")refreshTape();else restoreScroll(saved);
 }
-function distribution(m,v){
+function distribution(m,v,style="spread"){
   const [up,flat,down,n]=m?[m.qualified_up,m.qualified_flat,m.qualified_down,m.qualified_observed]:[v.up,v.flat,v.down,v.count];
   if(!n)return '<p>合格覆盖不足，暂无分布</p>';
-  return `<div class="spread"><b class="up">↑ 上涨 ${up}</b><span>平盘 ${flat}</span><b class="down">↓ 下跌 ${down}</b></div>
+  return `<div class="${style}"><b class="up">↑ 上涨 ${up}</b><span>平盘 ${flat}</span><b class="down">↓ 下跌 ${down}</b></div>
     ${balance(up,flat,down,n)}`;
 }
+let recheckPulse=false;
 async function summarizeSession(batch){
   workspaceRequest?.abort();
   const node=$("pulse"), request=new AbortController();
   workspaceRequest=request;
+  recheckPulse=false;
+  const visible=()=>{
+    if(request.signal.aborted||batch!==run||!node?.isConnected||exiting)return false;
+    if(document.hidden&&accessState?.state==="paired"){recheckPulse=true;return false;}
+    return true;
+  };
+  if(!visible())return;
   try{
     const res=await apiFetch("/api/session",{signal:request.signal,cache:"no-store"});
     if(!res.ok)throw Error();
     const data=await res.json();
-    if(request.signal.aborted||batch!==run||!node.isConnected)return;
+    if(!visible())return;
     if(!data||data.unavailable){node.textContent=data?.unavailable||"等待盘中观测，尚无法核对异动。";return;}
     const separate=batch&&!sameSession(batch,data);
     const c=data.coverage;
     const moves=data.rows.filter(r=>r.events.some(e=>e.kind==="move"&&e.active));
-    node.innerHTML=`<p>${sessionMode(data)} · ${esc(stamp(data.as_of))} · ${esc(data.phase)} · 仅观察</p>
+    // Only the server can confirm which quotes and events are still valid.
+    const live=data.mode==="intraday";
+    recheckPulse=live&&(c.available>0||data.rows.some(r=>r.events.some(e=>e.active)));
+    node.innerHTML=`<p>${sessionMode(data)} · ${esc(stamp(data.as_of))} · ${esc(data.phase)} · 仅观察${live?" · 核对于 "+esc(clock(data.checked_at)):""}</p>
       ${separate?"<p>与所选日线不同批，单独核对。</p>":""}
       <p>可见报价 ${c.available} / ${c.total}　重点 ${c.focus}　${moves.length?"有异动原件 "+moves.length+" 只":"暂无有效异动原件"}</p>
       ${(data.screens||[]).map(s=>`<p>${screenLabel(s)}</p>`).join("")}
       ${moves.slice(0,3).map(r=>`<b>${esc(r.name)} </b>`).join("")}`;
   }catch{
-    if(request.signal.aborted)return;
+    if(!visible())return;
     if(accessState?.heads)accessState.heads.tape=null;
     node.textContent="盘中留档暂时不可读，请检查本机服务。";
   }

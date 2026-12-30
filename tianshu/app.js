@@ -51,8 +51,8 @@ function riskEvidence(r,name,reason){
   if(name==="市场"){
     const m=run.breadth, risk=attribution(run.market_evidence);
     if(!m)return risk;
-    const coverage="全市场合格覆盖 "+m.qualified_observed+" / "+m.universe_size+
-      " 家，涨 "+m.qualified_up+"、跌 "+m.qualified_down+"、平 "+m.qualified_flat+" 家";
+    const coverage="全市场合格覆盖 "+m.qualified_observed+" / "+m.universe_size+" 家，"+
+      (m.qualified_observed?"涨 "+m.qualified_up+"、跌 "+m.qualified_down+"、平 "+m.qualified_flat+" 家":"暂无分布");
     return risk+"<br>"+esc(coverage)+"<br>市场宽度 "+
       (m.score===null?"覆盖不足，未计分":esc(m.score)+" 分")+" · "+attribution(m)+
       "<br>源时间 "+esc(stamp(m.source_time))+" · 接收 "+esc(stamp(m.received_time));
@@ -209,6 +209,7 @@ function renderList(){
 }
 function renderDetails(){
   clearChart();
+  workspaceRequest?.abort();
   const r=selected;
   if(!r){$("details").innerHTML='<p class="empty">选择证券查看判定依据</p>';return;}
   const amount=yuan(r.amount);
@@ -326,8 +327,10 @@ function followArchive(heads){
     const [,url,display]=pages[section];
     workspacePage(url,display,true);
   }
-  if(heads.tape!==previous?.tape&&!workspaceTimer){
-    if(section==="overview")summarizeSession(run);
+  const changed=heads.tape!==previous?.tape;
+  if(section==="home")refreshLaterPrices?.(changed);
+  if(section==="overview"&&(changed||recheckPulse))summarizeSession(run);
+  if(changed&&!workspaceTimer){
     if(section==="session")workspacePage("/api/session",renderSession,true);
     if(section==="lookup"&&lookupScope==="session")render(rememberPage());
     if(section==="tracking")workspacePage("/api/tracking",renderTracking,true);
@@ -367,12 +370,15 @@ async function load(keepSelection=false,reference=null,expandHistory=false,heads
     const next=runs.find(r=>run && !r.catalog_only && r.batch_id===run.batch_id && r.trade_date===run.trade_date && r.mode===run.mode);
     // Manual reload opens the latest decision. A deadline refresh keeps
     // the batch being inspected without changing the selected security.
+    const reading=keepSelection&&section==="home"&&$("later-quotes")?.open?selected:null;
     run=keepSelection && next ? next : runs.find(r=>!r.catalog_only);
     $("batch").replaceChildren(...runs.map((r,i)=>new Option(r.trade_date+" · "+mode(r)+(runs.length>1?" "+clock(r.as_of):""),i)));
     if(keepSelection && next){
       selected=next.rows.find(r=>selected && r.signal_id===selected.signal_id);
     }else{priorPage=null;reset();}
     render(saved);
+    if(reading&&selected?.signal_id===reading.signal_id&&selected.snapshot_id===reading.snapshot_id)
+      $("later-quotes").open=true;
     if(section==="lookup")$("query")?.focus({preventScroll:true});
     noteReading(readStart,receivedAt,request,section==="overview");
     // Re-read the archive once at the nearest server deadline. No client
