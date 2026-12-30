@@ -172,11 +172,18 @@ def protect_claim(db, policy, now, *, reserve=False, window=None):
 def private_policy(db, signal_id, version, app, recipient, now):
     terms = active_binding(db, now)
     _check(terms and terms["channel"] == channel_id(app, recipient), "目的地与本人私密通道不符或授权已到期")
-    minute = now.astimezone(CHINA).time().replace(second=0, microsecond=0)
+    local = now.astimezone(CHINA)
+    minute = local.time().replace(second=0, microsecond=0)
+    # An authorised operation cannot wait through a quiet interval or cross
+    # into a new trading date, even when the vault check itself blocks.
+    until = min(parse_timestamp(terms["valid_until"]),
+                local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1))
     for start, end in terms["quiet_hours"]:
         start, end = time.fromisoformat(start), time.fromisoformat(end)
         quiet = start <= minute < end if start < end else minute >= start or minute < end
         _check(not quiet, "本人已设置此时段静默")
+        if start > minute:
+            until = min(until, local.replace(hour=start.hour, minute=start.minute, second=0, microsecond=0))
     return dict(new_private_binding=True, owner_approved=True, signal_id=signal_id, version=version, quiet=False,
-                topics=terms.get("topics", []),
+                topics=terms.get("topics", []), dispatch_until=_utc(until),
                 **{k: terms[k] for k in ("revision", "channel", "valid_until", "daily_limit", "owner_ref")})

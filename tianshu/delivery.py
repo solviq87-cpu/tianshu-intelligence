@@ -19,7 +19,7 @@ from .notice_queue import window_jobs
 from .outbox import _LABELS, _transition, capture_reviews, check_outbox, linked_change
 from .facts import _check, _fingerprint
 from .pipeline import _authorize
-from .review import check_reviews
+from .review import apply_linkage
 
 
 def _event(con, selection):
@@ -43,8 +43,9 @@ def _local(stamp):
     return parse_timestamp(stamp).astimezone(CHINA).strftime("%H:%M:%S")
 
 
-def _window_sources(con, run, scope, event, kind, origin, now):
+def _window_sources(con, run, window, event, kind, origin, now):
     """Use the collector's grant and original evidence, including cross-day corrections."""
+    scope = window["terms"]
     grant = scope["daily"]
     _check(run["batch_id"] == grant["batch_id"] and run["authorization_ref"] == grant["evidence_ref"]
            and _utc(run["authorization_until"]) == _utc(grant["valid_until"]), "日线许可已变化")
@@ -58,17 +59,30 @@ def _window_sources(con, run, scope, event, kind, origin, now):
         _check(_fingerprint(json.loads(raw)["authorization"]) == scope["study"], "学习日报许可已变化")
     if origin or kind == "official":
         if origin:
-            raw, = con.execute("""SELECT authorization FROM news_events
-                                  WHERE mode='daily' AND signal_id=? AND event_id=?""",
-                               (origin["signal_id"], origin["event_id"])).fetchone()
+            raw, article = con.execute("""SELECT authorization,record FROM news_events
+                                        WHERE mode='daily' AND signal_id=? AND event_id=?""",
+                                      (origin["signal_id"], origin["event_id"])).fetchone()
         else:
-            raw, = con.execute("""SELECT e.authorization FROM notice_topics t JOIN news_events e ON t.origin=e.digest
-                                  WHERE t.event=?""", (event,)).fetchone()
+            raw, article = con.execute("""SELECT e.authorization,e.record FROM notice_topics t
+                                        JOIN news_events e ON t.origin=e.digest WHERE t.event=?""",
+                                      (event,)).fetchone()
+        _check(window["at"] < _utc(json.loads(article)["received_time"]), "公告实收早于本次授权或与授权同刻")
         rights = json.loads(raw)
         # check_events has already bound this date to the original article's
         # signal. Its later correction can affect today's opportunity.
         del rights["trade_date"]
         _check(rights == scope["events"], "公告许可不属于本次采集范围")
+
+
+def _new_close(run, entity, kind, start):
+    """Late assembly cannot turn an old quote or an old check into a new receipt."""
+    rows = run["rows"]
+    if kind == "selection":
+        rows = [row for row in rows if row["entity_id"] == entity]
+    for row in rows:
+        benchmark = row.get("benchmark_clock", {}).get("received_time", run["benchmark_received"])
+        _check(start < _utc(row["received_time"]) and start < _utc(benchmark),
+               "收盘实收或独立核价不在本次自动授权之后")
 
 
 def _review(con, selection, app, recipient, db, now, *, claimed=False, window=None, fresh=False):
@@ -104,15 +118,17 @@ def _review(con, selection, app, recipient, db, now, *, claimed=False, window=No
         _check(queued and window["at"] < known <= queued[0] <= instant < scope["end"]
                and day == scope["day"] and kind in scope["kinds"] and policy["revision"] == scope["revision"],
                "该版本不在本次自动派发范围内")
-    check_reviews(con, run_id)
+    apply_linkage(con, [run], run_id)
     _check(run["mode"] == "daily" and run.get("authorization_ref") and run.get("frozen_inputs")
            and run.get("session_evidence") and run.get("benchmark_source"),
            "正式日线核对依据不足，不可外发")
     _check(run.get("authorization_until") and end <= _utc(run["authorization_until"]),
            "原日线缺少覆盖本次通知的许可期限，不可外发")
     if window:
-        _window_sources(con, run, scope, event, kind, origin, now)
+        _window_sources(con, run, window, event, kind, origin, now)
     project_evidence(run)
+    if window and kind in ("selection", "closing", "plan"):
+        _new_close(run, entity, kind, window["at"])
     if kind in TOPICS:
         body, source = notice_topics.content(con, run, run_id, event, signal, kind, known, policy, now)
         text = (f"天枢智策 · {TOPICS[kind]} · 第 {version} 版\n{day} · {body}\n"
@@ -124,6 +140,9 @@ def _review(con, selection, app, recipient, db, now, *, claimed=False, window=No
            or (kind in ("risk", "correction", "withdrawal") and hold == "block"),
            "最新风险与该通知不符")
     row, = [r for r in run["rows"] if r["signal_id"] == signal and r["entity_id"] == entity]
+    if window and kind in ("selection", "recovery"):
+        _check(not row.get("sector_warnings"), "板块联动风险尚待本人复核，不自动派发机会")
+        _check(not row.get("session_warning"), "盘中风险或证据冲突尚待本人复核，不自动派发机会")
     _check(row["status"] == "eligible" and row["notification"] == "待审核"
            and all(state == "clear" for _, state, _ in row["risk"]),
            "原资格或必要风险未核实")
@@ -136,6 +155,14 @@ def _review(con, selection, app, recipient, db, now, *, claimed=False, window=No
               "risk": "出现已确认风险，原机会暂停。",
               "correction": "关联风险有更正，原机会仍暂停。",
               "withdrawal": "原文撤回，关联风险仍未解除。"}[kind]
+    if kind in ("selection", "recovery"):
+        warnings = []
+        if row.get("sector_warnings"):
+            warnings.append("板块转弱或梯队证据冲突")
+        if row.get("session_warning"):
+            warnings.append("盘中风险或证据冲突")
+        if warnings:
+            reason = "原日线组合曾通过。" + "，".join(warnings) + "，复核前暂停沿用机会。"
     text = (f"天枢智策 · {_LABELS[kind]} · 第 {version} 版\n"
             f"{exchange} {digits} · {day} · 原判 {_local(run['as_of'])} · 收盘 {row['price']} 元\n"
             f"{reason}\n变更时点 {_local(known)} · 原窗口截止 {_local(end)}（北京时间）\n"
@@ -198,7 +225,7 @@ def _deliver(db, selection, app, recipient, secret, clock, *, target=None, confi
 
     # Credentials are transient. Token failure precedes reservation; a subsequent
     # attempt requires a fresh owner confirmation, even for the same event.
-    deadline = min(parse_timestamp(record["end"]), parse_timestamp(policy["valid_until"]),
+    deadline = min(parse_timestamp(record["end"]), parse_timestamp(policy["dispatch_until"]),
                    approved + timedelta(minutes=5))
     evidence = {}
     if window:
@@ -231,15 +258,19 @@ def _deliver(db, selection, app, recipient, secret, clock, *, target=None, confi
     with _transaction(db, recheck) as (con, _):
         latest = _review(con, selection, app, recipient, db, recheck, claimed=True, window=window)
         _check(latest["target"] == target, "派发前资格已变更，已占用，不重试")
-    started = before()
-    _check(reserved <= recheck <= started < deadline, "派发前时钟异常或授权已过期，已占用，不重试")
-    _check(private_policy(db, signal, version, app, recipient, started) == policy,
-           "派发前通道授权已变更，已占用，不重试")
-    if window:
-        # The preceding vault read may have waited on another writer. Recheck
-        # cancellation, feed freshness and time immediately before transport.
-        started = before()
-        _check(started < deadline, "派发前许可已失效，已占用，不重试")
+        # Release the archive writer before waiting for the vault or terminal.
+        # data_version compares commits by other connections on this same handle.
+        generation = con.execute("PRAGMA data_version").fetchone()
+        con.commit()
+        verified = before()
+        _check(reserved <= recheck <= verified < deadline, "派发前时钟异常或授权已过期，已占用，不重试")
+        _check(private_policy(db, signal, version, app, recipient, verified) == policy,
+               "派发前通道授权已变更，已占用，不重试")
+        checked = before()
+        _check(generation == con.execute("PRAGMA data_version").fetchone(),
+               "派发前留档已变更，已占用，不重试")
+    started = clock()
+    _check(verified <= checked <= started < deadline, "派发前许可已失效或已进入静默，已占用，不重试")
     result = feishu.send_text(token, recipient, message, uuid)
     finished = clock()
     _check(finished >= started, "回执时钟回拨，保留原占用，禁止重派")
