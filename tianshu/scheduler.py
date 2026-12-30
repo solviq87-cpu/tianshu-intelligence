@@ -7,7 +7,7 @@ from threading import Event
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from . import background, owner_cli
+from . import background, owner, owner_cli
 from .archive import _utc
 from .auto_close import EvidenceConflict, _window, auto_close
 from .auto_events import collect_events, next_events
@@ -314,14 +314,20 @@ def execute(args):
         return
     _check(args.profile, "需要本人核准的采集配置")
     raw = private_read(args.profile)
+    # Bind the generation before the prompt so concurrent recovery cannot
+    # transfer an old approval to the replacement credentials.
+    revision = owner.recovery_revision(args.db)
     owner_cli.verify(args.db)
+
+    def current():
+        return owner.recovery_revision(args.db) == revision and private_read(args.profile) == raw
 
     def emit(summary):
         print(json.dumps(summary, ensure_ascii=False), flush=True)
 
     def start(ready=None):
         run(args.db, decode(raw), once=args.once, required_bytes=args.required_bytes,
-            report=None if ready else emit, current=lambda: private_read(args.profile) == raw, ready=ready)
+            report=None if ready else emit, current=current, ready=ready)
 
     if args.background:
         background.launch(start)

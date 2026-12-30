@@ -37,7 +37,7 @@ python3 -B -m tianshu schedule private/collection.json --background --db private
 python3 -B -m tianshu status --db private/tianshu.sqlite
 ```
 
-在设置的「批次与本机性能」可核对调度状态、最近任务和下次检查时间。停止时在本人终端执行 `python3 -B -m tianshu schedule --stop --db private/tianshu.sqlite`，再用 status 确认已停止。停止请求只针对本库本次启动，正在读取时须等响应或超时。配置移除、变更或许可到期后停止继续采集。异常退出后缺少进程锁会显示状态待核。重启主机或系统清退会话进程后需本人重新核准启动。不加 --background 为前台运行，Ctrl+C 停止。改用 --once 仅处理当前到期的一轮。
+在设置的「批次与本机性能」可核对调度状态、最近任务和下次检查时间。停止时在本人终端执行 `python3 -B -m tianshu schedule --stop --db private/tianshu.sqlite`，再用 status 确认已停止。停止请求只针对本库本次启动，正在读取时须等响应或超时。配置移除、变更或许可到期后停止继续采集。本人恢复身份后，原调度授权随之失效。在途请求仍须等待响应或超时，失效后的回包不纳入本批。请用新口令重新核准启动。异常退出后缺少进程锁会显示状态待核。重启主机或系统清退会话进程后需本人重新核准启动。不加 --background 为前台运行，Ctrl+C 停止。改用 --once 仅处理当前到期的一轮。
 
 没有内置供应商、密钥或默认授权。配置需放在本人私有目录，普通文件权限 0600。按 [隔离接口用例](tests/test_collection.py) 中的 `inputs` 核对格式，虚构来源及许可不能用于真实业务。
 
