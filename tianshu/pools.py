@@ -32,8 +32,8 @@ _DEPENDENCIES = {
     "重点跟踪": "按已核时序保留关注状态与进出理由",
     "趋势轨道": "温和、强势或 V 反通道，须通过主力、流通市值与波动检查",
     "洗盘观察": "缺原洗盘与出货区分所需的资金轨迹",
-    "稳态上行": "按连续上涨天数排序，限当前输入范围",
-    "小阳线": "近八根小阳数量、最长连涨、涨幅和波动检查",
+    "稳态上行": "按连续上涨天数、已有模型概率排序，限当前输入范围前 12 只",
+    "小阳线": "近八根小阳、连续涨幅和波动检查，按市值偏好、最长连涨排序取前 15 只",
     "形态前沿": "缺原涨停前形态模型及校准依据，六类独立形态单列",
     "蓄势池": "缺原启动前观察条件及资金对应证据",
     "一进二": "缺首板次日的主线、封板质量和晋级筛选证据",
@@ -53,7 +53,7 @@ def _decisions(rows, group, n):
             yield row, facts
 
 
-def _quant(rows):
+def _quant(rows, priors, at):
     hits, gaps = [], 0
     for row, facts in _decisions(rows, "量化", 6):
         if not facts or any(f["hit"] is None for f in facts):
@@ -61,8 +61,22 @@ def _quant(rows):
         reasons = [f["name"] + "，" + "、".join(f["reasons"]) for f in facts if f["hit"] is True]
         if reasons:
             change = Fraction(row["price"]) / Fraction(row["prior"]) - 1
-            hits.append((len(reasons), change, _member(row, reasons)))
-    hits.sort(key=lambda item: (-item[0], -item[1], item[2]["entity_id"]))
+            count = len(reasons)
+            parts = facts[0].get("score_adjustments")
+            member = _member(row, reasons) | dict(formal=False, hits=count)
+            if parts:
+                from .auction import smooth_score
+                raw = count * 20 + float(change * 100) + sum(parts.values())
+                member.update(raw_score=str(raw), **parts)
+                smoothed = smooth_score(str(raw), row["entity_id"], at, priors.get(row["entity_id"]))
+                display = "无共享前态凭据，不报平滑分"
+                if smoothed:
+                    member["smoothed_score"] = smoothed["score"]
+                    display = f"平滑分 {smoothed['score']}"
+                member["reasons"].append(
+                    f"量化原始分 {raw:.2f}，成交分布 {parts['profile']:+}，量能 {parts['volume']:+}，{display}")
+            hits.append((count, change, member))
+    hits.sort(key=lambda item: (-item[0], -item[1]))
     return [m for _, _, m in hits], gaps
 
 
@@ -82,22 +96,39 @@ def _fourteen(rows):
             gaps += 1
             continue
         rate = (200 * count + known) // (2 * known)
-        matches.append((count, rate, _member(row, [f"满足 {count} 项，可判定 {known} 项", *names])))
-    matches.sort(key=lambda item: (-item[0], -item[1], item[2]["entity_id"]))
+        item = _member(row, [f"满足 {count} 项，可判定 {known} 项，命中率 {rate}%", *names])
+        matches.append((count, rate, item | dict(hits=count, known=known, rate=rate, formal=False)))
+    matches.sort(key=lambda item: (-item[0], -item[1], item[2]["entity_id"][-6:]))
     return [m for _, _, m in matches], gaps
 
 
-def _trend(rows, name):
+def _trend(rows, name, roster=None):
+    """V6_BO server.js 3590–91, 6130–31, 6185–98. Never rank by signal score."""
     hits, gaps = [], 0
+    if roster is not None and name != "稳态上行":
+        index = {row["entity_id"]: row for row in rows}
+        rows = [index[key] for key in roster]
     for row in rows:
         matches = [p for p in row.get("patterns", []) if p["group"] == "趋势" and p["name"] == name]
         if len(matches) != 1 or matches[0]["hit"] is None:
             gaps += 1
         elif matches[0]["hit"] is True:
             fact = matches[0]
-            hits.append((fact.get("run_length", 0), _member(row, fact["reasons"])))
-    hits.sort(key=lambda item: (-item[0], item[1]["entity_id"]))
-    return [m for _, m in hits], gaps
+            member = _member(row, fact["reasons"]) | dict(formal=False)
+            turnover = Fraction(fact.get("two_day_turnover", "0"))
+            if name == "趋势轨道":
+                key = (-fact["trend_score"], -fact["flow_rank"], -turnover)
+                member.update(trend_score=fact["trend_score"], channel=fact["channel"])
+            elif name == "小阳线":
+                cap = Decimal(fact["cap_yi"])
+                band = sum(cap > upper for upper in (300, 800, 2000))
+                key = (band, -fact["run_length"], cap, -turnover)
+            else:
+                key = (-fact["run_length"], -Decimal(fact.get("zt_pct", "0")), row["entity_id"][-6:])
+            hits.append((key, member))
+    hits.sort(key=lambda item: item[0])
+    limit = {"小阳线": 15, "稳态上行": 12}.get(name)
+    return [m for _, m in hits[:limit]], gaps
 
 
 def _session_members(rows, session, name):
@@ -139,13 +170,13 @@ def _session_members(rows, session, name):
 
 
 def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_day=None,
-                  frontier=None, histories=None, wash=None, prepared_relay=None):
+                  frontier=None, histories=None, wash=None, prepared_relay=None, quant_priors=None):
     """Do not recompute a rule during filtering or promote a candidate to a signal."""
     rows = run["rows"]
     if len({r["entity_id"] for r in rows}) != len(rows) or len({r["signal_id"] for r in rows}) != len(rows):
         raise ValueError("同一批次重复证券或信号")
     values = {}
-    matches, gaps = _quant(rows)
+    matches, gaps = _quant(rows, quant_priors or {}, run.get("as_of"))
     values["量化发现"] = matches[:50], gaps
     values["全部命中"] = matches, gaps
     values["十四条件"] = _fourteen(rows)
