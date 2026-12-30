@@ -9,6 +9,7 @@ from .pipeline import _check
 
 
 _JOBS = ("session", "close", "events", "study")
+_CONDITIONS = ("capacity", "closed", "pause", "waiting", "finished")
 _STATES = {"closed", "waiting", "conflict", "timeout", "rate_limit", "unavailable",
            "rejected", "prepared", "observed", "partial", "new", "resume", "complete", "events"}
 
@@ -68,7 +69,9 @@ def schedule_status(db):
             if job and job["state"] in _STATES:
                 jobs[key] = dict(state=job["state"], at=_utc(job["at"]))
         wake = record.get("next_at")
+        condition = record.get("condition")
         return dict(state=state, jobs=jobs, checked_at=_utc(record["checked_at"]),
+                    condition=condition if state == "running" and condition in _CONDITIONS else None,
                     next_at=_utc(wake) if wake and state == "running" else None)
     except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
         return dict(state="unknown", jobs={}, checked_at=None, next_at=None)
@@ -115,7 +118,7 @@ class Worker:
             if key in result:
                 job = result[key]
                 self.record["jobs"][key] = dict(state=job["state"], at=job["at"])
-        self.record.update(checked_at=_utc(now))
+        self.record.update(checked_at=_utc(now), condition=result.get("state"))
         self._save("running", _utc(wake))
 
 

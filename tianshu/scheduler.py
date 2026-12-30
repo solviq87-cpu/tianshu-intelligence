@@ -189,10 +189,19 @@ def _market(db, reader, required_bytes, finished):
     elif local.time() < _close_at(plan):
         return {"state": "waiting"}
     if live:
+        # An announcement timer can wake the coordinator before the next
+        # market check. Never spend another quote budget on that wakeup.
+        prior = finished.get("session")
+        if (prior and local < parse_timestamp(prior["next"])
+                and (prior["phase"] == phase or prior["state"] == "closed")):
+            return {"session": prior}
         name = "session-" + phase
         job = _execute(reader, name, lambda: collect_session(reader, db, _rights(reader, "intraday"),
                                                             _context, required_bytes))
-        return {"session": dict(job, phase=phase)}
+        current = dict(job, phase=phase)
+        current["next"] = _utc(next_tick(plan["intraday"], local, current))
+        finished["session"] = current
+        return {"session": current}
     # A later news check must not re-run the same day's research or decisions.
     # On a fresh process, always confirm committed work against the actual archive.
     if finished.get("day") != reader.day:
@@ -255,8 +264,10 @@ def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, rep
                     continue
                 midnight = datetime.combine(today + timedelta(days=1), time(), CHINA)
                 due = datetime.combine(today, _close_at(plan), CHINA)
-                if "session" in result or result.get("state") == "pause":
-                    wake = next_tick(plan["intraday"], now, result.get("session", {}))
+                if "session" in result:
+                    wake = parse_timestamp(result["session"]["next"])
+                elif result.get("state") == "pause":
+                    wake = next_tick(plan["intraday"], now, {})
                 elif result.get("state") == "waiting":
                     wake = due
                 elif result.get("state") == "capacity":
