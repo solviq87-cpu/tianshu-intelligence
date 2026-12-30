@@ -245,7 +245,7 @@ def _verify_origins(reference, day, end, cutoff):
     primary, other = reference["quote_origin"], reference["benchmark"]
     common = {"upstream", "evidence_ref"}
     if (not isinstance(primary, dict) or primary.keys() - {"origins"} != common
-            or not isinstance(other, dict) or other.keys() - {"clocks", "origins"} != common | {
+            or not isinstance(other, dict) or other.keys() - {"clocks", "origins", "exchange_rows"} != common | {
                 "source", "batch_id", "trade_date", "source_time", "received_time", "known_at"}):
         raise ValueError("行情或独立核价来源字段缺失或多余")
     if "origins" in other and "clocks" not in other:
@@ -408,8 +408,35 @@ def _exchange_close(record):
     return row, measures
 
 
+def _independent_exchange(reference, day, entity):
+    """Recheck the local exchange original even when it is only a benchmark."""
+    proof = reference["benchmark"]
+    origin = proof.get("origins", {}).get(entity, proof)
+    try:
+        original = proof["exchange_rows"][entity]
+        clock = proof["clocks"][entity]
+        row, measures = _exchange_close(original)
+        validate_observation(row)
+        quote = row["payload"]
+        if (row["source"] != origin["source"] or _source_id(row["source"]) != _source_id(origin["upstream"])
+                or entity != row["entity_id"] or entity != quote["entity_id"]
+                or quote["batch_id"] != reference["batch_id"] or quote["trade_date"] != day
+                or any(parse_timestamp(clock[k]) != parse_timestamp(row[k]) for k in ("source_time", "received_time"))
+                or _price(quote["close_cny_unadjusted"]) != _price(reference["closes"][entity])
+                or _price(quote["reference_close_cny"]) != _price(reference["reference_closes"][entity])):
+            raise ValueError("逐股核价原表与来源、证券、时点或价格冲突")
+        return measures
+    except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
+        raise ValueError("独立收盘原表字段缺失或类型不符") from exc
+
+
 def verify_daily(reference, observations, *, require_independent=False):
     """Return verified v0 observations and associated native measurements by identity."""
+    return verified_close(reference, observations, require_independent=require_independent)[0]
+
+
+def verified_close(reference, observations, *, require_independent):
+    """Keep independent checks separate. Never synthesize missing main-source facts."""
     basic = {"session_close", "as_of", "source", "batch_id", "closes", "reference_closes"}
     origins = {"quote_origin", "benchmark"}
     if not isinstance(reference, dict) or set(reference) not in (basic, basic | origins):
@@ -436,6 +463,13 @@ def verify_daily(reference, observations, *, require_independent=False):
         raise ValueError("基准收盘价和参考前收须覆盖相同的非空证券集合")
     if not isinstance(observations, list):
         raise ValueError("待核对行情必须是数组")
+    proofs = reference.get("benchmark", {})
+    checks = {}
+    if "exchange_rows" in proofs:
+        if ("clocks" not in proofs or not isinstance(proofs["exchange_rows"], dict)
+                or proofs["exchange_rows"].keys() != expected.keys()):
+            raise ValueError("独立原表须覆盖同一批证券与核价时刻")
+        checks = {k: _independent_exchange(reference, day, k) for k in expected}
     verified = {}
     primary = reference.get("quote_origin", {})
     for record in observations:
@@ -483,7 +517,7 @@ def verify_daily(reference, observations, *, require_independent=False):
         verified[key] = row, measures
     if verified.keys() != expected.keys():
         raise ValueError("缺少应返回的证券")
-    return verified
+    return verified, checks
 
 
 def main():

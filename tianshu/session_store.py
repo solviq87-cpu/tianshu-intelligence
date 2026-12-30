@@ -7,7 +7,7 @@ from threading import Lock
 import json
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, _exchange_close
+from tools.verify_daily import CHINA, _exchange_close, _independent_exchange
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, traded_scope
 from .session import _EVENTS, _reading, analyze_session, _analyze
@@ -183,9 +183,14 @@ def _board_evidence(run, keys):
     """Read verified components only for actual closing boards. Never infer post-close trades."""
     if not keys or not run.get("frozen_inputs"):
         return {}
-    _, data = json.loads(run["frozen_inputs"], parse_float=Decimal)
+    reference, data = json.loads(run["frozen_inputs"], parse_float=Decimal)
     result = {ev["entity_id"]: ev["amount_parts"] for ev in data["evidence"]
               if ev["entity_id"] in keys and "amount_parts" in ev}
+    # Only original exchange components verified with this exact daily run
+    # can supply an independent auction amount. A quote time alone cannot.
+    checks = reference.get("benchmark", {}).get("exchange_rows", {})
+    for key in keys & checks.keys():
+        result[key] = _independent_exchange(reference, run["trade_date"], key)
     for original in data["observations"]:
         key = original["entity_id"]
         if key in keys and "raw_close" in original:
@@ -205,7 +210,12 @@ def _board_amount(row, source_time, evidence):
         return None
     if evidence:
         return evidence.get("auction_cny")
-    return Decimal(row["amount"]) if parse_timestamp(row["source_time"]) == at else None
+    # Only a contemporaneous bar and matching quote can establish the
+    # original 15:00 window. Never borrow its time for later full-day figures.
+    stamp = row.get("bar", {}).get("source_time")
+    if stamp and parse_timestamp(stamp) == parse_timestamp(row["source_time"]) == at:
+        return Decimal(row["amount"])
+    return None
 
 
 def capture_closing(con, db, run, now, *, packet, received, upstream, permit):

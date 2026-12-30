@@ -80,7 +80,6 @@ def collect_close(reader, db, required_bytes):
     if closing:
         closing["permit"] = permit
     quote = {}
-    daily = None
 
     def suppliers(kind, proof):
         if "origins" not in proof:
@@ -93,7 +92,6 @@ def collect_close(reader, db, required_bytes):
                "逐股收盘来路必须逐一绑定获准的原表路由")
 
     def quotes(data, at, route):
-        nonlocal daily
         snapshot = data["snapshot"]
         origin = data["quote_origin"]
         suppliers("daily", origin)
@@ -110,7 +108,6 @@ def collect_close(reader, db, required_bytes):
                and all(p["source"] == origin.get("origins", {}).get(p["entity_id"], route)["source"]
                    and parse_timestamp(p["received_time"]) <= at for p in snapshot["observations"]),
                "日线原件与本次请求不符")
-        daily = snapshot
         quote.update(source=route["source"], quote_origin=origin)
         return snapshot
 
@@ -119,6 +116,7 @@ def collect_close(reader, db, required_bytes):
         suppliers("reference", proof)
         _check(data.keys() == {"benchmark", "closes", "reference_closes", "as_of", "session_close"}
                and all(proof[k] == route[k] for k in ("source", "upstream"))
+               and ("format" not in route or "exchange_rows" in proof)
                and data["closes"].keys() == data["reference_closes"].keys() == traded.keys()
                and proof["trade_date"] == reader.day and parse_timestamp(data["as_of"]) <= at
                and parse_timestamp(proof["received_time"]) <= parse_timestamp(data["as_of"])
@@ -130,7 +128,7 @@ def collect_close(reader, db, required_bytes):
         load = None
         if any("format" in routes.get(k, {}) for k in (kind, kind + "_fallback")):
             from .closing_rows import closing_leg
-            load = lambda: closing_leg(reader, kind, traded, permit["calendar"]["session_close"], daily)
+            load = lambda: closing_leg(reader, kind, traded, permit["calendar"]["session_close"])
         if kind == "daily" and "financial_api" in plan:
             from .ths_schedule import native_route, daily_quote
             if native_route(plan, kind):

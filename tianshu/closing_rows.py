@@ -1,11 +1,9 @@
 """Licensed closing replies on the existing Reader, scheduler and v0 contracts."""
 
-from decimal import Decimal
-from fractions import Fraction
 from hashlib import sha256
 
 from contracts.observation import parse_timestamp, validate_observation
-from tools.verify_daily import SSE_COLUMNS, _exchange_close, daily_measures
+from tools.verify_daily import SSE_COLUMNS, _exchange_close
 from .auto_close import EvidenceConflict
 from .collection_state import RequestPending
 from .facts import _canonical, _check, _fingerprint, _utc
@@ -124,43 +122,7 @@ def _parts(reader, name, traded, alternate):
     return lead, records, origin, csv
 
 
-def _crosscheck(snapshot, records):
-    """A matching close cannot erase conflicting comparable turnover or volume."""
-    for ev in snapshot["evidence"]:
-        original, _ = records[ev["entity_id"]]
-        _, native = _exchange_close(original)
-        total, reported_turn = daily_measures({"name": ev["name"]}, native)
-        amount, turn = daily_measures(ev)
-        if amount is not None:
-            _check(ev.get("amount_unit") == "CNY" and type(amount) in (int, Decimal) and amount == total,
-                   "独立原表与日线成交总额不一致")
-        extra = ev.get("measurements", {}).get("turnover_pct")
-        if extra:
-            turn = extra["payload"]["turnover_pct"]
-        if reported_turn is not None and turn is not None:
-            _check(type(turn) in (int, Decimal) and abs(Fraction(turn)-Fraction(reported_turn)) <= Fraction(1, 200),
-                   "原表披露换手率与日线不一致")
-        if "bar" not in ev:
-            continue
-        fields = ev["bar"]["payload"]
-        prices = native["bar"]
-        _check(all(Decimal(prices[k]) == fields[k] for k in ("open", "high", "low", "close")),
-               "独立原表与日线四价不一致")
-        if prices["volume"] is not None:
-            _check(int(prices["volume"]) == fields["volume"], "独立原表与日线成交股数不一致")
-        else:
-            # The only supported SZSE display uses whole lots, including the
-            # separate after-hours column. This is a bound, never an exact count.
-            after = Fraction(native["after_hours_cny"]) / Fraction(Decimal(prices["close"]))
-            maximum = native["auction_volume_upper_shares"] + after
-            _check(maximum - 198 <= fields["volume"] <= maximum, "深市原表整手区间与日线股数冲突")
-
-
-def _benchmark(reader, name, records, origin, close, snapshot):
-    try:
-        _crosscheck(snapshot, records)
-    except ValueError as exc:
-        raise EvidenceConflict("已收独立原表与本批日线冲突") from exc
+def _benchmark(reader, name, records, origin, close):
     route = reader.plan["routes"][name]
     rows = {key: obs for key, (_, obs) in records.items()}
     clocks = {key: {k: obs[k] for k in ("source_time", "received_time")} for key, obs in rows.items()}
@@ -169,7 +131,8 @@ def _benchmark(reader, name, records, origin, close, snapshot):
     at = max(parse_timestamp(r["received_time"]) for r in rows.values())
     proof = dict(origin, source=route["source"], trade_date=reader.day,
                  source_time=stamp.isoformat(), received_time=_utc(at), known_at=_utc(at), clocks=clocks,
-                 batch_id="reference-" + origin["evidence_ref"])
+                 batch_id="reference-" + origin["evidence_ref"],
+                 exchange_rows={key: original for key, (original, _) in records.items()})
     return dict(benchmark=proof, session_close=close, as_of=_utc(at),
                 closes={k: v["payload"]["close_cny_unadjusted"] for k, v in rows.items()},
                 reference_closes={k: v["payload"]["reference_close_cny"] for k, v in rows.items()}), at
@@ -201,7 +164,7 @@ def _daily(reader, records, origin, csv):
     return reader.once("daily_inputs", inputs)
 
 
-def closing_leg(reader, name, traded, session_close, snapshot=None):
+def closing_leg(reader, name, traded, session_close):
     """A partial receipt pins its provider. A network failure cannot launder a conflict."""
     routes = reader.plan["routes"]
 
@@ -210,7 +173,7 @@ def closing_leg(reader, name, traded, session_close, snapshot=None):
             return reader._read_route(leg, "daily", {}, switch=False)
         leg, records, origin, csv = _parts(reader, leg, traded, alternate)
         if leg.startswith("reference"):
-            result, at = _benchmark(reader, leg, records, origin, session_close, snapshot)
+            result, at = _benchmark(reader, leg, records, origin, session_close)
         else:
             result, at = _daily(reader, records, origin, csv)
         return leg, result, at, _canonical(result).encode()

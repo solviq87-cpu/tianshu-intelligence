@@ -57,7 +57,7 @@ def _project(run, subset):
     for row in run["rows"]:
         entity = row["entity_id"]
         if "benchmark_source" in run and "clocks" in check:
-            row["benchmark_clock"] = check["clocks"][entity]
+            row["benchmark_clock"] = {k: check["clocks"][entity][k] for k in ("source_time", "received_time")}
             if "origins" in check:
                 row["benchmark_clock"]["source"] = _source(check["origins"][entity]["source"])
         stock = stocks[entity]

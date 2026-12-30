@@ -445,7 +445,8 @@ class SessionSignalTests(TestCase):
 
     def test_close_board_join_is_per_stock_and_keeps_auction_distinct_from_daily_cash(self):
         for case, status in (("limit", "冲突"), ("cash", "冲突"), ("split", "观察"),
-                             ("wrong_split", "冲突"), ("no_split", "成交额待核")):
+                             ("wrong_split", "冲突"), ("no_split", "成交额待核"),
+                             ("late_bar", "成交额待核")):
             with self.subTest(case=case):
                 db = self.db.with_name(case + ".db")
                 shutil.copyfile(self.base, db)
@@ -470,6 +471,12 @@ class SessionSignalTests(TestCase):
                 raw["market"]["breadth"]["payload"].update(qualified_flat=0, qualified_up=2)
                 if case == "limit":
                     raw["evidence"][0]["bar"]["payload"].update(upper_limit=12, lower_limit=8, limit_pct=20)
+                if case == "late_bar":
+                    # A 15:00 quote does not date a separate full-day turnover.
+                    ref["as_of"] = raw["evidence"][0]["known_at"] = ts("15:35:00")
+                    bar = raw["evidence"][0]["bar"]
+                    bar.update(source_time=ts("15:30:00"), received_time=ts("15:31:00"))
+                    bar["payload"]["known_at"] = ts("15:34:00")
                 if case.endswith("split"):
                     ref["as_of"] = raw["evidence"][0]["known_at"] = ts("15:35:00")
                     raw["observations"][0].update(source_time=ts("15:30:00"), received_time=ts("15:31:00"))

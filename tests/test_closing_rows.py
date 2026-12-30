@@ -6,10 +6,12 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from contracts.observation import parse_timestamp
 from tests.test_baostock import BASE, table
 from tests.test_collection import endpoint, feeds, inputs
+from tests.test_session import packet, ts
 from tests.test_workbench import exchange_fixture
 from tianshu.archive import backup, list_runs
 from tianshu.collection import Reader, validate
@@ -223,6 +225,102 @@ class CloseWireTests(TestCase):
                     self.replies["reference"]["snap"][col] = value
                 self.assertEqual(self.cycle()["state"], "conflict")
                 self.assertFalse(self.db.exists())
+
+    def use_exchange_check(self, source="SSE", price_time="15:30:00"):
+        self.profile(source)
+        self.routes["reference"] = dict(self.routes["daily"], url=self.url+"reference")
+        self.replies["reference"] = self.replies["daily"]
+        self.routes["daily"] = endpoint(self.url+"daily", "unit-local", "unit-primary")
+        del self.routes["daily_inputs"]
+        scope = dict(entity_id=self.entity, trade_date=DAY, batch_id=self.plan["batch_id"])
+        quote = dict(schema_version=0, entity_id=self.entity, quality="available", source="unit-local",
+                     source_time=ts(price_time), received_time=ts("15:31:00"))
+        self.snapshot["observations"] = [dict(quote, payload=dict(scope, trade_status="traded",
+            close_cny_unadjusted=11, reference_close_cny=10))]
+        info = dict(scope, upstream="unit-primary", evidence_ref="synthetic-daily-bar", known_at=ts("15:34:00"),
+                    currency="CNY", volume_unit="share", price_basis="unadjusted")
+        bar = dict(info, open=10, high=11, low=9, close=11, volume=500_100, upper_limit=11, lower_limit=9, limit_pct=10)
+        ev, = self.snapshot["evidence"]
+        ev.update(amount_unit="CNY", amount=5_000_000, turnover_pct=2,
+                  bar=dict(quote, source_time=ts("15:30:00"), payload=bar))
+        self.replies["daily"] = dict(snapshot=self.snapshot, quote_origin=dict(
+            upstream="unit-primary", evidence_ref="isolated-source"))
+        return ev, dict(quote, payload=dict(info, trade_status="traded", bars=[dict(
+            end=ts("15:00:00"), open=10, high=11, low=9, close=11, volume=500_000, amount=4_998_900)]))
+
+    def test_exchange_checks_components_minutes_and_disclosed_limits_even_when_only_a_benchmark(self):
+        for source in ("SSE", "SZSE"):
+            for case in ("match", "split", "amount", "volume", "limit", "no_bar"):
+                if case == "limit" and source == "SZSE":
+                    continue  # This original has no published limits.
+                with self.subTest(source=source, case=case):
+                    self.db = self.db.with_name(f"{source}-{case}.sqlite")
+                    ev, minutes = self.use_exchange_check(source)
+                    point, = minutes["payload"]["bars"]
+                    ev["minutes"] = minutes
+                    if case == "split":
+                        ev["amount_parts"] = dict(auction_cny=5_000_000, after_hours_cny=0, total_wan_cny=500)
+                    elif case in ("amount", "no_bar"):
+                        point.update(amount=5_000_000)
+                        if case == "no_bar":
+                            del ev["bar"]
+                    elif case == "volume":
+                        point.update(volume=500_100)
+                    elif case == "limit":
+                        ev["bar"]["payload"].update(upper_limit=12, lower_limit=8, limit_pct=20)
+                    if case != "match":
+                        self.assertEqual(self.cycle()["state"], "conflict")
+                        self.assertFalse(self.db.exists())
+                        continue
+                    self.assertEqual(self.cycle()["state"], "new")
+                    report, = public_runs(self.db, self.at, False)
+                    self.assertNotIn("exchange_rows", json.dumps(report))
+                    ref, data = json.loads(list_runs(self.db, self.at)[0]["frozen_inputs"])
+                    row = ref["benchmark"]["exchange_rows"][self.entity]
+                    for key, change in (("batch_id", "other"), ("entity_id", "SH:stock:605556"),
+                                        ("received_time", ts("15:31:00")), ("source", "unit-other")):
+                        with patch.dict(row, {key: change}), self.assertRaises(ValueError):
+                            verify_daily(ref, data["observations"], require_independent=True)
+
+    def test_board_and_post_close_review_share_the_verified_original_not_the_price_time(self):
+        from tianshu.pool_archive import public_pools
+
+        for price_time, amount in (("15:00:00", 4_998_900), ("15:30:00", 4_998_900), ("15:00:00", 5_000_000)):
+            with self.subTest(price_time=price_time, amount=amount):
+                self.db = self.db.with_name(f"closing-{price_time[3:5]}-{amount}.sqlite")
+                self.use_exchange_check(price_time=price_time)
+                self.plan["closing_at"] = "15:01:00"
+                context = self.replies["context"]
+                master = deepcopy(context["master"])
+                master["securities"][self.entity].update(
+                    reference_close_cny=10, limit_up_cny=11, limit_down_cny=9, trade_status="active")
+                board = dict(first_at=ts("10:00:00"), last_at=ts("10:00:00"), sealed=True,
+                             seal_shares=100, breaks=0, previous_streak=0, sector_streak=1, amount_cny=amount)
+                item = packet(self.entity, "15:00:00", "close", 11, board=board, end="16:00:00")
+                del item["received_time"]
+                item["source"] = context["calendar"]["source"]
+                item["payload"].update(upstream=self.routes["context"]["upstream"], reference_close_cny=10,
+                                       batch_id=self.plan["batch_id"])
+                context["closing"] = dict(master=master, observations=[item], calendar=dict(
+                    context["calendar"], phase="收盘及盘后", ordinary_session=True, rules_version="local"))
+                finish, self.at = self.at, parse_timestamp(ts("15:01:00"))
+                self.assertEqual(self.cycle()["state"], "waiting")
+                self.at = finish
+                if amount == 5_000_000:
+                    self.assertEqual(self.cycle()["state"], "rejected")
+                    self.assertFalse(public_runs(self.db, self.at, False))
+                    continue
+                self.assertEqual(self.cycle()["state"], "new")
+                copy = self.db.with_suffix(".restored")
+                backup(self.db, copy)
+                review, = public_reviews(copy, self.at, False)
+                row, = public_runs(copy, self.at, False)[0]["rows"]
+                self.assertEqual(row["amount"], "5000000")
+                self.assertEqual(review["ladder"], [dict(members=[self.entity], streak=1)])
+                pools = public_pools(copy, self.at, False, row["signal_id"], row["snapshot_id"])
+                chart = next(p for p in pools["pools"] if p["name"] == "涨停图谱")
+                self.assertEqual([r["entity_id"] for r in chart["members"]], [self.entity])
+                self.assertNotIn("raw_close", json.dumps([review, pools, row]))
 
     def add_szse(self):
         data, ref, rights = exchange_fixture("SZSE")
