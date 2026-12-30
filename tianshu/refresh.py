@@ -76,14 +76,18 @@ def check_refresh(con):
                                (*scope, state["capture"])).fetchone(), "本机刷新缺少关联的原始批次")
 
 
-def _circuit(info, policy, now):
-    n = info["consecutive"] - policy["trip_after"]
+def _backoff(info, policy, now, threshold):
+    n = info["consecutive"] - threshold
     if n < 0:
-        return "正常"
+        return False
     elapsed = (now - parse_timestamp(info["at"])) // timedelta(seconds=1)
-    if n >= elapsed.bit_length() or elapsed < policy["base_seconds"] * (2**n):
-        return "熔断"
-    return "试探"
+    return n >= elapsed.bit_length() or elapsed < policy["base_seconds"] * (2**n)
+
+
+def _circuit(info, policy, now):
+    if info["consecutive"] < policy["trip_after"]:
+        return "正常"
+    return "熔断" if _backoff(info, policy, now, policy["trip_after"]) else "试探"
 
 
 def _gap(row, now, window, focus_seconds=None):
@@ -512,6 +516,11 @@ class _Round:
             if self.bulk_attempted or ("bulk_at" in self.data and
                                        now - parse_timestamp(self.data["bulk_at"]) < self.window):
                 return
+            # A table with no usable rows is one failed item, even when the
+            # next scheduler tick points at a different group of securities.
+            if "bulk_at" not in self.data and _backoff(circuit, self.policy, now, 1):
+                self.stats["bulk_backoff"] = True
+                return
         by_id = {r["entity_id"]: r for r in self.view["rows"]}
         hint_only = (self.basic and route == "primary" and lane != "market"
                      and self.stats.get("timed_priority"))
@@ -533,7 +542,9 @@ class _Round:
                     hint = self.data["basic_rows"].get(entity)
                     if hint and now < parse_timestamp(hint["display_until"]):
                         return False
-                if self.basic and lane == "event":
+                if self.basic and lane in ("event", "focus"):
+                    # First timed request for this slot. A conflict stays
+                    # isolated until an independently timed newer print.
                     return True
                 repeat = (failed or self.basic) and (lane == "focus" or row["focus"] or row.get("priority"))
                 if _gap(row, now, self.window, focus_seconds if repeat else None):
@@ -641,6 +652,7 @@ class _Round:
                 # A failed replacement is not a current receipt.
                 if self.full_table:
                     self.data["basic_rows"].clear()
+                    self.data.pop("bulk_at", None)
                 else:
                     for entity in touched:
                         self.data["basic_rows"].pop(entity, None)
@@ -650,11 +662,15 @@ class _Round:
                 local = self.data["basic_rows"]
                 if self.full_table:
                     local.clear()
-                    self.data["bulk_at"] = _utc(basic.received)
                 else:
                     for entity in touched:
                         local.pop(entity, None)
                 kept = {k: v for k, v in basic.rows.items() if now < parse_timestamp(v["display_until"])}
+                if self.full_table:
+                    if kept:
+                        self.data["bulk_at"] = _utc(basic.received)
+                    else:
+                        self.data.pop("bulk_at", None)
                 self.stats["rejected"] += basic.rejected
                 self.stats["basic_received"] = self.stats.get("basic_received", 0) + len(kept)
                 self.stats["cancelled"] += len(basic.rows) - len(kept)
@@ -785,11 +801,10 @@ class _Round:
                         # An explicit provider hold follows its upstream only.
                         # Keep ordinary scheduling waits, and never record an
                         # extra failure or spend quota for a skipped request.
-                        if (not wait.limited or route != "primary"
-                                or "fallback" not in self.routes or "fallback" in inactive):
+                        if not wait.limited or not (self.routes.keys() - {route} - set(inactive)):
                             raise
-                        self.stats["primary_retry_at"] = _utc(wait.due)
-                        limited = True
+                        self.stats[route + "_retry_at"] = _utc(wait.due)
+                        limited = route == "primary"
             else:
                 self.data["after"] = plan["after"]
         except RequestPending as wait:

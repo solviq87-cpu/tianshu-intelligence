@@ -282,6 +282,8 @@ def _shared_budgets(saved):
                 usage[field] = prior[field]
         if prior.get("paused"):
             usage["paused"] = prior["paused"]
+        if prior.get("reserved"):
+            usage["reserved"] = True
     return result
 
 
@@ -316,6 +318,8 @@ class Reader:
                 for key, usage in _shared_budgets(saved["budgets"]).items():
                     if "last" in usage:
                         kept = self.state["budgets"][key] = dict(count=0, last=usage["last"])
+                        if usage.get("reserved"):
+                            kept["reserved"] = True
                         if "retry_at" in usage and parse_timestamp(usage["retry_at"]) > now:
                             kept["retry_at"] = usage["retry_at"]
                 events = saved["jobs"].get("events", {})
@@ -375,6 +379,11 @@ class Reader:
             if can_switch:
                 return self._read_route(backup, mode, filters)
             raise RequestPending(parse_timestamp(used["retry_at"]), limited=True)
+        if used.pop("reserved", False):
+            # Interrupted between reservation and reply. The reservation
+            # cannot tell us when the request actually went out.
+            used["last"] = _utc(now)
+            self.save()
         if "last" in used:
             due = parse_timestamp(used["last"]) + timedelta(milliseconds=route["min_interval_ms"])
             if now < due:
@@ -385,6 +394,8 @@ class Reader:
             from .ths_schedule import credential
             secret = credential(plan)
         used.update(count=used["count"] + 1, last=_utc(now))
+        if route["min_interval_ms"]:
+            used["reserved"] = True
         self.save()
         if native is None:
             query = dict(trade_date=self.day, batch_id=plan["batch_id"], mode=mode, **filters)
@@ -405,9 +416,12 @@ class Reader:
         timeout = min(plan["timeout_ms"]/1000, (end - sent).total_seconds())
         # Only switch when a whole leg is unavailable. Never retry a local
         # journal failure, invalid document or conflicting price via another source.
+        failure = delay = None
         try:
             if native is not None:
                 status, raw, *delays = _download(url, query, timeout, plan["max_bytes"], api_key=secret)
+                if status == 429:
+                    delay = _Limited(delays[0] if delays else None)
                 _check(secret.encode("ascii") not in raw, "原件包含受保护信息")
             elif route.get("format") in _TQ:
                 request_id = used["count"]
@@ -418,24 +432,31 @@ class Reader:
             else:
                 raw = _download(url, query, timeout, plan["max_bytes"])
         except OSError as exc:
+            failure = exc
             if isinstance(exc, _Limited):
-                used["retry_at"] = _utc(exc.until(self.clock(), plan["retry_seconds"]))
+                delay = exc
+        finally:
+            received = self.clock()
+            # Reservation I/O is never part of the provider's minimum gap.
+            # Conservatively wait from the end of the actual network attempt.
+            reserved = used.pop("reserved", False)
+            if reserved:
+                used["last"] = _utc(received)
+            if delay:
+                used["retry_at"] = _utc(delay.until(received, plan["retry_seconds"]))
+            if reserved or delay:
                 self.save()
+        if failure is not None:
             if can_switch:
                 return self._read_route(backup, mode, filters)
-            if not isinstance(exc, (ConnectionError, TimeoutError)):
-                raise ConnectionError("行情服务暂不可达") from exc
-            raise
-        received = self.clock()
+            if not isinstance(failure, (ConnectionError, TimeoutError)):
+                raise ConnectionError("行情服务暂不可达") from failure
+            raise failure
         self._valid(received)
         _check(received >= sent, "行情回应时本机时间回拨")
         if (received - sent).total_seconds() >= timeout:
             raise TimeoutError()
         if native is not None:
-            if status == 429:
-                delay = _Limited(delays[0] if delays else None)
-                used["retry_at"] = _utc(delay.until(received, plan["retry_seconds"]))
-                self.save()
             try:
                 body = decode(raw)
             except (ValueError, RecursionError):

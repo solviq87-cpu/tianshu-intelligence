@@ -91,6 +91,24 @@ class CloseWireTests(TestCase):
         other["snap"][0] = "合成第二股"
         return key, other
 
+    def test_explicit_hold_fills_only_unpinned_groups_without_repeating_a_full_request(self):
+        self.profile()
+        first, extra = self.add_second()
+        stored = self.replies["daily"]
+        self.routes["daily_fallback"] = dict(self.routes["daily"], url=self.url+"daily_fallback", batch_size=1)
+        self.replies["daily_fallback"] = lambda q: extra if q["entity_id"] == [first] else stored
+        self.csv_reply()
+        self.routes["daily"]["batch_size"] = 1
+        self.replies["daily"] = ("120", 429)
+        result = self.cycle()
+        self.assertEqual((result["state"], result["rows"], result["eligible"]), ("new", 2, 1))
+        self.assertEqual([(k, q["entity_id"]) for k, q in self.calls if k in ("daily", "daily_fallback")],
+                         [("daily", [first]), ("daily_fallback", [first]), ("daily_fallback", [self.entity])])
+        self.calls.clear()
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle()["state"], "complete")
+        self.assertFalse(self.calls)
+
     def test_partial_group_resumes_and_uses_the_first_receipt(self):
         self.profile()
         other, second = self.add_second()

@@ -291,3 +291,34 @@ class BasicTests(TestCase):
         self.clock.time += timedelta(seconds=1)
         self.assertEqual(self.cycle()["accepted"], 1)
         self.assertEqual([(k, q["entity_id"]) for k, q in self.calls], [("fallback", [B])])
+
+    def test_whole_table_empty_has_no_success_timer_and_backs_off_as_one_item(self):
+        del self.routes["fallback"]
+        self.plan["intraday"]["focus"] = []
+        self.plan["intraday"]["refresh"].update(batch_size=1, limits=dict(event=0, focus=0, market=1))
+        self.replies["primary"] = []
+        self.assertEqual(self.cycle()["state"], "partial")
+        self.clock.time += timedelta(seconds=1)
+        self.assertEqual(self.cycle()["state"], "partial")
+        self.assertEqual([k for k, _ in self.calls].count("primary"), 1)
+        self.clock.time += timedelta(seconds=1)
+        self.replies["primary"] = self.table
+        self.assertEqual(self.cycle()["basic_received"], 3)
+        self.assertEqual(self.view()["coverage"]["untimed"], 3)
+        self.assertEqual([k for k, _ in self.calls].count("primary"), 2)
+
+    def test_timed_focus_conflict_needs_a_newer_print_then_recovers(self):
+        def inconsistent(q):
+            tick, = self.fill(q)
+            other = dict(tick, payload=dict(tick["payload"], price_cny_unadjusted=103))
+            return [tick, other]
+
+        self.replies["fallback"] = inconsistent
+        self.assertEqual(self.cycle()["state"], "partial")
+        row = self.view()["rows"][1]
+        self.assertEqual((row["status"], row.get("basic"), row["price"]), ("冲突", None, None))
+        self.clock.time += timedelta(seconds=8)
+        self.replies["fallback"] = self.fill
+        self.assertEqual(self.cycle()["accepted"], 1)
+        self.assertEqual(self.view()["rows"][1]["price"], "102")
+        self.assertEqual([q["entity_id"] for k, q in self.calls if k == "fallback"], [[B], [B]])

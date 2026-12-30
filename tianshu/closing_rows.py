@@ -253,9 +253,9 @@ def _parts(reader, name, traded, alternate):
 
                 try:
                     rows = reader.once(key, check, load=load, binary=binary)
-                except RequestPending:
-                    raise
-                except (ConnectionError, TimeoutError):
+                except (ConnectionError, TimeoutError) as exc:
+                    if isinstance(exc, RequestPending) and not exc.limited:
+                        raise
                     if (leg != name or not alternate or key in reader.state.get("pinned_legs", {})
                             or not all(_covers(routes[alternate], k) for k in pending)):
                         raise
@@ -363,9 +363,9 @@ def closing_leg(reader, name, traded, session_close):
         return load(backup)
     try:
         return load(name)
-    except RequestPending:
-        raise
-    except (ConnectionError, TimeoutError):
+    except (ConnectionError, TimeoutError) as exc:
+        if isinstance(exc, RequestPending) and not exc.limited:
+            raise
         if backup in routes and not pinned and not started(name):
             return load(backup)
         raise

@@ -367,3 +367,42 @@ class CollectionTests(TestCase):
             second.request("daily", "daily")
         self.assertEqual(wait.exception.due, self.at + timedelta(seconds=3))
         self.assertEqual([k for k, _ in self.calls], ["context"])
+
+    def test_slow_reservation_cannot_shorten_the_shared_interval_after_restart(self):
+        from tianshu.collection_state import _replace
+
+        routes = self.plan["routes"]
+        routes["context"].update(upstream=routes["daily"]["upstream"], min_interval_ms=1000)
+        routes["daily"].update(min_interval_ms=1000)
+        start = self.at
+
+        def delay(path, data):
+            _replace(path, data)
+            if self.at == start:
+                self.at += timedelta(milliseconds=400)
+
+        with patch("tianshu.collection._replace", delay):
+            Reader(self.db, self.plan, lambda: self.at).request("context", "daily")
+        self.at = start + timedelta(milliseconds=1001)
+        with self.assertRaises(RequestPending) as waiting:
+            Reader(self.db, self.plan, lambda: self.at).request("daily", "daily")
+        self.assertEqual(waiting.exception.due, start + timedelta(milliseconds=1400))
+        self.at = waiting.exception.due
+        Reader(self.db, self.plan, lambda: self.at).request("daily", "daily")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily"])
+
+    def test_unconfirmed_send_keeps_count_and_waits_one_interval_on_first_recovery(self):
+        route = self.plan["routes"]["context"]
+        route.update(min_interval_ms=1000)
+        current = Reader(self.db, self.plan, lambda: self.at)
+        current.state["budgets"][route["upstream"]] = dict(count=1, last=self.at.isoformat(), reserved=True)
+        current.save()
+        self.at += timedelta(seconds=4)
+        with self.assertRaises(RequestPending) as wait:
+            Reader(self.db, self.plan, lambda: self.at).request("context", "daily")
+        self.assertEqual(wait.exception.due, self.at+timedelta(seconds=1))
+        self.at = wait.exception.due
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        reader.request("context", "daily")
+        self.assertEqual(reader.state["budgets"][route["upstream"]]["count"], 2)
+        self.assertEqual(len(self.calls), 1)

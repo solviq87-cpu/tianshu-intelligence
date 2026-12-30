@@ -317,3 +317,18 @@ class SessionWorkerTests(TestCase):
         self.assertEqual(results[-1]["session"]["state"], "rejected")
         self.assertGreater(counts[1], counts[0])
         self.assertEqual(counts[2], counts[1])
+
+    def test_backup_rate_limit_must_not_freeze_the_primary_or_other_market_groups(self):
+        self.plan["intraday"].update(trip_after=8, base_seconds=1)
+        self.values["primary"] = lambda q: 502 if B in q["entity_id"] else [
+            self.quote(k, 102) for k in q["entity_id"]]
+        self.values["fallback"] = ("120", 429)
+        self.assertEqual(self.cycle()["session"]["accepted"], 2)
+        self.clock.time += timedelta(seconds=5)
+        self.assertEqual(self.cycle()["session"]["state"], "partial")
+        self.clock.time += timedelta(seconds=8)
+        self.values["primary"] = self.primary
+        self.assertEqual(self.cycle()["session"]["accepted"], 1)
+        self.assertEqual([q["entity_id"] for k, q in self.calls if k == "fallback"], [[B]])
+        view = public_session(self.db, self.clock(), False)
+        self.assertEqual([r["price"] for r in view["rows"]], ["102", "105", "102"])
