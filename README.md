@@ -70,6 +70,10 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 
 调度用同一个 Reader、许可、额度和首收记录。补证与日线重合的同日、同股、同口径事实冲突则暂停。缺交易时刻、外部风险覆盖、独立分母、原始策略字段等仍需对应证据。补证不能替代日线核价或直接产生预警。测试中的证券、回包和许可均为合成样例。
 
+**Market Dumps 导出边界**　[签出和本地受控读取](tianshu/ths_dumps.py)、[字段及公司行动](tianshu/ths_dump_rows.py)、[收件和修订](tianshu/ths_dump_store.py) 仅供已批准的读取器接入。工程包未附 Parquet 解码依赖，未获准绑定前不要启用。解析测试用合成解码行，文件封装测试用替身，不证明真实 Parquet 兼容。
+
+获准后 `financial_api.market_dumps` 限填 kinds（明确允许的 daily-k、daily-k-10d、adjustment-factors）、evidence_ref、download_host（已核准对象存储域名，本地文件可为 null）、max_file_bytes、max_rows、max_bytes（规范化容量）和布尔 use_daily。程序只接受单独绑定的解码器，配置不执行代码。不记录签名地址，不跨域重定向，不对对象存储发送接口密钥。临时排序文件随批清理，原件按许可及摘要留在私有 runtime 中。增量至少重叠三个交易日，落后超七日需全量。日历日期不是逐股行情时点。use_daily 为 true 时按日读取已收原件代替逐只历史请求，仍核对快照、适用前收、风险原件和独立核价。权益理论值不授予实际前收或复权连续性。历史留档不能直接取得训练授权。
+
 ## 隔夜公告和更正
 
 仅获准持续读取关联事件时配置 routes.events 与 events。后者含起日 start_date、北京时间 start_at（含）、end_at（不含）、间隔 interval_seconds、官方来源 official_sources（空数组或仅列该路获准的官方来源）。原有日线批次名在同一来源订阅期内保持一致。阶段切换、午休和非交易日不代替公告时段。没有相应的当日或既往原判，程序不拉取该订阅。
@@ -213,7 +217,7 @@ python3 tools/release_preflight.py
 - 个股证据可增加逐股 v0 的 pattern_inputs（同一 sector 与 values）、research 分项数组及 relay_review 原始归档，均须同股同日同批、来源及上游获准、当时可知。参见 [分项与接力示例](tests/test_pool_archive.py)、[单位及有效期](tianshu/research_rules.py)。竞价使用实际撮合价，股票金额为人民币元，涨幅与换手为百分点，成交量为股数。资金和排名不从价格推测。
 - 如有授权的盘中原件，先以同批号完成 `session` 留档。只关联不晚于原判的记录。首板、接力归档还需同批收盘封板和梯队交叉印证。二进三复用二板接力记录。缺原判据、名单或模型的池暂停，部分和完整结果分开；完整仅表示已核本批。
 
-选股按原规则独立复核。获准的 `market.frontier` 用同批、同序完整名册和此前已完成的模型统计重算全市场扫描与形态前沿。统计须与单维及交叉分档、训练时点、标签时点相符。扫描使用盘中触及阈值的次日结果，形态校准使用次日收盘结果。两者不混用。`market.system_picks` 只核原终选阶段、原分及原风险准入。`shortline` 还要核对上一交易日、短线原发布顺序与梯队。`preseal` 复核封板前事件先后。`catchup` 用同股同板块的封板、成分、资金、流通市值原件。均为 v0，缺完整范围不得排全榜。见[合成输入](tests/test_pool_input.py)与[模型计数结构](tests/test_frontier.py)。
+选股按原规则独立复核。获准的 `market.frontier` 用同批、同序完整名册和此前已完成的模型统计重算全市场扫描与形态前沿。统计须与单维及交叉分档、训练时点、标签时点相符。扫描使用盘中触及阈值的次日结果，形态校准使用次日收盘结果。两者不混用。`market.system_picks` 可核原归档，或用 [raw_scan 原始名册与三日资金](tests/test_scan_raw.py) 走同批 95 日价量初筛。明确冷启动用 cold，仅有已核涨幅模型用 up3-only。两者均不套用历史路径修正。重点跟踪沿发布候选聚焦顺序，个人关注另在盘中保留。`shortline` 核上一交易日、终选顺序与梯队，初始无预选必须有明确依据。`preseal` 接[按时点原始快照](tests/test_preseal_raw.py)，与归档事件互斥。异动轨迹按连续四个可比收盘价计算三交易日涨幅，另列已核盘中事件。`catchup` 用同股同板块的封板、成分、资金、流通市值原件。均为 v0，缺完整范围不得排全榜。见[合成输入](tests/test_pool_input.py)与[模型计数结构](tests/test_frontier.py)。
 
 如另获模型训练许可，可在本地运行 `python3 -B -m tianshu train private/训练许可.json private/训练结果.json --db private/tianshu.sqlite`。训练许可须列 mode（historical 或 daily）、start_date 和 end_date（首尾交易日）、targets（全市场扫描或形态前沿的数组）、authorization_refs（所涉各日授权索引）、training_ref、evidence_ref、valid_until，并明确 training_permitted 和 local_analysis_and_archive。先核对实际协议和证据，再填字段。仅处理连续且完整的同用途原件。结果只写入新文件，包含许可、批次摘要和 models。在取得使用许可且时序符合时，后续批次可将 models 放入 frontier 的 payload。不会倒填历史，不会自动启用模型。许可、统计和样本均留在本人私有目录。
 

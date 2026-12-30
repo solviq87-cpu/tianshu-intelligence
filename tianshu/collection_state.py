@@ -1,12 +1,20 @@
 """Private files and deferrals shared by the scheduler's reader and its adapters."""
 
 from contextlib import suppress
+from decimal import Decimal
+import json
 import os
 from pathlib import Path
 import stat
 from tempfile import NamedTemporaryFile
 
+from tools.verify_daily import _reject_constant, _unique_object
 from .facts import _check
+
+
+def decode(raw):
+    return json.loads(raw.decode("utf-8"), parse_float=Decimal, parse_constant=_reject_constant,
+                      object_pairs_hook=_unique_object)
 
 
 def private_read(path):

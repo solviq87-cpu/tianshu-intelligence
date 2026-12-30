@@ -7,7 +7,8 @@ from urllib.parse import urlsplit
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _source_id
 from .facts import _canonical, _check, _fingerprint, _text, _utc
-from . import ths, ths_market, ths_signals, ths_news
+from . import ths, ths_market, ths_signals, ths_news, ths_dumps
+from .ths_dump_store import read_day
 from .collection_state import RequestPending, _replace, private_read
 from .session import market_phase
 
@@ -16,6 +17,7 @@ ENDPOINTS = dict(daily=ths.BASE + "prices/historical-batch", primary=ths.BASE + 
                  auction=ths.BASE + "auction/snapshot")
 
 
+ENDPOINTS.update(ths_dumps.ENDPOINTS)
 _SUPPLY = {k: module for module in (ths_market, ths_signals, ths_news) for k in module.ENDPOINTS}
 ENDPOINTS.update({k: "https://" + HOST + m.ENDPOINTS[k] for k, m in _SUPPLY.items()})
 
@@ -49,13 +51,16 @@ def native_route(plan, name):
 
 def validate_routes(plan):
     opts = plan["financial_api"]
-    _check(opts.keys() - {"supplements"} == {"key_file", "valid_seconds", "auction"}
+    _check(opts.keys() - {"supplements", "market_dumps"} == {"key_file", "valid_seconds", "auction"}
            and isinstance(opts["key_file"], str) and Path(opts["key_file"]).is_absolute()
            and type(opts["valid_seconds"]) is int and 0 < opts["valid_seconds"] <= 86400
            and type(opts["auction"]) is bool, "须指定私有密钥文件、时效和竞价许可")
     daily = native_route(plan, "daily")
     live = native_route(plan, "primary")
     _check((daily or live) and (live or not opts["auction"]), "同花顺路由不符")
+    if "market_dumps" in opts:
+        _check(daily, "导出仅可用于已授权同花顺日线路由")
+        ths_dumps.validate(opts["market_dumps"])
     if "supplements" in opts:
         _check(daily and isinstance(opts["supplements"], list) and opts["supplements"]
                and len(opts["supplements"]) <= plan["routes"]["daily"]["daily_limit"],
@@ -227,14 +232,42 @@ def _stock(reader, ev, bar, tick, origin):
                                      reference_close_cny=tick["reference_close_cny"]))
 
 
+def collect_dump(reader, kind, *, decoder):
+    """Decoder binding requires separate approval and is not supplied by a profile."""
+    return ths_dumps.collect(reader, kind, decoder=decoder, authorize=_authorized)
+
+
+def _dump_bars(reader, entities):
+    key = "ths-dump-" + _fingerprint(entities)
+
+    def load():
+        at = reader.checked_time()
+        rows = read_day(reader, reader.day, at)
+        _check(set(entities) <= rows.keys(), "导出原件未覆盖本次证券或交易日")
+        facts = {k: rows[k] for k in entities}
+        return key, facts, at, _canonical(facts).encode()
+
+    def verify(facts, at):
+        _check(facts.keys() == set(entities) and all(
+            key == row["entity_id"] and reader.day == row["trade_date"]
+            and row["volume_shares"] > 0 and row["amount_cny"] > 0 for key, row in facts.items()),
+            "导出日线身份或量额缺失")
+        return facts
+
+    return reader.once(key, verify, load=load)
+
+
 def daily_quote(reader, securities):
     """Use one approved data leg, without ever using it as its own benchmark."""
     queries = _queries(reader.plan["financial_api"], reader.checked_time())
     entities = sorted(securities)
     bars, ticks = {}, {}
     try:
-        for i in range(0, len(entities), 10):
-            bars.update(_closing_part(reader, "daily", entities[i:i+10]))
+        if reader.plan["financial_api"].get("market_dumps", {}).get("use_daily"):
+            bars = _dump_bars(reader, entities)
+        else:
+            for i in range(0, len(entities), 10):
+                bars.update(_closing_part(reader, "daily", entities[i:i+10]))
         for key in entities:
             ticks.update(_closing_part(reader, "snapshot", [key]))
     except RequestPending:
