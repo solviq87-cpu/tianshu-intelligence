@@ -1,7 +1,7 @@
 """Read-only evidence for one security. No pool membership or tracking writes.
 
 Audited predicates at 9afcee50a5de318aa48b6bfa10e152120ec534f1, V6_BO:
-server.js 8267–79, 8442–8524, 15747–16025, 16854–16926,
+server.js 8267–79, 8442–8524, 15747–16043, 16854–16926,
 analysis.js 1569–1679, src/strategy/repair-pattern-research.js 314–369, 426–436,
 src/strategy/volume-process-research.js 283–295.
 """
@@ -13,7 +13,7 @@ import re
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _quote_number
-from .daily_patterns import _bars, _number, _positive
+from .daily_patterns import _bars, _number, _one_decimal, _positive
 from .volume_profile import _profile, _volumes, _rounded, _avg
 from .facts import _check, _text
 
@@ -37,6 +37,12 @@ def _flow(payload, row, history, features, day, cutoff):
     for k in ("main_pct", "main_net_cny", "super_net_cny", "big_net_cny", "market_mean_pct"):
         _quote_number(payload[k])
     current = payload["main_net_cny"]
+    rate, net = _number(payload["main_pct"]), _number(current)
+    _check(abs(rate) <= 100 and rate * net >= 0 and (net or not rate), "主力净额与净占比方向或范围冲突")
+    amount = _number(row.get("amount"))
+    if amount is not None:
+        _check(all(abs(_number(payload[k])) <= amount for k in ("main_net_cny", "super_net_cny", "big_net_cny")),
+               "洗盘资金净额超出当日成交额")
     if "main_inflow_cny" in features:
         _check(_number(features["main_inflow_cny"]) == current, "同日主力净入冲突")
     entries = payload["flow_history"]
@@ -54,6 +60,9 @@ def _flow(payload, row, history, features, day, cutoff):
                     for e, r in zip(reversed(entries), reversed(history))), "逐日资金与日线或当日净入不符")
         if "main_inflow_3d_cny" in features:
             _check(sum(map(_number, flows[-3:])) == _number(features["main_inflow_3d_cny"]), "三日净入冲突")
+        for flow, bar in zip(reversed(flows), reversed(history)):
+            total = _number(bar.get("amount"))
+            _check(total is None or abs(_number(flow)) <= total, "吸筹资金净额超出对应交易日成交额")
     return [float(x) for x in flows]
 
 
@@ -171,6 +180,21 @@ def _accumulation(c, vol, pct, lower, body, position, turnover, cap_points, flow
     return score, low and cash and score >= 3
 
 
+def _swing_warning(bars):
+    """The original ten-close warning is descriptive, never a score penalty."""
+    window = bars[-10:]
+    if any(b["action"] != "none" for b in window):
+        return "近十日含权益变动，急涨回撤风险待核"
+    closes = [b["close"] for b in window]
+    peak = max(closes)
+    i = closes.index(peak)
+    if i >= 2:
+        rise = 100 * (peak / closes[max(0, i - 3)] - 1)
+        fall = 100 * (1 - closes[-1] / peak)
+        if rise >= 15 and fall >= 12:
+            return f"近十日急涨再急跌，峰前上涨 {_one_decimal(rise)}%，至今回撤 {_one_decimal(fall)}%"
+
+
 def wash_evidence(row, history, features, *, trade_date, as_of):
     """Caller must bind permit, upstream, batch, continuous unadjusted bars and original receipts.
 
@@ -193,6 +217,9 @@ def wash_evidence(row, history, features, *, trade_date, as_of):
     if proof["main_net_cny"] <= 2_000_000 and proof["main_pct"] <= Decimal(".8"):
         notes.append("当日主力净额未超过 200 万元，净占比也未超过 0.8%")
         return dict(result, hit=False)
+    if not _positive(row.get("amount")):
+        notes.append("洗盘资金缺对应的当日成交额")
+        return result
     cap = _positive(features.get("float_cap_cny"))
     turnover = _number(row.get("turnover"))
     if cap is None or turnover is None or turnover <= 0:
@@ -265,6 +292,9 @@ def wash_evidence(row, history, features, *, trade_date, as_of):
         elif not flows:
             notes.append("还需十日逐日净入证据才能判定吸筹")
             return result
+        elif not all(b["amount"] for b in bars[-10:]):
+            notes.append("吸筹逐日净入缺对应的成交额")
+            return result
         else:
             score, passed = _accumulation(c, vol, pct, lower, body, pos, turnover, cap_points, proof, flows, volume)
             result["accumulation_score"] = score
@@ -275,6 +305,9 @@ def wash_evidence(row, history, features, *, trade_date, as_of):
         if quality == "bad":
             result["score"] = max(0, result["score"]-2)
             notes.append("十日量能不利，排序分再扣 2 分")
+        if warning := _swing_warning(bars):
+            result["warning"] = warning
+            notes.append(warning)
         notes.append("仅逐股形态核对，是否入池须另核全量筛选顺序及跨日修复日志")
         return dict(result, hit=True)
     except ArithmeticError as exc:
