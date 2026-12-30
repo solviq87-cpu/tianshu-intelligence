@@ -23,8 +23,8 @@ from .pool_archive import _POOL_VERSION, _exists as has_bars, prior_bars
 from .session_proof import confirmation, evidence_cap, scan_deadline, screen_risks
 from .session import (RISK_STOP_REASONS, _source, _timeline, _reading, market_phase, phase_end,
                       validate_screen as validate_screen)
-from .session_receipt import (_read_screen, _screens_exist, check_aggregates, reconcile_screen as reconcile_screen,
-                              signal_chain, signal_key, signal_scan)
+from .session_receipt import (_decode, _read_screen, _screens_exist, check_aggregates,
+                              reconcile_screen as reconcile_screen, signal_chain, signal_key, signal_scan)
 
 _NAMES = {"opening": "开盘强势", "momentum": "盘中动量", "preseal": "封板前哨"}
 
@@ -145,12 +145,9 @@ def _rank(con, p, permit, view, rows, filters, frozen):
                    "前哨交易状态与当时名册冲突")
         quotes.append(item)
     if p["kind"] == "preseal":
-        hits = _preseal(con, p, permit, view, rows, histories, quotes, frozen)
-        check_aggregates(con, p, quotes)
-        return hits
+        return _preseal(con, p, permit, view, rows, histories, quotes, frozen)
     data = dict(p, quotes=dict(count=len(quotes), items=quotes))
     ranked, _ = momentum_ranking(data, rows, rows, histories, filters)
-    check_aggregates(con, p, quotes)
     return [(row["entity_id"], reasons) for row, reasons in ranked]
 
 
@@ -275,6 +272,8 @@ def _freeze(con, snapshot, permit, view, now):
     try:
         ranked = _rank(con, p, permit, view, rows, filters, frozen)
         items = {q["entity_id"]: q for q in p["opening" if kind == "opening" else "quotes"]["items"]}
+        if kind != "opening":
+            check_aggregates(con, p, items.values(), snapshot["observations"])
         scan_end = scan_deadline(p, items, rows)
         if scan_end:
             frozen["scan_end"] = _utc(scan_end)
@@ -755,6 +754,27 @@ def reconcile_signals(con, run, session, now):
     closing = {r["entity_id"]: r for r in run["rows"]}
     excluded = {r["entity_id"]: r for r in run.get("excluded", [])}
     readings = {r["entity_id"]: r for r in session["rows"]}
+    tape, conflicts = None, {}
+    stamp = _utc(session["as_of"])
+
+    def disputed(signal):
+        # Expiry ends live monitoring, not the audit of a ranking's inputs.
+        # Use only the cumulative tape already selected at this decision.
+        nonlocal tape
+        origin = signal["origin"]
+        if stamp == origin["as_of"]:
+            return False
+        if tape is None:
+            record = con.execute("""SELECT * FROM captures WHERE mode='intraday' AND trade_date=?
+                    AND batch_id=? AND as_of=?""", (day, run["batch_id"], stamp)).fetchone()
+            _check(record and stamp <= _utc(run["as_of"]), "收盘复核缺少同批盘中依据")
+            tape = _decode(record)
+        digest = origin["capture"]
+        if digest not in conflicts:
+            quotes = signal_scan(con, signal, {})
+            conflicts[digest] = _changed_scan(quotes, *tape, parse_timestamp(run["as_of"]))
+        return conflicts[digest]
+
     for prior in latest.values():
         entity = prior["entity_id"]
         row = closing.get(entity)
@@ -789,6 +809,8 @@ def reconcile_signals(con, run, session, now):
         elif (price < Decimal(trigger["price_cny"]) or Decimal(bar["volume"]) < trigger["minimum_shares"]
               or row["status"] == "no_match"):
             kind, status, reason = "withdrawal", "收盘撤回", "完整日线未同时保留原量价及策略条件"
+        elif any(disputed(s) for s in observations[prior["signal_id"]]):
+            kind, status, reason = "review", "收盘待核", "后续实报与原筛选量价冲突，暂停沿用"
         else:
             kind, status, reason = "correction", "收盘确认", "日线策略、原量价及风险复核通过，保留首次判断"
         revise_session(con, now, prior, kind, origin, status, [reason], price=row["price"], until=run["expires_at"])

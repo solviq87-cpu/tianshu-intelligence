@@ -473,6 +473,11 @@ class SessionSignalTests(TestCase):
                     ingest_session(db, lower, grant, stamp)
                 fresh, later = repeat(data, pos)
                 trade = observed(pos, value=Decimal("10.4"))
+                if label == "ok":
+                    # The auxiliary lot/wan display cannot resolve a two-share
+                    # change. It must neither certify nor veto this increment.
+                    trade["payload"]["trade_detail"] = dict(name="合成0", volume=200_000, volume_unit="lot",
+                                                            amount=20_000, amount_unit="wan_cny")
                 fresh["observations"] = lower["observations"] + [trade]
                 if new_move:
                     fresh["observations"].append(observed(new_move, "move", "新异动原件"))
@@ -488,6 +493,21 @@ class SessionSignalTests(TestCase):
                                                 observation_id=_fingerprint(other))
                 p["sectors"]["items"][0].update(source_time=ts(pos), received_time=ts(pos))
                 p["confirmation"]["securities"][A]["source_time"] = ts(pos)
+                # Synthetic exact totals. Each observed dip and subsequent
+                # recovery needs at least one traded share at each new price.
+                if label == "ok":
+                    for shares, cash in ((0, "0"), (1, "10.4"), (2, "20.39"), (2, "20.41")):
+                        bad = deepcopy(fresh)
+                        q = bad["screen"]["payload"]["quotes"]["items"][0]
+                        q["volume_shares"] += shares
+                        q["amount_cny"] += Decimal(cash)
+                        with self.subTest(shares=shares, cash=cash), self.assertRaisesRegex(ValueError, "增量"):
+                            ingest_session(db, bad, grant, later)
+                        self.assertEqual(pending(db, later)[0]["change"], "已撤回")
+                q = p["quotes"]["items"][0]
+                cycles = 2 if label in ("second-dip", "old-event") else 1
+                q["volume_shares"] += 2 * cycles
+                q["amount_cny"] += (price + Decimal("10.4")) * cycles
                 ingest_session(db, fresh, grant, later)
                 changes = pending(db, later)
                 expected = label == "ok"
@@ -596,6 +616,48 @@ class SessionSignalTests(TestCase):
             public_outbox(self.db, later, False)
         with self.assertRaises(ValueError):
             backup(self.db, self.db.with_name("invalid.db"))
+
+    def test_expiry_does_not_hide_late_conflicting_receipts_from_closing_review(self):
+        # Synthetic timeline. A discrepancy in a peer at the ranking instant
+        # invalidates the same evidence as one in the candidate itself.
+        for case in ("candidate", "peer", "same", "later"):
+            with self.subTest(case=case):
+                db = self.db.with_name(case + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed()
+                grant["signal_policy"]["levels"]["momentum"][A].update(
+                    price_cny=10, invalid_below_cny=Decimal("9.9"))
+                ingest_session(db, data, grant, now)
+                first, = pending(db, now)
+                index = 0 if case == "candidate" else 1
+                quote = data.pop("screen")["payload"]["quotes"]["items"][index]
+                late = deepcopy(data["observations"][index])
+                late["received_time"] = data["as_of"] = ts("10:00:06")
+                detail = dict(name=quote["name"], volume=quote["volume_shares"], volume_unit="share",
+                              amount=quote["amount_cny"], amount_unit="CNY", turnover_pct=quote["turnover_pct"])
+                conflict = case in ("candidate", "peer")
+                if conflict:
+                    detail["amount"] += 1
+                elif case == "later":
+                    late["source_time"] = data["as_of"]
+                    detail["volume"] += 100
+                    detail["amount"] += quote["price_cny"] * 100
+                late["payload"]["trade_detail"] = detail
+                data["observations"].append(late)
+                at = datetime.fromisoformat(data["as_of"])
+                ingest_session(db, data, grant, at)
+                old, = pending(db, at)
+                self.assertEqual((old["state"], old["expires_at"]), ("已过期", first["expires_at"]))
+                end = save_close(db)
+                current, prior = pending(db, end)
+                state = "收盘待核" if conflict else "收盘确认"
+                self.assertEqual((current["signal_id"], current["version"], current["change"]),
+                                 (first["signal_id"], 2, state))
+                self.assertEqual((prior["price"], prior["expires_at"]), (first["price"], first["expires_at"]))
+                signal, = public_reviews(db, end, False)[0]["rows"][0]["intraday_signals"]
+                self.assertEqual((signal["state"], signal["formal"]), (state, False))
+                if conflict:
+                    self.assertIn("冲突", signal["reasons"][0])
 
     def test_low_opening_amount_blocks_even_with_a_rank_and_full_scope(self):
         data, grant, now = confirmed(opening=True)

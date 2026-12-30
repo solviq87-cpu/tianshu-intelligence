@@ -190,7 +190,33 @@ def opening_checkpoint(con, p, permit, rows, quotes, frozen, anchor):
     return dict(scope=scope, matches=_fingerprint(matches), receipt=record[7], screen=_fingerprint(earlier))
 
 
-def check_aggregates(con, p, quotes):
+def _check_increment(previous, current, prints):
+    """Exact shares and yuan from two scans. Never infer counts from display lots."""
+    shares = current["volume_shares"] - previous["volume_shares"]
+    cash = Fraction(current["amount_cny"]) - Fraction(previous["amount_cny"])
+    low, high = current["low_cny"], current["high_cny"]
+    last = previous["price_cny"]
+    required = []
+    # A same-price refresh need not be a new trade. Returning to the original
+    # price after a witnessed dip does require another traded share.
+    for stamp in sorted(prints):
+        price = prints[stamp]
+        _check(low <= price <= high, "盘中实报成交超出本次累计高低价")
+        if price != last:
+            required.append(price)
+            last = price
+    if last != current["price_cny"] or (shares and not required):
+        required.append(current["price_cny"])
+    for k in ("low_cny", "high_cny"):
+        if current[k] != previous[k] and current[k] not in required:
+            required.append(current[k])
+    remaining = shares - len(required)
+    residual = cash - sum(map(Fraction, required))
+    _check(remaining >= 0 and Fraction(low) * remaining <= residual <= Fraction(high) * remaining,
+           "盘中成交增量与已核成交价、精确股数或金额不符")
+
+
+def check_aggregates(con, p, quotes, observations):
     """Momentum and preseal consume the same tape, including after a restart."""
     if p["mode"] != "intraday":
         return
@@ -203,6 +229,7 @@ def check_aggregates(con, p, quotes):
             continue
         original, _ = _decode((*record[:4], *record[8:]))
         old = {q["entity_id"]: q for q in original["screen"]["payload"]["quotes"]["items"]}
+        intervals = {}
         for item in quotes:
             q = old.get(item["entity_id"])
             if not q:
@@ -216,6 +243,24 @@ def check_aggregates(con, p, quotes):
                    and q["amount_cny"] <= item["amount_cny"] and q["volume_shares"] <= item["volume_shares"]
                    and (before < current or all(q[k] == item[k] for k in same)),
                    "盘中累计量价倒退或同股同刻原件冲突")
+            if before < current:
+                intervals[item["entity_id"]] = before, current, q, item, {}
+        if not intervals:
+            return
+        for packet in observations:
+            payload = packet["payload"]
+            interval = intervals.get(packet["entity_id"])
+            if not interval or not payload or payload["kind"] != "trade" or packet["quality"] != "available":
+                continue
+            before, current, _, _, prints = interval
+            stamp = parse_timestamp(packet["source_time"])
+            if (before < stamp < current
+                    and parse_timestamp(packet["received_time"]) < parse_timestamp(payload["valid_until"])):
+                price = payload["price_cny_unadjusted"]
+                _check(prints.setdefault(stamp, price) == price,
+                       "同股同刻成交价冲突，无法核对盘中增量")
+        for _, _, q, item, prints in intervals.values():
+            _check_increment(q, item, prints)
         break
 
 
