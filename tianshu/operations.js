@@ -69,10 +69,16 @@ function scheduleSummary(schedule){
     return `<p>${name} · ${stateLabel({...common,...states},job.state)}<br><small class="muted">${time(job.at)}</small></p>`;
   }).join("");
   const running=schedule.state==="running";
+  const condition=running&&schedule.condition?stateLabel({
+    capacity:"可用空间不足，采集已暂停。请释放空间，调度将自动复查。",
+    closed:"当日休市，行情采集暂停。",pause:"等待下一交易时段。",
+    waiting:"等待收盘核对时刻。",finished:"当日盘中采集已结束。"
+  },schedule.condition):"";
   return `<h3>后台调度 · ${process}</h3>
+    ${condition?`<p class="${schedule.condition==="capacity"?"capacity-alert":"muted"}">${condition}</p>`:""}
     <p class="muted">北京时间 · 最近核对 ${time(schedule.checked_at)}
     ${running?"<br>下次检查 "+time(schedule.next_at):""}</p>
-    ${jobs?"<small>最近任务记录</small>"+jobs:`<p>${running?"等待任务":"暂无可核对的任务记录"}</p>`}`;
+    ${jobs?"<small>最近任务记录</small>"+jobs:condition?"":`<p>${running?"等待任务":"暂无可核对的任务记录"}</p>`}`;
 }
 
 function operationSummary(report){

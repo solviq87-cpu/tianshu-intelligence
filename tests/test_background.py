@@ -89,6 +89,22 @@ class BackgroundTests(TestCase):
         with self.assertRaises(ValueError):
             request_stop(self.db)
 
+    def test_waiting_and_space_shortage_expose_the_actual_pause(self):
+        states, stop = [], Event()
+
+        def advance(seconds):
+            states.append(schedule_status(self.db))
+            self.at += timedelta(seconds=seconds)
+            if len(states) == 2:
+                stop.set()
+
+        with patch.object(stop, "wait", advance), patch("tianshu.scheduler.capacity",
+                side_effect=[{"enough": True}, {"enough": False}]):
+            run(self.db, self.plan, stop=stop, required_bytes=1, clock=lambda: self.at)
+        self.assertEqual([s["condition"] for s in states], ["waiting", "capacity"])
+        self.assertIsNone(schedule_status(self.db)["condition"])
+        self.assertFalse(self.db.exists())
+
     def test_sunday_midnight_does_not_skip_monday(self):
         self.at = datetime.fromisoformat("2026-07-05T23:59:59.999999+08:00")
         self.plan.update(valid_from="2026-07-05T17:00:00+08:00", valid_until="2026-07-08T00:00:00+08:00")

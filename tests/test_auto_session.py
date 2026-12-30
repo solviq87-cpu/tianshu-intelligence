@@ -123,6 +123,29 @@ class SessionWorkerTests(TestCase):
         self.assertEqual(view["screens"][0]["count"], 1)
         self.assertFalse(view["rows"][0]["screens"][0]["formal"])
 
+    def test_news_wake_does_not_repeat_quote_requests_or_delay_next_check(self):
+        from tests.test_auto_events import Subscription
+        sub = Subscription()
+        self.plan["intraday"]["tick_seconds"] = 5
+        self.plan["events"] = sub.plan["events"] | dict(interval_seconds=1)
+        self.plan["sources"] = sorted(set(self.plan["sources"] + sub.plan["sources"]))
+        self.plan["routes"].update(events=endpoint(self.url+"events", "unit-notices", "unit-origin"),
+                                   moves=endpoint(self.url+"moves", "unit-quote", "unit-origin"))
+        # Even without an earlier decision the monitor will recheck its scope.
+        polls, stop, start = [], Event(), self.clock.time
+        self.values["moves"] = lambda query: polls.append(self.clock.time) or []
+
+        def advance(seconds):
+            self.clock.time += timedelta(seconds=seconds)
+            if self.clock.time >= start + timedelta(seconds=5.5):
+                stop.set()
+
+        with patch.object(stop, "wait", advance):
+            run(self.db, self.plan, stop=stop, clock=self.clock)
+        self.assertEqual(len(polls), 2)
+        self.assertAlmostEqual((polls[1]-polls[0]).total_seconds(), 5, places=2)
+        self.assertNotIn("events", [k for k, _ in self.calls])
+
     def test_worker_distinguishes_backoff_from_normal_idle_after_recovery(self):
         del self.plan["routes"]["fallback"]
         self.plan["intraday"]["trip_after"] = 1
