@@ -1,4 +1,5 @@
 """Financial-API binding for the existing Reader and its one durable quota journal."""
+from bisect import bisect_left
 from datetime import datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -185,9 +186,14 @@ def session_prices(reader, entities, phase):
                  received_time=_utc(received), source_time=item["source_time"], payload=payload)]
 
 
-def _closing_part(reader, kind, entities):
+def _part_key(kind, entities):
+    return "ths-" + _fingerprint([kind, entities])
+
+
+def _closing_part(reader, kind, entities, *, replay=False):
     options = {"batch": True} if kind == "daily" else {}
-    key = "ths-" + _fingerprint([kind, entities])
+    key = _part_key(kind, entities)
+    _check(not replay or key in reader.state["receipts"], "缺少收盘首收原件")
     def load():
         packet, at, raw = _fetch(reader, "daily", kind, entities, **options)
         return key, packet, at, raw
@@ -195,15 +201,17 @@ def _closing_part(reader, kind, entities):
     def verify(packet, at):
         if key in reader.state["receipts"]:
             packet = ths.parse(kind, entities, reader.day, 200, packet, at, **options)
-        _check(not packet["missing"] and not packet["empty"] and len(packet["items"]) == len(entities),
-               "收盘原件缺股，暂停本批")
+        rows = {r["entity_id"]: r for r in packet["items"]}
+        gaps = set(packet["missing"]) | set(packet["empty"])
+        _check(rows and len(rows) == len(packet["items"]) and rows.keys() == set(entities) - gaps,
+               "收盘原件为空或证券范围冲突")
         for item in packet["items"]:
             _check(item["trade_date"] == reader.day and item["volume_shares"] and item["amount_cny"],
                    "收盘日期或量额缺失")
             if kind == "snapshot":
                 _check(item["source_time"] and parse_timestamp(item["source_time"]).astimezone(CHINA).time()
                        >= time(15) and item["reference_close_cny"], "缺同日收盘快照时刻或适用前收")
-        return {r["entity_id"]: r for r in packet["items"]}
+        return rows
     return reader.once(key, verify, load=load)
 
 
@@ -237,8 +245,9 @@ def collect_dump(reader, kind, *, decoder=ths_dumps.DEFAULT_DECODER, preview=Fal
     return ths_dumps.collect(reader, kind, decoder=decoder, authorize=_authorized, preview=preview)
 
 
-def _dump_bars(reader, entities):
+def _dump_bars(reader, entities, *, replay=False):
     key = "ths-dump-" + _fingerprint(entities)
+    _check(not replay or key in reader.state["receipts"], "缺少收盘导出原件")
 
     def load():
         grant = reader.plan["financial_api"]["market_dumps"]
@@ -268,19 +277,46 @@ def _dump_bars(reader, entities):
     return reader.once(key, verify, load=load)
 
 
+def _daily_bars(reader, entities, *, replay=False):
+    bars = {}
+    for i in range(0, len(entities), 10):
+        # Each accepted partial response narrows the next request in this group.
+        pending = entities[i:i+10]
+        while pending:
+            bars.update(_closing_part(reader, "daily", pending, replay=replay))
+            pending = [key for key in pending if key not in bars]
+    return bars
+
+
+def _collect_parts(reader, entities, use_dump):
+    # Serial requests form a prefix of the frozen, sorted roster. The journal
+    # keys only locate outstanding work. Never use them as evidence of prices.
+    def first_missing(kind, size):
+        groups = range(0, len(entities), size)
+        def absent(i):
+            return _part_key(kind, entities[i:i+size]) not in reader.state["receipts"]
+        return size * bisect_left(groups, True, key=absent)
+
+    offset = first_missing("snapshot", 1)
+    if offset == 0:
+        if use_dump:
+            _dump_bars(reader, entities)
+        else:
+            # The most recent batch may still have outstanding single-stock gaps.
+            start = max(0, first_missing("daily", 10) - 10)
+            _daily_bars(reader, entities[start:])
+    for key in entities[offset:]:
+        _closing_part(reader, "snapshot", [key])
+
+
 def daily_quote(reader, securities):
     """Use one approved data leg, without ever using it as its own benchmark."""
-    queries = _queries(reader.plan["financial_api"], reader.checked_time())
+    opts = reader.plan["financial_api"]
+    queries = _queries(opts, reader.checked_time())
     entities = sorted(securities)
-    bars, ticks = {}, {}
+    use_dump = opts.get("market_dumps", {}).get("use_daily")
     try:
-        if reader.plan["financial_api"].get("market_dumps", {}).get("use_daily"):
-            bars = _dump_bars(reader, entities)
-        else:
-            for i in range(0, len(entities), 10):
-                bars.update(_closing_part(reader, "daily", entities[i:i+10]))
-        for key in entities:
-            ticks.update(_closing_part(reader, "snapshot", [key]))
+        _collect_parts(reader, entities, use_dump)
     except RequestPending:
         raise
     except (ConnectionError, TimeoutError):
@@ -290,6 +326,12 @@ def daily_quote(reader, securities):
         raise
 
     proofs = [_supplement(reader, key, kind, query) for key, (kind, query) in queries.items()]
+    # Reopen every first receipt and verify its bytes, time and semantics
+    # before any row is used, including receipts skipped during quota waits.
+    bars = (_dump_bars if use_dump else _daily_bars)(reader, entities, replay=True)
+    ticks = {}
+    for key in entities:
+        ticks.update(_closing_part(reader, "snapshot", [key], replay=True))
 
     def inputs(data, at):
         snapshot = data["snapshot"]

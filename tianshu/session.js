@@ -107,7 +107,8 @@ function wireSessionDaily(area,daily){
 function sessionRows(rows,open,daily){
   return rows.map(r=>`<details data-entity="${esc(r.entity_id)}" ${open.has(r.entity_id)?"open":""}>
       <summary class="session-row"><span><b>${esc(r.name)}</b><small>${esc(code(r))}</small></span>
-      <span>${r.price===null?"—":price(r.price)}<small>前收 ${price(r.prior)}</small></span>
+      <span>${r.price===null?"—":price(r.price)}${r.pct==null?"":` <b class="${changeClass(r)}">${esc(r.pct)}%</b>`}
+        <small>前收 ${price(r.prior)}${r.price===null?"":r.kind==="indicative"?" · 指示价":r.timely?" · 已核时":" · 仅观察"}</small></span>
       <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":""}${r.formal?"信号有效":esc(r.status)}<small>${r.age_ms==null?"无源时间":(r.age_ms/1000)+" 秒前的报价"}</small></span>
       ${icon("down")}</summary><dl>${sessionEvidence(r)}</dl>
       ${daily.has(r.entity_id)?`<button class="text-link" data-session-daily="${esc(r.entity_id)}">查看同批日线判定 →</button>`:""}</details>`).join("");

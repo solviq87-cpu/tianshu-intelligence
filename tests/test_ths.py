@@ -101,7 +101,8 @@ class FinancialApiTests(TestCase):
             with self.assertRaises(ValueError):
                 ths.parse("snapshot", [A], DAY, 200, fixture("snapshot", [A], bad), AT)
         for key, value in (("ticker", "990098"), ("thscode", "990099.SH"), ("volume", Decimal(".5")),
-                           ("turnover", 1020), ("open_price", 103), ("price_change", 3), ("prev_price", True)):
+                           ("turnover", 1020), ("open_price", 103), ("price_change", 3), ("prev_price", True),
+                           ("price_change_ratio_pct", -20), ("price_change_ratio_pct", Decimal("0.02"))):
             case = fixture("snapshot", [A], AT)
             case["data"]["item"][0][key] = value
             with self.assertRaises(ValueError):

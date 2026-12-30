@@ -111,6 +111,8 @@ def collect_session(reader, db, rights, validate_context, required_bytes):
             if native_route(reader.plan, kind):
                 return session_prices(reader, entities, phase)
         data, at, _ = reader.request(kind, "intraday", phase=phase, entity_id=entities)
+        if kind == "primary":
+            reader.state.pop("moves_before_quotes", None)
         _check(market_phase(at) == phase and isinstance(data, list), "盘中回包阶段或封装不符")
         # The adapter records arrival after the entire response. Never trust
         # remote claims of how quickly this machine received a tick.
@@ -124,13 +126,17 @@ def collect_session(reader, db, rights, validate_context, required_bytes):
 
     moves = []
     missed = False
-    if "moves" in reader.plan["routes"]:
+    # An event pull and a quote can share a provider's minimum interval.
+    # A resumed wait must spend the next slot on the queued quotes.
+    if "moves" in reader.plan["routes"] and reader.state.get("moves_before_quotes") != phase:
         try:
             moves = fetch("moves", [])
+            reader.state["moves_before_quotes"] = phase
         except (ValueError, OSError, RecursionError):
             missed = True
     with writer(db, required_bytes=required_bytes):
         stats = refresh_source(db, _controls(reader), fetch, clock=reader.checked_time, events=moves)
+    reader.state.pop("moves_before_quotes", None)
     degraded = (missed or stats["rejected"] or stats["cancelled"] or stats["backoff"]
                 or any(c["state"] != "正常" for c in stats["circuits"].values())
                 or any(b["status"] != "ok" for b in stats["batches"]))

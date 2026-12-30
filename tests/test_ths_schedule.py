@@ -11,7 +11,8 @@ from unittest.mock import patch
 from tests.test_auto_session import live_profile
 from tests.test_collection import inputs, endpoint
 from tests.test_refresh import Clock, seed
-from tests.test_ths import fixture, A
+from tests.test_ths import fixture, A, B
+from tianshu import ths
 from tianshu.archive import list_runs
 from tianshu.collection import Reader
 from tianshu.operations import verify_archive
@@ -115,6 +116,116 @@ class NativeSchedule(TestCase):
         for p in self.root.rglob("*"):
             if p.is_file() and p != self.key:
                 self.assertNotIn(self.placeholder.encode(), p.read_bytes())
+
+    def _add_stock(self, key, name, *, st=False):
+        stocks = self.bodies["context"]["master"]["securities"]
+        stocks[key] = dict(stocks[A], name=name, is_st=st)
+        rows = self.bodies["daily_inputs"]["snapshot"]["evidence"]
+        rows.append(dict(rows[0], entity_id=key, name=name, is_st=st))
+        self.bodies["reference"]["closes"][key] = 102
+        self.bodies["reference"]["reference_closes"][key] = 100
+
+    def test_waiting_does_not_reparse_every_snapshot_but_final_assembly_replays_each(self):
+        for i in range(99):
+            self._add_stock(f"SH:stock:{991000+i}", f"合成乙{i}")
+        self.plan["routes"]["daily"]["daily_limit"] = 110
+        with patch("tianshu.ths.parse", wraps=ths.parse) as parse:
+            for _ in range(109):
+                self.assertEqual(self.cycle(), "waiting")
+                self.at += timedelta(milliseconds=500)
+            self.assertLessEqual(parse.call_count, 120)
+            self.assertNotIn("daily_inputs", self.calls)
+            for row in self.bodies["daily_inputs"]["snapshot"]["evidence"]:
+                row["known_at"] = self.at.isoformat()
+            self.assertEqual(self.cycle(), "new")
+            ticks = [(c.args[1], c.args[5]) for c in parse.call_args_list if c.args[0] == "snapshot"]
+            self.assertEqual(len(ticks), 200)
+            self.assertEqual(ticks[:100], ticks[100:])
+            self.assertEqual(self.calls.count("historical-batch"), 10)
+            self.assertEqual(self.calls.count("snapshot"), 100)
+            self.assertEqual(self.calls.count("reference"), 1)
+        review, = public_reviews(self.db, self.at, False)
+        self.assertEqual(review["coverage"]["total"], 100)
+
+    def test_replay_catches_changed_snapshot_after_quota_wait_before_reference(self):
+        self._add_stock(B, "合成乙")
+        self.assertEqual(self.cycle(), "waiting")
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        previous = set(reader.state["receipts"])
+        self.at += timedelta(milliseconds=500)
+        self.assertEqual(self.cycle(), "waiting")
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        key, = reader.state["receipts"].keys() - previous
+        path = reader.path.with_name(reader.path.name + "." + reader.day + "." + key)
+        path.write_bytes(path.read_bytes() + b" ")
+        self.at += timedelta(milliseconds=500)
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertNotIn("daily_inputs", self.calls)
+        self.assertNotIn("reference", self.calls)
+        self.assertFalse(self.db.exists())
+
+    def _partial_daily(self, *, empty=False):
+        self._add_stock(B, "ST合成乙", st=True)
+        first = fixture("daily", [A], self.at, batch=True)
+        if empty:
+            first["data"]["item"].append(dict(thscode="990098.SH", timestamp=None, item=[]))
+        self.failures["daily"] = 200, first
+        requests = []
+
+        def download(url, query, *args, **kwargs):
+            if url.geturl() == ENDPOINTS["daily"]:
+                requests.append(query["thscodes"])
+            return self.download(url, query, *args, **kwargs)
+
+        self.enterContext(patch("tianshu.collection._download", download))
+        self.assertEqual(self.cycle(), "waiting")
+        return requests, first
+
+    def test_partial_daily_restarts_with_only_gaps_and_empty_retry_waits(self):
+        requests, first = self._partial_daily(empty=True)
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        key, = (k for k in reader.state["receipts"] if k.startswith("ths-"))
+        receipt = reader.state["receipts"][key]
+        self.assertEqual(datetime.fromisoformat(receipt["at"]), self.at)
+        path = reader.path.with_name(reader.path.name + "." + reader.day + "." + key)
+        self.assertEqual(path.read_bytes(), json.dumps(first).encode())
+
+        self.at += timedelta(milliseconds=500)
+        self.failures["daily"] = 200, fixture("daily", [], self.at, batch=True)
+        self.assertEqual(self.cycle(), "rejected")
+        del self.failures["daily"]
+        self.at += timedelta(seconds=2)
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertEqual(requests, ["990098.SH,990099.SZ", "990098.SH"])
+        self.assertFalse(self.db.exists())
+        self.at += timedelta(seconds=1)
+        for state in ("waiting", "waiting", "new"):
+            for row in self.bodies["daily_inputs"]["snapshot"]["evidence"]:
+                row["known_at"] = self.at.isoformat()
+            self.assertEqual(self.cycle(), state)
+            self.at += timedelta(milliseconds=500)
+        self.assertEqual(self.cycle(), "complete")
+        self.assertEqual(requests, ["990098.SH,990099.SZ", "990098.SH", "990098.SH"])
+        state = Reader(self.db, self.plan, lambda: self.at).state
+        self.assertEqual(state["receipts"][key], receipt)
+        self.assertEqual(state["budgets"][HOST]["count"], 5)
+        self.assertEqual(self.calls.count("reference"), 1)
+        decision, = list_runs(self.db, self.at)
+        self.assertEqual({r["entity_id"]: r["status"] for r in decision["rows"]},
+                         {A: "eligible", B: "blocked"})
+        review, = public_reviews(self.db, self.at, False)
+        self.assertEqual(review["coverage"]["total"], 2)
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_gap_reply_cannot_overwrite_an_already_accepted_security(self):
+        requests, _ = self._partial_daily()
+        self.at += timedelta(milliseconds=500)
+        self.failures["daily"] = 200, fixture("daily", [B, A], self.at, price=103,
+                                              amount=10300000, batch=True)
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertEqual(requests, ["990098.SH,990099.SZ", "990098.SH"])
+        self.assertNotIn("reference", self.calls)
+        self.assertFalse(self.db.exists())
 
     def _calendar(self, *, agrees=True, limit=False):
         day = self.at.date()

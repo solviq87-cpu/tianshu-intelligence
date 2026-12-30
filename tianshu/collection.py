@@ -1,6 +1,7 @@
 """One private, opt-in JSON reader. No discovery, redirects or ambient credentials."""
 from contextlib import suppress
 from datetime import timedelta
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 from itertools import combinations
@@ -11,7 +12,7 @@ from time import monotonic
 from urllib.parse import urlsplit, urlencode
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, _source_id
+from tools.verify_daily import CHINA, _source_id, feed_host
 from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _utc
 from .collection_state import RequestPending, _replace, decode, private_read, runtime
 
@@ -29,6 +30,9 @@ def _endpoint(route, sources):
            target.scheme == "http" and target.hostname == "127.0.0.1" and target.port)
            and target.port != 0 and target.path.startswith("/") and not target.path.startswith("//"),
            "仅允许明确的 HTTPS 来源或指定端口的本机回环服务")
+    provider = feed_host(target.hostname)
+    _check(not provider or provider == _source_id(route["upstream"]),
+           "已识别的直连提供方与申报上游不符")
     return target
 
 
@@ -101,6 +105,22 @@ def _independent(left, right):
            "两路不可共用来源、上游或同一请求入口")
 
 
+class _Limited(ConnectionRefusedError):
+    """HTTP throttling applies to the upstream, including other route names."""
+    def __init__(self, value):
+        super().__init__()
+        self.value = value
+
+    def until(self, now, minimum):
+        due = now + timedelta(seconds=minimum)
+        if self.value:
+            with suppress(TypeError, ValueError, OverflowError):
+                retry = (now + timedelta(seconds=int(self.value)) if self.value.isdigit()
+                         else parsedate_to_datetime(self.value))
+                return max(due, retry)
+        return due
+
+
 def _download(url, query, timeout, limit, *, api_key=None):
     if api_key is not None:
         from .ths_schedule import ENDPOINTS
@@ -134,7 +154,7 @@ def _download(url, query, timeout, limit, *, api_key=None):
             if api_key is not None and (res.status in (401, 403) or res.status >= 500):
                 return res.status, b"{}"
             if res.status == 429 and api_key is None:
-                raise ConnectionRefusedError()
+                raise _Limited(res.getheader("Retry-After"))
             if res.status in (502, 503, 504):
                 raise OSError("采集服务暂不可用")
             _check((res.status == 200 or api_key is not None and 400 <= res.status < 500)
@@ -155,6 +175,22 @@ def _download(url, query, timeout, limit, *, api_key=None):
         client.close()
         if monotonic() - start >= timeout:
             raise TimeoutError()
+
+
+def _shared_budgets(saved):
+    """A renamed provider must not regain quota or lose its last request time."""
+    result = {}
+    for name, prior in saved.items():
+        key = _source_id(name)
+        usage = result.setdefault(key, dict(count=0))
+        usage["count"] += prior["count"]
+        for field in ("last", "retry_at"):
+            if field in prior and (field not in usage or
+                    parse_timestamp(prior[field]) > parse_timestamp(usage[field])):
+                usage[field] = prior[field]
+        if prior.get("paused"):
+            usage["paused"] = prior["paused"]
+    return result
 
 
 class Reader:
@@ -178,15 +214,18 @@ class Reader:
                    and _utc(now) >= saved["at"], "采集记录损坏或时间回拨")
             if saved["day"] == self.day:
                 _check(saved["config"] == self.state["config"], "同日配置或许可已变更，暂停自动采集")
-                self.state = saved
+                self.state = dict(saved, budgets=_shared_budgets(saved["budgets"]))
             else:
                 # Preserve the source cutoffs, per-leg first receipt and quota
                 # audit alongside that day's immutable response bodies.
                 if "event_cursor" in saved:
                     self.state["event_cursor"] = saved["event_cursor"]
                 # Midnight resets the daily quota, never a minimum request interval.
-                self.state["budgets"] = {key: dict(count=0, last=usage["last"])
-                                         for key, usage in saved["budgets"].items() if "last" in usage}
+                for key, usage in _shared_budgets(saved["budgets"]).items():
+                    if "last" in usage:
+                        kept = self.state["budgets"][key] = dict(count=0, last=usage["last"])
+                        if "retry_at" in usage and parse_timestamp(usage["retry_at"]) > now:
+                            kept["retry_at"] = usage["retry_at"]
                 events = saved["jobs"].get("events", {})
                 if (saved["config"] == self.state["config"] and "next" in events
                         and parse_timestamp(events["next"]) > now):
@@ -230,17 +269,20 @@ class Reader:
         used = self.state["budgets"].setdefault(key, dict(count=0))
         if native is not None:
             url, query = native
-            if used.get("paused"):
-                raise ConnectionRefusedError()
-            if used.get("retry_at") and now < parse_timestamp(used["retry_at"]):
-                raise RequestPending(parse_timestamp(used["retry_at"]))
-        if (used["count"] >= route["daily_limit"] or "last" in used and
-                now - parse_timestamp(used["last"]) < timedelta(milliseconds=route["min_interval_ms"])):
+        if used.get("paused") or used["count"] >= route["daily_limit"]:
             if can_switch:
                 return self._read_route(backup, mode, filters)
-            if native is not None and used["count"] < route["daily_limit"]:
-                raise RequestPending(parse_timestamp(used["last"]) + timedelta(milliseconds=route["min_interval_ms"]))
             raise ConnectionRefusedError()
+        if used.get("retry_at") and now < parse_timestamp(used["retry_at"]):
+            if can_switch:
+                return self._read_route(backup, mode, filters)
+            raise RequestPending(parse_timestamp(used["retry_at"]))
+        if "last" in used:
+            due = parse_timestamp(used["last"]) + timedelta(milliseconds=route["min_interval_ms"])
+            if now < due:
+                # An ordinary scheduling interval is neither upstream failure
+                # nor permission to spend a backup request.
+                raise RequestPending(due)
         if native is not None:
             from .ths_schedule import credential
             secret = credential(plan)
@@ -272,6 +314,9 @@ class Reader:
             else:
                 raw = _download(url, query, timeout, plan["max_bytes"])
         except OSError as exc:
+            if isinstance(exc, _Limited):
+                used["retry_at"] = _utc(exc.until(self.clock(), plan["retry_seconds"]))
+                self.save()
             if can_switch:
                 return self._read_route(backup, mode, filters)
             if native is not None and not isinstance(exc, (ConnectionError, TimeoutError)):

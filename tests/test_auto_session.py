@@ -87,6 +87,7 @@ class SessionWorkerTests(TestCase):
                           ("primary", [B]), ("primary", [C]), ("fallback", [C])])
         view = public_session(self.db, self.clock(), False)
         self.assertEqual([r["price"] for r in view["rows"]], ["105", "105", "102"])
+        self.assertEqual([r["pct"] for r in view["rows"]], ["+5.00", "+5.00", "+2.00"])
         self.assertFalse(any(r["timely"] for r in view["rows"]))
         self.assertGreater(parse_timestamp(view["rows"][0]["received_time"]), datetime.fromisoformat(ts("10:00:02")))
         self.calls.clear()
@@ -103,6 +104,24 @@ class SessionWorkerTests(TestCase):
         self.values["moves"] = []
         self.assertEqual(self.cycle()["session"]["accepted"], 3)
         self.assertEqual(self.calls[0][1]["phase"], ["下午连续竞价"])
+
+    def test_shared_event_budget_resumes_with_quotes_instead_of_consuming_every_slot(self):
+        routes = self.plan["routes"]
+        routes["primary"].update(min_interval_ms=500)
+        routes["moves"] = dict(routes["primary"], url=self.url+"moves")
+        self.values["moves"] = []
+        self.plan["intraday"]["focus"] = []
+        self.plan["intraday"]["refresh"].update(batch_size=3)
+        job = self.cycle()["session"]
+        self.assertEqual(job["state"], "waiting")
+        self.assertEqual([k for k, _ in self.calls], ["context", "moves"])
+        self.clock.time = parse_timestamp(job["next"]).astimezone(self.clock.time.tzinfo)
+        self.assertEqual(self.cycle()["session"]["accepted"], 3)
+        self.assertEqual([k for k, _ in self.calls], ["context", "moves", "primary", "fallback"])
+        self.assertEqual(self.calls[-1][1]["entity_id"], [C])
+        self.clock.time += timedelta(seconds=1)
+        self.cycle()
+        self.assertEqual([k for k, _ in self.calls[4:]], ["moves"])
 
     def test_opening_match_collected_then_separately_published_screen(self):
         data, self.permit, self.clock, _, screen = opening_source(self.db)

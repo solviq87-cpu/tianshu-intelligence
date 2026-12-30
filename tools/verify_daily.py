@@ -148,6 +148,31 @@ def normalized_id(value):
     return key
 
 
+# These are conservative exclusions, never a grant or proof of independence.
+# Keep the established Financial-API quota key across in-day upgrades.
+_FEEDS = (
+    ("sse", ("sse.com.cn",), ("上交所", "上海证券交易所", "shanghaistockexchange", "xshg")),
+    # SZSE also publishes through sse.org.cn.
+    ("szse", ("szse.cn", "sse.org.cn"), ("深交所", "深圳证券交易所", "shenzhenstockexchange", "xshe")),
+    ("bse", ("bse.cn",), ("北交所", "北京证券交易所", "beijingstockexchange", "xbse")),
+    ("eastmoney", ("eastmoney.com", "eastmoney.com.cn"),
+     ("东财", "东方财富", "东方财富网", "akshare-em", "akshare-东财", "efinance-em", "efinance",
+      "akshare-em-daily", "akshare-em-minute", "cnequity-em", "eastmoney-public-history",
+      "stock-data-hub-efinance", "efinance-fund")),
+    ("tencent", ("gtimg.cn", "gtimg.com", "qq.com"),
+     ("腾讯", "腾讯财经", "腾讯证券", "腾讯自选股", "akshare-tencent-daily", "easyquotation-tencent",
+      "ashare-tencent-route")),
+    ("sina", ("sina.com.cn", "sinajs.cn", "sina.cn"),
+     ("新浪", "新浪财经", "akshare-sina-minute", "akshare-sina-daily", "easyquotation-sina")),
+    ("tdx", ("tdx.com.cn",), ("通达信", "mootdx", "pytdx", "pytdx-quote-route", "stock-data-hub-pytdx")),
+    ("baostock", ("baostock.com",), ()),
+    ("fuyao.aicubes.cn", ("fuyao.aicubes.cn", "10jqka.com.cn"),
+     ("ths", "同花顺", "同花顺金融", "扶摇", "同花顺扶摇", "hithink", "hithink-financial-api")),
+    ("cninfo", ("cninfo.com.cn",), ("巨潮", "巨潮资讯", "巨潮资讯网")),
+)
+_IDENTITIES = {v: key for key, domains, names in _FEEDS for v in (key, *domains, *names)}
+
+
 def _source_id(value):
     key = normalized_id(value)
     parsed = urlsplit(key if "://" in key or key.startswith("//") else "//" + key)
@@ -165,14 +190,20 @@ def _source_id(value):
             raise ValueError("来源域名格式不符") from exc
         if host.endswith("."):
             raise ValueError("来源域名格式不符")
-    if (host in {"上交所", "上海证券交易所", "shanghaistockexchange", "xshg"}
-            or host == "sse.com.cn" or host.endswith(".sse.com.cn")):
-        return "sse"
-    # SZSE lists sse.org.cn as its backup domain in szsePath.js.
-    if (host in {"深交所", "深圳证券交易所", "shenzhenstockexchange", "xshe"}
-            or host in {"szse.cn", "sse.org.cn"} or host.endswith((".szse.cn", ".sse.org.cn"))):
-        return "szse"
+    if host in _IDENTITIES:
+        return _IDENTITIES[host]
+    for key, domains, _ in _FEEDS:
+        if any(host.endswith("." + d) for d in domains):
+            return key
     return host
+
+
+def feed_host(host):
+    """Identify a known direct provider even when two routes use different names."""
+    if ":" in host:  # A literal IPv6 address is not a provider name.
+        return None
+    key = _source_id(host)
+    return key if key in _IDENTITIES.values() else None
 
 
 def _verify_origins(reference, day, end, cutoff):

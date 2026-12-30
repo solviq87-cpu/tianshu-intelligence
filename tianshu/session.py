@@ -9,6 +9,7 @@ from contracts.daily_eligibility import warning_name
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _price
 from .facts import _check, _fingerprint, _scheduled_closure, _simulated_source, _text
+from .market import _change, _percent
 from .session_proof import corroborate, validate_policy
 
 # Ordinary Shanghai / Shenzhen A shares only. The dated calendar must
@@ -398,6 +399,10 @@ def _row(entity, stock, readings, current, focus, suspected, history):
         row["status"] = "风险拦截"
         row["fresh"] = False
     _guard_prices(row, prices, history, current)
+    # Use the same unadjusted reference and rounding as the daily workbench.
+    # Indicative auction prices are not executed changes.
+    row["pct"] = (_percent(_change(row["price"], prior)) if row["price"] is not None
+                  and row["kind"] != "indicative" else None)
     if row["auction"].get("low_open"):
         reasons.append("实际撮合低于当日适用前收")
     if row["suspected"]:

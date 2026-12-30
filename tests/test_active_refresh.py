@@ -238,6 +238,9 @@ class ActiveRefreshTests(TestCase):
         ingest_session(self.db, *seed())
 
         def fetch(route, ids):
+            if route == "fallback":
+                # A is overdue for a focus update, but its previous print is newer.
+                return [self.quote(A, 107, route=route, stamp="09:59:40")]
             if ids == [A]:
                 self.clock.time += timedelta(milliseconds=self.policy["timeout_ms"])
                 return [self.quote(A, 108)]
@@ -245,9 +248,10 @@ class ActiveRefreshTests(TestCase):
 
         report = self.process(fetch)
         self.assertEqual((report["cancelled"], report["batches"][0]["status"]), (1, "timeout"))
-        self.assertEqual(self.calls, [("primary", [e]) for e in (A, B, C)])
+        self.assertEqual(self.calls, [("primary", [A]), ("fallback", [A]), ("primary", [B]), ("primary", [C])])
         result = public_session(self.db, self.clock(), False)
         self.assertEqual([r["price"] for r in result["rows"]], ["109", "104", "104"])
+        self.assertEqual(result["rows"][0]["source_time"], ts("09:59:50"))
 
     def test_fallback_rechecks_expiry_and_market_window_after_primary_timeout(self):
         data, permit, now = proof_fixture()
@@ -264,12 +268,23 @@ class ActiveRefreshTests(TestCase):
             return [self.quote(e, 101, route=route, stamp="10:00:06") for e in ids]
 
         report = self.process(fetch)
-        # A expired during the attempt. C is outside ten minutes. B is still basic data.
-        self.assertEqual(self.calls, [("primary", [A, B, C]), ("fallback", [A, C])])
+        # A expired during the attempt, C is outside ten minutes. B's basic
+        # price survives but the failed focus refresh has missed its own deadline.
+        self.assertEqual(self.calls, [("primary", [A, B, C]), ("fallback", [A, B, C])])
         self.assertTrue(report["coverage"]["market"]["covered_10m"])
         rows = public_session(self.db, self.clock(), False)["rows"]
-        self.assertEqual([r["price"] for r in rows], ["101", "102", "101"])
-        self.assertFalse(rows[1]["timely"])
+        self.assertEqual([r["price"] for r in rows], ["101", "101", "101"])
+        self.assertTrue(rows[1]["timely"])
+
+    def test_failed_event_request_does_not_refetch_a_current_basic_quote(self):
+        data, permit, now = seed()
+        data["focus"] = []
+        data["observations"] = [p for p in data["observations"] if p["payload"]["kind"] != "focus_in"]
+        data["refresh"]["limits"] = dict(event=1, focus=0, market=0)
+        ingest_session(self.db, data, permit, now)
+        self.process(lambda *args: [])
+        self.assertEqual(self.calls, [("primary", [A])])
+        self.assertEqual(public_session(self.db, self.clock(), False)["rows"][0]["price"], "109")
 
     def test_no_requests_without_rights_and_no_late_delivery_after_phase_change(self):
         data, permit, now = seed()

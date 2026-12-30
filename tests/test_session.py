@@ -146,6 +146,7 @@ class SessionTests(unittest.TestCase):
         view = analyze_session(data, permit, now)
         a, b, c = view["rows"]
         self.assertEqual((a["price"], b["price"], c["price"]), ("109", "102", None))
+        self.assertEqual([r["pct"] for r in view["rows"]], ["+9.00", "+2.00", None])
         self.assertEqual((a["fresh"], b["fresh"], c["suspected"]), (True, False, True))
         self.assertEqual(view["coverage"]["available"], 2)
         self.assertNotIn("intervals_ms", a)
@@ -168,6 +169,7 @@ class SessionTests(unittest.TestCase):
         data["observations"].append(packet(A, "09:59:50", "trade", 108))
         a = analyze_session(data, permit, now)["rows"][0]
         self.assertEqual((a["status"], a["price"]), ("冲突", None))
+        self.assertIsNone(a["pct"])
         data["observations"].append(packet(A, "09:59:59", "trade", 104, end="10:00:00"))
         self.assertEqual(analyze_session(data, permit, now)["rows"][0]["status"], "过期")
 
@@ -179,6 +181,7 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(view["phase"], phase)
             a = view["rows"][0]
             if clock < "09:25:00":
+                self.assertIsNone(a["pct"])
                 self.assertFalse(a["fresh"])
                 self.assertNotIn("matched", a["auction"])
             else:

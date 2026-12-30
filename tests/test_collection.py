@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from tests.test_review import with_next
 from tianshu.archive import list_runs
-from tianshu.collection import Reader
+from tianshu.collection import Reader, RequestPending, validate
 from tianshu.operations import verify_archive
 from tianshu.outbox import public_outbox
 from tianshu.review import public_reviews
@@ -259,3 +259,53 @@ class CollectionTests(TestCase):
         with self.assertRaises(ValueError):
             self.cycle()
         self.assertEqual(len(self.calls), 3)
+
+    def test_provider_aliases_share_the_existing_journal_and_cannot_price_themselves(self):
+        routes = self.plan["routes"]
+        names = ("push2.eastmoney.com", "push2his.eastmoney.com")
+        self.plan["sources"].extend(names)
+        routes["daily"].update(upstream=names[0])
+        with patch.dict(routes["reference"], upstream=names[1]), self.assertRaisesRegex(ValueError, "共用"):
+            validate(self.plan)
+        with patch.dict(routes["reference"], url="https://push2his.eastmoney.com/x"), self.assertRaisesRegex(
+                ValueError, "上游"):
+            validate(self.plan)
+        routes["context"].update(upstream=names[1])
+        with patch.dict(routes["context"], daily_limit=1), self.assertRaisesRegex(ValueError, "额度"):
+            validate(self.plan)
+        old = Reader(self.db, self.plan, lambda: self.at)
+        old.state["budgets"] = {n: dict(count=6, last=self.at.isoformat()) for n in names}
+        old.save()
+        current = Reader(self.db, self.plan, lambda: self.at)
+        self.assertEqual(current.state["budgets"]["eastmoney"]["count"], 12)
+        with self.assertRaises(ConnectionRefusedError):
+            current.request("daily", "daily")
+        self.assertFalse(self.calls)
+
+    def test_same_upstream_interval_waits_without_spending_backup(self):
+        self.enable_backup("daily")
+        routes = self.plan["routes"]
+        routes["context"].update(upstream=routes["daily"]["upstream"], min_interval_ms=1000)
+        routes["daily"].update(min_interval_ms=1000)
+        first = self.cycle()["close"]
+        self.assertEqual(first["state"], "waiting")
+        self.assertEqual(datetime.fromisoformat(first["next"]), self.at+timedelta(seconds=1))
+        self.at += timedelta(milliseconds=999)
+        self.assertEqual(self.cycle()["close"], first)
+        self.assertEqual([k for k, _ in self.calls], ["context"])
+        self.at += timedelta(milliseconds=1)
+        self.assertEqual(self.cycle()["close"]["eligible"], 1)
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily", "reference"])
+
+    def test_upstream_throttle_is_persistent_and_shared_by_other_routes(self):
+        routes = self.plan["routes"]
+        routes["context"].update(upstream=routes["daily"]["upstream"])
+        self.values["context"] = 429
+        current = Reader(self.db, self.plan, lambda: self.at)
+        with self.assertRaises(ConnectionRefusedError):
+            current.request("context", "daily")
+        second = Reader(self.db, self.plan, lambda: self.at)
+        with self.assertRaises(RequestPending) as wait:
+            second.request("daily", "daily")
+        self.assertEqual(wait.exception.due, self.at + timedelta(seconds=3))
+        self.assertEqual([k for k, _ in self.calls], ["context"])

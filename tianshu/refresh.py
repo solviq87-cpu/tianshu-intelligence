@@ -71,12 +71,13 @@ def _circuit(info, policy, now):
     return "试探"
 
 
-def _gap(row, now):
+def _gap(row, now, focus_seconds=None):
     # The primary attempt can outlive a quote. Check at dispatch, not at planning.
     # Losing the 15-second signal window alone does not invalidate basic data.
     if row["status"] == "观察":
-        return (now >= parse_timestamp(row["valid_until"])
-                or now - parse_timestamp(row["source_time"]) > timedelta(minutes=10))
+        age = now - parse_timestamp(row["source_time"])
+        return (now >= parse_timestamp(row["valid_until"]) or age >= timedelta(minutes=10)
+                or (focus_seconds is not None and row["focus"] and age >= timedelta(seconds=focus_seconds)))
     return row["status"] in ("缺失", "过期", "阶段不符")
 
 
@@ -412,8 +413,11 @@ class _Round:
         if phase == "熔断":
             return
         by_id = {r["entity_id"]: r for r in self.view["rows"]}
+        focus_seconds = self.budget["focus_seconds"] if fetch is not None else None
         if route == "fallback":
-            entities = [e for e in entities if _gap(by_id[e], now)]
+            entities = [e for e in entities if _gap(by_id[e], now, focus_seconds
+                if self.data["failed_by"].get(e) == "primary" or
+                _circuit(self.data["circuits"]["primary"], self.policy, now) == "熔断" else None)]
         if phase == "试探" and fetch is not None:
             entities = entities[:self.policy["probe_size"]]
         if not entities:
@@ -461,7 +465,7 @@ class _Round:
                         self.originals.add(original)
                     packets.append(packet)
             # A replay with a new receipt cannot fill a gap or prove recovery.
-            if fetch is not None and len(packets) == before and (phase == "试探" or _gap(row, now)):
+            if fetch is not None and len(packets) == before and (phase == "试探" or _gap(row, now, focus_seconds)):
                 errors.setdefault(entity, "conflict")
             if phase == "试探" and len(touched) >= self.policy["probe_size"]:
                 break
