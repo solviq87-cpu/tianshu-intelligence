@@ -17,12 +17,10 @@ function renderMarket(batch){
   const v=batch.market_view, m=batch.breadth, c=batch.context;
   const data=v.sectors, view=$("market-view");
   const metric=(name,value,hint)=>'<div><small>'+esc(name)+'</small><strong>'+esc(value)+'</strong><small>'+esc(hint)+'</small></div>';
-  const counts=m?[m.qualified_up,m.qualified_flat,m.qualified_down,m.qualified_observed]:[v.up,v.flat,v.down,v.count];
   const limits=(g)=>g.limit_count?g.sealed+" / "+g.opened+" · 已核 "+g.limit_count+" 家":"限价缺证";
   view.innerHTML='<div class="market-grid"><section class="panel breadth"><div class="section-head"><h2>'+
     (m?'全市场宽度':'本批涨跌分布')+'</h2><small>'+ (m?'合格 '+m.qualified_observed+' / '+m.universe_size+' 家':'仅本批 '+v.count+' 家 · 全市场分母未提供')+'</small></div>'+
-    '<div class="distribute"><b class="up">上涨 '+counts[0]+'</b><span>平盘 '+counts[1]+'</span><b class="down">下跌 '+counts[2]+'</b></div>'+
-    balance(...counts)+'<p class="muted">'+(m?'宽度 '+(m.score===null?'覆盖不足，未计分':esc(m.score)+' 分')+' · '+attribution(m):esc(origin(batch))+' · '+esc(stamp(batch.as_of)))+'</p></section>'+
+    distribution(m,v,"distribute")+'<p class="muted">'+(m?'宽度 '+(m.score===null?'覆盖不足，未计分':esc(m.score)+' 分')+' · '+attribution(m):esc(origin(batch))+' · '+esc(stamp(batch.as_of)))+'</p></section>'+
     '<section class="panel figures">'+metric("本批等权涨跌",v.mean_pct+"%",v.count+" 只已核价")+
     metric("本批成交额",moneyShort(v.amount),"覆盖 "+v.amount_count+" / "+v.count+" 只")+
     metric("风险拦截",v.blocked+" 只","观察 "+v.observed+" 只")+
@@ -60,28 +58,35 @@ function openStock(batch,row,t=0){
 const periods={intraday:"分时","5m":"5分","15m":"15分","30m":"30分","60m":"60分",day:"日",week:"周",month:"月",quarter:"季",year:"年"};
 let chartBasis="unadjusted";
 const basisNames={unadjusted:"不复权",forward:"前复权",backward:"后复权"};
+let refreshLaterPrices;
 function wireLaterPrices(batch,row){
   const panel=$("later-quotes"), box=$("price-progress");
-  let request=null;
-  const alive=()=>panel.isConnected&&panel.open&&row===selected&&batch===run&&section==="home";
+  let request=null, recheck=false;
+  const visible=()=>{
+    if(exiting||!panel.isConnected||!panel.open||row!==selected||batch!==run||section!=="home")return false;
+    if(document.hidden&&batch.mode==="daily"){recheck=true;return false;}
+    return true;
+  };
   const point=(label,item)=>`<p><b>${label} · ${price(item.price)} 元</b>　当日 ${signed(item.day_pct)}
       ${item.change_pct!=null?"<br>入选后原价变化 "+signed(item.change_pct):""}</p>
       <small>${esc(item.source)} · 源 ${esc(stamp(item.source_time))} · 接收 ${esc(stamp(item.received_time))}</small>
       ${item.unavailable?"<p>暂不比较 · "+esc(item.unavailable)+"</p>":""}`;
-  async function read(){
-    if(!alive())return;
+  async function read(changed){
+    if(!visible())return;
+    request?.abort();
     const own=new AbortController();
     request=workspaceRequest=own;
-    box.textContent="正在核对同股后续原价…";
+    if(changed)box.textContent="正在核对同股后续原价…";
     try{
       const query=new URLSearchParams({signal:row.signal_id,snapshot:row.snapshot_id});
       const response=await apiFetch("/api/session?"+query,{signal:own.signal,cache:"no-store"});
       if(!response.ok)throw Error();
       const data=await response.json();
-      if(!alive()||own.signal.aborted)return;
+      if(own.signal.aborted||!visible())return;
       if(data.entity_id!==row.entity_id||data.signal_id!==row.signal_id||data.snapshot_id!==row.snapshot_id||
          data.trade_date!==batch.trade_date||data.mode!==batch.mode)throw Error();
       const later=data.close, tape=data.observation;
+      recheck=!!tape;
       const source=data.mode==="daily"?"后续已核收盘":data.mode==="historical"?"历史后续收盘":"合成后续收盘";
       box.innerHTML=`<p class="muted">原判 ${esc(stamp(batch.as_of))} · 不复权价格对照，仅供复核</p>
         ${tape?point(tape.kind==="matched"?"开盘撮合":"盘中成交",tape)+
@@ -90,13 +95,23 @@ function wireLaterPrices(batch,row){
         ${data.session_note?"<p>"+esc(data.session_note)+"</p>":""}
         ${later?point(source,later):'<p class="muted">暂无可对照的后续收盘价。</p>'}`;
     }catch{
-      if(alive()&&!own.signal.aborted)box.textContent="无法核对后续报价。请检查留档，重新展开查看。";
+      if(!own.signal.aborted&&visible()){
+        recheck=true;
+        box.textContent="无法核对后续报价。请检查留档，重新展开查看。";
+      }
+    }finally{
+      if(request===own)request=null;
     }
   }
+  // Only an open daily comparison can have a live quote. Its validity may
+  // change without a new capture, so ask the server on the paired heartbeat.
+  refreshLaterPrices=changed=>{
+    if(batch.mode==="daily"&&(changed||recheck&&!request))read(changed);
+  };
   panel.ontoggle=()=>{
     request?.abort();
     box.replaceChildren();
-    if(panel.open)read();
+    if(panel.open)read(true);
   };
 }
 function renderChart(batch,row){
