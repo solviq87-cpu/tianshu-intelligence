@@ -20,6 +20,8 @@ from .collection_state import RequestPending, _replace, decode, private_read, ru
 
 _TQ_URL = "http://127.0.0.1:17709/"
 HINTS = {"quote_hint": "ashareapi-quote", "breadth_hint": "ashareapi-changedist"}
+_HINT_TIMEOUT_SECONDS = 1
+HINT_WINDOW = timedelta(seconds=_HINT_TIMEOUT_SECONDS, milliseconds=250)  # include journal writes
 BASIC = {"akshare-spot-em": "eastmoney", "tdx-tq-pricevol": "tdx"}
 _SPOT = {"eastmoney-clist": "eastmoney", "tencent-quote": "tencent", "sina-quote": "sina", **BASIC}
 _DAY = {"tdx-tq-day": "tdx", "akshare-day-em": "eastmoney"}
@@ -174,12 +176,13 @@ def _independent(left, right):
 
 class _Limited(ConnectionRefusedError):
     """HTTP throttling applies to the upstream, including other route names."""
-    def __init__(self, value):
+    def __init__(self, value, *, retry=0):
         super().__init__()
         self.value = value
+        self.retry = retry
 
     def until(self, now, minimum):
-        due = now + timedelta(seconds=minimum)
+        due = now + timedelta(seconds=max(minimum, self.retry or 0))
         if self.value:
             with suppress(TypeError, ValueError, OverflowError):
                 retry = (now + timedelta(seconds=int(self.value)) if self.value.isdigit()
@@ -225,7 +228,14 @@ def _tq_result(data, expected):
     return result.get("Value", result)
 
 
-def _download(url, query, timeout, limit, *, api_key=None, content_type="application/json", tq=None):
+def _hint_retry(value):
+    if not isinstance(value, dict) or "retry_after_s" not in value:
+        return 0
+    seconds = value["retry_after_s"]
+    return seconds if type(seconds) is int and 0 < seconds <= 86400 else None
+
+
+def _download(url, query, timeout, limit, *, api_key=None, content_type="application/json", tq=None, hint=False):
     if api_key is not None:
         from .ths_schedule import ENDPOINTS
         _check(url.geturl() in ENDPOINTS.values(), "同花顺请求地址未核准")
@@ -264,19 +274,24 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
             delay = res.getheader("Retry-After")
             if res.status == 503 and delay:
                 raise _Limited(delay)
-            if res.status == 429 and api_key is None:
+            if res.status == 429 and api_key is None and not hint:
                 raise _Limited(delay)
             if api_key is not None and (res.status in (401, 403) or res.status >= 500):
                 return res.status, b"{}"
             if res.status in (502, 503, 504):
                 raise OSError("采集服务暂不可用")
             try:
-                raw = _response_body(res, limit, content_type, api_key is not None)
+                raw = _response_body(res, limit, content_type, api_key is not None or hint and res.status == 429)
             except (ValueError, HTTPException, OSError) as exc:
                 if res.status == 429:
                     raise _Limited(delay) from exc
                 raise
             if res.status == 429:
+                if hint:
+                    retry = 0
+                    with suppress(ValueError, RecursionError):
+                        retry = _hint_retry(decode(raw))
+                    raise _Limited(delay, retry=retry)
                 # Native envelopes distinguish a short wait from a daily stop.
                 return res.status, raw, delay
             return raw if api_key is None else (res.status, raw)
@@ -453,7 +468,7 @@ class Reader:
         _check(sent < end, "取数前授权已到期")
         timeout = min(plan["timeout_ms"]/1000, (end - sent).total_seconds())
         if hint:
-            timeout = min(1, timeout)
+            timeout = min(_HINT_TIMEOUT_SECONDS, timeout)
         # Only switch when a whole leg is unavailable. Never retry a local
         # journal failure, invalid document or conflicting price via another source.
         failure = delay = None
@@ -463,6 +478,12 @@ class Reader:
                 if status == 429:
                     delay = _Limited(delays[0] if delays else None)
                 _check(secret.encode("ascii") not in raw, "原件包含受保护信息")
+            elif hint:
+                raw = _download(url, query, timeout, plan["max_bytes"], hint=True)
+                value = decode(raw)
+                retry = _hint_retry(value)
+                if retry != 0:
+                    raise _Limited(None, retry=retry)
             elif route.get("format") in _TQ:
                 request_id = used["count"]
                 tq = (route["format"], filters["entity_id"], request_id, self.day)
@@ -486,6 +507,8 @@ class Reader:
                 after[symbol] = _utc(received + timedelta(minutes=5))
             if delay:
                 used["retry_at"] = _utc(delay.until(received, plan["retry_seconds"]))
+                if delay.retry is None:
+                    used["paused"] = True
             if reserved or delay:
                 self.save()
         if failure is not None:
@@ -508,15 +531,6 @@ class Reader:
             _check(secret not in _canonical(body), "拒绝保存回显凭据的响应")
             return status, body, received, raw
         if hint:
-            value = decode(raw)
-            if isinstance(value, dict) and "retry_after_s" in value:
-                delay = value["retry_after_s"]
-                if type(delay) is int and 0 < delay <= 86400:
-                    used["retry_at"] = _utc(received + timedelta(seconds=delay))
-                else:
-                    used["paused"] = True
-                self.save()
-                raise ConnectionRefusedError()
             return kind, value, received, raw
         if route.get("format") == "tdx-tq-pricevol":
             return kind, _tq_result(decode(raw), request_id), received, raw

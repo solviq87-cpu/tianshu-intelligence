@@ -4,12 +4,12 @@ from functools import partial
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from .collection import BASIC, HINTS
+from .collection import BASIC, HINTS, HINT_WINDOW
 from .facts import _check, _fingerprint, _utc
 from .operations import _read, writer
 from .refresh import _latest, refresh_source
 from .session_receipt import _Resume
-from .session import market_phase, _PHASES, _priority
+from .session import market_phase, phase_end, _PHASES, _priority
 from .session_proof import market_minutes
 from .session_store import ingest_session
 
@@ -110,7 +110,8 @@ def _hint(reader, rows, basic):
     from .quote_rows import hint_code
     now = reader.checked_time()
     phase = market_phase(now)
-    if phase not in ("上午连续竞价", "下午连续竞价"):
+    if (phase not in ("上午连续竞价", "下午连续竞价")
+            or now + HINT_WINDOW >= min(phase_end(now), parse_timestamp(reader.plan["valid_until"]))):
         return None
     routes = reader.plan["routes"]
     after = reader.state.get("hint_after", {})
@@ -123,7 +124,11 @@ def _hint(reader, rows, basic):
             if (row["status"] != "缺失" or row.get("previous_quote") or not _priority(row)
                     or key in basic and now < parse_timestamp(basic[key]["display_until"])):
                 continue
-            choices.append((after.get(hint_code([key]), ""), "quote_hint", key))
+            try:
+                symbol = hint_code([key])
+            except ValueError:
+                continue  # Unsupported by this endpoint, not by the whole roster.
+            choices.append((after.get(symbol, ""), "quote_hint", key))
     if not choices:
         return None
     due, name, entity = min(choices)

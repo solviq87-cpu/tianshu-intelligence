@@ -423,6 +423,48 @@ class HintTests(TestCase):
             Reader(self.db, self.plan, self.clock).request("breadth_hint", "intraday", phase="上午连续竞价")
         self.assertEqual([k for k, _ in self.calls].count("v1/changedist"), 1)
 
+    def test_hint_cannot_delay_a_phase_boundary_or_block_other_supported_securities(self):
+        from tianshu.auto_session import _hint
+        from tianshu.collection import Reader
+
+        reader = Reader(self.db, self.plan, self.clock)
+        rows = [dict(entity_id=e, status="缺失", focus=True) for e in ("SH:stock:689999", B)]
+        self.assertEqual(_hint(reader, rows, {})[0], "changedist")
+        self.clock.time += timedelta(seconds=31)
+        self.assertEqual(_hint(reader, rows, {})[-1], B)
+        self.clock.time = datetime.fromisoformat(ts("11:29:59.500"))
+        self.assertIsNone(_hint(reader, rows, {}))
+        self.assertEqual([name for name, _ in self.calls], ["v1/changedist", "v1/quote"])
+
+    def test_optional_observation_is_not_started_if_it_can_overrun_lunch(self):
+        self.clock.time = datetime.fromisoformat(ts("11:29:59.5"))
+
+        def slow(query):
+            self.clock.time += timedelta(milliseconds=700)
+            return breadth_hint()
+
+        self.replies["v1/changedist"] = slow
+        result, _ = self.tick()
+        self.assertEqual((result["state"], result["accepted"], result["hint_received"]), ("partial", 2, 0))
+        self.assertFalse(any(k.startswith("v1/") for k, _ in self.calls))
+
+    def test_429_body_extends_cooldown_across_restarts_and_distinct_hint_routes(self):
+        from tianshu.collection import Reader, RequestPending
+        for i, (header, delay) in enumerate(((None, 150), ("90", 150), ("180", 180))):
+            db = self.db.with_name(f"hold{i}.db")
+            reader = Reader(db, self.plan, self.clock)
+            with patch.dict(self.replies, {"v1/changedist": (429, header, {"retry_after_s": 150})}):
+                with self.assertRaises(ConnectionRefusedError):
+                    reader.request("breadth_hint", "intraday", phase="上午连续竞价")
+            self.clock.time += timedelta(seconds=delay-1)
+            with self.assertRaises(RequestPending) as wait:
+                Reader(db, self.plan, self.clock).request("quote_hint", "intraday",
+                                                         phase="上午连续竞价", entity_id=[B])
+            self.assertTrue(wait.exception.limited)
+            self.clock.time += timedelta(seconds=1)
+            Reader(db, self.plan, self.clock).request("quote_hint", "intraday", phase="上午连续竞价", entity_id=[B])
+            self.assertEqual([k for k, _ in self.calls].count("v1/quote"), i+1)
+
     def test_gate_blocks_external_routes_over_budget_aggregation_and_multiple_codes(self):
         from tianshu.collection import Reader
         for invalid in (dict(url="https://api.ashareapi.com/v1/quote"), dict(url="http://127.0.0.1:17709/v1/quote"),
@@ -498,7 +540,7 @@ class HintTests(TestCase):
         self.assertNotIn("turnover_pct", read(body))
         with self.assertRaises(ValueError):
             read(dict(body, data=body["data"]*16))
-        for mismatch in (dict(上涨="11"), dict(交易日="2026-07-06")):
+        for mismatch in (dict(上涨="11"), dict(交易日="2026-07-06"), dict(上涨占比="0%")):
             dist = breadth_hint()
             dist["tables"][0][0].update(mismatch)
             with self.assertRaises(ValueError):

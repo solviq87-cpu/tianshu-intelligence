@@ -905,6 +905,50 @@ class SessionSignalTests(TestCase):
                 self.assertEqual(pending(db, clock())[0]["change"], status)
                 backup(db, db.with_suffix(".copy"))
 
+    def test_late_peer_totals_match_direct_ingestion_and_never_replace_latest_price(self):
+        from tests.test_refresh import Clock, controls
+        from tianshu.refresh import refresh_source
+
+        for stamp, volume, amount, valid in (("10:00:00", 10000, 100100, False),
+                                             ("09:59:49", 21000000, 210000100, False),
+                                             ("10:00:00", 21000000, 210000100, True)):
+            with self.subTest(stamp=stamp, amount=amount):
+                db = self.db.with_name(str(amount)+str(valid)+".db")
+                copy = db.with_suffix(".copy")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed()
+                data["refresh"]["limits"].update(focus=0, market=0)
+                ingest_session(db, data, grant, now)
+                data.pop("screen")
+                data["as_of"] = ts("10:00:01")
+                peer = dict(data["observations"][1], source_time=data["as_of"], received_time=data["as_of"])
+                data["observations"].append(peer)
+                ingest_session(db, data, grant, datetime.fromisoformat(data["as_of"]))
+                backup(db, copy)
+                move = observed("10:00:02", "move", "合成异动")
+                move["entity_id"] = move["payload"]["entity_id"] = B
+                late = dict(deepcopy(peer), source_time=ts(stamp))
+                late["payload"]["trade_detail"] = dict(name="合成1", volume=volume, volume_unit="share",
+                    amount=amount, amount_unit="CNY", turnover_pct=3, low_cny=10, high_cny=Decimal("10.5"), open_cny=10)
+                clock, policy = Clock(), controls()
+                del policy["fallback"]
+
+                def fetch(route, keys):
+                    self.assertEqual((route, keys), ("primary", [B]))
+                    late["received_time"] = clock().isoformat()
+                    return [late]
+
+                result = refresh_source(db, policy, fetch, clock=clock, events=[move])
+                self.assertEqual(result["corrections"], 1)
+                data["observations"].extend([move, late])
+                data["as_of"] = clock().isoformat()
+                ingest_session(copy, data, grant, clock())
+                for path in (db, copy):
+                    view = public_session(path, clock(), False)
+                    self.assertEqual(view["rows"][1]["source_time"], ts("10:00:01"))
+                    self.assertEqual(view["formal"], valid)
+                    self.assertEqual(pending(path, clock())[0]["state"], "待审核" if valid else "暂停待核")
+
     def test_corrected_peer_rechecks_the_whole_trigger_once_without_reranking(self):
         for original in (confirmed, preseal_frame):
             for case in ("price", "identity", "turnover", "amount", "same", "new"):

@@ -356,6 +356,7 @@ def _distribution(body, day):
         for other in table:
             _check(isinstance(other, dict) and all(name not in other or other[name] == row[name]
                                                    for _, name in names)
+                   and ("上涨占比" not in other or other["上涨占比"] == row.get("上涨占比"))
                    and all(other[k] == day for k in (*date_keys, "trade_date") if k in other),
                    "涨跌分布汇总互相矛盾")
     _check(all(d == day for d in dates), "涨跌分布原报日期不符")

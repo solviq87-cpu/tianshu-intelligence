@@ -34,8 +34,10 @@ def feeds(values, calls):
             answer = values[key]
             if callable(answer):
                 answer = answer(query)
-            mime = "application/json"
-            if isinstance(answer, tuple):
+            mime, status, retry = "application/json", 200, None
+            if isinstance(answer, tuple) and len(answer) == 3:
+                status, retry, answer = answer
+            elif isinstance(answer, tuple):
                 mime, answer = answer
             if type(answer) is int:
                 self.send_response(answer)
@@ -45,7 +47,9 @@ def feeds(values, calls):
                 self.end_headers()
                 return
             payload = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
-            self.send_response(200)
+            self.send_response(status)
+            if retry is not None:
+                self.send_header("Retry-After", retry)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()

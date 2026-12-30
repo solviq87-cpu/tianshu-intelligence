@@ -11,6 +11,7 @@ import stat
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _reject_constant, _source_id, _unique_object
+from .collection import HINT_WINDOW
 from .collection_state import RequestPending
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, _text
@@ -587,13 +588,14 @@ class _Round:
                     self.stats["discarded"] += 1
                     continue
                 if not reason and newest and parse_timestamp(packet["source_time"]) < newest:
-                    # Keep a late correction at an existing instant, or an
-                    # intervening print since a trigger/reset. Neither fills a
-                    # gap nor proves recovery, but either may revoke a signal.
+                    # Keep intervening prints since a trigger/reset, same-time
+                    # corrections and late totals from the ranking universe.
+                    # A peer may contradict the scan without replacing its price.
                     original = _original(packet)
                     stamp = original[1]
                     if (original not in self.originals and original not in proposed
                             and (entity in self.anchors and stamp >= self.anchors[entity]
+                                 or self.anchors and packet["payload"].get("trade_detail")
                                  or any(r[0] == stamp and r[2] == original[2]
                                         for r in self.resume.grouped.groups[entity]))):
                         proposed.add(original)
@@ -842,7 +844,7 @@ class _Round:
             outstanding -= {e for e, v in self.data["basic_rows"].items()
                             if e not in priority and parse_timestamp(v["display_until"]) > self.last}
         self.stats["waiting"] = sorted(outstanding)
-        if hint and deferred is None and (not deadline or self.now() < deadline):
+        if hint and deferred is None and (not deadline or self.now() + HINT_WINDOW < deadline):
             self._supplement(hint)
         self._commit([], self.now())
         if deferred is not None:
