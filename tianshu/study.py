@@ -1,4 +1,5 @@
 """Local research over immutable original decisions, never a path to rescore them."""
+from collections import Counter
 from datetime import date, time, timedelta
 from decimal import Decimal
 import json
@@ -206,6 +207,63 @@ def conflicting_report(report):
     return calendar_conflict(report["spec"], (item["trade_date"] for item in report["inputs"]))
 
 
+def _basis(report):
+    spec = report["spec"]
+    versions = {(r["version"], r["pool_version"]) for r in report["inputs"]
+                if r["trade_date"] <= spec["end_date"]}
+    sources = {spec["calendar"]["source"], *(r["source"] for r in spec["conditions"])}
+    return (spec["mode"], spec["start_date"], sorted(spec["horizons"]), spec["costs"],
+            spec["evaluation"], report["evaluation"]["version"], versions, spec["calendar"]["source"], sources)
+
+
+def _changes(con, row, report):
+    """Compare adjacent frozen studies only. Never pool returns or rescore labels."""
+    prior = con.execute("""SELECT id,mode,recorded_at,frozen,digest FROM study_reports
+        WHERE mode=? AND recorded_at<=? AND rowid<(SELECT rowid FROM study_reports WHERE id=?)
+        ORDER BY recorded_at DESC,rowid DESC LIMIT 1""", (row[1], row[2], row[0])).fetchone()
+    if not prior:
+        return dict(reason="同一用途下尚无上期留档，暂不计算样本增减")
+    try:
+        old = _read(con, prior)
+    except (ValueError, KeyError, TypeError):
+        return dict(reason="上期留档未通过完整性核验，无法比较样本")
+    original, current = old["spec"], report["spec"]
+    def suppliers(spec):
+        return {(item["trade_date"], item["entity_id"]): item["source"] for item in spec["conditions"]}
+
+    former, latest = suppliers(original), suppliers(current)
+    if (conflicting_report(old) or _basis(old) != _basis(report)
+            or any(former[k] != latest[k] for k in former.keys() & latest.keys())
+            or original["end_date"] > current["end_date"]
+            or not original["calendar"]["days"].items() <= current["calendar"]["days"].items()):
+        return dict(reason="上期与本期的样本范围、来源、日历、版本或研究假设不一致，暂不比较")
+
+    def samples(study):
+        fields = ("signal_id", "snapshot_id", "entity_id", "trade_date", "as_of", "version", "horizon")
+        return {tuple(r[k] for k in fields): r for r in study["outcomes"]["rows"]}
+
+    before, after = samples(old), samples(report)
+    if (not before.keys() <= after.keys() or len(before) != old["outcomes"]["counts"]["total"]
+            or len(after) != report["outcomes"]["counts"]["total"]):
+        return dict(reason="原判或快照无法逐项对齐，未把缺失记录计作剔除")
+    added, matured, lost, included, exclusions = set(), 0, 0, 0, Counter()
+    for key, item in after.items():
+        previous = before.get(key, {})
+        if not previous:
+            added.add(item["signal_id"])
+        matured += item["state"] == "mature" and previous.get("state") != "mature"
+        lost += item["state"] != "mature" and previous.get("state") == "mature"
+        if item["execution"] == "simulated":
+            included += previous.get("execution") != "simulated"
+        elif previous.get("execution") == "simulated":
+            exclusions[item["trade_date"], item["horizon"], item["reason"]] += 1
+    return dict(previous_at=prior[2], previous_end=original["end_date"], added_signals=len(added),
+                newly_mature=matured, no_longer_mature=lost, included=included,
+                excluded=sum(exclusions.values()), exclusions=[
+                    dict(trade_date=day, horizon=h, reason=reason, count=n)
+                    for (day, h, reason), n in sorted(exclusions.items())])
+
+
 def public_studies(db, now, demo, report_id=None):
     """The client receives no permit, file reference, raw calendar, declarations or evidence."""
     if demo or not db.exists():
@@ -227,6 +285,6 @@ def public_studies(db, now, demo, report_id=None):
                         end_date=spec["end_date"])
         if conflicting_report(report):
             return dict(identity, calendar_conflict=True)
-        return dict(identity, settings=spec["evaluation"],
+        return dict(identity, settings=spec["evaluation"], changes=_changes(con, row, report),
                     costs={k: str(v) if v is not None else None for k, v in spec["costs"].items()},
                     outcomes=report["outcomes"], evaluation=report["evaluation"])

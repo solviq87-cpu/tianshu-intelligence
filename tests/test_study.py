@@ -55,6 +55,81 @@ class StudyTests(unittest.TestCase):
         for data, ref, permit in batches:
             save(self.db, analyze(data, ref, self.now, permit), self.now)
 
+    def test_adjacent_reports_separate_new_decisions_maturity_and_executable_samples(self):
+        def publish(spec):
+            key, _, _ = save_study(self.db, spec, self.grant, self.now)
+            return public_studies(self.db, self.now, False, key)
+
+        # The same timestamp must retain insertion order, including after backup.
+        first = publish(self.spec | {"conditions": self.spec["conditions"][:-1]})
+        self.assertIn("尚无上期", first["changes"]["reason"])
+        complete = publish(self.spec)
+        delta = complete["changes"]
+        self.assertEqual((delta["added_signals"], delta["newly_mature"], delta["included"],
+                          delta["excluded"]), (0, 1, 1, 0))
+        extended = self.spec | {"end_date": "2020-01-06"}
+        delta = publish(extended)["changes"]
+        self.assertEqual((delta["added_signals"], delta["newly_mature"], delta["included"]),
+                         (2, 1, 0))  # Two decisions, not six horizon labels.
+        buy, sell = self.spec["conditions"]
+        changed = extended | {"conditions": [buy | {"buyable": False}, sell]}
+        revised = publish(changed)
+        delta = revised["changes"]
+        self.assertEqual((delta["added_signals"], delta["newly_mature"], delta["no_longer_mature"],
+                          delta["included"], delta["excluded"]), (0, 0, 0, 0, 1))
+        removed, = delta["exclusions"]
+        self.assertEqual((removed["trade_date"], removed["horizon"], removed["count"]),
+                         ("2020-01-02", 2, 1))
+        self.assertIn("不可成交", removed["reason"])
+        self.assertNotIn("private-", json.dumps(revised))
+        self.assertEqual(publish(changed), revised)
+        self.assertEqual(publish(self.spec), complete)
+        self.assertEqual(publish(extended)["changes"]["added_signals"], 2)
+        restored = self.db.with_suffix(".restored")
+        backup(self.db, restored)
+        for view in (first, complete, revised):
+            self.assertEqual(public_studies(restored, self.now, False, view["id"]), view)
+
+    def test_comparison_never_pools_different_costs_or_settings_and_preserves_failures(self):
+        def publish():
+            key, _, _ = save_study(self.db, self.spec, self.grant, self.now)
+            return public_studies(self.db, self.now, False, key)
+
+        publish()
+        self.spec["conditions"].pop()
+        delta = publish()["changes"]
+        self.assertEqual((delta["no_longer_mature"], delta["excluded"]), (1, 1))
+        self.assertIn("缺少当日除权", delta["exclusions"][0]["reason"])
+        for target, key, value in ((self.spec["costs"], "buy_bps", 4),
+                                   (self.spec["evaluation"], "min_folds", 3),
+                                   (self.spec, "horizons", [2])):
+            target[key] = value
+            result = publish()
+            self.assertEqual(set(result["changes"]), {"reason"})
+            self.assertTrue(result["evaluation"]["factors"][0]["failures"])
+            self.assertFalse(result["evaluation"]["weights_changed"])
+
+    def test_condition_sources_swapped_between_days_are_not_comparable(self):
+        self.grant["sources"].append("unit-auxiliary")
+        a, b = self.spec["conditions"]
+        b["source"] = "unit-auxiliary"
+        save_study(self.db, self.spec, self.grant, self.now)
+        a["source"], b["source"] = b["source"], a["source"]
+        current, _, _ = save_study(self.db, self.spec, self.grant, self.now)
+        self.assertIn("来源", public_studies(self.db, self.now, False, current)["changes"]["reason"])
+
+    def test_invalid_predecessor_cannot_change_an_independent_current_report(self):
+        first, _, _ = save_study(self.db, self.spec, self.grant, self.now)
+        self.spec["conditions"].pop()
+        current, _, _ = save_study(self.db, self.spec, self.grant, self.now)
+        with sqlite3.connect(self.db) as con:
+            con.execute("UPDATE study_reports SET digest='invalid' WHERE id=?", (first,))
+        result = public_studies(self.db, self.now, False, current)
+        self.assertIn("完整性", result["changes"]["reason"])
+        self.assertEqual(result["outcomes"]["counts"]["mature"], 1)
+        with self.assertRaises(ValueError):
+            public_studies(self.db, self.now, False, first)
+
     def test_frozen_input_join_reuse_event_cutoff_and_backup(self):
         before = list_runs(self.db, self.now)
         self.spec["costs"]["buy_bps"] = Decimal("3.10")

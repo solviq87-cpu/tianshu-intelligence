@@ -3,6 +3,8 @@ let studyChoice, labelChoice, factorChoice, preferredHorizon;
 const maturity={mature:"已成熟",pending:"待成熟",unknown:"缺少证据"};
 const executionLabel={simulated:"可模拟",not_selected:"原判未选",blocked:"不可执行",pending:"待成熟",unknown:"无法核实"};
 const researchPct=value=>value==null?"—":signed(value);
+const studyNumber=new Intl.NumberFormat("zh-CN",{maximumSignificantDigits:4,signDisplay:"exceptZero"});
+const studyPoints=value=>value==null?"—":studyNumber.format(value)+" 个百分点";
 const studyQuote=value=>value==null?"缺证":price(value)+" 元";
 function studyLabel(row,i){
   const reasons=row.reason?`<p>${esc(row.reason)}</p>`:"";
@@ -21,20 +23,47 @@ function studyLabel(row,i){
     <small>${row.adjusted?"已核连续复权链，报价保留原价":"原价口径"} · 标签依据最晚可知 ${esc(stamp(row.known_at))}</small></details>
   </article>`;
 }
+function strategyComparison(factors){
+  const strategies=factors.filter(f=>f.group==="原规则");
+  if(!strategies.length)return '<p class="muted">本期没有可对照的原策略记录。</p>';
+  return `<h3>原策略对照</h3>
+    <small>按同一窗口和模拟成本比较。净增益为命中组减去原入选等权基线。不可判定的组保留原因，不参与比较。</small>
+    ${strategies.map(f=>{
+      const usable=f.state==="可比较"&&!f.failures.length;
+      return `<details class="check">
+        <summary>${esc(f.name)} · ${esc(f.state)} · ${usable?"净增益 "+studyPoints(f.gain_pct):"查看原因"}</summary>
+        <p>原入选可模拟 ${f.executable} / ${f.eligible}　正增益窗口 ${f.positive_folds} / ${f.valid_folds} 个可比窗口</p>
+        ${usable?`<p>各窗净增益最低 ${studyPoints(f.min_gain_pct)}，最高 ${studyPoints(f.max_gain_pct)}</p>
+          <p>压力净增益 ${studyPoints(f.stress_gain_pct)}</p>`:f.failures.map(reason=>`<p>${esc(reason)}</p>`).join("")}
+      </details>`;
+    }).join("")}`;
+}
 function factorReport(f){
   return `<div class="check"><h3>${esc(f.group)} · ${esc(f.name)}　${esc(f.state)}</h3>
     <p>已知 ${f.observed} / ${f.total}　命中 ${f.hits}　原入选可模拟 ${f.executable} / ${f.eligible}</p>
-    <p>样本外净增益 ${researchPct(f.gain_pct)}　压力净增益 ${researchPct(f.stress_gain_pct)}
+    <p>样本外净增益 ${studyPoints(f.gain_pct)}　压力净增益 ${studyPoints(f.stress_gain_pct)}
     　正增益窗口 ${f.positive_folds} / ${f.valid_folds} 个可比窗口</p>
     <p>${esc(f.failures.join(" · "))}</p></div>
-    ${f.folds.map(w=>`<details class="check"><summary>测试 ${esc(w.test_start)} 至 ${esc(w.test_end)}　${w.failures.length?"不可判定":researchPct(w.gain_pct)}</summary>
+    ${f.folds.map(w=>`<details class="check"><summary>测试 ${esc(w.test_start)} 至 ${esc(w.test_end)}　${w.failures.length?"不可判定":"净增益 "+studyPoints(w.gain_pct)}</summary>
       <p>训练 ${esc(w.train_start)} 至 ${esc(w.train_end)} · 隔离 ${w.purged} 个交易日</p>
       <p>训练命中 ${w.train_hits} / ${w.train_n}　测试命中 ${w.hits} / ${w.test_n}　迟到标签 ${w.late}</p>
       ${w.failures.length?`<p>${esc(w.failures.join(" · "))} ${esc(w.duplicate_of||"")}</p>`:
-        `<p>基线 ${researchPct(w.baseline_pct)}　命中组 ${researchPct(w.net_pct)}　剔除命中组 ${researchPct(w.without_pct)}
-       　压力成本后 ${researchPct(w.stress_pct)}</p>
+        `<p>基线 ${researchPct(w.baseline_pct)}　命中组 ${researchPct(w.net_pct)}　剔除命中组 ${researchPct(w.without_pct)}</p>
+         <p>消融差（基线减去剔除命中组后的收益）${studyPoints(w.ablation_delta_pct)}，仅作样本对照，未改组合权重。</p>
+         <p>压力成本后 ${researchPct(w.stress_pct)}　压力净增益 ${studyPoints(w.stress_gain_pct)}</p>
          ${w.lower_n!=null?`<p>下调门槛 ${w.lower_n} 条 · ${researchPct(w.lower_pct)}　上调门槛 ${w.upper_n} 条 · ${researchPct(w.upper_pct)}</p>`:""}`}
     </details>`).join("")}`;
+}
+function studyChanges(changes){
+  if(!changes)return '<p class="muted">该版本未提供样本增减依据</p>';
+  if(changes.reason)return `<p class="muted">${esc(changes.reason)}</p>`;
+  const removed=changes.exclusions.map(x=>
+    `<p>${esc(x.trade_date)} 原判 · ${x.horizon} 日 · ${x.count} 条　${esc(x.reason)}</p>`).join("");
+  return `<p>新增原判 ${changes.added_signals} 条　新成熟标签 ${changes.newly_mature} 条　转为未成熟或缺证 ${changes.no_longer_mature} 条</p>
+    <p>纳入可模拟样本 ${changes.included} 条　剔除 ${changes.excluded} 条</p>
+    ${removed?`<details class="check"><summary>查看剔除样本及原始说明</summary>${removed}</details>`:""}
+    <small>与 ${esc(stamp(changes.previous_at).slice(0,19))} 留档（原判截至 ${esc(changes.previous_end)}）按同一版本、基线和成本比较。
+    原判按信号去重，标签和模拟样本按持有期分别统计。剔除不删除原记录。</small>`;
 }
 function showResearch(area,report){
   if(report.calendar_conflict){
@@ -49,6 +78,7 @@ function showResearch(area,report){
     ${measure("成熟标签",c.mature+" / "+c.total,"待成熟 "+c.pending+" · 缺证 "+c.unknown)}
     ${measure("原入选可模拟",c.simulated+" / "+c.eligible,"不可执行 "+c.blocked+" 条")}
     ${measure("失效标签",c.invalidated,"含退市 "+c.delisted+" 条")}</div>
+    <section class="panel data-panel study"><h2>本期样本变化</h2>${studyChanges(report.changes)}</section>
     <section class="panel data-panel study">
       <div class="section-head"><h2>原判与后验</h2><label class="calendar"><select id="cohort" aria-label="原判日及持有期"></select></label></div>
       <div id="study-daily"></div><div id="study-labels"></div>
@@ -56,6 +86,7 @@ function showResearch(area,report){
     <section class="panel data-panel study">
       <div class="section-head"><h2>因子评价</h2><label class="calendar"><select id="factor" aria-label="评价因子"></select></label></div>
       <p class="muted">原判区间 ${esc(report.start_date)} 至 ${esc(report.end_date)} · 仅比较同版、同持有期的原入选等权样本</p>
+      <div id="strategy-comparison"></div>
       <div id="factor-view"></div>
       <details class="check"><summary>冻结的研究假设</summary>
         <p>收盘判定，下一交易日收盘模拟买入，买入当日不卖出。到期按收盘价模拟卖出。每个原信号和持有期单独统计，非组合实绩。</p>
@@ -93,6 +124,7 @@ function showResearch(area,report){
     };
     draw();
     const factors=e.factors.filter(f=>f.version===day.version&&f.horizon===day.horizon);
+    $("strategy-comparison").innerHTML=strategyComparison(factors);
     const key=f=>f.group+" · "+f.name;
     factor.replaceChildren(...factors.map((f,i)=>new Option(key(f),i)));
     factor.selectedIndex=Math.max(0,factors.findIndex(f=>key(f)===factorChoice));
