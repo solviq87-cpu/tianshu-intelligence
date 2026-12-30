@@ -397,8 +397,7 @@ def session_reader(db, demo, clock):
 
 def _tracked(con, now, stocks):
     """Read confirmed revisions only to prioritize an already authorized symbol."""
-    from .positions import _declarations, _present
-    from .tracking import _state, _active
+    from .positions import _active, _declarations, _present, _state
     if not _present(con):
         return set()
     changes = {}

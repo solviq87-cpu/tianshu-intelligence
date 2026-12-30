@@ -15,14 +15,11 @@ from urllib.parse import urlsplit, urlencode
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _source_id, feed_host
 from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _utc
-from .collection_state import RequestPending, _replace, decode, private_read, runtime
+from .collection_state import (BASIC, HINTS, HINT_TIMEOUT_SECONDS, RequestPending, _replace, decode,
+                               private_read, runtime)
 
 
 _TQ_URL = "http://127.0.0.1:17709/"
-HINTS = {"quote_hint": "ashareapi-quote", "breadth_hint": "ashareapi-changedist"}
-_HINT_TIMEOUT_SECONDS = 1
-HINT_WINDOW = timedelta(seconds=_HINT_TIMEOUT_SECONDS, milliseconds=250)  # include journal writes
-BASIC = {"akshare-spot-em": "eastmoney", "tdx-tq-pricevol": "tdx"}
 _SPOT = {"eastmoney-clist": "eastmoney", "tencent-quote": "tencent", "sina-quote": "sina", **BASIC}
 _DAY = {"tdx-tq-day": "tdx", "akshare-day-em": "eastmoney"}
 _TQ = {"tdx-tq-pricevol", "tdx-tq-day"}
@@ -468,7 +465,7 @@ class Reader:
         _check(sent < end, "取数前授权已到期")
         timeout = min(plan["timeout_ms"]/1000, (end - sent).total_seconds())
         if hint:
-            timeout = min(_HINT_TIMEOUT_SECONDS, timeout)
+            timeout = min(HINT_TIMEOUT_SECONDS, timeout)
         # Only switch when a whole leg is unavailable. Never retry a local
         # journal failure, invalid document or conflicting price via another source.
         failure = delay = None

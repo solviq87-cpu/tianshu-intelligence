@@ -295,16 +295,26 @@ class CollectionTests(TestCase):
         from tools.verify_daily import _source_id
 
         groups = {"eastmoney": ("stock_zh_a_hist", "stock_zh_a_hist_em", "akshare.stock_zh_a_spot_em",
+                                "stock_individual_fund_flow", "ak.stock_individual_fund_flow_rank()",
+                                "stock_concept_fund_flow_hist", "stock_main_fund_flow", "stock_market_fund_flow",
+                                "stock_sector_fund_flow_hist", "stock_sector_fund_flow_rank",
+                                "stock_sector_fund_flow_summary", "index_zh_daily_em", "stock_em_ggcg",
                                 "ak.stock_zh_a_hist_min_em", "stock_changes_em", "stock_zt_pool_em",
                                 "stock_board_industry_name_em", "akshare.stock_zh_a_spot_em()",
                                 "akshare.stock.quote.stock_hist_em.stock_zh_a_hist_em",
                                 "stock_zh_a_hist_em()", "akshare-spot-em", "akshare-day-em", "eastmoney-clist"),
-                  "sina": ("stock_zh_a_spot_sina", "stock_zh_a_spot", "stock_zh_a_minute"),
+                  "sina": ("stock_zh_a_spot_sina", "stock_zh_a_spot", "stock_zh_a_minute",
+                           "stock_zh_kcb_spot", "stock_zh_kcb_daily", "stock_zh_index_daily", "index_zh_spot_sina"),
+                  "sse": ("stock_sse_deal_daily", "stock_deal_daily_sse"),
+                  "szse": ("stock_szse_summary", "stock_summary_szse"),
+                  "cninfo": ("stock_hold_change_cninfo", "stock_share_change_all_cninfo"),
                   "tdx": ("tdx-tq", "tqcenter", "tq.get_pricevol", "tqcenter.tq.get_market_snapshot",
                           "TQ", "tqcenter.get_market_data", "tq.get_market_data()", "tq.get_pricevol()", "tdx-tq-day"),
-                  "fuyao.aicubes.cn": ("stock_fund_flow_individual_ths", "stock_fund_flow_concept_ths",
+                  "fuyao.aicubes.cn": ("stock_fund_flow_individual", "stock_fund_flow_big_deal",
+                                       "stock_fund_flow_concept", "stock_fund_flow_industry",
+                                       "stock_fund_flow_individual_ths", "stock_fund_flow_concept_ths",
                                        "stock_fund_flow_big_deal_ths", "akshare.stock_fund_flow_industry_ths()"),
-                  "tencent": ("stock_zh_a_spot_tx",), "xueqiu": ("stock_individual_spot_xq",)}
+                  "tencent": ("stock_zh_a_spot_tx", "stock_zh_a_tick_tx_js"), "xueqiu": ("stock_individual_spot_xq",)}
         routes = self.plan["routes"]
         for provider, aliases in groups.items():
             self.plan["sources"].extend((provider, *aliases))
@@ -317,6 +327,19 @@ class CollectionTests(TestCase):
         with patch.dict(routes["daily"], upstream="stock_zh_a_hist_em"), patch.dict(
                 routes["reference"], upstream="stock_zh_a_spot_sina"):
             validate(self.plan)
+
+    def test_pre_rename_fund_budgets_keep_the_two_providers_separate_after_restart(self):
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        reader.state["budgets"] = {
+            "stock_individual_fund_flow": dict(count=5, last=self.at.isoformat()),
+            "ak.stock_fund_flow_individual_hist_em": dict(count=2, last=self.at.isoformat()),
+            "stock_fund_flow_individual": dict(count=3, paused=True),
+            "data.10jqka.com.cn": dict(count=6),
+        }
+        reader.save()
+        saved = Reader(self.db, self.plan, lambda: self.at).state["budgets"]
+        self.assertEqual(saved, {"eastmoney": dict(count=7, last=self.at.isoformat()),
+                                 "fuyao.aicubes.cn": dict(count=9, paused=True)})
 
     def test_same_upstream_interval_waits_without_spending_backup(self):
         self.enable_backup("daily")

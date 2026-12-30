@@ -11,8 +11,7 @@ import stat
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, _reject_constant, _source_id, _unique_object
-from .collection import HINT_WINDOW
-from .collection_state import RequestPending
+from .collection_state import BASIC, HINT_WINDOW, RequestPending
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, _text
 from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source, _priority,
@@ -42,7 +41,6 @@ def _routes(policy, permit):
            and all(policy[k] == permit[k] for k in ("trade_date", "batch_id")),
            "本机刷新需要同批授权、明确的超时、退避、熔断及探针预算")
     if "basic" in policy:
-        from .collection import BASIC
         item = policy["basic"]
         _check(item.keys() == {"format", "version", "valid_seconds"} and item["format"] in BASIC
                and BASIC[item["format"]] == _source_id(policy["primary"]["upstream"])

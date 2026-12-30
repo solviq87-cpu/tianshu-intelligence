@@ -1,6 +1,7 @@
 """Private files and deferrals shared by the scheduler's reader and its adapters."""
 
 from contextlib import suppress
+from datetime import timedelta
 from decimal import Decimal
 import json
 import os
@@ -10,6 +11,13 @@ from tempfile import NamedTemporaryFile
 
 from tools.verify_daily import _reject_constant, _unique_object
 from .facts import _check
+
+
+# Shared wire contracts must not pull the active scheduler into archive readers.
+BASIC = {"akshare-spot-em": "eastmoney", "tdx-tq-pricevol": "tdx"}
+HINTS = {"quote_hint": "ashareapi-quote", "breadth_hint": "ashareapi-changedist"}
+HINT_TIMEOUT_SECONDS = 1
+HINT_WINDOW = timedelta(seconds=HINT_TIMEOUT_SECONDS, milliseconds=250)  # include journal writes
 
 
 def decode(raw):

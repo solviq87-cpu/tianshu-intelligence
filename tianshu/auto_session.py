@@ -4,7 +4,7 @@ from functools import partial
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from .collection import BASIC, HINTS, HINT_WINDOW
+from .collection_state import BASIC, HINTS, HINT_WINDOW
 from .facts import _check, _fingerprint, _utc
 from .operations import _read, writer
 from .refresh import _latest, refresh_source

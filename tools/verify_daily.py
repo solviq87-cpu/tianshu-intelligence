@@ -198,13 +198,25 @@ def _source_id(value):
     # known pre-rename spellings without treating every AKShare feed alike.
     function = host.removesuffix("()")
     api = function.rsplit(".", 1)[-1] if function.startswith(("akshare.", "ak.")) else function
-    if api == "stock_zh_a_hist":
+    # In the 1.20.45 rename table the two word orders refer to different
+    # providers. Persisted budgets and raw evidence may still use either.
+    if api in {"stock_zh_a_hist", "stock_individual_fund_flow", "stock_individual_fund_flow_rank",
+               "stock_concept_fund_flow_hist", "stock_main_fund_flow", "stock_market_fund_flow",
+               "stock_sector_fund_flow_hist", "stock_sector_fund_flow_rank", "stock_sector_fund_flow_summary"}:
         return "eastmoney"
-    if api in ("stock_zh_a_spot", "stock_zh_a_minute", "stock_zh_a_daily"):
+    if api in {"stock_fund_flow_individual", "stock_fund_flow_concept",
+               "stock_fund_flow_industry", "stock_fund_flow_big_deal"}:
+        return "fuyao.aicubes.cn"
+    if api in {"stock_zh_a_spot", "stock_zh_a_minute", "stock_zh_a_daily", "stock_zh_a_cdr_daily",
+               "stock_zh_kcb_spot", "stock_zh_kcb_daily", "stock_zh_index_daily", "stock_zh_index_spot"}:
         return "sina"
-    if re.fullmatch(r"stock_[a-z0-9_]+_(em|sina|tx|xq|ths)", api):
-        return {"em": "eastmoney", "tx": "tencent", "sina": "sina", "xq": "xueqiu",
-                "ths": "fuyao.aicubes.cn"}[api.rsplit("_", 1)[-1]]
+    if api == "stock_zh_a_tick_tx_js":
+        return "tencent"
+    match = (re.fullmatch(r"(?:stock|index)_[a-z0-9_]+_(em|sina|tx|xq|ths|sse|szse|cninfo)", api)
+             or re.fullmatch(r"stock_(em|sina|sse|szse)_[a-z0-9_]+", api))
+    if match:
+        tag = match.group(1)
+        return {"em": "eastmoney", "tx": "tencent", "xq": "xueqiu", "ths": "fuyao.aicubes.cn"}.get(tag, tag)
     if re.fullmatch(r"(?:tqcenter(?:\.tq)?|tq)\.(?:get_[a-z0-9_]+|subscribe_hq|refresh_cache)", function):
         return "tdx"
     if host in _IDENTITIES:

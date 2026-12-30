@@ -3,7 +3,7 @@
 from contracts.observation import parse_timestamp
 from .journal import _checked_runs, _transaction, _utc, daily_deadline
 from .facts import _canonical, _check, _fingerprint
-from .positions import _PARTS, _declarations, _present, _validate, _values, crossings
+from .positions import _PARTS, _active, _declarations, _present, _state, _validate, _values, crossings
 
 _STATUS = {"eligible": "入选", "observe": "观察", "blocked": "风险拦截", "no_match": "未入选"}
 
@@ -41,29 +41,6 @@ def _changes(con, quotes):
         _bind(data, quotes)
         history.setdefault((data["mode"], data["entity_id"]), []).append(data)
     return history
-
-
-def _state(changes, at, name=None):
-    """Independent revisions allow unwatching without discarding a holding."""
-    state = {}
-    for data in changes:
-        if data["recorded_at"] <= at:
-            for part in _PARTS.intersection(data):
-                state[part] = data
-    # Select the latest revision of each part before checking the name.
-    # Filtering the history first could revive an old price alert after removal.
-    if name is not None:
-        return {part: data for part, data in state.items() if data["name"] == name}
-    return state
-
-
-def _active(state):
-    if state.get("watch", {}).get("watch", {}).get("active"):
-        return state["watch"]
-    pos = state.get("position")
-    if pos and pos["position"]["status"] != "closed":
-        return pos
-    return None
 
 
 def save_tracking(db, data, now, *, demo=False):
