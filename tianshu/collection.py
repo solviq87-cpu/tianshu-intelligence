@@ -1,11 +1,9 @@
 """One private, opt-in JSON reader. No discovery, redirects or ambient credentials."""
 from contextlib import suppress
 from datetime import timedelta
-from decimal import Decimal
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 from itertools import combinations
-import json
 from posixpath import normpath
 import socket
 from threading import Timer
@@ -13,14 +11,9 @@ from time import monotonic
 from urllib.parse import urlsplit, urlencode
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, _reject_constant, _source_id, _unique_object
+from tools.verify_daily import CHINA, _source_id
 from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _utc
-from .collection_state import RequestPending, _replace, private_read, runtime
-
-
-def decode(raw):
-    return json.loads(raw.decode("utf-8"), parse_float=Decimal, parse_constant=_reject_constant,
-                      object_pairs_hook=_unique_object)
+from .collection_state import RequestPending, _replace, decode, private_read, runtime
 
 
 def _endpoint(route, sources):
