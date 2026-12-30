@@ -1,9 +1,9 @@
 """Research hypotheses. No influence on the daily score or signal authority.
 
 Predicates audited against V6_BO at 9afcee50a5de318aa48b6bfa10e152120ec534f1:
-strategies/{research36,research-playbooks,extended-factor-pack}.json,
+strategies/{research36,research-playbooks,extended-factor-pack,public-research-factors}.json,
 src/strategy/{research36,historical-indicators,research36-observation,
-research-playbook-engine,extended-factor-engine}.js.
+research-playbook-engine,extended-factor-engine,public-factor-features}.js.
 """
 
 from datetime import timedelta
@@ -469,6 +469,64 @@ _PLAYBOOK_RISKS = {
     "炸板回封": "高风险，分项评分不能替代分时回封过程",
     "板块龙头共振": "高风险，题材可能迅速退潮", "资金持续性": "注意资金统计口径差异",
 }
+
+
+def public_observations(bars):
+    """Twenty changes on 21 complete bars already matched to one comparable basis.
+
+    These measurements have no approved direction, threshold or score. All five
+    are invariant to constant price and share scaling. Turnover stays in CNY.
+    """
+    if len(bars) != 21 or any(b["action"] != "none" or not b["volume"] for b in bars):
+        return dict(reason="需要连续 21 个交易日的完整同口径量价，逐日核对权益事件。")
+    prices = [b["close"] for b in bars]
+    shares = [b["volume"] for b in bars]
+    cash = [b["amount"] for b in bars[1:]]
+    returns = [p / q - 1 for p, q in zip(prices[1:], prices)]
+    relatives = [v / u for v, u in zip(shares[1:], shares)]
+    weighted = [abs(r) * v for r, v in zip(returns, shares[1:])]
+
+    def balance(levels):
+        distance = sum(abs(q - p) for p, q in zip(levels, levels[1:]))
+        return (levels[-1] - levels[0]) / distance if distance else None
+
+    def decimal(x):
+        return Decimal(x.numerator) / x.denominator
+
+    values = []
+
+    def add(key, name, value, reason, unit="比值"):
+        if isinstance(value, Fraction):
+            value = decimal(value)
+        values.append(dict(key=key, name=name, unit=unit,
+                           value=format(value, ".16g") if value is not None else None,
+                           reason=reason if value is None else None))
+
+    with localcontext(Context(prec=50)):
+        correlation = dispersion = illiquidity = None
+        # Check exact ratios before logarithms. Equal inputs otherwise leave
+        # small rounding residuals that look like real cross-movement.
+        if len(set(returns)) > 1 and len(set(relatives)) > 1:
+            center = sum(returns) / 20
+            x = [decimal(v - center) for v in returns]
+            logs = [decimal(1 + v).ln() for v in relatives]
+            mean_log = sum(logs) / 20
+            y = [v - mean_log for v in logs]
+            norm = (sum(v*v for v in x) * sum(v*v for v in y)).sqrt()
+            if norm:
+                raw = sum(a*b for a, b in zip(x, y)) / norm
+                correlation = min(Decimal(1), max(Decimal(-1), raw))
+        average = sum(weighted) / 20
+        if average:
+            dispersion = decimal(sum((w / average - 1)**2 for w in weighted) / 19).sqrt()
+        if all(a and a > 0 for a in cash):
+            illiquidity = sum(abs(r) / a for r, a in zip(returns, cash)) / 20
+        add("qlib_cord20", "收益与量变相关", correlation, "收益率或相邻成交量比无变化", "相关系数")
+        add("qlib_vsumd20", "成交量增减平衡", balance(shares), "成交量无变化")
+        add("qlib_wvma20", "量加权绝对收益离散度", dispersion, "量加权绝对收益均值为零")
+        add("amihud_illiq20_rmb", "人民币成交额非流动性", illiquidity, "缺实际人民币成交额", "每元")
+        add("qlib_sumd20", "有向价格路径效率", balance(prices), "价格路径长度为零")
+    return dict(first_date=bars[0]["trade_date"], last_date=bars[-1]["trade_date"], values=values)
 
 
 def _playbooks(row, bars, technical, proofs, day, streak):

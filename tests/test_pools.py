@@ -57,6 +57,38 @@ def packet(field, value, unit, observed=SOURCE):
 
 
 class DailyPools(TestCase):
+    def test_raw_public_factors_separate_zero_readings_from_undefined_values(self):
+        from tianshu.daily_patterns import _bars
+        from tianshu.research_rules import public_observations
+        from contracts.observation import parse_timestamp
+
+        def values(entries):
+            row = analyzed(entries)
+            bars = _bars(entries, row, DAY, parse_timestamp(CUT))
+            return {v["key"]: v["value"] for v in public_observations(bars)["values"]}
+
+        entries = candles(21)
+        entries[0]["amount"] = None
+        flat = values(entries)
+        self.assertEqual(flat.pop("amihud_illiq20_rmb"), "0")
+        self.assertEqual(set(flat.values()), {None})
+        for i, item in enumerate(entries):
+            item.update(close="10.1" if i % 2 else "10", volume=2**i)
+        # Constant volume relatives differ from a constant level.
+        changed = values(entries)
+        self.assertIsNone(changed["qlib_cord20"])
+        self.assertEqual(changed["qlib_vsumd20"], "1")
+        self.assertEqual(changed["qlib_sumd20"], "0")
+        for i, item in enumerate(entries):
+            item["volume"] = 10_000 + 100*(i % 2)
+        alternate = values(entries)
+        self.assertEqual(alternate["qlib_vsumd20"], "0")
+        self.assertEqual(D(alternate["qlib_cord20"]), 1)
+        entries[2]["volume"] = 0
+        for incomplete in (entries, entries[1:]):
+            normalized = _bars(incomplete, analyzed(incomplete), DAY, parse_timestamp(CUT))
+            self.assertIn("reason", public_observations(normalized))
+
     def test_three_playbooks_and_their_similar_36_rules_have_distinct_boundaries(self):
         def replay(prices, size):
             bars = candles(len(prices))

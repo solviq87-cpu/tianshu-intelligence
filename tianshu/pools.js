@@ -18,6 +18,16 @@ function extendedEvidence(e){
     ${e.values.map(v=>`<div class="check"><b>${esc(v.name)}</b><span>${esc(v.score)} 分 · 权重 ${esc(v.weight)}</span></div>`).join("")}
     ${e.missing.length?`<p class="muted">缺证或过期 · ${esc(e.missing.join("、"))}</p>`:""}</details>`;
 }
+function dailyMeasurements(m){
+  if(!m)return "";
+  if(m.reason)return `<p class="muted">20 日研究量值 · ${esc(m.reason)}</p>`;
+  return `<details class="proof-group"><summary class="section-head"><b>20 日研究量值</b>
+    <span>${m.values.filter(i=>i.value!==null).length} 项可计算 ${icon("down")}</span></summary>
+    <p>${esc(m.first_date)} 至 ${esc(m.last_date)} · 同口径日线的 20 次变化。方向未验证，不参与选股或调权。</p>
+    ${m.values.map(i=>`<div class="check"><b>${esc(i.name)}</b>
+      <span>${i.value===null?esc(i.reason):esc(i.value)+" · "+esc(i.unit)}</span></div>`).join("")}
+    <p class="muted">成交量增减不代表资金净流向。非流动性按实际人民币成交额计算。</p></details>`;
+}
 function renderPools(area,data){
   const batch=run;
   if(!data){
@@ -73,6 +83,7 @@ function renderPools(area,data){
         ${entry.up3_pct!=null?`<small>次日收涨至少 3% 的独立估计 ${esc(entry.up3_pct)}%</small>`:""}
         <p class="muted">逐股估计不授予入选资格，名单须另核同批全量结果。</p></details>`).join("")}
       ${extendedEvidence(proof.extended)}
+      ${dailyMeasurements(proof.research_values)}
       ${groups.map(group=>{
         const tests=facts.filter(t=>t.group===group),known=tests.filter(t=>t.hit!==null).length;
         const n=tests.filter(t=>t.hit).length;

@@ -130,6 +130,8 @@ def _samples(con, spec, through, instant):
                 _check(all(row[k] == detail[k] for k in ("signal_id", "snapshot_id")),
                        "选股分项与原信号不匹配")
                 row["patterns"] = detail["patterns"]
+                if values := detail.get("research_values", {}).get("values"):
+                    row["research_values"] = values
             evidence.update(pool_version=details["version"], pool_digest=pool[1])
         inputs.append(evidence)
         runs.append(run)

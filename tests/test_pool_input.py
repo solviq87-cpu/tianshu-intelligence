@@ -92,6 +92,35 @@ def stock_packet(stock, **fields):
     return dict(bar, payload=dict(proof, **fields))
 
 
+def public_window():
+    """Fabricated continuous OHLCV, with a separate cash amount and no corporate actions."""
+    days = [DAY]
+    for _ in range(20):
+        days.append(_previous(days[-1]))
+    prior = 10
+    for i, day in enumerate(reversed(days)):
+        data, ref, permit = record(day)
+        stock, = data["evidence"]
+        entity = stock["entity_id"]
+        close = Decimal(1000 + i*13 % 41) / 100
+        shares = 1_000_000 + (i*i % 17) * 50_000
+        ref["closes"][entity] = close
+        ref["reference_closes"][entity] = prior
+        data["observations"][0]["payload"].update(close_cny_unadjusted=close, reference_close_cny=prior)
+        data["market"]["breadth"]["payload"].update(qualified_up=int(close > prior),
+            qualified_down=int(close < prior), qualified_flat=int(close == prior))
+        bar = stock["bar"]["payload"]
+        for k in ("limit_pct", "lower_limit", "upper_limit"):
+            del bar[k]
+        bar.update(close=close, volume=shares)
+        stock.update(amount=shares * 102 // 10,
+                     adjustment=stock_packet(stock, method="cumulative_ratio", factor=1, base_date=days[-1],
+                        previous_trade_date=_previous(day), covered_through=day, reference_close_cny=prior,
+                        action="none"))
+        yield data, ref, permit
+        prior = close
+
+
 def research_packet(stock, field, value, unit):
     return stock_packet(stock, field=field, value=value, unit=unit,
                         observed_at=stock["bar"]["source_time"], recorded_at=stock["known_at"])
@@ -240,6 +269,91 @@ class PoolInputTests(TestCase):
         for day in reversed(days):
             data, ref, permit = research_record(day, **options)
             save(self.db, analyze(data, ref, NOW, permit, db=self.db), NOW)
+
+    def test_public_measurements_are_frozen_from_one_unbroken_price_and_volume_basis(self):
+        import math
+        import statistics
+        from tests.test_study import study_fixture
+        from tianshu.study import public_studies, save_study
+
+        inputs = list(public_window())
+        prices, shares, amounts = [], [], []
+        for i, (data, ref, permit) in enumerate(inputs):
+            if i == 20:
+                backup(self.db, self.db.with_name("twenty.db"))
+            stock, = data["evidence"]
+            prices.append(float(stock["bar"]["payload"]["close"]))
+            shares.append(stock["bar"]["payload"]["volume"])
+            amounts.append(stock["amount"])
+            run = analyze(data, ref, NOW, permit, db=self.db)
+            save(self.db, run, NOW)
+            row, = run["rows"]
+            pool = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
+            measures = pool["rows"][0]["research_values"]
+            if i < 20:
+                self.assertIn("不足", measures["reason"])
+        returns = [b/a-1 for a, b in zip(prices, prices[1:])]
+        logs = [math.log1p(b/a) for a, b in zip(shares, shares[1:])]
+        weighted = [abs(r)*v for r, v in zip(returns, shares[1:])]
+        expected = dict(
+            qlib_cord20=statistics.correlation(returns, logs),
+            qlib_vsumd20=(shares[-1]-shares[0])/sum(abs(b-a) for a,b in zip(shares,shares[1:])),
+            qlib_wvma20=statistics.stdev(weighted)/statistics.mean(weighted),
+            amihud_illiq20_rmb=statistics.mean(abs(r)/v for r, v in zip(returns, amounts[1:])),
+            qlib_sumd20=(prices[-1]-prices[0])/sum(abs(b-a) for a,b in zip(prices,prices[1:])))
+        self.assertEqual(measures["last_date"], DAY)
+        self.assertEqual(measures["first_date"], inputs[0][0]["market"]["trade_date"])
+        self.assertEqual(set(expected), {x["key"] for x in measures["values"]})
+        for x in measures["values"]:
+            self.assertTrue(math.isclose(float(x["value"]), expected[x["key"]], rel_tol=1e-12), x)
+        _, spec, grant = study_fixture()
+        spec.update(start_date=DAY, end_date=DAY, horizons=[1], conditions=[])
+        spec["calendar"].update(known_at=ref["as_of"], days={DAY: True})
+        grant.update(start_date=DAY, through_date=DAY, valid_until=permit["valid_until"])
+        key, _, _ = save_study(self.db, spec, grant, NOW)
+        report = public_studies(self.db, NOW, False, key)
+        day, = report["evaluation"]["daily"]
+        self.assertEqual(day["measurement_coverage"], [
+            dict(name=v["name"], measured=1, mature=0, executable=0) for v in measures["values"]])
+        self.assertFalse(report["evaluation"]["weights_changed"])
+        self.assertEqual(verify_archive(self.db)["runs"], 21)
+
+        for case in ("no-adjustment", "dividend", "factor", "provider", "upstream", "amount", "late"):
+            with self.subTest(case=case):
+                db = self.db.with_name(case + ".db")
+                backup(self.db.with_name("twenty.db"), db)
+                data, ref, permit = deepcopy(inputs[-1])
+                stock, = data["evidence"]
+                if case == "no-adjustment":
+                    del stock["adjustment"]
+                elif case == "dividend":
+                    stock["adjustment"]["payload"]["action"] = "dividend"
+                elif case == "factor":
+                    stock["adjustment"]["payload"]["factor"] = 2
+                elif case == "provider":
+                    stock["bar"]["source"] = "unit-local"
+                elif case == "upstream":
+                    stock["bar"]["payload"]["upstream"] = "unit-local"
+                elif case == "amount":
+                    del stock["amount"]
+                else:
+                    stock["adjustment"]["payload"]["known_at"] = DAY + "T15:08:00.001+08:00"
+                    with self.assertRaisesRegex(ValueError, "时点"):
+                        analyze(data, ref, NOW, permit, db=db)
+                    continue
+                run = analyze(data, ref, NOW, permit, db=db)
+                save(db, run, NOW)
+                new, = run["rows"]
+                proof = public_pools(db, NOW, False, new["signal_id"], new["snapshot_id"])["rows"][0]
+                if case == "amount":
+                    values = proof["research_values"]["values"]
+                    self.assertEqual([x["key"] for x in values if x["value"] is None], ["amihud_illiq20_rmb"])
+                    self.assertEqual([v["value"] for v in values if v["value"] is not None],
+                        [v["value"] for v in measures["values"] if v["key"] != "amihud_illiq20_rmb"])
+                else:
+                    self.assertIn("口径", proof["research_values"]["reason"])
+                    for field in ("signal_id", "rules", "risk", "status"):
+                        self.assertEqual(new[field], row[field])
 
     def test_playbooks_are_observations_in_the_original_pool_review_and_study_only(self):
         from tests.test_study import study_fixture

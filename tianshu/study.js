@@ -107,7 +107,11 @@ function showResearch(area,report){
     if(event)studyChoice=report.id;
     if(studyChoice===report.id)labelChoice=selected;
     $("study-daily").innerHTML=`<p>${esc(day.summary)}</p><p class="muted">成熟 ${day.mature} / ${day.total}，原入选可模拟 ${day.executable} / ${day.eligible}
-      　等权净收益 ${researchPct(day.net_pct)}　压力情形 ${researchPct(day.stress_pct)}</p>`;
+      　等权净收益 ${researchPct(day.net_pct)}　压力情形 ${researchPct(day.stress_pct)}</p>
+      ${day.measurement_coverage?`<details class="check"><summary>20 日研究量值 · 样本覆盖</summary>
+        <p>逐项列出有值样本、其中已成熟及原入选可模拟的数量。方向未验证，不计为命中。</p>
+        ${day.measurement_coverage.map(c=>`<p>${esc(c.name)} · 有值 ${c.measured} / ${day.total}
+          · 成熟 ${c.mature} · 可模拟 ${c.executable}</p>`).join("")}</details>`:""}`;
     const labels=o.rows.filter(r=>dayKey(r)===selected);
     const box=$("study-labels");
     let limit=60;

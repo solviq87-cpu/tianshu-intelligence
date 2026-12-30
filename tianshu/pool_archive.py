@@ -12,6 +12,7 @@ import re
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close, _quote_number, normalized_id
 from .batch import _read as read_archive
+from .chart_evidence import _visible
 from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous, snapshotter
 from .journal import _checked_runs, _transaction, _utc
 from .pool_filters import RELAY_FIELDS, _board, scan_prefilter
@@ -34,7 +35,7 @@ from .session import MOMENTUM_FIELDS
 from .session_receipt import _decode, reconcile_preseal, reconcile_screen
 from .wash_pool import WASH_POOL_FIELDS, wash_pool_projection
 from .wash import WASH_FIELDS, wash_evidence
-from .research_rules import extended_observations, research_evidence, research_start
+from .research_rules import extended_observations, public_observations, research_evidence, research_start
 
 
 _FIELDS = {
@@ -372,7 +373,23 @@ def _research_window(history, samples, entity):
     return dict(main_inflows=flows[::-1], shanghai_closes=closes[::-1])
 
 
-def _bar_source(con, run_id, *, research=False):
+def _research_basis(run, row, ref, ev):
+    """Identify a uniform, action-free window without inventing split-adjusted volume."""
+    adj = row.get("adjustment")
+    if (not adj or adj["action"] != "none" or adj["trade_date"] != run["trade_date"]
+            or not _visible(run, adj) or "adjustment" not in ev):
+        return None
+    origin = ref.get("quote_origin", {})
+    quote = origin.get("origins", {}).get(row["entity_id"], origin)
+    bar = ev.get("bar", {})
+    # Dataset identity is private. The pool exposes only the window and the
+    # measurements, never provider identifiers, upstreams or evidence paths.
+    return (run["version"], row.get("quote_source", run["source"]), quote.get("upstream"),
+            bar.get("source"), bar.get("payload", {}).get("upstream"), ev["source"],
+            ev["adjustment"]["source"], adj["series"], Decimal(adj["factor"]))
+
+
+def _bar_source(con, run_id, *, research=False, measurements=False):
     """Get the identity from the frozen decision, including for old unnamed bars."""
     record = con.execute("SELECT frozen,digest FROM pool_batches WHERE run_id=?", (run_id,)).fetchone()
     _check(bool(record), "日线来源批次缺失")
@@ -385,22 +402,28 @@ def _bar_source(con, run_id, *, research=False):
         _check(all(not name or master["securities"][entity]["name"] == name
                    for entity, (name, _, _) in stocks.items()), "历史判定名称与当时证券名册冲突")
     observations = None
-    if research and source.get("frozen_inputs"):
-        _, data = json.loads(source["frozen_inputs"], parse_float=Decimal)
-        observations = _research_observations(data["market"], source["as_of"])
-        if observations[0] or observations[1]:
+    bases = {}
+    adjusted = measurements and any("adjustment" in r for r in source["rows"])
+    if (research or adjusted) and source.get("frozen_inputs"):
+        ref, data = json.loads(source["frozen_inputs"], parse_float=Decimal)
+        if research:
+            observations = _research_observations(data["market"], source["as_of"])
+        if adjusted or observations and any(observations):
             snapshot = snapshotter(data["market"])
             quotes = {i["entity_id"]: i for i in data["observations"]}
             evidence = {i["entity_id"]: i for i in data["evidence"]}
             for row in source["rows"]:
                 key = row["entity_id"]
                 _check(snapshot(quotes[key], evidence[key], row.get("derived")) == row["snapshot_id"],
-                       "历史资金或指数与当日原判不符")
+                       "历史资金或指数、量价与当日原判不符")
+                if "adjustment" in row:
+                    bases[key] = _research_basis(source, row, ref, evidence[key])
     return (source["mode"], source["trade_date"], _utc(source["as_of"]),
-            _utc(source.get("verified_at", source["as_of"])), stocks, observations, source.get("authorization_until"))
+            _utc(source.get("verified_at", source["as_of"])), stocks, observations, source.get("authorization_until"),
+            bases)
 
 
-def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at=None):
+def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at=None, bases=None):
     """Take only the contiguous suffix matching the current identity and reference chain."""
     result = []
     # Share compact identity indexes within one closing batch or live scan.
@@ -421,8 +444,9 @@ def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at
         if Decimal(prior["close"]) != Decimal(price):
             break
         if run_id not in sources:
-            sources[run_id] = _bar_source(con, run_id, research=samples is not None and len(result) < 60)
-        mode, date_key, stamp, verified_at, stocks, study, until = sources[run_id]
+            sources[run_id] = _bar_source(con, run_id, research=samples is not None and len(result) < 60,
+                                          measurements=bases is not None and len(bases) < 21)
+        mode, date_key, stamp, verified_at, stocks, study, until, prior_bases = sources[run_id]
         _check((mode, date_key, stamp) == (run["mode"], previous, as_of)
                and (prior["entity_id"], prior["trade_date"], _utc(prior["as_of"])) == (entity, previous, as_of)
                and entity in stocks and stocks[entity][1] == prior["snapshot_id"], "历史行情与原判证券或快照不符")
@@ -431,6 +455,8 @@ def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at
             break
         if samples is not None and len(samples) < 61:
             samples.append(study or (None, {}))
+        if bases is not None and len(bases) < 21:
+            bases.append(prior_bases.get(entity))
         declared = stocks[entity][2]
         if mode == "daily":
             prior["authorization_until"] = _utc(until)
@@ -538,7 +564,7 @@ def capture_pools(con, run_id, run, session, instant):
         return run
     try:
         _schema(con)
-        _, data = json.loads(run["frozen_inputs"], parse_float=Decimal)
+        ref, data = json.loads(run["frozen_inputs"], parse_float=Decimal)
         quotes = {q["entity_id"]: q for q in data["observations"]}
         evidence = {x["entity_id"]: x for x in data["evidence"]}
         readings = {r["entity_id"]: r for r in session["rows"]} if session else {}
@@ -583,7 +609,8 @@ def capture_pools(con, run_id, run, session, instant):
             bar = _bar_for(row, quotes[entity])
             current = _bar(run, row, bar)
             comparisons = [study] if study[0] or study[1] else None
-            window = prior_bars(con, run, row, sources=sources, samples=comparisons,
+            bases = [_research_basis(run, row, ref, ev)]
+            window = prior_bars(con, run, row, sources=sources, samples=comparisons, bases=bases,
                                 access_at=instant) + [current] if current else []
             if "derived" in row:
                 _, proof = _volume(run, row, window)
@@ -635,6 +662,14 @@ def capture_pools(con, run_id, run, session, instant):
                                 patterns=patterns, scan=scan_prefilter(row, window, features, **time)))
             if extended := extended_observations(features["research"], run["trade_date"], cutoff):
                 details[-1]["extended"] = extended
+            if len(window) >= 21 or "adjustment" in row:
+                if len(window) < 21:
+                    observed = dict(reason="同股连续日线不足 21 个交易日。")
+                elif None in bases or len(set(bases)) != 1:
+                    observed = dict(reason="量价来源或复权依据不齐、口径变化或存在权益事件，暂停比较。")
+                else:
+                    observed = public_observations(_bars(window[-21:], row, run["trade_date"], cutoff))
+                details[-1]["research_values"] = observed
             if reading and reading.get("intraday_signals"):
                 details[-1]["intraday_signals"] = reading["intraday_signals"]
             if "wash" in features:
