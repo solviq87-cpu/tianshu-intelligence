@@ -118,6 +118,21 @@ def _fingerprint(obj):
     return sha256(_canonical(obj).encode()).hexdigest()
 
 
+def snapshotter(market):
+    """Bind observations to this market and, only when used, earlier evidence."""
+    suffix = ("," + _canonical(market)).encode()
+
+    def snapshot(original, evidence, derived=None):
+        digest = sha256(("[" + _canonical(original) + "," + _canonical(evidence)).encode())
+        digest.update(suffix)
+        if derived is not None:
+            digest.update(("," + _canonical(derived)).encode())
+        digest.update(b"]")
+        return digest.hexdigest()
+
+    return snapshot
+
+
 def _previous(day):
     """A missing expected weekday must break the series. Never fill a price gap."""
     prev = date.fromisoformat(day) - timedelta(days=1)

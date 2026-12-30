@@ -3,7 +3,7 @@ from decimal import Decimal
 import json
 
 from tools.verify_daily import _exchange_close, _price
-from .pipeline import snapshotter
+from .facts import snapshotter
 
 
 def _source(name):
@@ -61,7 +61,7 @@ def _project(run, subset):
             if "origins" in check:
                 row["benchmark_clock"]["source"] = _source(check["origins"][entity]["source"])
         stock = stocks[entity]
-        if snapshot(quotes[entity], stock) != row["snapshot_id"]:
+        if snapshot(quotes[entity], stock, row.get("derived")) != row["snapshot_id"]:
             raise ValueError("证券证据与冻结快照不符")
         packet = quotes[entity]
         if "raw_close" in packet:

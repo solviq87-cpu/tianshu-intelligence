@@ -71,25 +71,64 @@ def observed_breadth(*, universe_size, qualified_observed, qualified_up, qualifi
     return Decimal.from_float(ratio).quantize(Decimal("0.01"), context=Context(prec=34, rounding=ROUND_HALF_UP))
 
 
-def _multipliers(market):
-    """Return percentages by family. Omitted families keep their full contribution."""
-    if not isinstance(market, dict):
+def observed_volume_ratio(bars, *, research=False):
+    """Today's shares / prior five sessions' mean on a validated daily window.
+
+    Same identity, session continuity and finality are checked when assembling
+    the bars. Only the old research indicator publishes a binary64 ratio.
+    """
+    if len(bars) < 6:
         return None
-    values = [market.get(field) for field in _MARKET_FIELDS]
-    if not all(map(valid_score, values)):
+    volumes = [bar.get("volume") for bar in bars[-6:]]
+    if any(value is None for value in volumes):
         return None
-    breadth, trend, volume, risk, volatility, sentiment = map(Fraction, values)
+    if any(not _valid_change(value) or not 0 <= value < 2**53 or value != int(value)
+           for value in volumes):
+        raise ValueError("量比窗口须为逐日实际成交股数")
+    total = sum(map(int, volumes[:-1]))
+    if not total:
+        return None
+    if research:
+        # historical-indicators.js rounds the mean to binary64 before division.
+        return int(volumes[-1]) / (total / 5)
+    return Fraction(5 * int(volumes[-1]), total)
+
+
+def market_regime(market):
+    """One decision for scoring and review. Multipliers are percentages."""
+    if isinstance(market, dict) and market.keys() - set(_MARKET_FIELDS):
+        raise ValueError("市场分项中存在未知或重复口径的字段")
+    missing = [label for field, label in _MARKET_FIELDS.items()
+               if not isinstance(market, dict) or not valid_score(market.get(field))]
+    if missing:
+        return dict(regime=None, attack=None, defense=None, missing=missing, multipliers=None)
+    breadth, trend, volume, risk, volatility, sentiment = (Fraction(market[k]) for k in _MARKET_FIELDS)
     attack = 28 * (breadth + trend) + 16 * (volume + sentiment) - 12 * risk
     defense = 45 * risk + 30 * volatility + 25 * (100 - breadth)
+    weights = dict.fromkeys(_RULES, 100)
+    weights["quality"] = 115
     if attack >= 6600 and defense < 4800:
-        return {"trend": 120, "momentum": 120, "breakout": 130, "quality": 90}
-    if defense >= 6000:
-        return {"trend": 65, "momentum": 55, "breakout": 45, "quality": 115}
-    if trend >= 60 and breadth >= 52:
-        return {"quality": 115, "reversal": 75}
-    if volatility >= 65 and trend < 50:
-        return {"quality": 115, "reversal": 130}
-    return {"quality": 115}
+        regime = "进攻"
+        weights.update(trend=120, momentum=120, breakout=130, quality=90)
+    elif defense >= 6000:
+        regime = "防守"
+        weights.update(trend=65, momentum=55, breakout=45)
+    elif trend >= 60 and breadth >= 52:
+        regime = "趋势"
+        weights["reversal"] = 75
+    elif volatility >= 65 and trend < 50:
+        regime = "均值回归"
+        weights["reversal"] = 130
+    else:
+        regime = "中性"
+
+    def display(value):
+        # Both inputs are already in hundredths. Round only for display.
+        n = min(10000, max(0, (value + Fraction(1, 2)) // 1))
+        return f"{n // 100}.{n % 100:02d}"
+
+    return dict(regime=regime, attack=display(attack), defense=display(defense),
+                missing=[], multipliers=weights)
 
 
 def _derive_scores(values, pct, turnover, amount_cny, volume_ratio):
@@ -113,14 +152,15 @@ def _derive_scores(values, pct, turnover, amount_cny, volume_ratio):
         values["liquidityScore"] = points
         origins["liquidityScore"] = f"（成交额 {amount_cny} 元分档）"
     if volume_ratio is not None:
-        if not (_finite(volume_ratio) and volume_ratio >= 0 and _valid_change(volume_ratio)):
+        if not (_valid_change(volume_ratio) and volume_ratio >= 0):
             raise ValueError("量比必须是口径明确的非负数值")
         measured = min(100, Fraction(volume_ratio) * 40)
+        ratio = _display(volume_ratio)
         if "volumeScore" not in values:
             values["volumeScore"] = measured
-            origins["volumeScore"] = f"（量比 {volume_ratio} × 40，上限 100）"
+            origins["volumeScore"] = f"（量比 {ratio} × 40，上限 100）"
         elif valid_score(values["volumeScore"]) and values["volumeScore"] == measured:
-            origins["volumeScore"] = f"（与量比 {volume_ratio} 折算一致）"
+            origins["volumeScore"] = f"（与量比 {ratio} 折算一致）"
         # A different direct score may have its own basis. Never use it
         # to synthesize a missing breakout score.
         if ("breakoutScore" not in values and "volumeScore" in origins
@@ -136,20 +176,22 @@ def evaluate(key: SnapshotKey, pct: Decimal | Fraction, turnover: Decimal | None
              factors: dict, market: dict, *, amount_cny=None,
              volume_ratio=None, gaps: list[str] | None = None) -> tuple[Ensemble | None, list[dict]]:
     """Inputs use percentage points. Keep complete rule evidence on partial days."""
+    return _assess(key, pct, turnover, factors, market_regime(market),
+                   amount_cny=amount_cny, volume_ratio=volume_ratio, gaps=gaps)
+
+
+def _assess(key, pct, turnover, factors, environment, *, amount_cny, volume_ratio, gaps):
+    """All securities in one batch share the same verified regime."""
     values = factors.copy() if isinstance(factors, dict) else {}
     if values.keys() - {name for _, _, rules in _RULES.values() for name, *_ in rules}:
         raise ValueError("因子中存在未知或重复口径的字段")
-    if isinstance(market, dict) and market.keys() - set(_MARKET_FIELDS):
-        raise ValueError("市场分项中存在未知或重复口径的字段")
+    multipliers = environment["multipliers"]
+    if multipliers is None and gaps is not None:
+        gaps.append("市场分项缺失或无效（" + "、".join(environment["missing"]) + "）")
     evidence = []
     contributions = []
     with localcontext(Context(prec=34, rounding=ROUND_HALF_UP)):
         origins = _derive_scores(values, pct, turnover, amount_cny, volume_ratio)
-        multipliers = _multipliers(market)
-        if multipliers is None and gaps is not None:
-            missing = [label for field, label in _MARKET_FIELDS.items()
-                       if not isinstance(market, dict) or not valid_score(market.get(field))]
-            gaps.append("市场分项缺失或无效（" + "、".join(missing) + "）")
         for family, (name, threshold, rules) in _RULES.items():
             missing = [(field, label) for field, label, *_ in rules
                        if field not in origins and not valid_score(values.get(field))]
@@ -176,7 +218,7 @@ def evaluate(key: SnapshotKey, pct: Decimal | Fraction, turnover: Decimal | None
             evidence.append(dict(name=name, hit=hit, score=score, threshold=threshold, reasons=reasons))
             if multipliers is not None:
                 # Cap before the market adjustment, round only after applying it.
-                scaled = Decimal(min(score, threshold)) * multipliers.get(family, 100) / threshold
+                scaled = Decimal(min(score, threshold)) * multipliers[family] / threshold
                 adjusted = min(Decimal(100), scaled).quantize(Decimal("0.01"))
                 contributions.append(Contribution(family, hit, adjusted))
     if (len(contributions) != len(_RULES) or not _valid_change(pct)

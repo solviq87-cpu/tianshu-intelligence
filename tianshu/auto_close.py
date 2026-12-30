@@ -120,7 +120,7 @@ def auto_close(db, permit, fetch, *, clock, required_bytes=None, decision_time=N
         ref = reference | {"as_of": decision.astimezone(CHINA).isoformat()}
         loaded = perf_counter_ns()
         try:
-            run = analyze(data, ref, now, permit)
+            run = analyze(data, ref, now, permit, db=db)
         except ValueError as exc:
             raise EvidenceConflict("收齐的原件无法通过判定，暂停本批并保留核对材料") from exc
         analyzed = perf_counter_ns()

@@ -14,6 +14,8 @@ import json
 from tests.test_frontier import SCAN, SHAPE, DAY, training
 from tests.test_workbench import fixture
 from tianshu.archive import backup, list_runs, save
+from tianshu.evidence import project_evidence
+from tianshu.operations import verify_archive
 from tianshu.pipeline import analyze, _fingerprint
 from tianshu.pool_archive import _previous, public_pools
 
@@ -48,6 +50,38 @@ def record(day=DAY, *, models=False, next_day=None):
         market["next_session"] = packet(calendar=[dict(trade_date=next_day, is_open=True)], securities={})
     if models:
         market["frontier"] = packet(universe=[entity], models={name: training(name) for name in (SCAN, SHAPE)})
+    return data, ref, permit
+
+
+def research_record(day, *, net=100, at="15:15", last=False):
+    """Fictitious packet matching the shape of an authorised closing sample."""
+    data, ref, permit = record(day)
+    stock, = data["evidence"]
+    entity = stock["entity_id"]
+    market = data["market"]
+    time = day + "T" + at + ":00+08:00"
+    ref["as_of"] = market["known_at"] = stock["known_at"] = time
+    permit["sources"].append("eastmoney")
+
+    def packet(**fields):
+        base = market["breadth"]
+        proof = {k: base["payload"][k] for k in ("entity_id", "trade_date", "batch_id")}
+        proof.update(fields, upstream="eastmoney", known_at=time, evidence_ref=_fingerprint([day, fields]))
+        return dict(base, received_time=time, payload=proof)
+
+    market["context"] = packet(indexes=[dict(name="上证综指", close=3000, prior=3000, amount_cny=None)],
+                               membership_at=ref["session_close"], sector_sizes={stock["sector"]: 1})
+    market["rotation"] = packet(previous_trade_date=None, index_roles={}, previous_streaks={},
+        memberships=[], roles=[], etfs=[], flows=[dict(scope="stock", name=entity, net_cny=net,
+                                                        estimated=True, basis="vendor-order-size-estimate")])
+    if last:
+        price = Decimal("10.6")
+        data["observations"][0]["payload"]["close_cny_unadjusted"] = ref["closes"][entity] = price
+        stock["bar"]["payload"].update(close=price, volume=2_000_000)
+        stock["amount"] = 20_000_000
+        market["breadth"]["payload"].update(qualified_up=1, qualified_flat=0)
+        for k in ("volumeScore", "breakoutScore"):
+            del stock["factors"][k]
     return data, ref, permit
 
 
@@ -176,6 +210,61 @@ class PoolInputTests(TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.db = Path(folder.name) / "daily.sqlite"
+
+    def previous(self, count, **options):
+        days = []
+        day = DAY
+        for _ in range(count):
+            day = _previous(day)
+            days.append(day)
+        for day in reversed(days):
+            data, ref, permit = research_record(day, **options)
+            save(self.db, analyze(data, ref, NOW, permit, db=self.db), NOW)
+
+    def test_local_volume_uses_the_same_decisions_as_research_and_cannot_cross_archives(self):
+        self.previous(60)
+        data, ref, permit = research_record(DAY, last=True)
+        baseline = analyze(data, ref, NOW, permit)["rows"][0]
+        self.assertEqual(baseline["status"], "observe")
+        current = analyze(data, ref, NOW, permit, db=self.db)
+        row, = current["rows"]
+        self.assertEqual(row["derived"]["volume_ratio"]["value"], "2")
+        self.assertNotEqual(row["snapshot_id"], baseline["snapshot_id"])
+        self.assertTrue(next(r for r in row["rules"] if r["name"] == "突破")["hit"])
+        self.assertEqual(row["status"], "eligible")
+        with self.assertRaisesRegex(ValueError, "量比原件"):
+            save(self.db.with_name("empty.sqlite"), current, NOW)
+        changed = deepcopy(current)
+        changed["rows"][0]["derived"]["volume_ratio"]["value"] = "3"
+        with self.assertRaisesRegex(ValueError, "快照"):
+            project_evidence(changed)
+        save(self.db, current, NOW)
+        pool = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
+        rules = {r["name"]: r for r in pool["rows"][0]["patterns"]}
+        for name in ("相对强弱RS", "资金持续性", "量价齐升"):
+            self.assertIs(rules[name]["hit"], True, rules[name])
+        self.assertEqual(verify_archive(self.db)["runs"], 61)
+        save(self.db, analyze(data, ref, NOW, permit, db=self.db), NOW)
+        data["evidence"][0]["volume_ratio"] = 3
+        with self.assertRaisesRegex(ValueError, "量比.*冲突"):
+            analyze(data, ref, NOW, permit, db=self.db)
+
+    def test_early_flows_are_not_observations_and_rename_breaks_volume_chain(self):
+        self.previous(5, at="15:09")
+        data, ref, permit = research_record(DAY, last=True)
+        stock, = data["evidence"]
+        identity = permit["master"]["securities"][stock["entity_id"]]
+        with patch.dict(stock, name="合成更名"), patch.dict(identity, name="合成更名"):
+            row, = analyze(data, ref, NOW, permit, db=self.db)["rows"]
+            self.assertNotIn("derived", row)
+            self.assertEqual(row["status"], "observe")
+        current = analyze(data, ref, NOW, permit, db=self.db)
+        save(self.db, current, NOW)
+        row, = current["rows"]
+        pool = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
+        rules = {r["name"]: r for r in pool["rows"][0]["patterns"]}
+        self.assertIsNone(rules["资金持续性"]["hit"])
+        self.assertIsNone(rules["相对强弱RS"]["hit"])
 
     def test_only_explicit_complete_training_window_writes_a_new_private_result(self):
         grant = training_inputs(self.db)

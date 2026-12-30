@@ -258,6 +258,11 @@ function renderDetails(){
       "价格口径":"人民币元 · 不复权","原规则版本":run.version,"通知状态":r.notification};
     for(const [field,label] of [["total_cap_cny","总市值"],["float_cap_cny","流通市值"]])
       values[label]=moneyShort(r.bar?.[field]);
+    const volume=r.derived?.volume_ratio;
+    if(volume){
+      values["收盘量比"]=Number(volume.value).toLocaleString("zh-CN",{maximumSignificantDigits:6})+" 倍";
+      values["量比依据"]=volume.first_date+" 至 "+run.trade_date+"，当日成交股数 ÷ 前五个交易日日均股数";
+    }
     for(const [field,label,unit] of [["turnover_pct","换手率","%"],["volume_ratio","量比"," 倍"]]){
       const m=r.measurements?.[field];
       if(!m)continue;

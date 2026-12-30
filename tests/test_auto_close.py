@@ -1,7 +1,7 @@
 """A synthetic clock and two in-memory replies. No external feed, identity or dispatch."""
 from contextlib import closing
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
@@ -11,8 +11,10 @@ from unittest.mock import patch
 
 from tests.test_collection import inputs
 from tests.test_review import with_next
+from tests.test_pool_input import DAY, research_record
 from tianshu.archive import list_runs
 from tianshu.auto_close import auto_close
+from tianshu.facts import _previous
 from tianshu.operations import operations_status, verify_archive
 from tianshu.outbox import public_outbox
 from tianshu.review import public_reviews
@@ -35,6 +37,29 @@ class AutomaticCloseTests(TestCase):
 
     def collect(self, **options):
         return auto_close(self.db, self.permit, self.fetch, clock=lambda: self.now, **options)
+
+    def test_scheduled_window_freezes_the_ratio_once_without_refetch_or_rescoring(self):
+        days = [DAY]
+        for _ in range(5):
+            days.append(_previous(days[-1]))
+        for day in reversed(days):
+            data, ref, self.permit = research_record(day, last=day == DAY)
+            data["mode"] = self.permit["mode"] = "daily"
+            self.now = datetime.fromisoformat(ref["as_of"])
+            self.sources.update(daily=data, reference=ref)
+            result = self.collect()
+            self.assertEqual(result["state"], "new")
+        self.assertEqual(result["eligible"], 1)
+        self.assertEqual(self.collect()["state"], "complete")
+        self.assertEqual(self.requests, ["daily", "reference"] * 6)
+        run = list_runs(self.db, self.now)[0]
+        row, = run["rows"]
+        self.assertEqual(row["derived"]["volume_ratio"]["value"], "2")
+        review = public_reviews(self.db, self.now, False)[0]
+        self.assertIn("突破", review["rows"][0]["hits"])
+        self.assertIn("资金持续性", review["rows"][0]["research"])
+        self.assertEqual(row["notification"], "待审核")
+        self.assertEqual(verify_archive(self.db)["runs"], 6)
 
     def mixed_master(self):
         data, ref = self.sources["daily"], self.sources["reference"]

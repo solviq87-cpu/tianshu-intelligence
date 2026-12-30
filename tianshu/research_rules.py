@@ -1,7 +1,8 @@
 """Research hypotheses. No influence on the daily score or signal authority.
 
 Predicates audited against V6_BO at 9afcee50a5de318aa48b6bfa10e152120ec534f1:
-strategies/research36.json, src/strategy/{research36,historical-indicators}.js.
+strategies/research36.json, src/strategy/{research36,historical-indicators,
+research36-observation}.js.
 """
 
 from datetime import timedelta
@@ -10,6 +11,7 @@ from fractions import Fraction
 from math import isfinite
 
 from contracts.observation import parse_timestamp, validate_observation
+from .strategy import observed_volume_ratio
 
 
 # A condition is a bound, a closed interval, or a boolean observation. No totals,
@@ -79,7 +81,7 @@ _LABELS = {
     "prior_breakout_retest_held": "突破后回踩有效", "relative_return_20_pct": "二十日相对涨幅",
     "relative_return_60_pct": "六十日相对涨幅", "sector_relative_return_20_pct": "板块二十日相对涨幅",
     "sector_breadth_pct": "板块宽度", "turnover_pct": "换手率", "close_location": "收盘区间位置",
-    "positive_flow_days": "净流入日数", "flow_coverage_days": "资金覆盖日数", "net_flow_5": "五日净流入",
+    "positive_flow_days": "截至当日连续净流入日数", "flow_coverage_days": "资金覆盖日数", "net_flow_5": "五日净流入",
     "chip_resistance_broken": "突破筹码压力", "limit_streak": "连板数", "sealed_at_close": "收盘封板",
     "seal_turnover_ratio": "封成比", "days_since_first_board": "距首板交易日", "first_board_low_held": "守首板低点",
     "prior_limit_streak": "前日连板数", "auction_return_pct": "竞价涨幅", "auction_turnover_ratio": "竞价成交比",
@@ -120,14 +122,18 @@ def _maximum_age(name, field):
     return timedelta(days=3)
 
 
+def _numeric(value):
+    if type(value) not in (Decimal, int):
+        return False
+    number = Decimal(value)
+    return number.is_finite() and abs(number.as_tuple().exponent) <= 256 and number.adjusted() <= 256
+
+
 def _valid(value, field):
     unit = RESEARCH_FIELDS[field]
     if unit == "boolean":
         return type(value) is bool
-    if type(value) not in (Decimal, int):
-        return False
-    number = Decimal(value)
-    if not number.is_finite() or abs(number.as_tuple().exponent) > 256 or number.adjusted() > 256:
+    if not _numeric(value):
         return False
     if unit in ("rank", "trading-days"):
         return value == int(value) and int(unit == "rank") <= value < 2**53
@@ -183,7 +189,6 @@ def _technical(bars):
     if len(bars) < 27 or len(bars) > 5000 or not all(b["volume"] is not None for b in bars):
         return {}
     data = [float(b["close"]) for b in bars]
-    volumes = [float(b["volume"]) for b in bars]
     now, before = bars[-1], bars[-2]
     price = now["close"]
     ma = {n: _indicator(sum(data[-n:]) / n) for n in (5, 10, 20)}
@@ -214,13 +219,90 @@ def _technical(bars):
         "daily_return_pct": 100 * (price / before["close"] - 1),
         "prior_daily_return_pct": 100 * (before["close"] / bars[-3]["close"] - 1),
     }
-    if sum(volumes[-6:-1]) > 0:
-        result["volume_ratio"] = _indicator(volumes[-1] / (sum(volumes[-6:-1]) / 5))
+    ratio = observed_volume_ratio(bars, research=True)
+    if ratio is not None:
+        result["volume_ratio"] = _indicator(ratio)
     if now["high"] > now["low"]:
         result["close_location"] = (price - now["low"]) / (now["high"] - now["low"])
     for n in (5, 20, 60):
         if len(bars) > n:
             result[f"close_over_prior_{n}_high"] = price / max(b["high"] for b in bars[-n-1:-1])
+    return result
+
+
+def _prior_setup(bars):
+    """Same closed bars as the existing 36 rules. Never use today as a retest."""
+    if len(bars) < 21 or any(b["volume"] is None for b in bars[-21:]):
+        return {}
+
+    def width_squared(window):
+        # Squared population deviation divided by the squared mean. The
+        # Bollinger factor of four cancels in the ratio of successive widths.
+        prices = [Fraction(b["close"]) for b in window]
+        return 20 * sum(p * p for p in prices) / sum(prices)**2 - 1
+
+    result = {}
+    previous = width_squared(bars[-21:-1])
+    if previous > 0:
+        squared = width_squared(bars[-20:]) / previous
+        with localcontext(Context(prec=34, rounding=ROUND_HALF_UP)):
+            result["band_width_ratio"] = (Decimal(squared.numerator) / squared.denominator).sqrt()
+    p = bars[-2]
+    if p["high"] > p["low"]:
+        result["prior_weak_close"] = (p["close"] <= bars[-3]["close"]
+                                      and 20 * (p["close"] - p["low"]) <= 7 * (p["high"] - p["low"]))
+
+    if len(bars) >= 36 and all(b["volume"] is not None for b in bars[-36:]):
+        held = False
+        for i in range(len(bars) - 2, len(bars) - 12, -1):
+            level = max(b["high"] for b in bars[i-20:i])
+            if bars[i]["close"] > level:
+                retest = bars[i+1:-1]
+                held = (any(b["low"] <= level for b in retest)
+                        and all(b["close"] >= level for b in retest))
+                break
+        result["prior_breakout_retest_held"] = held
+    return result
+
+
+def _aligned_values(bars, series, n, *, index=False):
+    """Only join on the exact last n sessions. No skipping a hole or a halt."""
+    if series is None:
+        return None
+    if not isinstance(series, (tuple, list)) or len(series) > 120:
+        raise ValueError("研究资金或指数序列格式或长度不符")
+    if min(len(bars), len(series)) < n:
+        return None
+    values = []
+    for bar, item in zip(bars[-n:], series[-n:]):
+        if not isinstance(item, (tuple, list)) or len(item) != 2 or item[0] != bar["trade_date"]:
+            raise ValueError("研究资金或指数与日线交易日不一致")
+        value = item[1]
+        if value is None:
+            continue
+        if not _numeric(value) or index and value <= 0:
+            raise ValueError("主力净额须为实际金额，上证综指收盘点位须为正")
+        if bar["volume"] is not None:
+            values.append(Fraction(value))
+    return values if len(values) == n else None
+
+
+def _market_comparisons(bars, main_inflows, shanghai_closes):
+    """Caller binds same-stock CNY order-size estimates and Shanghai index closes."""
+    result = {}
+    flows = _aligned_values(bars, main_inflows, 5)
+    if flows is not None:
+        streak = 0
+        for value in reversed(flows):
+            if value <= 0:
+                break
+            streak += 1
+        result.update(positive_flow_days=streak, flow_coverage_days=5, net_flow_5=sum(flows))
+    for n in (20, 60):
+        index = _aligned_values(bars, shanghai_closes, n + 1, index=True)
+        if index is not None:
+            stock = Fraction(bars[-1]["close"]) / Fraction(bars[-n-1]["close"])
+            result[f"relative_return_{n}_pct"] = 100 * (stock - index[-1] / index[0])
     return result
 
 
@@ -234,7 +316,7 @@ def _check(rule, value):
     return Decimal(op) <= value <= n
 
 
-def research(row, bars, proofs, day, cutoff):
+def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_closes=None):
     """Return experimental checks only. Missing evidence supersedes a partial score."""
     data = research_evidence(proofs, row["entity_id"], day, cutoff)
     observed = parse_timestamp(row["source_time"])
@@ -244,6 +326,9 @@ def research(row, bars, proofs, day, cutoff):
             and (data["limit_streak"][0] > 0) != data["sealed_at_close"][0]):
         raise ValueError("研究连板与封板证据冲突")
     computed = _technical(bars)
+    computed.update(_prior_setup(bars))
+    comparisons = _market_comparisons(bars, main_inflows, shanghai_closes)
+    computed.update(comparisons)
     if row.get("turnover") is not None:
         computed["turnover_pct"] = Decimal(row["turnover"])
     for field, value in computed.items():
@@ -265,6 +350,8 @@ def research(row, bars, proofs, day, cutoff):
                 with localcontext(Context(prec=9)):
                     shown = Decimal(value.numerator) / value.denominator if isinstance(value, Fraction) else value
                     detail = ("是" if value else "否") if type(value) is bool else str(shown)
+                if field in comparisons:
+                    detail += "，相对上证综指" if field.startswith("relative_return_") else "，按订单大小估算"
                 detail += "，" + ("满足" if passed else "未满足")
             outcomes.append(passed)
             reasons.append(f"{_explain(rule)}（{detail}）")

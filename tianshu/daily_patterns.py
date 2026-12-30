@@ -515,7 +515,8 @@ def _trends(row, bars, f, strong):
     return [trend, steady, candle]
 
 
-def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=None, ranks=None):
+def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=None, ranks=None,
+                     main_inflows=None, shanghai_closes=None):
     """Once per frozen daily row. No delivery, qualification or score changes."""
     cutoff = parse_timestamp(as_of) if isinstance(as_of, str) else as_of
     f = features or {}
@@ -547,7 +548,8 @@ def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=N
     strong = _strong(bars)
     patterns.extend((_result("均线粘合突破", ma[1], ma[2]), _result("倍量过左峰", *left), strong))
     trends = _trends(row, bars, f, strong)
-    assessments = research(row, bars, f.get("research", []), trade_date, cutoff)
+    assessments = research(row, bars, f.get("research", []), trade_date, cutoff,
+                           main_inflows=main_inflows, shanghai_closes=shanghai_closes)
     return rules + patterns + trends + assessments + _quant(row, bars, f, profit_info, ranks)
 
 

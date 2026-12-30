@@ -1,10 +1,12 @@
 import json
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import Decimal, localcontext
+from fractions import Fraction
 
 from contracts.daily_eligibility import SnapshotKey
-from tianshu.strategy import evaluate
+from tianshu.research_rules import _prior_setup, _technical, research
+from tianshu.strategy import evaluate, market_regime, observed_volume_ratio
 
 
 class DailyStrategyTests(unittest.TestCase):
@@ -147,3 +149,140 @@ class DailyStrategyTests(unittest.TestCase):
                                             factors=self.factors | {"reversalScore": 0})
                 self.assertEqual(ensemble.components[4].adjusted, Decimal(expected))
                 self.assertFalse(ensemble.components[4].hit)
+
+    def test_breadth_and_raw_price_volume_alone_never_complete_a_strategy_pack(self):
+        gaps = []
+        ensemble, rows = evaluate(self.key, 4, 5, {}, {"breadthScore": 65},
+                                  amount_cny=500_000_000, volume_ratio=2, gaps=gaps)
+        self.assertIsNone(ensemble)
+        self.assertEqual([(r["name"], r["score"]) for r in rows], [("动量", 65)])
+        self.assertIn("相对强度", "".join(gaps))
+        self.assertIn("个股风险", "".join(gaps))
+
+    def test_market_projection_uses_unrounded_inputs_and_preserves_unknowns(self):
+        strong = dict.fromkeys(self.market, 75) | {"riskScore": 0}
+        self.assertEqual(market_regime(strong), dict(
+            regime="进攻", attack="66.00", defense="28.75", missing=[],
+            multipliers=dict(trend=120, momentum=120, breakout=130, quality=90, reversal=100)))
+        with localcontext() as context:
+            context.prec = 3
+            edge = market_regime(strong | {"breadthScore": Decimal("74.99999")})
+            self.assertEqual((edge["attack"], edge["regime"]), ("66.00", "趋势"))
+        for patch, regime in [
+            ({}, "中性"),
+            (dict(breadthScore=40, riskScore=60, volatilityScore=60), "防守"),
+            (dict(volatilityScore=65, indexTrendScore=49), "均值回归"),
+            (dict(breadthScore=70, volatilityScore=60, indexTrendScore=100,
+                  marketVolumeScore=100, sentimentScore=100), "趋势"),  # defense exactly 48
+        ]:
+            result = market_regime(self.market | patch)
+            self.assertEqual(result["regime"], regime)
+            self.assertEqual(len(result["multipliers"]), 5)
+        self.assertEqual(market_regime(self.market | {"riskScore": False, "breadthScore": 0}),
+                         dict(regime=None, attack=None, defense=None,
+                              missing=["市场风险分"], multipliers=None))
+        result = market_regime(dict.fromkeys(self.market, 0) | {"riskScore": 100})
+        self.assertEqual((result["attack"], result["defense"]), ("0.00", "70.00"))
+
+    def test_closed_volume_window_does_not_include_today_in_average_or_round_up_a_hit(self):
+        bars = [dict(volume=v) for v in (700, 100000, 100000, 100000, 100000, 100000, 149999)]
+        ratio = observed_volume_ratio(bars)
+        self.assertEqual(ratio, Fraction(149999, 100000))
+        factors = {k: v for k, v in self.factors.items() if k not in ("volumeScore", "breakoutScore")}
+        factors["relativeStrengthScore"] = 75
+        _, rules = evaluate(self.key, 2, 3, factors, self.market, volume_ratio=ratio)
+        self.assertFalse(rules[2]["hit"])
+        self.assertIn("量比 1.49999", rules[2]["reasons"][1])
+        self.assertIsNone(observed_volume_ratio(bars[-5:]))
+        self.assertIsNone(observed_volume_ratio(bars[:-1] + [{}]))
+        self.assertIsNone(observed_volume_ratio([{"volume": 0}] * 5 + bars[-1:]))
+        for value in (True, -1, Decimal("NaN"), Decimal("1.5"), 2**53):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                observed_volume_ratio(bars[:-1] + [dict(volume=value)])
+
+
+class ObservedResearchTests(unittest.TestCase):
+    """Synthetic daily inputs. No promotion to the official five strategies."""
+
+    def setUp(self):
+        self.day = "2026-12-29"
+        self.row = dict(entity_id="SH:stock:990001", source_time=self.day + "T15:00:00+08:00")
+        self.cutoff = datetime.fromisoformat(self.day + "T16:00:00+08:00")
+        self.bars = []
+        day = date.fromisoformat(self.day)
+        while len(self.bars) < 61:
+            if day.weekday() < 5:
+                self.bars.append(dict(trade_date=day.isoformat(), high=Fraction(101), low=Fraction(99),
+                                      close=Fraction(100), volume=Fraction(1000)))
+            day -= timedelta(days=1)
+        self.bars.reverse()
+
+    def check_rule(self, name, *, flows=None, index=None, proofs=None):
+        def dated(values):
+            return [(b["trade_date"], v) for b, v in zip(self.bars[-len(values):], values)] if values else None
+        results = research(self.row, self.bars, proofs or [], self.day, self.cutoff,
+                           main_inflows=dated(flows), shanghai_closes=dated(index))
+        return next(r for r in results if r["name"] == name)
+
+    def test_net_flow_streak_stops_at_zero_and_never_skips_a_missing_day(self):
+        for flows, hit in [
+            ([-5, 0, 1, 2, 3], True), ([-6, 0, 1, 2, 3], False),
+            ([9, 8, 0, 1, 2], False), ([9, 8, 1, 1, -1], False),
+            ([9, None, 1, 2, 3], None), ([9, 1, 2, 3], None),
+        ]:
+            with self.subTest(flows=flows):
+                self.assertIs(self.check_rule("资金持续性", flows=flows)["hit"], hit)
+        with self.assertRaises(ValueError):
+            self.check_rule("资金持续性", flows=[1, True, 1, 1, 1])
+        stamp = self.row["source_time"]
+        proof = dict(schema_version=0, source="synthetic", quality="available", received_time=stamp,
+                     **self.row, payload=dict(entity_id=self.row["entity_id"], trade_date=self.day, batch_id="A",
+                         field="positive_flow_days", unit="trading-days", value=4, observed_at=stamp,
+                         known_at=stamp, recorded_at=stamp, upstream="synthetic", evidence_ref="sample"))
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            self.check_rule("资金持续性", flows=[9, 8, 0, 1, 2], proofs=[proof])
+
+    def test_relative_return_is_matched_to_benchmark_and_all_sessions(self):
+        index = [3000] * 61
+        self.bars[-1].update(high=106, close=105)
+        self.assertFalse(self.check_rule("相对强弱RS", index=index)["hit"])  # exactly five points
+        self.bars[-1]["close"] = 106
+        result = self.check_rule("相对强弱RS", index=index)
+        self.assertTrue(result["hit"])
+        self.assertIn("相对上证综指", result["reasons"][0])
+        self.assertFalse(self.check_rule("相对强弱RS", index=index[:-1] + [3060])["hit"])
+        self.assertIsNone(self.check_rule("相对强弱RS", index=index[1:])["hit"])
+        self.assertIsNone(self.check_rule("相对强弱RS", index=index[:8] + [None] + index[9:])["hit"])
+        with self.assertRaisesRegex(ValueError, "交易日"):
+            research(self.row, self.bars, [], self.day, self.cutoff,
+                     shanghai_closes=[(self.day, 3000)] * 61)
+        with self.assertRaisesRegex(ValueError, "点位"):
+            self.check_rule("相对强弱RS", index=index[:-1] + [0])
+        self.bars[-10]["volume"] = None
+        self.assertIsNone(self.check_rule("相对强弱RS", index=index)["hit"])
+
+    def test_old_indicator_precision_and_close_patterns(self):
+        for bar, v in zip(self.bars[-6:], (70, 70, 70, 70, 72, 33)):
+            bar["volume"] = v
+        self.assertEqual(observed_volume_ratio(self.bars), Fraction(15, 32))
+        self.assertEqual(_technical(self.bars)["volume_ratio"], Decimal("0.4687"))
+        self.assertNotIn("band_width_ratio", _prior_setup(self.bars))
+        self.bars[-2]["close"] = 99
+        self.bars[-1].update(close=110, high=110)
+        setup = _prior_setup(self.bars[-21:])
+        self.assertTrue(setup["prior_weak_close"])
+        self.assertGreater(setup["band_width_ratio"], Decimal("1.1"))
+        self.assertEqual(_prior_setup(self.bars[-20:]), {})
+
+    def test_latest_breakout_must_retest_before_today(self):
+        self.bars[-4].update(close=102, high=103)
+        self.bars[-3].update(close=101, low=100, high=102)
+        self.bars[-2].update(close=102, high=103)
+        self.bars[-1].update(close=104, high=104, volume=2000)
+        self.assertTrue(self.check_rule("二次启动")["hit"])
+        self.bars[-3]["close"] = 100
+        self.assertFalse(self.check_rule("二次启动")["hit"])
+        self.bars[-3]["close"] = 101
+        self.bars[-2].update(close=104, high=104)
+        self.assertFalse(_prior_setup(self.bars)["prior_breakout_retest_held"])
+        self.assertNotIn("prior_breakout_retest_held", _prior_setup(self.bars[-35:]))

@@ -9,7 +9,7 @@ import json
 from contracts.daily_eligibility import valid_score
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
-from .facts import _CLOSURES, _fingerprint, _scheduled_closure
+from .facts import _CLOSURES, _scheduled_closure, snapshotter
 from .journal import _checked_runs, _transaction, _utc, daily_deadline
 from .market import overview
 from .events import event_holds
@@ -137,11 +137,12 @@ def _snapshot(run, instant, session, holds=None):
         raise ValueError("次日计划与冻结证据不符")
     timely = run["mode"] != "daily" or instant < _utc(daily_deadline(run["trade_date"], parse_timestamp(run["expires_at"])))
     readings = _session_rows(run, session)
+    snapshot = snapshotter(market)
     cutoff = parse_timestamp(session["as_of"]) if session else None
     rows = []
     for row in run["rows"]:
         entity = row["entity_id"]
-        if _fingerprint([quotes[entity], by_key[entity], market]) != row["snapshot_id"]:
+        if snapshot(quotes[entity], by_key[entity], row.get("derived")) != row["snapshot_id"]:
             raise ValueError("复盘与原证券快照不符")
         facts = _intraday(row, readings.get(entity), cutoff)
         hold = holds.get(row["signal_id"]) if holds else None
@@ -154,7 +155,7 @@ def _snapshot(run, instant, session, holds=None):
     sentiment = market.get("scores", {}).get("sentimentScore")
     return _summary(run, rows, "已冻结", instant, future) | dict(
         market=overview(run), breadth=run.get("breadth"), indexes=run.get("context", {}).get("indexes", []),
-        sentiment=str(sentiment) if valid_score(sentiment) else None,
+        sentiment=str(sentiment) if valid_score(sentiment) else None, regime=run.get("regime"),
         session_at=session["as_of"] if session else None,
         session_failures=session["coverage"]["failed"] if session else None)
 

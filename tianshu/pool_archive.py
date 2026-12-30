@@ -1,15 +1,21 @@
 """Freeze the original rule evidence once, alongside the unchanged formal signals."""
 
+from contextlib import contextmanager
 from datetime import date
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 from fractions import Fraction
 import json
+from pathlib import Path
+import re
 
+from contracts.observation import parse_timestamp
 from tools.verify_daily import _exchange_close, _quote_number
-from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous
+from .batch import _read as read_archive
+from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous, snapshotter
 from .journal import _checked_runs, _transaction, _utc
 from .pool_filters import RELAY_FIELDS, scan_prefilter
-from .daily_patterns import QuantRanks
+from .daily_patterns import QuantRanks, _bars
+from .strategy import observed_volume_ratio
 from .movement import closing_move, merge_movements
 from .pools import _member, analyze_patterns, project_pools
 from .frontier import FRONTIER_FIELDS, frontier_pools, frontier_row, prepare_frontier
@@ -262,7 +268,53 @@ def _bar(run, row, bar):
                 snapshot_id=row["snapshot_id"])
 
 
-def _bar_source(con, run_id):
+def _research_observations(market, decision):
+    """Use only the documented close samples, never a net inferred from turnover."""
+    day = market["trade_date"]
+    earliest = parse_timestamp(day + "T15:10:00+08:00")
+
+    def observed(key):
+        packet = market.get(key)
+        if not packet:
+            return {}
+        p = packet["payload"]
+        if (p["upstream"] != "eastmoney" or not re.fullmatch("[a-f0-9]{64}", p["evidence_ref"])
+                or not earliest <= parse_timestamp(packet["received_time"]) <= parse_timestamp(p["known_at"])
+                <= parse_timestamp(decision)):
+            return {}
+        return p
+
+    benchmark = [item for item in observed("context").get("indexes", ())
+                 if item["name"] in ("上证指数", "上证综指")]
+    if len(benchmark) == 1:
+        index = (benchmark[0]["close"], benchmark[0]["prior"])
+    else:
+        index = None
+    flows = {f["name"]: f["net_cny"] for f in observed("rotation").get("flows", ())
+             if f["scope"] == "stock" and f["estimated"] is True and f["basis"] == "vendor-order-size-estimate"}
+    return index, flows
+
+
+def _research_window(history, samples, entity):
+    """Samples are from the same verified run as each bar, newest first."""
+    flows, closes, expected = [], [], None
+    for bar, (index, net) in zip(reversed(history[-61:]), samples):
+        day = bar["trade_date"]
+        if len(flows) < 5:
+            amount = net.get(entity)
+            if amount is not None and bar.get("amount") is not None:
+                _check(abs(Fraction(amount)) <= Decimal(bar["amount"]), "同股净额超出当日成交总额")
+            flows.append((day, amount))
+        if index is not None and expected is not None:
+            _check(index[0] == expected, "上证综指前收与相邻交易日原件不符")
+        closes.append((day, index[0] if index else None))
+        expected = index[1] if index else None
+        if bar.get("action", "none") != "none":
+            break
+    return dict(main_inflows=flows[::-1], shanghai_closes=closes[::-1])
+
+
+def _bar_source(con, run_id, *, research=False):
     """Get the identity from the frozen decision, including for old unnamed bars."""
     record = con.execute("SELECT frozen,digest FROM pool_batches WHERE run_id=?", (run_id,)).fetchone()
     _check(bool(record), "日线来源批次缺失")
@@ -273,11 +325,23 @@ def _bar_source(con, run_id):
         _, master = json.loads(source["session_evidence"])
         _check(all(not name or master["securities"][entity]["name"] == name
                    for entity, (name, _) in stocks.items()), "历史判定名称与当时证券名册冲突")
+    observations = None
+    if research and source.get("frozen_inputs"):
+        _, data = json.loads(source["frozen_inputs"], parse_float=Decimal)
+        observations = _research_observations(data["market"], source["as_of"])
+        if observations[0] or observations[1]:
+            snapshot = snapshotter(data["market"])
+            quotes = {i["entity_id"]: i for i in data["observations"]}
+            evidence = {i["entity_id"]: i for i in data["evidence"]}
+            for row in source["rows"]:
+                key = row["entity_id"]
+                _check(snapshot(quotes[key], evidence[key], row.get("derived")) == row["snapshot_id"],
+                       "历史资金或指数与当日原判不符")
     return (source["mode"], source["trade_date"], _utc(source["as_of"]),
-            _utc(source.get("verified_at", source["as_of"])), stocks)
+            _utc(source.get("verified_at", source["as_of"])), stocks, observations)
 
 
-def prior_bars(con, run, row, *, limit=-1, sources=None):
+def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None):
     """Take only the contiguous suffix matching the current identity and reference chain."""
     result = []
     # Share compact identity indexes within one closing batch or live scan.
@@ -296,16 +360,60 @@ def prior_bars(con, run, row, *, limit=-1, sources=None):
         if Decimal(prior["close"]) != Decimal(price):
             break
         if run_id not in sources:
-            sources[run_id] = _bar_source(con, run_id)
-        mode, date_key, stamp, verified_at, stocks = sources[run_id]
+            sources[run_id] = _bar_source(con, run_id, research=samples is not None and len(result) < 60)
+        mode, date_key, stamp, verified_at, stocks, study = sources[run_id]
         _check((mode, date_key, stamp) == (run["mode"], previous, as_of)
                and (prior["entity_id"], prior["trade_date"], _utc(prior["as_of"])) == (entity, previous, as_of)
                and entity in stocks and stocks[entity][1] == prior["snapshot_id"], "历史行情与原判证券或快照不符")
         if verified_at > through or not stocks[entity][0] or stocks[entity][0] != row.get("name"):
             break
+        if samples is not None and len(samples) < 61:
+            samples.append(study or (None, {}))
         result.append(prior)
         day, price = previous, prior["prior"]
     return list(reversed(result))
+
+
+def _volume(run, row, history):
+    """Bind the exact computed ratio to the prior five original decisions."""
+    window = history[-6:]
+    if len(window) != 6 or any(b.get("action", "none") != "none" for b in window):
+        return None, None
+    bars = _bars(window, row, run["trade_date"], parse_timestamp(run["as_of"]))
+    ratio = observed_volume_ratio(bars)
+    if not ratio or any(not b["volume"] for b in bars):
+        return None, None
+    with localcontext(Context(prec=34)):
+        displayed = str(Decimal(ratio.numerator) / ratio.denominator)
+    evidence = dict(value=displayed, first_date=window[0]["trade_date"],
+                    history_digest=_fingerprint([b["snapshot_id"] for b in window[:-1]]))
+    return ratio, evidence
+
+
+@contextmanager
+def decision_history(db):
+    """One read-only snapshot per batch. Recheck dependencies in the write transaction."""
+    if db is None or not Path(db).exists() or not Path(db).stat().st_size:
+        yield None
+        return
+    path = Path(db).absolute()
+    _check(path.resolve() == path and "credentials" not in path.parts
+           and not path.name.endswith(".owner.sqlite") and path.is_file() and path.stat().st_nlink == 1,
+           "历史行情只从独立的业务库读取")
+    with read_archive(path) as con:
+        sources = {}
+
+        def calculate(run, row, bar, supplied):
+            history = prior_bars(con, run, row, sources=sources, limit=5)
+            ratio, basis = _volume(run, row, history + [_bar(run, row, bar)])
+            if basis is None:
+                return supplied, None
+            if supplied is not None:
+                _check(type(supplied) in (int, Decimal) and supplied == ratio,
+                       "实报量比与本股连续六日成交股数复算冲突")
+            return ratio, {"volume_ratio": basis}
+
+        yield calculate if _exists(con) else None
 
 
 def _features(evidence, bar, session_row):
@@ -359,6 +467,7 @@ def capture_pools(con, run_id, run, session):
         evidence = {x["entity_id"]: x for x in data["evidence"]}
         readings = {r["entity_id"]: r for r in session["rows"]} if session else {}
         source = data["market"]
+        study = _research_observations(source, run["as_of"])
         frontier = prepare_frontier(source.get("frontier"), run)
         histories, samples, sources, movements = {}, {}, {}, {}
         raw_scan = "raw_scan" in source.get("system_picks", {}).get("payload", {})
@@ -395,7 +504,12 @@ def capture_pools(con, run_id, run, session):
                 receipts.append(ev["relay_review"])
             bar = _bar_for(row, quotes[entity])
             current = _bar(run, row, bar)
-            window = prior_bars(con, run, row, sources=sources) + [current] if current else []
+            comparisons = [study] if study[0] or study[1] else None
+            window = prior_bars(con, run, row, sources=sources, samples=comparisons) + [current] if current else []
+            if "derived" in row:
+                _, proof = _volume(run, row, window)
+                _check(proof is not None and row["derived"] == {"volume_ratio": proof},
+                       "日线判定后量比原件已变化，暂停留档")
             if raw_scan or raw_preseal or any(k in source for k in ("reserve", "auction", "momentum", "relay")):
                 histories[entity] = window[-95:] if raw_scan or raw_tie else window[-61:]
             if current:
@@ -413,7 +527,8 @@ def capture_pools(con, run_id, run, session):
                     actual = (Fraction(row["price"]) / Fraction(row["prior"]) - 1) * 100
                     _check(actual == item["value"], "研究涨幅与适用前收冲突")
             time = dict(as_of=run["as_of"], trade_date=run["trade_date"])
-            patterns = analyze_patterns(row, window, features, session_row=reading, ranks=ranks, **time)
+            comparison = _research_window(window, comparisons, entity) if comparisons else {}
+            patterns = analyze_patterns(row, window, features, session_row=reading, ranks=ranks, **comparison, **time)
             rows.append(row | {"patterns": patterns})
             details.append(dict(signal_id=row["signal_id"], snapshot_id=row["snapshot_id"],
                                 history_count=len(window), first_date=window[0]["trade_date"] if window else None,

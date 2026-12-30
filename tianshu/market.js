@@ -13,6 +13,14 @@ function moneyShort(s){
 }
 const balance=(up,flat,down,total)=>'<svg class="balance" viewBox="0 0 100 2" preserveAspectRatio="none" aria-hidden="true">'+
     (total?'<rect width="100" height="2" fill="#178978"/><rect width="'+((up+flat)*100/total)+'" height="2" fill="#c3cdd7"/><rect width="'+(up*100/total)+'" height="2" fill="#d54c54"/>':'')+'</svg>';
+function regimeFacts(value){
+  if(!value)return "";
+  if(!value.regime)return '<p class="muted">攻防环境待核 · 缺少'+esc(value.missing.join("、"))+'</p>';
+  const label={trend:"趋势",momentum:"动量",breakout:"突破",quality:"质量",reversal:"反转"};
+  const weights=Object.entries(label).map(([k,n])=>n+" "+value.multipliers[k]+"%").join(" · ");
+  return '<details><summary>原判环境 · '+esc(value.regime)+'　进攻 '+esc(value.attack)+' 分 · 防守 '+esc(value.defense)+
+    ' 分</summary><p>当日策略分数调整倍率</p><p>'+esc(weights)+'</p><small>按已核市场分项计算，硬风险单独拦截。</small></details>';
+}
 function renderMarket(batch){
   const v=batch.market_view, m=batch.breadth, c=batch.context;
   const data=v.sectors, view=$("market-view");
@@ -20,7 +28,7 @@ function renderMarket(batch){
   const limits=(g)=>g.limit_count?g.sealed+" / "+g.opened+" · 已核 "+g.limit_count+" 家":"限价缺证";
   view.innerHTML='<div class="market-grid"><section class="panel breadth"><div class="section-head"><h2>'+
     (m?'全市场宽度':'本批涨跌分布')+'</h2><small>'+ (m?'合格 '+m.qualified_observed+' / '+m.universe_size+' 家':'仅本批 '+v.count+' 家 · 全市场分母未提供')+'</small></div>'+
-    distribution(m,v,"distribute")+'<p class="muted">'+(m?'宽度 '+(m.score===null?'覆盖不足，未计分':esc(m.score)+' 分')+' · '+attribution(m):esc(origin(batch))+' · '+esc(stamp(batch.as_of)))+'</p></section>'+
+    distribution(m,v,"distribute")+'<p class="muted">'+(m?'宽度 '+(m.score===null?'覆盖不足，未计分':esc(m.score)+' 分')+' · '+attribution(m):esc(origin(batch))+' · '+esc(stamp(batch.as_of)))+'</p>'+regimeFacts(batch.regime)+'</section>'+
     '<section class="panel figures">'+metric("本批等权涨跌",v.mean_pct+"%",v.count+" 只已核价")+
     metric("本批成交额",moneyShort(v.amount),"覆盖 "+v.amount_count+" / "+v.count+" 只")+
     metric("风险拦截",v.blocked+" 只","观察 "+v.observed+" 只")+

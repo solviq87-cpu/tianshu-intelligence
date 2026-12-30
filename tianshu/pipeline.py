@@ -4,14 +4,13 @@ from collections import Counter
 from datetime import datetime, time
 from decimal import Context, Decimal, localcontext
 from fractions import Fraction
-from hashlib import sha256
 
 from contracts.daily_eligibility import DailyFacts, RiskReview, SnapshotKey, assess_daily, valid_score
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, daily_measures, normalized_id, verified_close
 from .facts import (_LOW_COVERAGE, _announcements, _risk, _bound_payload, _canonical, _check, _fingerprint,
-                    _scheduled_closure, _simulated_source, _text, traded_scope)
-from .strategy import evaluate, observed_breadth
+                    _scheduled_closure, _simulated_source, _text, snapshotter, traded_scope)
+from .strategy import _assess, market_regime, observed_breadth
 from .market import check_exact_amount, context_evidence, daily_bar
 from .charts import validate_minutes
 from .chart_evidence import validate_chart_evidence
@@ -219,19 +218,7 @@ def _auction_limit(venue, bar, ev, price):
     return limit
 
 
-def snapshotter(market):
-    """Retain the canonical bytes of [observation, evidence, market] in every reader."""
-    market_suffix = ("," + _canonical(market) + "]").encode()
-
-    def snapshot(original, evidence):
-        digest = sha256(("[" + _canonical(original) + "," + _canonical(evidence)).encode())
-        digest.update(market_suffix)
-        return digest.hexdigest()
-
-    return snapshot
-
-
-def _run(data, ref, now, permit):
+def _run(data, ref, now, permit, history):
     _check(now.utcoffset() is not None, "当前时刻缺少时区")
     _check(data.keys() <= {"observations", "mode", "decision_at", "expires_at", "calendar_source",
                            "master_source", "evidence", "market"}, "快照含未核验字段")
@@ -305,6 +292,8 @@ def _run(data, ref, now, permit):
                    for field in ("observations", "evidence")}
     rows = []
     snapshot = snapshotter(market)
+    regime = market_regime(market_scores)
+    scope = dict(mode=data["mode"], trade_date=day.isoformat(), as_of=decision_at, verified_at=ref["as_of"])
     for original in data["observations"]:
         entity = original["entity_id"]
         obs, native = quotes[entity]
@@ -329,17 +318,13 @@ def _run(data, ref, now, permit):
         pct = (Fraction(price) - Fraction(prior)) * 100 / Fraction(prior)
         factors = ev.get("factors", {})
         _check(isinstance(factors, dict), "因子格式有误")
-        key = SnapshotKey(entity, day, batch, snapshot(original, ev))
         amount, turnover = daily_measures(ev, native)
         turnover, ratio, measurements = _measurements(
             ev, turnover, close_time, verified, known, "decision_at" in data)
-        facts = DailyFacts(key, obs["quality"], quote["trade_status"], ev.get("is_st"),
-                           ev.get("tradable"), turnover, amount,
-                           "CNY" if native else ev.get("amount_unit"), factors.get("riskScore"),
-                           name=ev["name"])
         chart = {}
         bar = native.get("bar", {})
-        valid_amount = amount if facts.amount_unit == "CNY" and type(amount) in (int, Decimal) else None
+        unit = "CNY" if native else ev.get("amount_unit")
+        valid_amount = amount if unit == "CNY" and type(amount) in (int, Decimal) else None
         if "bar" in ev:
             bar = _bar(ev, price, valid_amount, bar, close_time, verified, known, "decision_at" in data)
             chart["bar"] = bar
@@ -372,11 +357,19 @@ def _run(data, ref, now, permit):
                                                 price=price, amount=minute_amount, bar=limits or None)
         sector, sector_reason = _risk(ev.get("sector_risk"))
         announcements, ann_reason = _announcements(ev.get("announcements"), entity, known)
+        derived = None
+        if history and bar.get("volume"):
+            stock = dict(entity_id=entity, name=ev["name"], prior=str(prior), price=str(price),
+                         turnover=turnover, amount=valid_amount, snapshot_id=None, **chart)
+            ratio, derived = history(scope, stock, bar, ratio)
+        key = SnapshotKey(entity, day, batch, snapshot(original, ev, derived))
+        facts = DailyFacts(key, obs["quality"], quote["trade_status"], ev.get("is_st"),
+                           ev.get("tradable"), turnover, amount, unit, factors.get("riskScore"), name=ev["name"])
         review = RiskReview(key, market_state, sector, announcements)
         gaps = []
-        ensemble, rules = evaluate(key, pct, turnover, factors, market_scores,
-                                   amount_cny=amount if facts.amount_unit == "CNY" else None,
-                                   volume_ratio=ratio, gaps=gaps)
+        ensemble, rules = _assess(key, pct, turnover, factors, regime,
+                                  amount_cny=amount if facts.amount_unit == "CNY" else None,
+                                  volume_ratio=ratio, gaps=gaps)
         result = assess_daily(facts, review, ensemble)
         reasons = list(result.reasons)
         if ensemble is None:
@@ -390,6 +383,7 @@ def _run(data, ref, now, permit):
             **({"quote_source": obs["source"]} if "origins" in ref.get("quote_origin", {}) else {}),
             "received_time": obs["received_time"], "status": result.status,
             **chart,
+            **({"derived": derived} if derived is not None else {}),
             **({"measurements": measurements} if measurements else {}),
             "reasons": reasons, "rules": rules, "price": str(price), "prior": str(prior),
             "pct": f"{Decimal(pct.numerator) / pct.denominator:+.2f}",
@@ -402,6 +396,7 @@ def _run(data, ref, now, permit):
     run = {
         "trade_date": day.isoformat(), "batch_id": batch, "source": ref["source"],
         "mode": data["mode"], "as_of": decision_at, "expires_at": data["expires_at"],
+        "regime": regime,
         **({"breadth": breadth} if breadth else {}),
         **({"excluded": excluded} if excluded else {}),
         **({"context": context} if context else {}),
@@ -431,10 +426,11 @@ def _run(data, ref, now, permit):
     return run
 
 
-def analyze(data: dict, reference: dict, now: datetime, permit=None) -> dict:
+def analyze(data: dict, reference: dict, now: datetime, permit=None, *, db=None) -> dict:
     """Reject an invalid batch before opening the archive transaction."""
     try:
-        with localcontext(Context(prec=34)):
-            return _run(data, reference, now, permit)
+        from .pool_archive import decision_history
+        with localcontext(Context(prec=34)), decision_history(db) as history:
+            return _run(data, reference, now, permit, history)
     except (KeyError, TypeError, ArithmeticError, AttributeError, RecursionError) as exc:
         raise ValueError("输入字段、单位或数值格式不正确，整批未写入") from exc

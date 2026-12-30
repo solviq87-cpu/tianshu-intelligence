@@ -31,7 +31,7 @@ def ingest(db, snapshot, reference, authorization=None, *, demo=False, required_
     ref, permit = _load(reference), _load(authorization) if authorization else None
     loaded = perf_counter_ns()
     now = datetime.now(timezone.utc)
-    run = analyze(data, ref, now, permit)
+    run = analyze(data, ref, now, permit, db=db)
     analyzed = perf_counter_ns()
     with batch_guard(db, "run", run, now, required_bytes=required_bytes) as state:
         save(db, run, datetime.now(timezone.utc))

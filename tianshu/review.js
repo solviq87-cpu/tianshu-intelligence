@@ -47,6 +47,7 @@ function renderReview(area,reviews){
         <small>原规则 ${esc(r.version||"版本未记录")}</small></div>
         ${m?`<p>本批上涨 ${m.up} · 下跌 ${m.down} · 平盘 ${m.flat}</p>
         <p>市场情绪 ${r.sentiment===null?"缺证":esc(r.sentiment)+" 分"} · ${r.breadth?"全市场合格覆盖 "+r.breadth.qualified_observed+" / "+r.breadth.universe_size:"未提供全市场分母"}</p>
+        ${regimeFacts(r.regime)}
         ${r.indexes.map(i=>`<p>${esc(i.name)}　${esc(i.pct)}%</p>`).join("")}
         <details><summary>板块表现 · ${m.sectors.length} 个</summary>
         ${m.sectors.map(s=>`<p>${esc(s.name)} · 本批等权 ${esc(s.mean_pct)}% · ${s.count} / ${s.size??"分母未知"}</p>`).join("")}</details>`:"无原始盘面复盘"}
