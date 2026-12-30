@@ -1,4 +1,4 @@
-"""Rank a verified original candidate publication, never regenerate its scores.
+"""Rank one verified publication or reconstruct it from cold-start observations.
 
 V6_BO @ 9afcee50a5de318aa48b6bfa10e152120ec534f1
 public/nova/market.js 870–881, 998–1059 and system-picks.mjs 3–6, 25–67
@@ -14,6 +14,7 @@ from .daily_patterns import _fmt, _number, _positive
 from .facts import _check, _text
 from .pool_receipt import identities, market_receipt, missing, projection, sequence
 from .shortline import SHORTLINE_FIELDS
+from .candidate_scan import MissingScan, rebuild
 
 
 SYSTEM_PICKS_FIELDS = ("stages", "candidates")
@@ -74,7 +75,43 @@ def _original(entry, row, day, source, ref):
     return True, score
 
 
-def system_picks_projection(run, packet, *, member, shortline=None):
+def compute_scan(run, packet, histories):
+    receipt = market_receipt(run, packet, ("raw_scan",))
+    breadth = run.get("breadth") or {}
+    if receipt is None or any(breadth.get(k) != len(run["rows"]) for k in ("qualified_observed", "universe_size")):
+        return {"missing": "缺原始扫描的同批完整市场对账"}
+    data, rows, sealed = receipt
+    if any(parse_timestamp(row["source_time"]) > parse_timestamp(packet["source_time"]) for row in rows.values()):
+        raise ValueError("初筛原始行情晚于扫描时点")
+    try:
+        return rebuild(run, data["raw_scan"], rows, sealed, histories)
+    except MissingScan as exc:
+        return {"missing": str(exc)}
+
+
+def _computed(run, scan, member):
+    if "missing" in scan:
+        return missing(_NAME, run, scan["missing"])
+    rows = {r["entity_id"]: r for r in run["rows"]}
+    eligible = []
+    for item in scan["published"]:
+        key = item["entity_id"]
+        row = rows[key]
+        risk = row.get("risk") or []
+        # An unknown review cannot be inferred from a successful technical scan.
+        if len(risk) != 3 or any(r[1] not in ("clear", "block") for r in risk):
+            return missing(_NAME, run, "缺市场、板块或公告风险核验")
+        if not item["paths"] or any(r[1] == "block" for r in risk):
+            continue
+        eligible.append((-item["score"], key[-6:], row, [f"冷启动综合分 {item['score']}",
+                         f"八字 {item['gate_tenths']/10:.1f}，{item['stage']}", *item["paths"]]))
+    eligible.sort(key=lambda x: x[:2])
+    return projection(_NAME, [(row, why) for _, _, row, why in eligible[:3]], member,
+                      "由同批原始量价、资金和板块复算，冷启动无学习加权。仅供研究",
+                      scan=scan["scored"], publication=[c["entity_id"] for c in scan["published"]])
+
+
+def system_picks_projection(run, packet, *, member, shortline=None, scan=None):
     """Use only licensed and independently audited, per-security source evidence.
 
     Each published reference binds the original score, paths and consolidated
@@ -83,6 +120,8 @@ def system_picks_projection(run, packet, *, member, shortline=None):
     """
     if packet is None:
         return {}, {}
+    if scan is not None:
+        return _computed(run, scan, member)
     receipt = market_receipt(run, packet, SYSTEM_PICKS_FIELDS)
     if receipt is None:
         return missing(_NAME, run, "缺当日全体名册与同批原件")

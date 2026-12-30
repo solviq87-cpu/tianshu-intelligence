@@ -25,7 +25,7 @@ def _cycle(sealed, previous, down):
     return ("冰点/退潮" if down >= 20 else "震荡/观察"), f"昨日封板实测为零，今日跌停 {down} 只"
 
 
-def shortline_projection(run, packet, *, previous_day, member):
+def shortline_projection(run, packet, *, previous_day, member, scan=None):
     """Require the verified previous session and the complete final published order.
 
     Only if that order is proven empty may we consume a separately frozen
@@ -44,11 +44,23 @@ def shortline_projection(run, packet, *, previous_day, member):
     rotation = run.get("rotation_evidence") or {}
     _check(rotation.get("previous_trade_date") in (None, previous_day), "原件与板块轮动相邻交易日冲突")
     previous = sequence(p["previous_seals"])
-    original = sequence(p["candidates"])
+    prior = rotation.get("previous_streaks", {})
+    if scan is not None:
+        _check(p["candidates"] is None and p["preselection"] is None, "复算短线不可混入已有榜单")
+        if "missing" in scan:
+            return missing(_NAME, run, scan["missing"])
+        _check(scan["sealed"] == sealed, "短线信号与系统精选的涨停池不同")
+        original = []
+        for item in scan["published"]:
+            key = item["entity_id"]
+            if key in sealed and key not in prior and (previous is None or key in previous):
+                return missing(_NAME, run, "缺昨日连板高度")
+            original.append(dict(entity_id=key, streak=(prior.get(key, 0) + 1 if key in sealed else 0)))
+    else:
+        original = sequence(p["candidates"])
     if previous is None or original is None:
         return missing(_NAME, run, "缺昨日完整封板池或原终选发布顺序")
     previous = identities(previous)
-    prior = rotation.get("previous_streaks", {})
     _check(all((n > 0) == (key in previous) for key, n in prior.items()), "原件与昨日连板证据冲突")
     down = _count(p["limit_down_count"])
     _check(down is None or down + len(sealed) <= len(rows), "涨跌停家数超过全量名册")
@@ -65,7 +77,7 @@ def shortline_projection(run, packet, *, previous_day, member):
     _check(all(isinstance(item, dict) and item.keys() == {"entity_id", "streak"} for item in names),
            "须提供有序证券与连板依据")
     _check(identities([i["entity_id"] for i in names]) <= rows.keys(), "候选不在同批全量行情")
-    origin = "终选" if original else "预选"
+    origin = "规则冷启动终选" if scan is not None else "终选" if original else "预选"
     kept = []
     for rank, entry in enumerate(names, 1):
         key, n = entry["entity_id"], _count(entry["streak"])
