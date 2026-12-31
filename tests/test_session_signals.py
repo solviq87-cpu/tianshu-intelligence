@@ -1032,6 +1032,89 @@ class SessionSignalTests(TestCase):
         self.assertIn(A, pool["risk_veto"])
         self.assertFalse(pool["members"])
 
+    def test_preseal_requires_local_verification_strictly_before_the_first_seal(self):
+        # Scan at :00, next sample sees the seal at :02 but arrives at :04.
+        # The closing board can also prove the sample was already a re-seal.
+        for delay, earlier, expected in ((1, False, 1), (2, False, 0), (3, False, 0), (1, True, 0)):
+            with self.subTest(delay=delay, earlier=earlier):
+                db = self.db.with_name(f"timing-{delay}-{earlier}.db")
+                shutil.copyfile(self.base, db)
+                first, grant, at = preseal_frame()
+                checked = at + timedelta(seconds=delay)
+                ingest_session(db, first, grant, checked)
+                second, instant = repeat(first, "10:00:04")
+                trade = dict(observed("10:00:02", value=11), received_time=ts("10:00:04"))
+                second["observations"].append(trade)
+                p = second["screen"]["payload"]
+                p["start"] = "continue"
+                p["confirmation"]["securities"][A]["source_time"] = trade["source_time"]
+                p["quotes"]["items"][0].update(source_time=trade["source_time"], received_time=trade["received_time"],
+                    price_cny=11, high_cny=11, pct=10, seal_shares=5_000_000, amount_cny=211_000_000,
+                    volume_shares=21_000_000, observation_id=_fingerprint(trade))
+                ingest_session(db, second, grant, instant)
+                if earlier:
+                    last = observed("15:00:00", "close", 11)
+                    board = dict(first_at=ts("09:59:55"), last_at=ts("10:00:02"), breaks=1, sealed=True,
+                                 seal_shares=5_000_000, previous_streak=0, sector_streak=1, amount_cny=300_000_000)
+                    last["payload"].update(board=board, reference_close_cny=10, valid_until=ts("16:00:00"))
+                    close = dict(second, as_of=ts("15:02:00"), observations=second["observations"] + [last])
+                    close.pop("screen")
+                    grant["calendar"]["phase"] = "收盘及盘后"
+                    ingest_session(db, close, grant, datetime.fromisoformat(close["as_of"]))
+                raw, ref, permit = preseal_close([first, second])
+                end = datetime.fromisoformat(ref["as_of"])
+                run = analyze(raw, ref, end, permit)
+                save(db, run, end)
+                row = run["rows"][0]
+                result = public_pools(db, end, False, row["signal_id"], row["snapshot_id"])
+                pool = next(p for p in result["pools"] if p["name"] == "封板前哨")
+                entry, = pool["lifecycle"]
+                event = next(e for e in pool["triggers"] if e["kind"] == "surge")
+                self.assertEqual(pool["warned_count"], expected)
+                self.assertEqual(entry["first_seal_at"], ts("09:59:55" if earlier else "10:00:02"))
+                self.assertEqual((entry["first_source_time"], event["at"]), (ts("09:59:50"), ts("10:00:00")))
+                self.assertEqual(entry["first_at"], event["known_at"])
+                self.assertEqual(datetime.fromisoformat(entry["first_at"]), checked)
+
+    def test_preseal_close_keeps_the_in_session_exit_even_if_a_later_frame_vetoes(self):
+        first, grant, at = preseal_frame()
+        ingest_session(self.db, first, grant, at)
+        lower, lost = tick(first, "10:00:01", 10)
+        ingest_session(self.db, lower, grant, lost)
+        for risk in (False, True):
+            with self.subTest(later_veto=risk):
+                db = self.db.with_name(f"exit-{risk}.db")
+                backup(self.db, db)
+                frames = [first]
+                if risk:
+                    later, seen = repeat(first, "10:00:02")
+                    later["observations"] = lower["observations"]
+                    p = later["screen"]["payload"]
+                    p["start"] = "continue"
+                    q = p["quotes"]["items"][0]
+                    q.update(price_cny=10, pct=0, source_time=ts("10:00:01"), received_time=ts("10:00:01"),
+                             observation_id=_fingerprint(lower["observations"][-1]))
+                    q["volume_shares"] += 1
+                    q["amount_cny"] += 10
+                    p["confirmation"]["securities"][A]["source_time"] = ts("10:00:01")
+                    p["confirmation"]["market_risk"]["blocked"] = True
+                    ingest_session(db, later, grant, seen)
+                    frames.append(later)
+                raw, ref, permit = preseal_close(frames)
+                end = datetime.fromisoformat(ref["as_of"])
+                run = analyze(raw, ref, end, permit)
+                save(db, run, end)
+                row = run["rows"][0]
+                result = public_pools(db, end, False, row["signal_id"], row["snapshot_id"])
+                pool = next(p for p in result["pools"] if p["name"] == "封板前哨")
+                record, = pool["lifecycle"]
+                self.assertEqual(datetime.fromisoformat(record["revoked_at"]), lost)
+                self.assertIn("10 元", record["reason"])
+                if risk:
+                    self.assertIn("市场硬风险", record["reason"])
+                self.assertFalse(pool["members"])
+                self.assertEqual(result["rows"][0]["intraday_signals"][0]["state"], "收盘撤回")
+
     def test_original_preseal_frames_cannot_be_replaced_and_preserve_veto_on_close(self):
         first, grant, at = preseal_frame()
         ingest_session(self.db, first, grant, at)

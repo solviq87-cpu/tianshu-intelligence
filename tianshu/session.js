@@ -17,8 +17,13 @@ function marketWindow(m){
     (m.covered_window?"覆盖完整名册。":"未覆盖完整名册。"):"";
   return count+cycle+"近十分钟有效 "+m.received_10m+" 只，"+(m.covered_10m?"此窗口收齐，持续轮次待验。":"此窗口未覆盖完整范围。");
 }
+function screenTime(scan,checked){
+  const time=at=>stamp(at).slice(11).replace(/(\.\d*?[1-9])0+$|\.0+$/,"$1");
+  const at=time(scan), known=checked&&time(checked);
+  return "筛选 "+esc(at)+(known&&known!==at?" · 本机核实 "+esc(known):"");
+}
 function screenLabel(item){
-  const scope=esc(item.phase)+" · "+esc(item.name)+" · "+esc(clock(item.captured_at));
+  const scope=esc(item.phase)+" · "+esc(item.name)+" · "+screenTime(item.captured_at,item.checked_at);
   const excluded=item.excluded_suspended?" · 停牌排除 "+item.excluded_suspended+" 只":"";
   return scope+excluded+(item.count==null?" · 待补，"+esc(item.gap):" · 当时筛出 "+item.count+" 只");
 }
@@ -33,7 +38,7 @@ function screenPanel(data){
         const e=stock.screens.find(t=>t.name===s.name&&t.phase===s.phase&&t.version===s.version);
         return `<p class="check"><button type="button" class="text-link" data-screen-stock="${esc(key)}">
           ${e.rank}　${esc(stock.name)}　${esc(key.split(":").at(-1))} →</button>
-          <br>首次 ${esc(clock(e.first_at))} · ${price(e.first_price)} 元　当前状态 ${esc(e.state)}</p>`;
+          <br>首次${screenTime(e.first_at,e.first_checked_at)} · ${price(e.first_price)} 元　当前状态 ${esc(e.state)}</p>`;
       }).join("")}`).join("")}</section>`;
 }
 function sessionHold(row){
@@ -83,7 +88,7 @@ function sessionEvidence(row){
     }
   }
   for(const e of row.screens||[]){
-    fields.push([esc(e.name),esc(e.phase)+" · 首次 "+esc(clock(e.first_at))+" · "+price(e.first_price)+" 元 · 原第 "+e.first_rank+" 名"],
+    fields.push([esc(e.name),esc(e.phase)+" · 首次"+screenTime(e.first_at,e.first_checked_at)+" · "+price(e.first_price)+" 元 · 原第 "+e.first_rank+" 名"],
       ["原依据",esc(e.first_reasons.join(" · "))],["最近筛选",esc(clock(e.latest_at))],["当前状态",esc(e.state)]);
     const proof=e.confirmation;
     if(proof){

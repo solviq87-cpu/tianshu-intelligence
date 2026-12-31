@@ -92,6 +92,7 @@ def _opening(run, rows, sealed, auction, histories, session):
         prior[key] = history[-2]
     roles = _prior_roles(data, rows, prior, capture, run.get("rotation_evidence") or {})
     strong = _strong(run["trade_date"], opening, live, capture, roles, closing=rows)
+    known = data["captured_at"]
     if session.get("verified_preseal"):
         original = _need(session.get("frozen_opening"), "缺盘中前哨所接续的原开盘筛选")
         anchor = session["verified_preseal"][0]["opening"]
@@ -99,6 +100,7 @@ def _opening(run, rows, sealed, auction, histories, session):
                and original["captured_at"] == data["captured_at"]
                and list(strong) == [item["entity_id"] for item in original["entries"]],
                "前哨开盘原件或强势顺序与盘中留存不符")
+        known = parse_timestamp(original["checked_at"]).astimezone(CHINA).isoformat()
     if not strong:
         return []
     secondary = []
@@ -111,7 +113,7 @@ def _opening(run, rows, sealed, auction, histories, session):
         if 1 <= gain <= 5 and item["amount_cny"] > 3000000:
             if _need(item["float_cap_cny"], "缺竞价次强流通市值") >= 4000000000:
                 secondary.append(key)
-    return [dict(entity_id=key, kind="auction", at=data["captured_at"], known_at=data["captured_at"])
+    return [dict(entity_id=key, kind="auction", at=data["captured_at"], known_at=known)
             for key in [*secondary[:120], *strong]]
 
 
@@ -292,6 +294,24 @@ def live_preseal(day, shot, rows, histories, previous):
     return _advance(day, shot, rows, histories, previous, live=rows, closing=False, prior={})
 
 
+def _revocation(event, signal, veto):
+    """Use the first unresolved exit after this trigger, not the closing receipt."""
+    at, why = veto or (signal["known_at"], "、".join(signal["reasons"]))
+    start, later = parse_timestamp(event["known_at"]), parse_timestamp(at)
+    exit_step = None
+    for step in reversed(signal.get("changes", ())):
+        when = parse_timestamp(step["known_at"])
+        if step["state"] == "有效" or when < start:
+            break
+        if step["state"] in ("已撤回", "风险撤回") and when < later:
+            exit_step = step
+    if exit_step is None:
+        return at, why
+    stamp = parse_timestamp(exit_step["known_at"]).astimezone(CHINA).isoformat()
+    price = "" if exit_step.get("price") is None else f" · 记录价 {exit_step['price']} 元"
+    return stamp, f"盘中信号{exit_step['state']}{price}。后续 {later.astimezone(CHINA).isoformat()} {why}"
+
+
 def _alerts(run, raw, rows, sealed, histories, session, auction):
     start, shots = _segments(run, raw)
     verified = (session or {}).get("verified_preseal", ())
@@ -332,7 +352,7 @@ def _alerts(run, raw, rows, sealed, histories, session, auction):
         # A later clearance can authorise a fresh signal, never an earlier
         # opening prediction which was blocked or still awaiting evidence.
         original = session["frozen_opening"]
-        review_decisions(original, original["captured_at"], discovered)
+        review_decisions(original, opening[0]["known_at"], discovered)
         for key in discovered.keys() - {entry["entity_id"] for entry in original["entries"]}:
             pending[key] = ["竞价次强仅供回顾，缺当时独立确认依据"]
 
@@ -343,8 +363,11 @@ def _alerts(run, raw, rows, sealed, histories, session, auction):
             record = verified[index]
             _check(record["at"] == shot["captured_at"], "本机前哨留档时点不符")
             _check_scan(shot, rows, {}, checked_quotes, closing=True)
-            events = record["events"]
-            review_decisions(record, record["at"], rows)
+            # The upstream scan may predate the actual local decision. Keep
+            # both clocks and never backdate a hit or veto to the scan.
+            checked = parse_timestamp(record["checked_at"]).astimezone(CHINA).isoformat()
+            events = [dict(e, known_at=checked) for e in record["events"]]
+            review_decisions(record, checked, rows)
         else:
             events, vetoed, state = _advance(day, shot, rows, histories, state, live=live, closing=True, prior=prior)
         now = parse_timestamp(shot["captured_at"])
@@ -372,7 +395,7 @@ def _alerts(run, raw, rows, sealed, histories, session, auction):
                 if signal["phase"] != market_phase(parse_timestamp(event["at"])):
                     continue
                 if signal["state"] in ("风险撤回", "已撤回", "收盘撤回", "收盘更正"):
-                    vetoed.setdefault(key, (signal["known_at"], "、".join(signal["reasons"])))
+                    vetoed[key] = _revocation(event, signal, vetoed.get(key))
                 elif signal["state"] in ("收盘待核", "暂停待核"):
                     pending[key] = signal["reasons"]
                 elif signal["state"] == "收盘确认":
@@ -393,11 +416,24 @@ def preseal_projection(run, packet, *, member, histories=None, session=None, auc
     if packet is None:
         return {}, {}
     extra, vetoed, observed, pending = {}, {}, {}, {}
+    # session_for_run has already quarantined conflicting prices, limits
+    # and totals. A confirmed first seal may predate a sampled re-seal.
+    for reading in (session or {}).get("rows", ()):
+        relay = reading.get("relay") or {}
+        if reading.get("kind") == "close" and relay.get("confirmed_close") and relay.get("first_at"):
+            observed[reading["entity_id"]] = parse_timestamp(relay["first_at"])
     if "snapshots" in (packet.get("payload") or {}):
         try:
             data, rows, sealed = _need(market_receipt(run, packet, ("snapshots",)), "缺完整原始前哨快照")
             events, vetoed, lifecycle, pending = _alerts(run, data["snapshots"], rows, sealed, histories or {}, session, auction)
-            observed = {v["entity_id"]: parse_timestamp(v["first_seal_at"]) for v in lifecycle if v["first_seal_at"]}
+            for record in lifecycle:
+                key, stamp = record["entity_id"], record["first_seal_at"]
+                sampled = parse_timestamp(stamp) if stamp else None
+                closed = observed.get(key)
+                if closed and (not sampled or closed < sampled):
+                    record["first_seal_at"] = closed.astimezone(CHINA).isoformat()
+                elif sampled:
+                    observed[key] = sampled
             extra = dict(triggers=events, risk_veto=sorted(vetoed), lifecycle=lifecycle)
         except _Missing as exc:
             return missing(_NAME, run, str(exc))
@@ -416,16 +452,19 @@ def preseal_projection(run, packet, *, member, histories=None, session=None, auc
         first = min((at for at, _, kind, _ in visible if kind == "seal"), default=None)
         # The original top-three seal log can omit an earlier actual seal.
         # A later re-seal must not turn a post-seal warning into early detection.
-        if first and key in observed:
-            first = min(first, observed[key])
-        before = any((kind == "auction" and (not first or known < first))
-                     or kind in ("rush", "surge") and first and known < first
+        # Closing evidence can rule out an early hit. It cannot supply
+        # the missing original seal event for a surge or rush.
+        boundary = min((t for t in (first, observed.get(key)) if t), default=None)
+        before = any((kind == "auction" and (not boundary or known < boundary))
+                     or kind in ("rush", "surge") and first and known < boundary
                      for _, known, kind, _ in visible)
         counted = today and before
         hits += counted
         reason = "收盘封板，计入提前预警" if counted else (
             "收盘封板，未证实提前预警" if today else "未收盘封板，不计入提前预警")
-        events_at = [f"{stamp} {_KINDS[kind]}" for _, _, kind, stamp in sorted(visible)]
+        events_at = [f"{stamp} {_KINDS[kind]}" + (
+            f"，知悉于 {known.astimezone(CHINA).isoformat()}" if known > at else "")
+            for at, known, kind, stamp in sorted(visible)]
         if key in observed:
             events_at.append(f"首次实报封板 {observed[key].astimezone(CHINA).isoformat()}")
         row = rows[key]
