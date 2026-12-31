@@ -31,11 +31,23 @@ def _reported_pct(value, measured):
     return value == measured or (value * 100).denominator == 1 and abs(value - measured) <= Fraction(1, 200)
 
 
-def _quote(item, row, sealed, prior):
+def _quote(item, row, sealed, prior, receipt):
     key = row["entity_id"]
     pct, net, main = (_number(item[k]) for k in ("pct", "main_inflow_cny", "main_pct"))
     cap, streak = _positive(item["float_cap_cny"]), _count(item["streak"])
     bar = row.get("bar") or {}
+    observed = _positive(bar.get("float_cap_cny"))
+    from_bar = cap is None
+    if from_bar:
+        # The roster's snapshot is the measurement time, not the later
+        # publication of the sector summary. Never borrow a later valuation.
+        if not (observed and bar.get("source") and bar.get("source_time") and bar.get("received_time")
+                and parse_timestamp(receipt["snapshot_at"]) == parse_timestamp(bar["source_time"])
+                <= parse_timestamp(bar["received_time"]) <= parse_timestamp(receipt["known_at"])):
+            return None
+        cap = observed
+    else:
+        _check(observed in (None, cap), "流通市值冲突")
     upper = _positive(bar.get("upper_limit"))
     amount = _positive(row.get("amount"))
     if None in (pct, net, main, cap, streak, upper, amount):
@@ -43,11 +55,10 @@ def _quote(item, row, sealed, prior):
     price, reference = _positive(row["price"]), _positive(row["prior"])
     _check((key in sealed) == (streak > 0) == (price == upper), "封板、连板或限价冲突")
     _check(not streak or key not in prior or streak == prior[key] + 1, "连板与前日不符")
-    _check(_positive(bar.get("float_cap_cny")) in (None, cap), "流通市值冲突")
     _check(_reported_pct(pct, (price / reference - 1) * 100), "原涨幅与行情冲突")
     _check(abs(net) <= amount and abs(main) <= 100 and _reported_pct(main, net * 100 / amount),
            "主力净额、净占比与成交额冲突")
-    return key, float(pct), float(main), float(cap), streak
+    return key, float(pct), float(main), float(cap), from_bar, streak
 
 
 def _boards(run, data, rows, sealed):
@@ -73,7 +84,7 @@ def _boards(run, data, rows, sealed):
             return None
         quotes = []
         for stock in stocks:
-            info = _quote(stock, rows[stock["entity_id"]], sealed, prior)
+            info = _quote(stock, rows[stock["entity_id"]], sealed, prior, data)
             if info is None:
                 return None
             heights[info[0]] = info[-1]
@@ -150,7 +161,7 @@ def _volume(bars):
 
 
 def _score(bars, model, n, height, quote):
-    _, pct, main, cap, _ = quote
+    _, pct, main, cap, from_bar, _ = quote
     price = float(bars[-1]["close"])
     average = sum(float(b["close"]) for b in bars[-5:]) / 5
     amount = sum(float(b["amount"]) for b in bars[-6:-1]) / 5
@@ -171,7 +182,7 @@ def _score(bars, model, n, height, quote):
     score = min(88, max(20, int(raw*.45 + learned*.55 + .5)))
     cap_yi = _fixed(cap / 1e8, 1)
     included = cap_yi >= 35 or rate >= 25 or score >= 80
-    why = [f"原规则分 {score}，非概率。流通市值 {cap_yi} 亿",
+    why = [f"原规则分 {score}，非概率。流通市值 {cap_yi} 亿" + ("（同股同刻日线原件）" if from_bar else ""),
            f"同一全市场模型次日触及或接近涨停 {rate}%，训练基线 {_fixed(base*100, 1)}%",
            f"主力净占比 {main}%，涨幅 {pct}%，成交额为前五日均值 {multiple} 倍",
            f"{'站上' if price > average else '未站上'}五日均线，距二十日高点 {gap}%，十日振幅 {amplitude}%",

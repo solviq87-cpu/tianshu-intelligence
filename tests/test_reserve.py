@@ -58,6 +58,32 @@ class ReserveTests(TestCase):
         self.assertFalse(members[0]["formal"])
         self.assertIn("原规则分 47", members[0]["reasons"][0])
         self.assertIn("10.4%", members[0]["reasons"][1])
+        # The original sector receipt and this stock's daily bar cover the
+        # same effective close even when published later or in another zone.
+        aligned = deepcopy(data)
+        receipt = aligned[1]["payload"]
+        stock = receipt["sectors"]["items"][0]["members"]["items"][1]
+        bar = aligned[0]["rows"][1]["bar"]
+        bar.update(source="unit-close", source_time=DAY+"T07:00:00Z", received_time=receipt["known_at"],
+                   float_cap_cny=stock["float_cap_cny"], total_cap_cny=9_000_000_000)
+        stock["float_cap_cny"] = None
+        original = deepcopy(aligned)
+        member, = project(*aligned)[0]
+        self.assertEqual(original, aligned)
+        self.assertIn("同股同刻日线原件", member["reasons"][0])
+        self.assertIn("原规则分 47", member["reasons"][0])
+        self.assertFalse(member["formal"])
+        for change in (dict(source_time=None), dict(source_time=DAY+"T15:00:01+08:00"),
+                       dict(received_time=DAY+"T15:30:01+08:00"), dict(received_time=None),
+                       dict(float_cap_cny=None)):
+            missing = deepcopy(aligned)
+            missing[0]["rows"][1]["bar"].update(change)
+            self.assertEqual(project(*missing)[:2], ([], 2))
+        bar["float_cap_cny"] = 3_490_000_000
+        self.assertEqual(project(*aligned)[:2], ([], 0))
+        stock["float_cap_cny"] = 3_500_000_000
+        with self.assertRaisesRegex(ValueError, "流通市值冲突"):
+            project(*aligned)
         # 30% on the other target must never qualify a tiny security.
         small = data[1]["payload"]["sectors"]["items"][0]["members"]["items"][1]
         small["float_cap_cny"] = 3_490_000_000
