@@ -262,6 +262,13 @@ def _snapshot(run, instant, session, holds=None, *, con=None):
             facts["sector_warnings"] = warnings[entity]
         hold = holds.get(row["signal_id"]) if holds else None
         candidate, plan = _plan(row, facts, future, timely, hold)
+        trend = run.get("trend_members", {}).get(entity)
+        risk = row["risk"]
+        if (trend and timely and trend["until"] > instant and not hold and not _session_warning(facts)
+                and not facts.get("sector_warnings") and row["status"] in ("eligible", "observe")
+                and {label for label, _, _ in risk} == {"市场", "板块", "公告"}
+                and all(state == "clear" for _, state, _ in risk)):
+            facts["trend_watch"] = trend
         rows.append(dict(entity_id=entity, signal_id=row["signal_id"], name=row["name"], sector=row["sector"],
                          price=row["price"], status=row["status"], reasons=row["reasons"], risk=row["risk"],
                          hits=[rule["name"] for rule in row["rules"] if rule["hit"] is True],
@@ -399,7 +406,13 @@ def apply_linkage(con, runs, only=None):
 
 def market_watch(con, now, stocks, *, with_deadline=False):
     """Prioritize authorised names on the next verified session only. Never add a security."""
-    empty = (set(), None) if with_deadline else set()
+    sectors, until, _ = session_watches(con, now, stocks)
+    return (sectors, until if sectors else None) if with_deadline else sectors
+
+
+def session_watches(con, now, stocks):
+    """Use only yesterday's frozen candidates, revalidated against today's master."""
+    empty = (set(), None, {})
     if not _exists(con):
         return empty
     day = now.astimezone(CHINA).date().isoformat()
@@ -413,7 +426,8 @@ def market_watch(con, now, stocks, *, with_deadline=False):
         return empty
     _, review = record
     focus = _frozen_focus(review)
-    if (not focus or review["state"] != "已冻结" or review.get("next_date") not in (None, day)
+    if (not (focus or any(r.get("trend_watch") for r in review["rows"]))
+            or review["state"] != "已冻结" or review.get("next_date") not in (None, day)
             or review["captured_at"] > _utc(now)):
         return empty
     run, = _checked_runs(con, key)
@@ -424,10 +438,12 @@ def market_watch(con, now, stocks, *, with_deadline=False):
     if now >= deadline:
         return empty
     next_stocks = (run.get("next_session") or {}).get("securities", {})
-    watch = set()
+    watch, trends = set(), {}
     for row in review["rows"]:
         entity = row["entity_id"]
-        if entity not in focus or entity not in stocks or row.get("sector_warnings"):
+        trend = row.get("trend_watch")
+        if ((entity not in focus and not trend) or entity not in stocks or row.get("sector_warnings")
+                or _session_warning(row)):
             continue
         stock, planned = stocks[entity], next_stocks.get(entity)
         if (planned and (planned["is_st"] or not planned["tradable"])):
@@ -435,8 +451,11 @@ def market_watch(con, now, stocks, *, with_deadline=False):
         if (row["name"] == stock["name"] and row["sector"] == stock["sector"]
                 and Decimal(row["price"]) == stock["reference_close_cny"]
                 and not stock["is_st"] and stock["tradable"] and stock["trade_status"] == "active"):
-            watch.add(entity)
-    return (watch, deadline if watch else None) if with_deadline else watch
+            if entity in focus:
+                watch.add(entity)
+            if trend and now < parse_timestamp(trend["until"]):
+                trends[entity] = trend
+    return watch, deadline if watch or trends else None, trends
 
 
 def _later_openings(results, plans, now):

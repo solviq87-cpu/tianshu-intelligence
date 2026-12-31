@@ -225,6 +225,80 @@ class SessionWorkerTests(TestCase):
             _apply_priorities([row], (set(), {A}, vetoes, holds, self.clock()+timedelta(seconds=30)), self.clock())
             self.assertFalse(row.get("priority") or row.get("sector_watch") or row.get("level_watch"))
 
+    def test_trend_member_enters_next_session_only_with_spare_budget_and_live_approvals(self):
+        import json
+        from decimal import Decimal
+        from tests.test_pool_input import record, stock_packet, _previous
+        from tests.test_session import DAY
+        from tianshu.auto_close import auto_close
+        from tianshu.operations import _read
+        from tianshu.review import public_reviews, session_watches
+        from tianshu.session import _refresh
+        from tianshu.session_store import _apply_priorities, _priorities
+
+        days = [_previous(DAY)]
+        for _ in range(59):
+            days.insert(0, _previous(days[0]))
+        for day in days:
+            data, ref, grant = json.loads(json.dumps(record(day)).replace("SZ:stock:990099", A))
+            data["mode"] = grant["mode"] = "daily"
+            if day == days[0]:
+                grant["valid_until"] = ts("10:00:12")
+            row, = data["evidence"]
+            del row["factors"]
+            data["market"]["scores"] = {}
+            bar = row["bar"]["payload"]
+            bar.update(high=Decimal("10.04"), low=Decimal("9.96"))
+            if day == days[-1]:
+                price = Decimal("10.30")
+                data["observations"][0]["payload"]["close_cny_unadjusted"] = ref["closes"][A] = price
+                bar.update(high=price, close=price)
+                row["pattern_inputs"] = stock_packet(row, sector=row["sector"], values=dict(main_inflow_cny=100000))
+                data["market"]["breadth"]["payload"].update(qualified_up=1, qualified_flat=0)
+            result = auto_close(self.db, grant, dict(daily=data, reference=ref).__getitem__,
+                                clock=lambda: parse_timestamp(ref["as_of"]))
+            self.assertEqual((result["state"], result["eligible"]), ("new", 0))
+        review = public_reviews(self.db, self.clock(), False)[0]["rows"][0]
+        self.assertEqual(review["trend_watch"]["pools"], ["趋势轨道"])
+        self.assertFalse(review["candidate"])
+        stocks = self.permit["master"]["securities"]
+        stocks[A].update(name=row["name"], sector=row["sector"], reference_close_cny=price,
+                         limit_up_cny=11, limit_down_cny=10)
+        with _read(self.db) as con:
+            for change in (dict(name="更名"), dict(trade_status="suspended"), dict(reference_close_cny=10)):
+                with patch.dict(stocks[A], change):
+                    self.assertFalse(session_watches(con, self.clock(), stocks)[2])
+
+        def primary(query):
+            self.assertEqual(query["entity_id"], [A])
+            receipt = self.quote(A, 10)
+            receipt["payload"]["reference_close_cny"] = 10.3
+            return [receipt]
+
+        self.values["context"] = lambda query: json.loads(_canonical(self.metadata(query)))
+        intraday = self.plan["intraday"]
+        intraday["focus"] = []
+        intraday["refresh"]["limits"].update(event=0, market=0, focus=1)
+        self.values["primary"] = primary
+        self.assertEqual(self.cycle()["session"]["accepted"], 1)
+        rows = {r["entity_id"]: r for r in public_session(self.db, self.clock(), False)["rows"]}
+        self.assertEqual(rows[A]["trend_watch"], ["趋势轨道"])
+        self.assertFalse(rows[A]["formal"] or rows[A]["focus"] or rows[A].get("sector_watch"))
+        self.assertFalse(self.cycle()["session"]["accepted"])
+        self.assertEqual([k for k, _ in self.calls].count("primary"), 1)
+        rows[A].update(age_ms=30000, price=None)
+        rows[C]["focus"] = True
+        self.assertEqual(_refresh(list(rows.values()), intraday["refresh"], self.clock())["batches"],
+                         [dict(lane="focus", entities=[C])])
+        with _read(self.db) as con:
+            approval = _priorities(con, self.clock(), self.permit)
+        for withdrawal in (approval._replace(holds={A: "block"}), approval._replace(risks={A: ["risk"]})):
+            local = rows[A].copy()
+            _apply_priorities([local], withdrawal, self.clock())
+            self.assertFalse(local.get("priority") or local.get("trend_watch"))
+        _apply_priorities([rows[A]], approval, parse_timestamp(ts("10:00:12")))
+        self.assertFalse(rows[A].get("priority") or rows[A].get("trend_watch"))
+
     def test_untracked_level_uses_one_existing_focus_slot_per_source_print_across_restarts(self):
         data, self.permit, _ = level_watch_fixture()
         self.samples = data["clock_samples"]

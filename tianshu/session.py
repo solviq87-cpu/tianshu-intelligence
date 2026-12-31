@@ -708,7 +708,7 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
         cooling = not timed and received and current - received < normal
         seconds = None if bulk_only else _focus_seconds(row, policy, current, attempted_levels.get(entity))
         priority = seconds is not None
-        if priority and row.get("sector_watch"):
+        if priority and (row.get("sector_watch") or row.get("trend_watch")):
             leaders.add(entity)
         if priority and row.get("level_watch") and not _already_tracked(row, current):
             supplemental.add(entity)
