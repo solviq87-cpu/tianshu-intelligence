@@ -639,10 +639,13 @@ class HintTests(TestCase):
                         dict(format="ashareapi-changedist")):
             with self.subTest(invalid=invalid), patch.dict(self.routes["quote_hint"], invalid), self.assertRaises(ValueError):
                 validate(self.plan)
+        self.plan["sources"].extend(["TickFlow", "api.tickflow.org"])
         for name in ("daily", "reference", "primary", "context"):
-            for label in ("api.ashareapi.com", "AShareAPI", "multi"):
+            for label in ("api.ashareapi.com", "AShareAPI", "multi", "TickFlow", "api.tickflow.org"):
                 with patch.dict(self.routes[name], upstream=label), self.assertRaises(ValueError):
                     validate(self.plan)
+        with patch.dict(self.routes["primary"], url="https://api.tickflow.org/v1/quotes"), self.assertRaises(ValueError):
+            validate(self.plan)
         with patch.dict(self.routes["daily"], self.routes["quote_hint"], clear=True), self.assertRaises(ValueError):
             validate(self.plan)
         reader = Reader(self.db, self.plan, self.clock)
@@ -733,7 +736,7 @@ class HintTests(TestCase):
     def test_an_aggregate_cannot_be_wrapped_as_a_timed_quote_or_reused_over_a_current_primary(self):
         from tianshu.session import analyze_session
         snapshot, permit, now = proof_fixture()
-        for alias in ("ashareapi", "api.ashareapi.com", "multi"):
+        for alias in ("ashareapi", "api.ashareapi.com", "multi", "TickFlow", "api.tickflow.org"):
             permit["sources"].append(alias)
             snapshot["observations"][-1]["payload"]["upstream"] = alias
             with self.subTest(alias=alias), self.assertRaises(ValueError):
