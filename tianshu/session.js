@@ -33,7 +33,7 @@ function screenPanel(data){
         const e=stock.screens.find(t=>t.name===s.name&&t.phase===s.phase&&t.version===s.version);
         return `<p class="check"><button type="button" class="text-link" data-screen-stock="${esc(key)}">
           ${e.rank}　${esc(stock.name)}　${esc(key.split(":").at(-1))} →</button>
-          <br>首次 ${esc(clock(e.first_at))} · ${price(e.first_price)} 元　${esc(e.state)}</p>`;
+          <br>首次 ${esc(clock(e.first_at))} · ${price(e.first_price)} 元　当前状态 ${esc(e.state)}</p>`;
       }).join("")}`).join("")}</section>`;
 }
 function sessionHold(row){
@@ -84,7 +84,7 @@ function sessionEvidence(row){
   }
   for(const e of row.screens||[]){
     fields.push([esc(e.name),esc(e.phase)+" · 首次 "+esc(clock(e.first_at))+" · "+price(e.first_price)+" 元 · 原第 "+e.first_rank+" 名"],
-      ["原依据",esc(e.first_reasons.join(" · "))],["本次核对",esc(clock(e.latest_at))+" · "+esc(e.state)]);
+      ["原依据",esc(e.first_reasons.join(" · "))],["最近筛选",esc(clock(e.latest_at))],["当前状态",esc(e.state)]);
     const proof=e.confirmation;
     if(proof){
       if(proof.price_cny)fields.push(["原触发条件","价格至少 "+price(proof.price_cny)+" 元，累计成交至少 "+

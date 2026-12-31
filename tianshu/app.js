@@ -29,6 +29,12 @@ function yuan(value){
 }
 const changeClass = r => Number(r.pct)>0 ? "up" : Number(r.pct)<0 ? "down" : "";
 const hits = r => r.rules.filter(x=>x.hit);
+function ruleSummary(r){
+  const checked=r.rules.length;
+  if(!checked)return "资料不足";
+  const matched=hits(r).length;
+  return checked===5?matched+" / 5":matched+" 项<small>"+(5-checked)+" 项待核</small>";
+}
 const code = r => r.entity_id.replace(":stock:", " ");
 const count = (run, status) => run.rows.filter(x=>status==="all" || x.status===status).length;
 function selection(batch){
@@ -208,7 +214,7 @@ function renderList(){
       <span><strong>${esc(r.name)}</strong><small>${esc(code(r))}</small></span>
       <span>${esc(r.sector)}</span><span class="num">${price(r.price)}</span>
       <span class="num ${changeClass(r)}">${esc(r.pct)}%</span>
-      <span>${r.rules.length===5?hits(r).length+' / 5':'资料不足'}</span>${badge(r.status)}</button>`).join(""):
+      <span>${ruleSummary(r)}</span>${badge(r.status)}</button>`).join(""):
       '<p class="empty">'+(search?"没有符合搜索条件的证券":filter==="eligible"&&count(run,"observe")?"暂无确认入选，仍有证券资料不足":"本批次没有此类结果")+'</p>');
   $("foot").innerHTML=`<span>显示 ${visible.length} / ${rows.length} 只</span>${rows.length>listLimit?'<button class="text-link" id="more-stocks">显示更多 ↓</button>':"<span>收盘价为判定时价格</span>"}`;
   renderDetails();
