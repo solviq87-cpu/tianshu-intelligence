@@ -87,6 +87,10 @@ def _pattern_values(ev, bar=None, amount=None):
     return values
 
 
+def _available_at(packet):
+    return max(map(parse_timestamp, (packet["source_time"], packet["received_time"], packet["payload"]["known_at"])))
+
+
 def _closing_caps(rows, evidence):
     # _pattern_values has reconciled both values. Retain the first point at
     # which an equal receipt was actually available, even on historical replay.
@@ -97,11 +101,32 @@ def _closing_caps(rows, evidence):
         for packet in (stock.get("bar"), stock.get("measurements", {}).get("float_cap_cny")):
             if not packet or "float_cap_cny" not in packet["payload"]:
                 continue
-            p = packet["payload"]
-            stamp = max(map(parse_timestamp, (packet["source_time"], packet["received_time"], p["known_at"])))
+            stamp = _available_at(packet)
             if key not in caps or stamp < caps[key][0]:
-                caps[key] = stamp, p["float_cap_cny"]
+                caps[key] = stamp, packet["payload"]["float_cap_cny"]
     return caps
+
+
+def _relay_turnovers(rows, evidence, quotes, scan_at):
+    """Use the reconciled rate only if an original was available at the relay scan."""
+    rates = {}
+    for row in rows:
+        if row["turnover"] is None:
+            continue
+        key = row["entity_id"]
+        ev, quote = evidence[key], quotes[key]
+        extra = ev.get("measurements", {}).get("turnover_pct")
+        # A supplementary packet has its own clock. For a bare value only
+        # the complete stock record gives us a proved availability time.
+        available = extra is not None and _available_at(extra) <= scan_at
+        if not available and max(map(parse_timestamp, (row["source_time"], row["received_time"]))) <= scan_at:
+            if ev.get("turnover_pct") is not None or ev.get("turnover_bp") is not None:
+                available = parse_timestamp(ev["known_at"]) <= scan_at
+            if not available and quote["source"] == "SSE" and "raw_close" in quote:
+                available = _exchange_close(quote)[1].get("turnover_bp") is not None
+        if available:
+            rates[row["snapshot_id"]] = row["turnover"]
+    return rates
 
 
 def _closing_facts(market, evidence, run):
@@ -850,6 +875,9 @@ def capture_pools(con, run_id, run, session, instant):
         scope = scored
         if "auction" in source or "relay" in source:
             scope = scored | {"_closing_caps": _closing_caps(rows, evidence)}
+        if "relay" in source:
+            scan_at = parse_timestamp(source["relay"]["source_time"])
+            scope["_relay_turnovers"] = _relay_turnovers(rows, evidence, quotes, scan_at)
         relay = prepare_relay(scope, source["relay"], session=session, histories=histories) if "relay" in source else None
         ranks.finish(scored, relay)
         wash, annotations, journal = wash_pool_projection(

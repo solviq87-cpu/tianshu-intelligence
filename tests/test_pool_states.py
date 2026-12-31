@@ -187,7 +187,7 @@ class IntegratedStateTests(TestCase):
                     "source_digest", "evidence_ref", "flow_history"):
             self.assertNotIn(key, json.dumps(view))
 
-    def test_closing_cap_uses_only_receipts_available_at_each_scan(self):
+    def test_closing_cap_and_turnover_use_only_receipts_available_at_each_scan(self):
         from tests.test_relay import prepare
         for route, title, inputs in (("relay", "一进二", prepare), ("auction", "竞价共振", prepared)):
             base = self.db.with_suffix("." + route)
@@ -205,24 +205,38 @@ class IntegratedStateTests(TestCase):
             grant["sources"].extend(["unit-extra", "unit-extra-origin"])
             stock["measurements"] = dict(float_cap_cny=extra)
             late = at("15:35:00.000001")
-            for case in ("split", "late", "download", "late_bar", "total", "conflict"):
+            cases = ("split", "late", "download", "late_bar", "total", "conflict")
+            if route == "relay":
+                cases += ("direct", "late_rate", "late_direct", "rate_download", "rate_duplicate")
+            for case in cases:
                 with self.subTest(route=route, case=case):
                     db = base.with_suffix("." + route + case)
                     backup(base, db)
                     sample = deepcopy(data)
                     item, = sample["evidence"]
                     proof = item["measurements"]["float_cap_cny"]
+                    if case == "direct":
+                        item["known_at"] = at("15:35:00")
+                    elif route == "relay" and case != "late_direct":
+                        rate = stock_packet(item, turnover_pct=item["turnover_pct"])
+                        if case != "rate_duplicate":
+                            del item["turnover_pct"]
+                        rate["payload"]["known_at"] = late if case == "late_rate" else at("15:35:00")
+                        if case == "rate_download":
+                            sample["decision_at"] = ref["as_of"]
+                            rate["received_time"] = late
+                        item["measurements"]["turnover_pct"] = rate
                     if case == "late":
                         proof["payload"]["known_at"] = late
                     if case == "download":
                         sample["decision_at"] = ref["as_of"]
                         proof["received_time"] = late
                     if case == "late_bar":
-                        del item["measurements"]
+                        del item["measurements"]["float_cap_cny"]
                         item["bar"]["payload"].update(float_cap_cny=cap, known_at=late)
                     if case == "total":
                         proof["payload"]["total_cap_cny"] = proof["payload"].pop("float_cap_cny")
-                        item["measurements"] = dict(total_cap_cny=proof)
+                        item["measurements"]["total_cap_cny"] = item["measurements"].pop("float_cap_cny")
                     if case == "conflict":
                         item["bar"]["payload"]["float_cap_cny"] = cap + 1
                         with self.assertRaisesRegex(ValueError, "市值"):
@@ -230,7 +244,9 @@ class IntegratedStateTests(TestCase):
                         continue
                     view = project(db, (sample, ref, grant))
                     pool, = [p for p in view["pools"] if p["name"] == title]
-                    if case == "split":
+                    if route == "relay":
+                        self.assertEqual(list_runs(db, NOW)[0]["rows"][0]["turnover"], "4")
+                    if case in ("split", "direct", "rate_duplicate"):
                         self.assertEqual(pool["state"], "ready", pool["reason"])
                         member, = pool["members"]
                         self.assertEqual((member["entity_id"], member["formal"], member["status"]),
