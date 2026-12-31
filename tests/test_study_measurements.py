@@ -17,7 +17,7 @@ from tianshu.pipeline import analyze
 from tianshu.study import _read, public_studies, reproduce_study, save_study
 
 
-def rolling_study(case):
+def rolling_study(case, *, closing=False, legacy=False):
     runs, spec = experiment()
     for date in ("2020-01-14", "2020-01-15", "2020-01-16"):
         n = len(runs)
@@ -56,12 +56,52 @@ def rolling_study(case):
                 row["status"] = "blocked"
     elif case == "incomplete":
         spec["evaluation"]["test_days"] = 2
+    elif case == "cost":
+        spec["costs"]["stress_bps"] = None
+    elif case == "condition":
+        spec["conditions"].pop(6*3)
+    if closing:
+        spec.update(mode="daily", end_date=runs[-1]["trade_date"])
+        for run in runs:
+            run["mode"] = "daily"
     now = datetime.fromisoformat("2020-01-16T17:00:00+08:00")
     outcomes = evaluate_outcomes(runs, spec, now)
-    return evaluate_factors(runs, outcomes, spec)
+    return evaluate_factors(runs, outcomes, spec, legacy_windows=legacy)
 
 
 class StudyMeasurementTests(TestCase):
+    def test_closing_report_keeps_pending_decisions_without_losing_elapsed_test_windows(self):
+        current = rolling_study("complete", closing=True)
+        old = rolling_study("complete", closing=True, legacy=True)
+        fixed = rolling_study("complete")
+        self.assertEqual(current["daily"], old["daily"])
+        self.assertEqual(sum(d["pending"] for d in current["daily"]), 15)
+        self.assertNotEqual(current["digest"], old["digest"])
+        self.assertNotIn("window_basis", old)
+        short, longer = current["measurement_stability"]
+        self.assertEqual((short["test_end"], short["last_date"], short["deferred_days"]),
+                         ("2020-01-14", "2020-01-16", 2))
+        self.assertEqual(short["measures"], fixed["measurement_stability"][0]["measures"])
+        self.assertTrue(short["measures"] and longer["failures"] and not longer["measures"])
+        self.assertTrue(old["measurement_stability"][0]["failures"])
+        for new, prior in zip(current["factors"], old["factors"], strict=True):
+            self.assertEqual({k: v for k, v in new.items() if k != "completed"}, prior)
+        factor = current["factors"][0]
+        self.assertEqual((factor["state"], factor["gain_pct"]), ("不可判定", None))
+        for metric in ("gain_pct", "stress_gain_pct"):
+            self.assertIsNotNone(factor["completed"][metric])
+            self.assertEqual(factor["completed"][metric], fixed["factors"][0][metric])
+        multi = rolling_study("incomplete", closing=True)["measurement_stability"][0]
+        self.assertEqual((multi["test_days"], multi["test_end"], multi["deferred_days"]),
+                         (4, "2020-01-13", 3))
+        for case in ("condition", "cost", "late", "empty_train"):
+            with self.subTest(case=case):
+                result = rolling_study(case, closing=True)
+                self.assertTrue(result["measurement_stability"][0]["failures"])
+                closed = result["factors"][0]["completed"]
+                self.assertEqual(closed["windows"], 5)
+                self.assertIsNone(closed["gain_pct"])
+
     def test_icir_uses_fixed_nonoverlapping_out_of_sample_dates_and_sample_deviation(self):
         report = rolling_study("complete")
         short, longer = report["measurement_stability"]

@@ -24,6 +24,14 @@ function studyLabel(row,i){
     <small>${row.adjusted?"已核连续复权链，报价保留原价":"原价口径"} · 标签依据最晚可知 ${esc(stamp(row.known_at))}</small></details>
   </article>`;
 }
+function completedWindows(f){
+  const c=f.completed;
+  if(!c)return "";
+  const result=c.gain_pct==null?"窗口不足或有失败，无法判定":
+    `扣费后净增益 ${studyPoints(c.gain_pct)}，压力净增益 ${studyPoints(c.stress_gain_pct)}`;
+  return `<p>截至 ${esc(c.test_end)} 的完整测试窗 · 可比 ${c.valid_folds} / ${c.windows}<br>${result}</p>
+    <small>末尾尚未走完的窗口继续跟踪。此处仅供回看，整期判定和审批不变。</small>`;
+}
 function strategyComparison(factors){
   const strategies=factors.filter(f=>f.group==="原规则");
   if(!strategies.length)return '<p class="muted">本期没有可对照的原策略记录。</p>';
@@ -32,7 +40,9 @@ function strategyComparison(factors){
     ${strategies.map(f=>{
       const usable=f.state==="可比较"&&!f.failures.length;
       return `<details class="check">
-        <summary>${esc(f.name)} · ${esc(f.state)} · ${usable?"净增益 "+studyPoints(f.gain_pct):"查看原因"}</summary>
+        <summary>${esc(f.name)} · 整期${esc(f.state)} · ${usable?"净增益 "+studyPoints(f.gain_pct):
+          f.completed?.gain_pct!=null?"查看完整窗口":"查看原因"}</summary>
+        ${completedWindows(f)}
         <p>原入选可模拟 ${f.executable} / ${f.eligible}　正增益窗口 ${f.positive_folds} / ${f.valid_folds} 个可比窗口</p>
         ${usable?`<p>各窗净增益最低 ${studyPoints(f.min_gain_pct)}，最高 ${studyPoints(f.max_gain_pct)}</p>
           <p>压力净增益 ${studyPoints(f.stress_gain_pct)}</p>`:f.failures.map(reason=>`<p>${esc(reason)}</p>`).join("")}
@@ -44,7 +54,7 @@ function factorReport(f){
     <p>已知 ${f.observed} / ${f.total}　命中 ${f.hits}　原入选可模拟 ${f.executable} / ${f.eligible}</p>
     <p>样本外净增益 ${studyPoints(f.gain_pct)}　压力净增益 ${studyPoints(f.stress_gain_pct)}
     　正增益窗口 ${f.positive_folds} / ${f.valid_folds} 个可比窗口</p>
-    <p>${esc(f.failures.join(" · "))}</p></div>
+    <p>${esc(f.failures.join(" · "))}</p>${completedWindows(f)}</div>
     ${f.folds.map(w=>`<details class="check"><summary>测试 ${esc(w.test_start)} 至 ${esc(w.test_end)}　${w.failures.length?"不可判定":"净增益 "+studyPoints(w.gain_pct)}</summary>
       <p>训练 ${esc(w.train_start)} 至 ${esc(w.train_end)} · 隔离 ${w.purged} 个交易日</p>
       <p>训练命中 ${w.train_hits} / ${w.train_n}　测试命中 ${w.hits} / ${w.test_n}　迟到标签 ${w.late}</p>
@@ -71,8 +81,9 @@ function measurementStability(summary){
   const describe=m=>m?`均值 ${rankIC(m.mean)}，样本标准差 ${rankIC(m.stdev)}，ICIR ${m.icir==null?"无法计算（无波动）":rankIC(m.icir)}`:
     "测试日排名无变化或成本缺证，无法计算";
   return `<details class="check"><summary>本期秩相关稳定性（ICIR） · ${summary.horizon} 日持有</summary>
-    ${summary.test_start?`<p>原测试区间 ${esc(summary.test_start)} 至 ${esc(summary.last_date)}，共 ${summary.test_days} 个交易日。
+    ${summary.test_start?`<p>测试区间 ${esc(summary.test_start)} 至 ${esc(summary.test_end||summary.last_date)}，共 ${summary.test_days} 个交易日。
       从首日起每隔 ${summary.horizon} 个交易日取一次，取样 ${summary.sampled_days} 日，涉及 ${summary.sampled_windows} 个测试窗。</p>`:""}
+    ${summary.deferred_days?`<p>末尾 ${summary.deferred_days} 个交易日的测试窗或持有期尚未结束，保留逐日记录，暂不计入稳定性。</p>`:""}
     <small>仅描述原入选样本，取不重叠持有期的秩相关均值除以样本标准差。未年化，不代表样本独立、统计显著或全市场表现。</small>
     ${summary.failures.map(reason=>`<p>${esc(reason)}</p>`).join("")}
     ${summary.measures.map(m=>`<p>${esc(m.name)}<br><small>${m.reason?esc(m.reason):
