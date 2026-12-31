@@ -151,6 +151,17 @@ class CloseWireTests(TestCase):
                                  ["context", "daily", "daily_fallback", "daily_inputs", "reference"])
                 self.assertEqual(list_runs(self.db, self.at)[0]["source"], "SSE")
 
+    def test_observation_notice_does_not_freeze_raw_supplement_or_redownload_the_exchange_close(self):
+        self.profile()
+        self.plan["sources"].append("TickFlow")
+        with patch.dict(self.snapshot["evidence"][0]["announcements"], source="TickFlow"):
+            result = self.cycle()
+        self.assertEqual(result["state"], "rejected")
+        self.assertNotIn("daily_inputs", Reader(self.db, self.plan, lambda: self.at).state["receipts"])
+        self.at = parse_timestamp(result["next"])
+        self.assertEqual(self.cycle()["eligible"], 1)
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily", "daily_inputs", "daily_inputs", "reference"])
+
     def test_wrong_code_date_name_or_conflict_prevents_any_price_confirmation(self):
         self.profile()
         first = self.replies["daily"]

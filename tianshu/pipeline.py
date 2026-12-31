@@ -7,7 +7,7 @@ from fractions import Fraction
 
 from contracts.daily_eligibility import DailyFacts, RiskReview, SnapshotKey, assess_daily, valid_score
 from contracts.observation import parse_timestamp, validate_observation
-from tools.verify_daily import CHINA, daily_measures, normalized_id, verified_close
+from tools.verify_daily import CHINA, OBSERVATION_ONLY_FEEDS, _source_id, daily_measures, normalized_id, verified_close
 from .facts import (_LOW_COVERAGE, _announcements, _risk, _bound_payload, _canonical, _check, _fingerprint,
                     _scheduled_closure, _simulated_source, _text, snapshotter, traded_scope)
 from .strategy import _assess, market_regime, observed_breadth
@@ -68,10 +68,14 @@ def _packet_sources(packet):
     return packet["source"], packet["payload"]["upstream"]
 
 
-def _authorize(data, reference, permit, day, now, cutoff):
-    mode = data["mode"]
-    _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
-    sources = {data["calendar_source"], data["master_source"], reference["source"]}
+def _decision_sources(sources):
+    _check(OBSERVATION_ONLY_FEEDS.isdisjoint(map(_source_id, sources)),
+           "仅供观察的来源不能作为正式日线判定依据")
+
+
+def _evidence_sources(data):
+    """Check the sources actually used, including embedded upstreams, before freezing a daily receipt."""
+    sources = {data["calendar_source"], data["master_source"]}
     for field in ("breadth", "context", "next_session", "rotation", *_POOL_PACKETS):
         if field in data["market"]:
             sources.update(_packet_sources(data["market"][field]))
@@ -96,6 +100,17 @@ def _authorize(data, reference, permit, day, now, cutoff):
             if announcements.get("source"):
                 sources.add(announcements["source"])
     _check(all(map(_text, sources)), "缺少数据、日历或证券名册来源")
+    if data["mode"] == "daily":
+        _decision_sources(sources)
+    return sources
+
+
+def _authorize(data, reference, permit, day, now, cutoff):
+    mode = data["mode"]
+    _check(mode in ("synthetic", "historical", "daily"), "输入用途无效")
+    sources = _evidence_sources(data)
+    sources.add(reference["source"])
+    _check(_text(reference["source"]), "缺少报价来源")
     if mode == "synthetic":
         _check(reference["source"] == "synthetic", "合成输入须使用合成来源")
         return
