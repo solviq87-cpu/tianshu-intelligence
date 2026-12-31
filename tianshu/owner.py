@@ -1,6 +1,6 @@
 """Local owner authentication. No credential is stored in the business database."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import timedelta
 import hashlib
 import os
@@ -71,12 +71,23 @@ def _paths(db, create=False):
     return path, store, marker
 
 
+@contextmanager
 def _private_file(path, content=b""):
+    """Undo only this initialization's exclusive creation if it fails."""
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as stream:
-        stream.write(content)
-        stream.flush()
-        os.fsync(stream.fileno())
+        try:
+            stream.write(content)
+            stream.flush()
+            os.fsync(fd)
+            yield
+        except BaseException:
+            # Keep the descriptor open for comparison. Never remove a
+            # pre-existing binding or a replacement at the same path.
+            with suppress(FileNotFoundError):
+                if os.path.samestat(os.fstat(fd), path.lstat()):
+                    path.unlink()
+            raise
 
 
 def _new_password(password):
@@ -151,9 +162,8 @@ def initialize(db, password, now):
     with _checked_storage():
         path, store, marker = _initial_paths(db)
         owner, salt, recovery = secrets.token_hex(16), secrets.token_bytes(16), secrets.token_urlsafe(32)
-        _private_file(marker, owner.encode())
-        _private_file(store)
-        with closing(_connect(store)) as con, con:
+        with (_private_file(marker, owner.encode()), _private_file(store),
+              closing(_connect(store)) as con, con):
             con.execute("BEGIN IMMEDIATE")
             con.execute("""CREATE TABLE identity(
                 owner TEXT PRIMARY KEY,binding TEXT NOT NULL,salt BLOB NOT NULL,
