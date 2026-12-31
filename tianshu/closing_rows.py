@@ -9,7 +9,7 @@ from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import (CHINA, SSE_COLUMNS, _exchange_close, _in_units, _price, _reported_number,
                                 daily_measures, normalized_id)
 from .auto_close import EvidenceConflict
-from .collection_state import TQ_MORE, RequestPending, decode
+from .collection_state import TQ_MORE, RequestPending, TQMethodUnavailable, decode
 from .market import check_exact_amount
 from .facts import _canonical, _check, _fingerprint, _text, _utc, traded_scope
 from .pipeline import _evidence_sources, _proof
@@ -365,8 +365,8 @@ def _tq_fields(reader, entities, route):
     for i in range(0, len(stocks), size):
         group = stocks[i:i + size]
         key = "daily-part-tq-" + _fingerprint(group)
-        if key not in receipts and "daily_inputs" in receipts:
-            continue  # Never enrich a pinned input set on restart.
+        if key not in receipts and ("daily_inputs" in receipts or reader.state.get("tq_more_unavailable")):
+            continue  # Keep accepted groups, never retry a missing method in this day's batch.
 
         def load():
             _, raw, at, _ = reader._read_route("tq_more", "daily", {"entity_id": group}, switch=False)
@@ -385,6 +385,10 @@ def _tq_fields(reader, entities, route):
 
         try:
             reader.once(key, check, load=load, binary=True)
+        except TQMethodUnavailable:
+            reader.state["tq_more_unavailable"] = True
+            reader.save()
+            break
         except RequestPending as delay:
             if (not delay.limited and delay.due < parse_timestamp(reader.plan["valid_until"])
                     and delay.due.astimezone(CHINA).date().isoformat() == reader.day):

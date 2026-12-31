@@ -17,7 +17,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, OBSERVATION_ONLY_FEEDS, _source_id, feed_host
 from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _utc
 from .collection_state import (BASIC, HINTS, HINT_TIMEOUT_SECONDS, HINT_DIRECT_MAX_SECONDS, TQ_MORE,
-                               RequestPending, _replace, decode, private_read, runtime)
+                               RequestPending, TQMethodUnavailable, _replace, decode, private_read, runtime)
 
 
 _TQ_URL = "http://127.0.0.1:17709/"
@@ -256,8 +256,17 @@ def _tq_request(wire, entities, request_id, day, fields=None):
 
 def _tq_result(data, expected, route):
     from .quote_rows import tq_success
-    _check(isinstance(data, dict) and data.get("id") == expected and type(data["id"]) is int
-           and not data.get("error") and isinstance(data.get("result"), dict), "通达信本机请求与返回不匹配")
+    _check(isinstance(data, dict) and data.get("id") == expected and type(data["id"]) is int,
+           "通达信本机请求与返回不匹配")
+    error = data.get("error")
+    # A JSON-RPC error can arrive over HTTP 200. Only the exact unsupported
+    # method response, with no payload of any kind, can drop this supplement.
+    if (route.get("format") == "tdx-tq-more" and data.keys() - {"jsonrpc"} == {"id", "error"}
+            and data.get("jsonrpc", "2.0") == "2.0" and isinstance(error, dict)
+            and error.keys() - {"data"} == {"code", "message"} and error.get("data") is None
+            and type(error["code"]) is int and error["code"] == -32601 and _text(error["message"])):
+        raise TQMethodUnavailable("通达信未提供可选补数接口")
+    _check(not error and isinstance(data.get("result"), dict), "通达信本机请求与返回不匹配")
     result = data["result"]
     if (route.get("format") == "tdx-tq-more" and isinstance(result.get("ErrorId"), str)
             and result["ErrorId"] not in ("", "0") and result.get("Value") in (None, {})
@@ -383,7 +392,7 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
                 # method. Never discard a body or waive the price leg itself.
                 if delay:
                     raise _Limited(delay)
-                raise ConnectionRefusedError("通达信未提供可选补数接口")
+                raise TQMethodUnavailable("通达信未提供可选补数接口")
             denied = hint and api_key is not None and res.status in (401, 403)
             if hint and (denied or delay or res.status in (429, 502, 503, 504)):
                 retry = 0
