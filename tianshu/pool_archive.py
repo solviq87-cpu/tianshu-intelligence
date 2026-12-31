@@ -566,6 +566,29 @@ def _features(evidence, bar, session_row, row, cutoff):
     return values
 
 
+def _wash_trend_funds(features, window, scan):
+    """Reuse only the dated CNY receipts checked by wash_evidence, never its score."""
+    proof = features["wash"]
+    flows = proof["flow_history"][-3:]
+    if "scan_funds_missing" in features:
+        # A partial scan cannot borrow a second route to widen its scope.
+        if flows and not features["scan_funds_missing"]:
+            _check(all(a["main_net_cny"] == b["main_net_cny"] for a, b in zip(flows, scan["funds"])),
+                   "洗盘与原始扫描逐日主力净额冲突")
+        return
+    if not flows:
+        if window and window[-1]["amount"] is not None:
+            features.setdefault("main_inflow_cny", proof["main_net_cny"])
+        return
+    # V6_BO analysis.js 535–544: today's positive flow cannot override
+    # a non-positive three-day total. Missing cash is not a zero-flow day.
+    if len(window) < 3 or any(b["amount"] is None for b in window[-3:]):
+        features["scan_funds_missing"] = True
+        return
+    with localcontext(Context(prec=544)):
+        features.setdefault("main_inflow_3d_cny", sum(Decimal(f["main_net_cny"]) for f in flows))
+
+
 def _schema(con):
     con.execute("""CREATE TABLE IF NOT EXISTS pool_batches(
         run_id INTEGER PRIMARY KEY REFERENCES runs(id), frozen TEXT NOT NULL, digest TEXT NOT NULL)""")
@@ -679,6 +702,9 @@ def capture_pools(con, run_id, run, session, instant):
                     actual = (Fraction(row["price"]) / Fraction(row["prior"]) - 1) * 100
                     _check(actual == item["value"], "研究涨幅与适用前收冲突")
             time = dict(as_of=run["as_of"], trade_date=run["trade_date"])
+            if "wash" in features:
+                features["wash_fact"] = wash_evidence(row, window, features, **time)
+                _wash_trend_funds(features, window, scan_inputs.get(entity))
             comparison = _research_window(window, comparisons, entity) if comparisons else {}
             patterns = analyze_patterns(row, window, features, session_row=reading, ranks=ranks, lot_dates=lot_dates,
                                         industry_counts=width, **comparison, **time)
@@ -699,9 +725,8 @@ def capture_pools(con, run_id, run, session, instant):
                 details[-1]["research_values"] = observed
             if reading and reading.get("intraday_signals"):
                 details[-1]["intraday_signals"] = reading["intraday_signals"]
-            if "wash" in features:
-                details[-1]["wash"] = wash_evidence(row, window, features, **time)
-                features["wash_fact"] = details[-1]["wash"]
+            if "wash_fact" in features:
+                details[-1]["wash"] = features["wash_fact"]
             if "wash_pool" in source:
                 samples[entity] = window[-120:], features
             if frontier:
