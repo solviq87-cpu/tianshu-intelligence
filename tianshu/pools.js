@@ -65,7 +65,7 @@ function renderPools(area,data){
     if(relayFacts.has(poolRow))facts.push(relayFacts.get(poolRow));
     if(proof.wash)facts.push({...proof.wash,group:"洗盘观察",name:"洗盘、中继与吸筹核对"});
     const groups=[...new Set(facts.map(x=>x.group))];
-    node.innerHTML=`<div class="section-head"><span>日线原判 ${badge(row.original_status||row.status)}　${esc(row.reasons.join(" · "))}</span>
+    node.innerHTML=`<div class="section-head"><span>日线原判 ${badge(row.original_status||row.status)}　${esc(row.reasons.map(readable).join(" · "))}</span>
       <button class="text-link" data-open-stock="${esc(poolRow)}">查看原判与行情 →</button></div>
       ${row.original_status?`<p>后续核对 ${badge(row.status)}</p>`:""}
       ${row.event_hold?`<p class="warning">${row.event_hold==="block"?"后续情报触发风险拦截":"后续情报待复核，机会已暂停"}</p>`:""}
