@@ -267,6 +267,20 @@ class DailyPools(TestCase):
         chip = next(p for p in analyzed(bars)["patterns"] if p["name"] == "筹码密集突破")
         self.assertIn("缺获利盘", chip["reasons"][0])
 
+    def test_six_known_matches_cannot_replace_the_float_cap_prescreen(self):
+        ticks = [dict(time="09:21", price=10, volume=100), dict(time="09:23", price="10.03", volume=60),
+                 dict(time="09:24", price="10.03", volume=60)]
+        facts = dict(total_cap_cny=6_000_000_000, streak=0, sector_pct=2, whale=True,
+                     whale_net_cny=100000, auction_minutes=ticks)
+        for cap, state, counts in ((None, "missing", []), (3_999_999_999, "ready", []),
+                                   (4_000_000_000, "ready", [6]), (5_000_000_000, "ready", [7])):
+            with self.subTest(cap=cap):
+                row = analyzed([], facts if cap is None else dict(facts, float_cap_cny=cap), status="observe")
+                pool = views(batch(row))["十四条件"]
+                self.assertEqual((pool["state"], [m["hits"] for m in pool["members"]]), (state, counts))
+                self.assertGreaterEqual(sum(p["hit"] is True for p in row["patterns"]
+                                            if p["group"] == "十四条件"), 6)
+
     def test_absent_risk_inputs_and_exclusion_have_distinct_outcomes(self):
         bars = candles(61)
         bars[-1].update(close="10.5", high="10.5", volume="18000")
