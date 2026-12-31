@@ -136,7 +136,11 @@ def collect_close(reader, db, required_bytes):
             from .ths_schedule import native_route, daily_quote
             if native_route(plan, kind):
                 load = lambda: daily_quote(reader, traded)
-        return reader.once(kind, {"daily": quotes, "reference": benchmark}[kind], with_route=True, load=load)
+        result = reader.once(kind, {"daily": quotes, "reference": benchmark}[kind], with_route=True, load=load)
+        if kind == "reference":
+            from .closing_rows import check_distinct_receipts
+            check_distinct_receipts(reader, result)
+        return result
 
     def received():
         return max(parse_timestamp(reader.state["receipts"][k]["at"]) for k in ("context", "daily", "reference"))

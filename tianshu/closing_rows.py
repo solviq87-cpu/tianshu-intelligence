@@ -6,7 +6,7 @@ from hashlib import sha256
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import (CHINA, SSE_COLUMNS, _exchange_close, _in_units, _price, _reported_number,
-                                daily_measures)
+                                daily_measures, normalized_id)
 from .auto_close import EvidenceConflict
 from .collection_state import RequestPending, decode
 from .market import check_exact_amount
@@ -336,6 +336,36 @@ def _daily(reader, records, origin, dated):
         return dict(snapshot=snapshot, quote_origin=dict(origin, evidence_ref=digest)), at
 
     return reader.once("daily_inputs", inputs)
+
+
+def check_distinct_receipts(reader, reference):
+    """Grouping originals must not hide a shared receipt or issuer publication."""
+    receipts = reader.state["receipts"]
+
+    def originals(leg, origin):
+        refs = {normalized_id(item["evidence_ref"])
+                for item in (origin, *origin.get("origins", {}).values())}
+        groups = (leg + "-part-", leg + "_fallback-part-")
+        if leg == "daily":
+            groups += ("ths-", "daily_inputs")
+        refs.update(row["digest"] for key, row in receipts.items()
+                    if key == leg or key.startswith(groups))
+        return refs
+
+    prices = originals("daily", reference["quote_origin"])
+    checks = originals("reference", reference["benchmark"])
+    if "daily_inputs" in receipts:
+        # Read only the already pinned, digest-checked file. No provider request.
+        def publications(data, _at):
+            refs = {normalized_id(item["payload"]["evidence_ref"])
+                    for item in data.get("publications", {}).values()}
+            if data.get("trading_scope"):
+                refs.add(normalized_id(data["trading_scope"]["evidence_ref"]))
+            return refs
+
+        prices.update(reader.once("daily_inputs", publications))
+    if prices & checks:
+        raise EvidenceConflict("行情与独立核价共用日线原件或发布证据")
 
 
 def closing_leg(reader, name, traded, session_close):
