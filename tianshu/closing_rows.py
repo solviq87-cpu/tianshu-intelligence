@@ -10,7 +10,8 @@ from tools.verify_daily import (CHINA, SSE_COLUMNS, _exchange_close, _in_units, 
 from .auto_close import EvidenceConflict
 from .collection_state import RequestPending, decode
 from .market import check_exact_amount
-from .facts import _canonical, _check, _fingerprint, _text, _utc
+from .facts import _canonical, _check, _fingerprint, _text, _utc, traded_scope
+from .pipeline import _proof
 
 
 def _exchange(data, route, batch, day, stocks, received):
@@ -313,16 +314,52 @@ def _benchmark(reader, name, records, origin, close):
                 reference_closes={k: v["payload"]["reference_close_cny"] for k, v in rows.items()}), at
 
 
+def raw_daily_snapshot(reader, snapshot, at, quotes):
+    """Bind raw supplemental evidence before its first receipt becomes immutable."""
+    # Reopen the exact local roster already accepted by the scheduler. Never
+    # request an updated roster mid-batch or modify the raw response on disk.
+    _check("context" in reader.state["receipts"], "缺少本批已核日历名册")
+    context = reader.once("context", lambda data, received: data)
+    calendar, master = context["calendar"], context["master"]
+    stocks = traded_scope(master)
+    market, rows = snapshot["market"], snapshot["evidence"]
+    day, batch = reader.day, reader.plan["batch_id"]
+    _check("observations" not in snapshot and snapshot["mode"] == "daily"
+           and at < parse_timestamp(snapshot["expires_at"])
+           and snapshot["calendar_source"] == calendar["source"] and snapshot["master_source"] == master["source"]
+           and calendar["trade_date"] == master["trade_date"] == day
+           and market["source"] == reader.plan["routes"]["daily_inputs"]["source"]
+           and parse_timestamp(calendar["session_close"]) <= _proof(market, day, batch, at)
+           and len(rows) == len(quotes) and {r["entity_id"] for r in rows} == quotes.keys() == stocks.keys(),
+           "日线补充证据与收盘批次、时点或名册不符")
+    for row in rows:
+        key = row["entity_id"]
+        stock = stocks[key]
+        known = _proof(row, day, batch, at)
+        _check(row["source"] in reader.plan["sources"] and parse_timestamp(quotes[key]["received_time"]) <= known,
+               "个股证据尚未齐备或来源未获准")
+        missing = []
+        for field in ("name", "sector", "is_st", "tradable"):
+            if field not in row:
+                missing.append(field)
+                continue
+            value = row[field]
+            _check(type(value) is bool if field in ("is_st", "tradable") else _text(value), "证券身份或状态未知")
+            if value != stock[field]:
+                raise EvidenceConflict("同批个股证据与已核名册冲突")
+        if missing:
+            _check(row["source"] == master["source"] and parse_timestamp(master["known_at"]) <= known,
+                   "缺同源同股的当日名册依据")
+            row.update({field: stock[field] for field in missing})
+    return snapshot
+
+
 def _daily(reader, records, origin, dated):
 
     def inputs(data, at):
-        snapshot = data["snapshot"]
-        _check(data.keys() == ({"snapshot", "publications"} if dated else {"snapshot"})
-               and "observations" not in snapshot
-               and snapshot["market"]["source"] == reader.plan["routes"]["daily_inputs"]["source"]
-               and len(snapshot["evidence"]) == len(records)
-               and {r["entity_id"] for r in snapshot["evidence"]} == records.keys(),
-               "日线补充证据来源或名册冲突")
+        _check(data.keys() == ({"snapshot", "publications"} if dated else {"snapshot"}), "日线补充字段异常")
+        quotes = {k: row if k in dated else row[1] for k, row in records.items()}
+        snapshot = raw_daily_snapshot(reader, data["snapshot"], at, quotes)
         if dated:
             pubs = data["publications"]
             _check(isinstance(pubs, dict) and pubs.keys() == dated.keys(), "缺逐股日线发布时间原件")

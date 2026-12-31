@@ -429,11 +429,12 @@ def check_cached_quote(reader, traded, snapshot):
 
 def daily_quote(reader, securities):
     """Use one approved data leg, without ever using it as its own benchmark."""
+    from .closing_rows import closing_leg, raw_daily_snapshot
+
     opts = reader.plan["financial_api"]
     queries = _queries(opts, reader.checked_time())
     entities = sorted(securities)
     def fallback():
-        from .closing_rows import closing_leg
         return closing_leg(reader, "daily_fallback", securities, None)
 
     if (reader.state.get("pinned_legs", {}).get("daily") == "daily_fallback" or
@@ -459,12 +460,8 @@ def daily_quote(reader, securities):
         ticks.update(_closing_part(reader, "snapshot", [key], replay=True))
 
     def inputs(data, at):
-        snapshot = data["snapshot"]
-        _check(data.keys() - {"trading_scope"} == {"snapshot"} and "observations" not in snapshot
-               and snapshot["market"]["source"] == reader.plan["routes"]["daily_inputs"]["source"]
-               and len(snapshot["evidence"]) == len(entities)
-               and {e["entity_id"] for e in snapshot["evidence"]} == set(entities),
-               "补充依据名册或来源异常")
+        _check(data.keys() - {"trading_scope"} == {"snapshot"}, "补充依据字段异常")
+        snapshot = raw_daily_snapshot(reader, data["snapshot"], at, ticks)
         scope = _scope(reader, data, entities)
         receipts = {k: v for k, v in reader.state["receipts"].items() if k.startswith(("ths-", "proof-"))}
         origin = _fingerprint([receipts, scope])
