@@ -1,6 +1,7 @@
 """Only invented responses and local HTTP, not market requests."""
 from datetime import timedelta
 import json
+import secrets
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -22,7 +23,7 @@ class TickFlowTests(TestCase):
             format="tickflow-quotes", daily_limit=20, min_interval_ms=6000)
         self.key = self.db.parent/"fake-key"
         self.key.touch(mode=0o600)
-        self.secret = "synthetic-test-credential-only"
+        self.secret = secrets.token_hex(24)
         self.key.write_text(self.secret)
         self.plan["tickflow_api"] = dict(key_file=str(self.key))
         self.plan["timeout_ms"] = 6000
