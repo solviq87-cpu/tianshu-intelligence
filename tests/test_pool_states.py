@@ -8,9 +8,9 @@ from unittest import TestCase
 
 from tests.test_auction import example as auction_example
 from tests.test_momentum import fixture as momentum_example, listed, at
-from tests.test_pool_input import record, published, DAY, NOW, project, prepare_window
+from tests.test_pool_input import record, published, DAY, NOW, project, prepare_window, stock_packet
 from tests.test_frontier import training, SCAN
-from tianshu.archive import backup, save
+from tianshu.archive import backup, list_runs, save
 from tianshu.pipeline import analyze, _canonical, _fingerprint
 from tianshu.pool_archive import _previous
 from tianshu.session_store import ingest_session
@@ -186,3 +186,55 @@ class IntegratedStateTests(TestCase):
         for key in ("wash_journal", "private-index", "private-opening", "private-input",
                     "source_digest", "evidence_ref", "flow_history"):
             self.assertNotIn(key, json.dumps(view))
+
+    def test_closing_cap_uses_only_receipts_available_at_each_scan(self):
+        from tests.test_relay import prepare
+        for route, title, inputs in (("relay", "一进二", prepare), ("auction", "竞价共振", prepared)):
+            base = self.db.with_suffix("." + route)
+            data, ref, grant = inputs(base)
+            stock, = data["evidence"]
+            del stock["factors"], data["market"]["scores"]
+            ref["as_of"] = data["market"]["known_at"] = stock["known_at"] = at("15:41:00")
+            scan = data["market"][route]
+            scan.update(source_time=at("15:35:00"), received_time=at("15:35:01"))
+            scan["payload"]["known_at"] = at("15:35:01")
+            cap = stock["bar"]["payload"].pop("float_cap_cny")
+            extra = stock_packet(stock, float_cap_cny=cap, value_basis="exact", trading_scope="full_day")
+            extra.update(source="unit-extra", source_time=at("15:30:00"), received_time=at("15:30:01"))
+            extra["payload"].update(upstream="unit-extra-origin", known_at=at("15:35:00"))
+            grant["sources"].extend(["unit-extra", "unit-extra-origin"])
+            stock["measurements"] = dict(float_cap_cny=extra)
+            late = at("15:35:00.000001")
+            for case in ("split", "late", "download", "late_bar", "total", "conflict"):
+                with self.subTest(route=route, case=case):
+                    db = base.with_suffix("." + route + case)
+                    backup(base, db)
+                    sample = deepcopy(data)
+                    item, = sample["evidence"]
+                    proof = item["measurements"]["float_cap_cny"]
+                    if case == "late":
+                        proof["payload"]["known_at"] = late
+                    if case == "download":
+                        sample["decision_at"] = ref["as_of"]
+                        proof["received_time"] = late
+                    if case == "late_bar":
+                        del item["measurements"]
+                        item["bar"]["payload"].update(float_cap_cny=cap, known_at=late)
+                    if case == "total":
+                        proof["payload"]["total_cap_cny"] = proof["payload"].pop("float_cap_cny")
+                        item["measurements"] = dict(total_cap_cny=proof)
+                    if case == "conflict":
+                        item["bar"]["payload"]["float_cap_cny"] = cap + 1
+                        with self.assertRaisesRegex(ValueError, "市值"):
+                            project(db, (sample, ref, grant))
+                        continue
+                    view = project(db, (sample, ref, grant))
+                    pool, = [p for p in view["pools"] if p["name"] == title]
+                    if case == "split":
+                        self.assertEqual(pool["state"], "ready", pool["reason"])
+                        member, = pool["members"]
+                        self.assertEqual((member["entity_id"], member["formal"], member["status"]),
+                                         (KEY, False, "observe"))
+                        self.assertNotIn("float_cap_cny", list_runs(db, NOW)[0]["rows"][0]["bar"])
+                    else:
+                        self.assertEqual((pool["state"], pool["members"]), ("missing", []))

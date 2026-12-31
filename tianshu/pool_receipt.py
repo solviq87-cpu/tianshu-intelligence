@@ -74,6 +74,18 @@ def market_receipt(run, packet, fields, *, require_breadth=False):
     return data, rows, upper
 
 
+def closing_float_cap(run, row, at):
+    """Only for the closing scan. Never backfill an opening or intraday fact."""
+    if "_closing_caps" in run:
+        proof = run["_closing_caps"].get(row["snapshot_id"])
+        return _positive(proof[1]) if proof and proof[0] <= at else None
+    # Standalone projections only have the supplied bar, without raw envelopes.
+    bar = row.get("bar") or {}
+    if any(parse_timestamp(bar[k]) > at for k in ("source_time", "received_time", "known_at") if k in bar):
+        return None
+    return _positive(bar.get("float_cap_cny"))
+
+
 def sector_roles(records):
     """Return only roles invariant to the ordering of equal observations.
 
