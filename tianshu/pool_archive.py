@@ -15,7 +15,7 @@ from .batch import _read as read_archive
 from .chart_evidence import _visible
 from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous, snapshotter
 from .journal import _checked_runs, _transaction, _utc
-from .pool_filters import RELAY_FIELDS, _board, scan_prefilter
+from .pool_filters import RELAY_FIELDS, _board, _relay_conflict, scan_prefilter
 from .daily_patterns import QuantRanks, _bars
 from .market import SHANGHAI_COMPOSITE, _change, basis_changed, limit_result
 from .strategy import observed_volume_ratio
@@ -672,7 +672,8 @@ def capture_pools(con, run_id, run, session, instant):
                 _, proof = _volume(run, row, window)
                 _check(proof is not None and row["derived"] == {"volume_ratio": proof},
                        "日线判定后量比原件已变化，暂停留档")
-            if raw_scan or raw_preseal or any(k in source for k in ("reserve", "auction", "momentum", "relay")):
+            if (raw_scan or raw_preseal or "relay_review" in ev
+                    or any(k in source for k in ("reserve", "auction", "momentum", "relay"))):
                 histories[entity] = window[-95:] if raw_scan or raw_tie else window[-61:]
             if current:
                 record = (run["mode"], entity, run["trade_date"], _utc(run["as_of"]), _canonical(current))
@@ -680,6 +681,18 @@ def capture_pools(con, run_id, run, session, instant):
                 bars.append(list(record))
             reading = readings.get(entity)
             features = _features(ev, bar, reading, row, cutoff)
+            board = (reading or {}).get("relay") or {}
+            if board.get("confirmed_close") and (conflict := _relay_conflict(run, entity, board["streak"], window)):
+                if ("relay" in source or "relay_review" in ev
+                        or "streak" in ev.get("pattern_inputs", {}).get("payload", {}).get("values", {})
+                        or any(p["payload"]["field"] == "limit_streak" for p in features["research"])):
+                    raise ValueError(conflict)
+                # Only change the projection shared with the closing review. The
+                # original tape, price, seal and breaks remain independently valid.
+                reading["_streak_conflict"] = conflict
+                reading["relay"] = dict(board, streak=None, previous_streak=None, sector_streak=None)
+                features.pop("streak", None)
+                features.pop("closing_board", None)
             if raw_scan:
                 measured = (closing_funds(row, scan_inputs[entity], window, run["trade_date"], cutoff)
                             if entity in scan_inputs else {})
@@ -749,7 +762,14 @@ def capture_pools(con, run_id, run, session, instant):
         wash, annotations, journal = wash_pool_projection(
             scored, source.get("wash_pool"), member=_member, samples=samples,
             previous=_wash_previous(con, run) if "wash_pool" in source else None)
+        stops = holds = None
+        if run["mode"] == "daily":
+            from .events import event_holds
+            from .session_selection import unresolved_stops
+            stops = unresolved_stops(con, run, cutoff)
+            holds = event_holds(con, run["as_of"], decision_run_id=run_id)
         pools = project_pools(scored, session=session, relay_reviews=receipts, market=source,
+                              stops=stops, holds=holds,
                               wash=(wash, annotations), prepared_relay=relay, quant_priors=quant_priors,
                               frontier=frontier, histories=histories,
                               previous_day=_prior_day(con, run, source.get("shortline")))

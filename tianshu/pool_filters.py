@@ -68,7 +68,7 @@ def _read_review(packet, run, rows):
 def _board(row, item, cutoff):
     # The upstream session has already validated the limit, seal chronology,
     # breaks, ladder and the close price against the independent daily row.
-    if not item or item.get("kind") != "close" or not item.get("price"):
+    if not item or item.get("kind") != "close" or not item.get("price") or item.get("_streak_conflict"):
         return None
     if item.get("valid_until") and parse_timestamp(item["valid_until"]) <= cutoff:
         return None
@@ -86,7 +86,20 @@ def _board(row, item, cutoff):
     return n
 
 
-def relay_projections(run, session, packets, member):
+def _relay_conflict(run, key, level, window):
+    """Use the same verified contiguous bars for published and recomputed ladders."""
+    height = (run.get("rotation_evidence") or {}).get("previous_streaks", {}).get(key)
+    if height not in (None, level - 1):
+        return "接力与前日梯队冲突"
+    for offset, prior in enumerate(reversed(window[-level-1:-1]), 1):
+        if prior.get("upper_limit") is not None:
+            sealed = _positive(prior["close"]) == _positive(prior["upper_limit"])
+            if sealed != (offset < level):
+                return "接力板次与同库相邻交易日的收盘限价不符"
+    return None
+
+
+def relay_projections(run, session, packets, member, *, histories=None):
     """Project original receipts only. Missing rows never imply failed selection."""
     if not isinstance(packets, (list, tuple)):
         raise ValueError("原接力归档须按证券提供")
@@ -125,6 +138,8 @@ def relay_projections(run, session, packets, member):
         if levels[key] is None:
             inactive = inactive or "缺有效收盘封板或报价已失效"
         else:
+            if conflict := _relay_conflict(run, key, n, (histories or {}).get(key) or ()):
+                raise ValueError(conflict)
             board = observations[key]["relay"]
             why.append(f"首封 {board['first_at']}，开板 {board['breaks']} 次，板块最高 {board['sector_streak']} 板")
             if observations[key].get("status") == "风险拦截" or row["status"] == "blocked":
