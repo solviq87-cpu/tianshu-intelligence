@@ -113,9 +113,10 @@ def auto_close(db, permit, fetch, *, clock, required_bytes=None, decision_time=N
         if decision_time is None:
             decision = now
         source_cutoff = parse_timestamp(reference["as_of"])
-        _check(received <= now < end and source_cutoff <= decision <= now
-               and parse_timestamp(reference["benchmark"]["known_at"]) <= source_cutoff,
+        _check(received <= now < end and source_cutoff <= decision <= now,
                "核价或收齐时点不符，暂停自动收盘")
+        if parse_timestamp(reference["benchmark"]["known_at"]) > source_cutoff:
+            raise EvidenceConflict("核价可知时间晚于原件截止时点，保留原件并暂停本批")
         # Keep source times and the original independent response intact.
         ref = reference | {"as_of": decision.astimezone(CHINA).isoformat()}
         loaded = perf_counter_ns()
