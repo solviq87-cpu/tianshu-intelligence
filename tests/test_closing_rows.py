@@ -480,6 +480,32 @@ class CloseWireTests(TestCase):
         self.assertNotIn(proof["raw_sha256"], json.dumps(report))
         self.assertNotIn("17709", json.dumps(report))
 
+    def test_tq_benchmark_cannot_reuse_a_group_receipt_or_its_publication(self):
+        from tests.test_basic_quotes import loopback_tq
+        body, proof = self.native_day(True)
+        received = loopback_tq(self, lambda req: body)
+        for field in ("raw_sha256", "evidence_ref"):
+            with self.subTest(field=field):
+                self.db = self.db.with_name(field + ".sqlite")
+                self.replies["reference"]["benchmark"]["evidence_ref"] = proof[field].upper()
+                self.assertEqual(self.cycle()["state"], "conflict")
+                self.assertEqual(self.cycle()["state"], "conflict")
+                self.assertFalse(self.db.exists())
+        self.assertEqual(len(received), 2)
+        self.assertEqual([k for k, _ in self.calls].count("daily_inputs"), 2)
+
+    def test_quote_cannot_reuse_the_fallback_exchange_receipt(self):
+        self.use_exchange_check()
+        self.routes["reference_fallback"] = dict(self.routes["reference"], url=self.url+"reference_fallback")
+        self.replies["reference_fallback"] = self.replies["reference"]
+        self.routes["reference"] = endpoint(self.url+"reference", "unit-secondary", "unit-secondary")
+        self.replies["reference"] = 503
+        raw = json.dumps(self.replies["reference_fallback"]).encode()
+        self.replies["daily"]["quote_origin"]["evidence_ref"] = sha256(raw).hexdigest()
+        self.assertEqual(self.cycle()["state"], "conflict")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily", "reference", "reference_fallback"])
+        self.assertFalse(self.db.exists())
+
     def test_akshare_day_without_exact_shares_prior_or_source_clock_never_passes(self):
         body, proof = self.native_day(False)
         pub = self.replies["daily_inputs"]["publications"][self.entity]

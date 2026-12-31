@@ -150,6 +150,18 @@ class NativeSchedule(TestCase):
         _, frozen = json.loads(decision["frozen_inputs"])
         self.assertEqual(datetime.fromisoformat(frozen["evidence"][0]["bar"]["source_time"]).minute, 35)
 
+    def test_benchmark_cannot_claim_the_native_daily_receipt_as_its_own(self):
+        from hashlib import sha256
+        receipt = json.dumps(fixture("daily", [A], self.at, batch=True)).encode()
+        self.bodies["reference"]["benchmark"]["evidence_ref"] = sha256(receipt).hexdigest()
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(milliseconds=500)
+        self.bodies["daily_inputs"]["snapshot"]["evidence"][0]["known_at"] = self.at.isoformat()
+        self.assertEqual(self.cycle(), "conflict")
+        self.assertEqual(self.cycle(), "conflict")
+        self.assertFalse(self.db.exists())
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "daily_inputs", "reference"])
+
     def test_date_only_bar_needs_a_timed_final_snapshot_before_pinning(self):
         self.failures["daily"] = 200, fixture("daily", [A], self.at.replace(hour=0, minute=0), batch=True)
         self.assertEqual(self.cycle(), "waiting")
