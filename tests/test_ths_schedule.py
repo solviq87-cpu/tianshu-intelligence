@@ -469,13 +469,45 @@ class NativeSchedule(TestCase):
             self.bodies["daily_inputs"]["snapshot"]["evidence"][0]["known_at"] = self.at.isoformat()
         return self.cycle()
 
-    def _notice(self, guid):
+    def _notice(self, guid, code="990099.SZ"):
         base = dict(seq="007+=", guid="unit", title="虚构公告")
         listing = dict(items=[dict(base, date=self.at.date().isoformat(), time="t1",
                                    pc_url="https://unit.example.invalid/n/1")], next_ctime="t1")
         detail = dict(base, guid=guid, summary=dict(items=[dict(title="解读", content="不保留正文")]))
-        return self._news_supplements([("notice-list", dict(thscode="990099.SZ"), listing),
+        return self._news_supplements([("notice-list", dict(thscode=code), listing),
                                        ("notice-detail", dict(seq=base["seq"]), detail)])
+
+    def test_excluded_stock_notices_do_not_require_a_quote_or_clear_risk_for_a_traded_stock(self):
+        master = self.bodies["context"]["master"]
+        master["known_at"] = self.at.isoformat()
+        master["securities"]["SZ:stock:990098"] = dict(
+            name="停牌甲", sector="测试板块", is_st=False, tradable=False, trade_status="suspended")
+        row, = self.bodies["daily_inputs"]["snapshot"]["evidence"]
+        del row["announcements"]
+        self.assertEqual(self._notice("unit", "990098.SZ"), "new")
+        self.assertEqual(self.cycle(), "complete")
+        run, = list_runs(self.db, self.at)
+        priced, = run["rows"]
+        self.assertEqual((priced["entity_id"], priced["status"]), (A, "observe"))
+        self.assertEqual(run["excluded"][0]["entity_id"], "SZ:stock:990098")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "notice-list", "notice-detail",
+                                      "daily_inputs", "reference"])
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_no_trade_notice_detail_must_still_match_and_outside_symbols_stay_rejected(self):
+        master = self.bodies["context"]["master"]
+        master["known_at"] = self.at.isoformat()
+        master["securities"]["SZ:stock:990098"] = dict(
+            name="无成交甲", sector="测试板块", is_st=False, tradable=False, trade_status="no_trade",
+            volume_shares=0, amount_cny=0, evidence_ref="unit-no-trade")
+        for code, guid, state in (("990098.SZ", "unit", "new"), ("990098.SZ", "another", "rejected"),
+                                  ("990097.SZ", "unit", "rejected")):
+            with self.subTest(code=code, guid=guid):
+                self.db = self.root / (code+guid+".sqlite")
+                self.calls.clear()
+                self.assertEqual(self._notice(guid, code), state)
+                self.assertEqual("reference" in self.calls, state == "new")
+                self.assertEqual(self.db.exists(), state == "new")
 
     def test_same_feed_cannot_claim_no_notices_then_ignore_a_reviewed_hard_risk(self):
         stock, = self.bodies["daily_inputs"]["snapshot"]["evidence"]

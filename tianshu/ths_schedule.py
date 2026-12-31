@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _source_id, daily_measures
-from .facts import _canonical, _check, _fingerprint, _text, _utc
+from .facts import _canonical, _check, _fingerprint, _text, _utc, traded_scope
 from . import ths, ths_market, ths_signals, ths_news, ths_dumps
 from .ths_dump_store import needs_increment, read_day
 from .collection_state import RequestPending, _replace, private_read
@@ -408,16 +408,23 @@ def _reconcile(reader, proofs, snapshot):
     for module, kind, result in proofs:
         if module is ths_market:
             market.append((kind, result))
-            continue
-        module.reconcile(kind, result, snapshot)
-        if module is ths_news:
-            news.append(result)
-    if market:
+        elif module is ths_news:
+            news.append((kind, result))
+        else:
+            module.reconcile(kind, result, snapshot)
+    excluded = frozenset()
+    if market or any(kind == "notice-list" for kind, _ in news):
         _check("context" in reader.state["receipts"], "补证缺同批已核名册")
-        securities = reader.once("context", lambda data, at: data["master"]["securities"])
-        ths_market.reconcile_batch(market, snapshot, securities, HOST)
+        master = reader.once("context", lambda data, at: data["master"])
+        traded = traded_scope(master)
+        _check(traded.keys() == {r["entity_id"] for r in snapshot["evidence"]}, "收盘补证与名册成交范围不符")
+        excluded = master["securities"].keys() - traded.keys()
+        if market:
+            ths_market.reconcile_batch(market, snapshot, master["securities"], HOST)
     if news:
-        ths_news.reconcile_batch(news, snapshot, HOST)
+        for kind, result in news:
+            ths_news.reconcile(kind, result, snapshot, excluded=excluded)
+        ths_news.reconcile_batch([r for _, r in news], snapshot, HOST, excluded=excluded)
 
 
 def check_cached_quote(reader, traded, snapshot):
