@@ -90,7 +90,7 @@ def _interruptions(con, spec, runs, inputs, through, instant):
         identity.setdefault("interruptions", []).append(change)
 
 
-def _samples(con, spec, through, instant):
+def _samples(con, spec, through, instant, *, continuous=True):
     runs, inputs = [], []
     has_pools = pool_archive._exists(con)
     for key, frozen in _records(con, spec["mode"], spec["start_date"], through, instant):
@@ -130,8 +130,18 @@ def _samples(con, spec, through, instant):
                 _check(all(row[k] == detail[k] for k in ("signal_id", "snapshot_id")),
                        "选股分项与原信号不匹配")
                 row["patterns"] = detail["patterns"]
-                if values := detail.get("research_values", {}).get("values"):
+                values = list(detail.get("research_values", {}).get("values") or ())
+                if continuous and (pack := detail.get("extended")):
+                    # Consume the frozen, time-checked individual scores. Never
+                    # infer a missing observation from a pack average or a hit.
+                    scores = {item["name"]: item["score"] for item in pack["values"]}
+                    for name in [*scores, *pack["missing"]]:
+                        values.append(dict(key="extended:" + name, name="扩展 · " + name,
+                                           value=scores.get(name), version=pack["version"]))
+                if values:
                     row["research_values"] = values
+                    if continuous:
+                        row["measurement_basis"] = details["version"]
             evidence.update(pool_version=details["version"], pool_digest=pool[1])
         inputs.append(evidence)
         runs.append(run)
@@ -220,7 +230,9 @@ def reproduce_study(con, report, recorded):
     now = parse_timestamp(recorded)
     spec = report["spec"]
     through = _authorize(spec, report["authorization"], now)
-    runs, inputs = _samples(con, spec, through, _utc(now))
+    # Legacy reports captured only the original 20-day measurement coverage.
+    continuous = any("measurement_version" in d for d in report["evaluation"]["daily"])
+    runs, inputs = _samples(con, spec, through, _utc(now), continuous=continuous)
     _check(inputs == report["inputs"], "复核时的原件范围与冻结样本不一致")
     outcomes = evaluate_outcomes(runs, spec, now)
     _check(outcomes == report["outcomes"] and evaluate_factors(runs, outcomes, spec) == report["evaluation"],

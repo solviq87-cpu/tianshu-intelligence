@@ -5,6 +5,7 @@ const executionLabel={simulated:"可模拟",not_selected:"原判未选",blocked:
 const researchPct=value=>value==null?"—":signed(value);
 const studyNumber=new Intl.NumberFormat("zh-CN",{maximumSignificantDigits:4,signDisplay:"exceptZero"});
 const studyPoints=value=>value==null?"—":studyNumber.format(value)+" 个百分点";
+const rankIC=value=>value==null?"—":studyNumber.format(value);
 const studyQuote=value=>value==null?"缺证":price(value)+" 元";
 function studyLabel(row,i){
   const reasons=row.reason?`<p>${esc(row.reason)}</p>`:"";
@@ -65,6 +66,18 @@ function studyChanges(changes){
     <small>与 ${esc(stamp(changes.previous_at).slice(0,19))} 留档（原判截至 ${esc(changes.previous_end)}）按同一版本、基线和成本比较。
     原判按信号去重，标签和模拟样本按持有期分别统计。剔除不删除原记录。</small>`;
 }
+function measurementStability(summary){
+  if(!summary)return "";
+  const describe=m=>m?`均值 ${rankIC(m.mean)}，样本标准差 ${rankIC(m.stdev)}，ICIR ${m.icir==null?"无法计算（无波动）":rankIC(m.icir)}`:
+    "测试日排名无变化或成本缺证，无法计算";
+  return `<details class="check"><summary>本期秩相关稳定性（ICIR） · ${summary.horizon} 日持有</summary>
+    ${summary.test_start?`<p>原测试区间 ${esc(summary.test_start)} 至 ${esc(summary.last_date)}，共 ${summary.test_days} 个交易日。
+      从首日起每隔 ${summary.horizon} 个交易日取一次，取样 ${summary.sampled_days} 日，涉及 ${summary.sampled_windows} 个测试窗。</p>`:""}
+    <small>仅描述原入选样本，取不重叠持有期的秩相关均值除以样本标准差。未年化，不代表样本独立、统计显著或全市场表现。</small>
+    ${summary.failures.map(reason=>`<p>${esc(reason)}</p>`).join("")}
+    ${summary.measures.map(m=>`<p>${esc(m.name)}<br><small>${m.reason?esc(m.reason):
+      `扣费后 · ${describe(m.net)}<br>压力成本下 · ${describe(m.stress)}`}</small></p>`).join("")}</details>`;
+}
 function showResearch(area,report){
   if(report.calendar_conflict){
     area.innerHTML='<p class="empty panel">研究日历将已留档的交易日标为休市，持有期和收益无法核实。原报告已保留，请核对日历后重新生成。</p>';
@@ -102,16 +115,21 @@ function showResearch(area,report){
   preferredHorizon=null;
   function change(event){
     const day=daily[cohort.selectedIndex], selected=dayKey(day);
+    const stability=e.measurement_stability?.find(s=>s.version===day.version&&s.horizon===day.horizon&&s.last_date===day.trade_date);
     // Automatic rendering follows the latest report. A manual selection
     // stays with its original evidence when a new study arrives.
     if(event)studyChoice=report.id;
     if(studyChoice===report.id)labelChoice=selected;
     $("study-daily").innerHTML=`<p>${esc(day.summary)}</p><p class="muted">成熟 ${day.mature} / ${day.total}，原入选可模拟 ${day.executable} / ${day.eligible}
       　等权净收益 ${researchPct(day.net_pct)}　压力情形 ${researchPct(day.stress_pct)}</p>
-      ${day.measurement_coverage?`<details class="check"><summary>20 日研究量值 · 样本覆盖</summary>
-        <p>逐项列出有值样本、其中已成熟及原入选可模拟的数量。方向未验证，不计为命中。</p>
+      ${day.measurement_coverage?`<details class="check"><summary>研究量值 · 样本覆盖${day.measurement_version?"与当日秩相关":""}</summary>
+        <p>逐项列出有值样本、其中已成熟及原入选可模拟的数量。量值不计为命中。</p>
+        ${day.measurement_version?`<p>秩相关（Rank IC）比较因子值与模拟收益的排名。仅描述同一时点、版本和持有期的原入选股，
+          有选股偏差，不能代表全市场或证明因子有效。样本不足、原入选缺值或不可模拟、口径不同、排名无变化或成本缺证时，相应结果显示为 —。</p>`:""}
         ${day.measurement_coverage.map(c=>`<p>${esc(c.name)} · 有值 ${c.measured} / ${day.total}
-          · 成熟 ${c.mature} · 可模拟 ${c.executable}</p>`).join("")}</details>`:""}`;
+          · 成熟 ${c.mature} · 可模拟 ${c.executable}
+          ${day.measurement_version?`<br><small>扣费后秩相关 ${rankIC(c.rank_ic)}　压力成本下 ${rankIC(c.stress_rank_ic)}</small>`:""}</p>`).join("")}</details>`:""}
+      ${measurementStability(stability)}`;
     const labels=o.rows.filter(r=>dayKey(r)===selected);
     const box=$("study-labels");
     let limit=60;
