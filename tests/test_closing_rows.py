@@ -505,7 +505,7 @@ class CloseWireTests(TestCase):
         self.assertEqual(len(received), 2)
         self.assertEqual([k for k, _ in self.calls].count("daily_inputs"), 2)
 
-    def tq_more(self):
+    def tq_more(self, responses=None):
         from tests.test_basic_quotes import loopback_tq
         from tianshu.facts import _fingerprint
         body, _ = self.native_day(True)
@@ -521,9 +521,40 @@ class CloseWireTests(TestCase):
                        units=units, trading_scope="full_day", value_basis="exact")
         pub = dict(original, payload=payload)
         self.replies["daily_inputs"]["tq_more"] = {self.entity: pub}
-        received = loopback_tq(self, lambda req: body if req["method"] == "get_market_data"
-                               else dict(id=req["id"], result=dict(ErrorId="0", Value=lines)))
+
+        def respond(req):
+            if responses and req["method"] in responses:
+                return responses[req["method"]]
+            if req["method"] == "get_market_data":
+                return body
+            return dict(id=req["id"], result=dict(ErrorId="0", Value=lines))
+
+        received = loopback_tq(self, respond)
         return received, item, pub
+
+    def test_unavailable_optional_tq_method_does_not_cancel_a_verified_day(self):
+        replies = {}
+        received, _, _ = self.tq_more(replies)
+        for code in (404, 405, 501):
+            with self.subTest(status=code):
+                self.db = self.db.with_name(f"unsupported-{code}.sqlite")
+                replies["get_more_info_batch"] = (code, b"")
+                self.assertEqual(self.cycle()["state"], "new")
+                self.assertEqual(self.cycle()["state"], "complete")
+                report, = public_runs(self.db, self.at, False)
+                row, = report["rows"]
+                self.assertEqual((row["status"], row["turnover"]), ("observe", None))
+                self.assertNotIn("measurements", row)
+                review, = public_reviews(self.db, self.at, False)
+                self.assertEqual(review["rows"][0]["signal_id"], row["signal_id"])
+        self.assertEqual([r[1]["method"] for r in received],
+                         ["get_market_data", "get_more_info_batch"] * 3)
+        for method, response in (("get_more_info_batch", (404, b'{"result":{"Value":{}}}')),
+                                 ("get_market_data", (404, b""))):
+            self.db = self.db.with_name(method+".sqlite")
+            replies[method] = response
+            self.assertEqual(self.cycle()["state"], "rejected")
+            self.assertFalse(self.db.exists())
 
     def test_tq_fields_share_daily_budget_and_bind_exact_measures_but_never_a_score(self):
         received, _, pub = self.tq_more()

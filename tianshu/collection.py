@@ -375,6 +375,15 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
             client.request("GET", url.path + ("?" + urlencode(query, doseq=True) if query else ""), headers=headers)
         with client.getresponse() as res:
             delay = res.getheader("Retry-After")
+            if (tq and tq[0] == "tdx-tq-more" and res.status in (404, 405, 501)
+                    and not res.headers.get_all("Transfer-Encoding")
+                    and res.headers.get_all("Content-Length", []) in ([], ["0"])
+                    and not res.read(1)):
+                # A local client may support day bars but lack the optional
+                # method. Never discard a body or waive the price leg itself.
+                if delay:
+                    raise _Limited(delay)
+                raise ConnectionRefusedError("通达信未提供可选补数接口")
             denied = hint and api_key is not None and res.status in (401, 403)
             if hint and (denied or delay or res.status in (429, 502, 503, 504)):
                 retry = 0
