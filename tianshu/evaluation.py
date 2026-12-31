@@ -295,9 +295,10 @@ def _windows(days, horizon, by_day, opts):
         yield train, test, window
 
 
-def _profiles(version, horizon, by_day, days, opts, windows):
+def _profiles(version, horizon, by_day, days, opts, windows, closed):
     rows = [r for samples in by_day.values() for r in samples]
     keys = sorted({key for r in rows for key in r["features"]}, key=lambda k: (k[0] != "原规则", k))
+    calendar_gap = not by_day.keys() <= set(days)
     folds, values = defaultdict(list), defaultdict(list)
     for train, test, window in _windows(days, horizon, by_day, opts):
         windows.append(window)
@@ -305,28 +306,38 @@ def _profiles(version, horizon, by_day, days, opts, windows):
         for key in keys:
             info, gains = _fold(key, train, test, retained, window, opts)
             folds[key].append(info)
-            if gains is not None:
-                values[key].append(gains)
+            # Keep the calendar position even when a window fails.
+            values[key].append(gains)
     for key in keys:
-        valid = values[key]
+        valid = [v for v in values[key] if v is not None]
         failures = sorted({reason for fold in folds[key] for reason in fold["failures"]})
-        if by_day.keys() - set(days):
+        if calendar_gap:
             failures.append("原判日期缺开市日历")
         if len(valid) < opts["min_folds"]:
             failures.append("完整可比窗口不足")
         # Never hide an incomplete cohort by averaging only successful windows.
         comparable = not failures
         gains = [v[0] for v in valid]
-        yield dict(version=version, group=key[0], name=key[1], horizon=horizon, total=len(rows),
-                   observed=sum(_hit(r, key) is not None for r in rows),
-                   hits=sum(_hit(r, key) is True for r in rows), eligible=sum(r["eligible"] for r in rows),
-                   executable=sum(r["net"] is not None for r in rows), valid_folds=len(valid),
-                   positive_folds=sum(v > 0 for v in gains), failures=failures, folds=folds[key],
-                   state="可比较" if comparable else "不可判定",
-                   gain_pct=_display(mean(gains)) if comparable else None,
-                   stress_gain_pct=_display(mean(v[1] for v in valid)) if comparable else None,
-                   min_gain_pct=_display(min(gains)) if comparable else None,
-                   max_gain_pct=_display(max(gains)) if comparable else None)
+        profile = dict(version=version, group=key[0], name=key[1], horizon=horizon, total=len(rows),
+                       observed=sum(_hit(r, key) is not None for r in rows),
+                       hits=sum(_hit(r, key) is True for r in rows), eligible=sum(r["eligible"] for r in rows),
+                       executable=sum(r["net"] is not None for r in rows), valid_folds=len(valid),
+                       positive_folds=sum(v > 0 for v in gains), failures=failures, folds=folds[key],
+                       state="可比较" if comparable else "不可判定",
+                       gain_pct=_display(mean(gains)) if comparable else None,
+                       stress_gain_pct=_display(mean(v[1] for v in valid)) if comparable else None,
+                       min_gain_pct=_display(min(gains)) if comparable else None,
+                       max_gain_pct=_display(max(gains)) if comparable else None)
+        if closed:
+            # Descriptive only. The full-period results above still govern
+            # candidates. Never replace a failed window with a later success.
+            elapsed = [v for v in values[key][:closed] if v is not None]
+            ready = len(elapsed) == closed and closed >= opts["min_folds"] and not calendar_gap
+            profile["completed"] = dict(
+                test_end=windows[closed-1]["test_end"], windows=closed, valid_folds=len(elapsed),
+                gain_pct=_display(mean(v[0] for v in elapsed)) if ready else None,
+                stress_gain_pct=_display(mean(v[1] for v in elapsed)) if ready else None)
+        yield profile
 
 
 def _icir(values):
@@ -340,9 +351,14 @@ def _icir(values):
         return dict(mean=str(+average), stdev=str(+deviation), icir=str(+ratio) if ratio is not None else None)
 
 
-def _stability(version, horizon, days, series, windows, opts):
+def _stability(version, horizon, days, series, windows, opts, closed):
     """One fixed calendar grid per original out-of-sample period and holding horizon."""
     dates = [d for d in days if windows and d >= windows[0]["test_start"]]
+    if closed:
+        windows = windows[:closed]
+        end = windows[-1]["test_end"]
+        deferred = len(dates) - closed * opts["test_days"]
+        dates = dates[:closed * opts["test_days"]]
     # Start at the first test decision, never at the first successful result.
     # The next simulated entry is strictly after the preceding exit.
     anchors = dates[::horizon]
@@ -359,6 +375,9 @@ def _stability(version, horizon, days, series, windows, opts):
     result = dict(version=version, horizon=horizon, last_date=max(series), test_start=dates[0] if dates else None,
                   test_days=len(dates), sampled_days=len(anchors), sampled_windows=covered_windows,
                   failures=sorted(failures), measures=[])
+    if closed:
+        result.update(test_end=end, deferred_days=deferred)
+        series = {day: data for day, data in series.items() if day <= end}
     if failures:
         return result
     keys = {key for data in series.values() for key in data}
@@ -377,24 +396,33 @@ def _stability(version, horizon, days, series, windows, opts):
     return result
 
 
-def evaluate_factors(runs, outcomes, spec):
+def evaluate_factors(runs, outcomes, spec, *, legacy_windows=False):
     """Compare frozen predicates with equal-weight executable original selections only."""
     try:
         opts = _settings(spec)
         days, groups, digest = _join(runs, outcomes, spec)
+        # A closing report includes today's decisions, so its final holding
+        # periods cannot have expired. Fix the diagnostic boundary solely
+        # from the calendar, before looking at any returns or failed labels.
+        rolling = (not legacy_windows and spec["mode"] == "daily" and days
+                   and days[-1] == spec["end_date"] == max(spec["calendar"]["days"]))
         daily, factors, summaries = [], [], []
         for (version, horizon), samples in sorted(groups.items()):
             series, windows = {}, []
+            # One holding period purges training, another matures the test.
+            closed = max(0, len(days)-opts["train_days"]-2*horizon) // opts["test_days"] if rolling else 0
             for day, rows in sorted(samples.items()):
                 report, series[day] = _daily(version, horizon, day, rows, opts["min_samples"])
                 daily.append(report)
-            factors.extend(_profiles(version, horizon, samples, days, opts, windows))
+            factors.extend(_profiles(version, horizon, samples, days, opts, windows, closed))
             if any(series.values()):
-                summaries.append(_stability(version, horizon, days, series, windows, opts))
+                summaries.append(_stability(version, horizon, days, series, windows, opts, closed))
         result = dict(version=VERSION, baseline=opts["baseline"], digest=digest, weights_changed=False,
                       promoted=False, daily=daily, factors=factors)
         if summaries:
             result.update(measurement_stability=summaries, digest=_fingerprint([digest, "ICIR-1.0.0"]))
+        if any("completed" in f for f in factors) or any("test_end" in s for s in summaries):
+            result.update(window_basis="close-1.0.0", digest=_fingerprint([result["digest"], "close-1.0.0"]))
         return result
     except (KeyError, TypeError, AttributeError, InvalidOperation, OverflowError, RecursionError) as exc:
         raise ValueError("评价配置、标签或原规则证据无效") from exc

@@ -235,7 +235,9 @@ def reproduce_study(con, report, recorded):
     runs, inputs = _samples(con, spec, through, _utc(now), continuous=continuous)
     _check(inputs == report["inputs"], "复核时的原件范围与冻结样本不一致")
     outcomes = evaluate_outcomes(runs, spec, now)
-    _check(outcomes == report["outcomes"] and evaluate_factors(runs, outcomes, spec) == report["evaluation"],
+    legacy = "window_basis" not in report["evaluation"]
+    _check(outcomes == report["outcomes"]
+           and evaluate_factors(runs, outcomes, spec, legacy_windows=legacy) == report["evaluation"],
            "后验或因子窗口无法按当时输入复现，禁止提交审批")
 
 
