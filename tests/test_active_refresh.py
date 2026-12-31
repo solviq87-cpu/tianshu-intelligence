@@ -342,7 +342,8 @@ class ActiveRefreshTests(TestCase):
         del plan["routes"]["fallback"]
         stamps = ("10:00:01", "09:59:00", "09:55:00")
 
-        def fetch(url, query, *args):
+        def fetch(url, query, *args, before_send):
+            before_send()
             if url.path == "/context":
                 context = {k: permit[k] for k in ("calendar", "master", "market_roster")}
                 return json.dumps(dict(context, clock_samples=snapshot["clock_samples"])).encode()

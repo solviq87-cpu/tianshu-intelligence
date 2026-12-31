@@ -290,6 +290,46 @@ class CollectionTests(TestCase):
         self.assertEqual(self.cycle()["state"], "closed")
         self.assertEqual(len(self.calls), 3)
 
+    def test_revoke_during_connect_blocks_the_reference_query_and_its_backup(self):
+        self.enable_backup("reference")
+        valid = True
+        reader = Reader(self.db, self.plan, lambda: self.at, lambda: valid)
+
+        def revoke():
+            nonlocal valid
+            valid = False
+
+        with patch("tianshu.collection.HTTPConnection") as connect:
+            client = connect.return_value
+            client.connect.side_effect = revoke
+            with self.assertRaisesRegex(ValueError, "采集配置或许可已变更"):
+                reader.request("reference", "daily")
+            client.connect.assert_called_once()
+            client.request.assert_not_called()
+            client.close.assert_called_once()
+        self.assertEqual(reader.state["receipts"], {})
+        self.assertEqual(sum(v["count"] for v in reader.state["budgets"].values()), 1)
+
+    def test_subscription_end_during_connect_does_not_send_query(self):
+        self.plan["routes"]["events"] = endpoint(self.plan["routes"]["daily"]["url"] + "-news",
+                                                "unit-notices", "unit-notices-origin")
+        self.plan["sources"].extend(["unit-notices", "unit-notices-origin"])
+        self.plan["events"] = dict(start_at="08:00", end_at="15:08:01", interval_seconds=60,
+                                   start_date="2026-09-29", official_sources=[])
+        reader = Reader(self.db, self.plan, lambda: self.at)
+
+        def delayed():
+            self.at += timedelta(seconds=1)
+
+        with patch("tianshu.collection.HTTPConnection") as connect:
+            client = connect.return_value
+            client.connect.side_effect = delayed
+            with self.assertRaisesRegex(ValueError, "建连期间已过公告订阅时段"):
+                reader.request("events", "daily", start_date="2026-09-29", after=0)
+            client.connect.assert_called_once()
+            client.request.assert_not_called()
+            client.close.assert_called_once()
+
     def test_revocation_during_collection_and_conflict_stop(self):
         valid = True
         context = self.values["context"]
