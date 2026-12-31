@@ -75,7 +75,9 @@ function renderReview(area,reviews){
     $("freeze-state").textContent=r.state+(r.captured_at?" · 记录于 "+stamp(r.captured_at):"");
     const metric=(k,v,t)=>`<div><small>${k}</small><strong>${v}</strong><small>${t}</small></div>`;
     const total=c.total, stockNames=new Map(r.rows.map(t=>[t.entity_id,t.name]));
-    const blocks=r.rows.filter(t=>t.event_hold).length;
+    const blocks=r.rows.filter(t=>t.candidate&&t.event_hold).length;
+    const holdNote=t=>!t.event_hold?"":" · "+(t.event_hold==="block"?"关联事件风险拦截":"关联事件待复核")+
+      (t.candidate?"，暂停适用":"");
     const next=r.next_date?esc(r.next_date):"待核日历";
     $("review-content").innerHTML=`<div class="panel figures">
       ${metric("原判入选 / 本批",(c.observe&&!c.eligible?"—":c.eligible)+" / "+total,"仅观察 "+c.observe+" 只")}
@@ -102,7 +104,7 @@ function renderReview(area,reviews){
         <h3>${next}</h3>
         <p>${!r.next_date?"尚缺当时可知的下一交易日，未生成名单。":c.candidates?
           "原计划列入复核 "+c.candidates+" 只，次日仍须重新核实风险。":c.applicable_missing?"资料不足，暂无确认复核对象。":"原计划中无可复核对象。"}</p>
-        <p>${blocks?"后续有 "+blocks+" 只出现风险或待核事项，原计划暂停适用。":""}</p>
+        <p>${blocks?"原计划内有 "+blocks+" 只出现风险或待核事项，原计划暂停适用。":""}</p>
         ${r.next_source?`<small>${esc(r.next_source)} · 源 ${esc(stamp(r.next_source_time))} · 已知 ${esc(stamp(r.next_known_at))}</small>`:""}
         <p class="muted">原计划未使用次日开盘价。后续核实的开盘另列，不推算可成交价。</p>
       </section></div>
@@ -123,7 +125,7 @@ function renderReview(area,reviews){
           <br>原判 ${esc(clock(s.first_at))} · ${price(s.first_price)} 元 · 低于 ${price(s.invalid_below_cny)} 元失效
           ${s.changes?.length?"<br>"+signalChanges(s):""}
           <br>${esc(s.reasons.join(" · "))}</p>${followPrice(s)}`).join("")}
-        <p>原计划 · ${esc(t.plan)}${t.event_hold?" · 后续风险待复核，暂停适用":""}</p>
+        <p>原计划 · ${esc(t.plan)}${holdNote(t)}</p>
         ${laterOpening(r.later_openings?.[t.signal_id])}
         <details><summary>当日依据与风险</summary>
           ${(t.focus_changes||[]).map(reason=>`<p>盘中重点 · ${esc(reason)}</p>`).join("")}
@@ -139,7 +141,10 @@ function renderReview(area,reviews){
       if(!b)return;
       const item=r.rows[Number(b.dataset.reviewStock)];
       const [batch,row]=locateSignal(r.mode,item.signal_id);
-      if(row&&row.entity_id===item.entity_id&&r.batch_id===batch.batch_id)openStock(batch,row,item.event_hold?4:0);
+      if(row&&row.entity_id===item.entity_id&&r.trade_date===batch.trade_date&&r.batch_id===batch.batch_id){
+        reviewSelection=key(r);
+        openStock(batch,row,item.event_hold?4:0);
+      }
     };
   }
   // Only an explicit date, batch or original-record link pins the review.
