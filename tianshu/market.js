@@ -15,11 +15,16 @@ const balance=(up,flat,down,total)=>'<svg class="balance" viewBox="0 0 100 2" pr
     (total?'<rect width="100" height="2" fill="#178978"/><rect width="'+((up+flat)*100/total)+'" height="2" fill="#c3cdd7"/><rect width="'+(up*100/total)+'" height="2" fill="#d54c54"/>':'')+'</svg>';
 function regimeFacts(value){
   if(!value)return "";
-  if(!value.regime)return '<p class="muted">攻防环境待核 · 缺少'+esc(value.missing.join("、"))+'</p>';
+  const inputs=Object.entries(value.observed||{}).map(([name,score])=>name+" "+score+" 分");
+  const measured=inputs.length?'<p>已核分项 · '+esc(readable(inputs.join(" · ")))+'</p>':"";
+  if(!value.regime){
+    const note="攻防环境待核 · 缺少"+esc(value.missing.join("、"));
+    return measured?'<details><summary>'+note+'</summary>'+measured+'</details>':'<p class="muted">'+note+'</p>';
+  }
   const label={trend:"趋势",momentum:"动量",breakout:"突破",quality:"质量",reversal:"反转"};
   const weights=Object.entries(label).map(([k,n])=>n+" "+value.multipliers[k]+"%").join(" · ");
   return '<details><summary>原判环境 · '+esc(value.regime)+'　进攻 '+esc(value.attack)+' 分 · 防守 '+esc(value.defense)+
-    ' 分</summary><p>当日策略分数调整倍率</p><p>'+esc(weights)+'</p><small>按已核市场分项计算，硬风险单独拦截。</small></details>';
+    ' 分</summary>'+measured+'<p>当日策略分数调整倍率</p><p>'+esc(weights)+'</p><small>按已核市场分项计算，硬风险单独拦截。</small></details>';
 }
 function renderMarket(batch){
   const v=batch.market_view, m=batch.breadth, c=batch.context;

@@ -574,6 +574,32 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual((row["status"], row["notification"]), ("no_match", "不发送"))
         self.assertTrue(row["rules"] and all(not rule["hit"] for rule in row["rules"]))
 
+    def test_frozen_partial_conditions_are_visible_without_known_strategy_results(self):
+        data, ref, permit = fixture()
+        ev, = data["evidence"]
+        del ev["turnover_pct"]
+        ev.update(factors={"riskScore": 0, "fundFlowScore": False}, volume_ratio=1.5)
+        data["market"]["scores"] = dict(riskScore=0, indexTrendScore=62, sentimentScore=False)
+        self.ingest(data, ref, permit)
+        with self.serve(self.db) as port:
+            run, = json.loads(self.request(port))
+        self.assertIsNone(run["regime"]["regime"])
+        self.assertEqual(run["regime"]["observed"], {"指数趋势": "62", "市场风险分": "0"})
+        self.assertIn("市场情绪", run["regime"]["missing"])
+        row, = run["rows"]
+        self.assertEqual((row["status"], row["rules"], row["notification"]), ("observe", [], "不发送"))
+        partial = {p["name"]: p for p in row["partial_rules"]}
+        self.assertEqual(sum(p["total"] for p in partial.values()), 14)
+        self.assertFalse(any("hit" in p or "score" in p for p in partial.values()))
+        self.assertEqual([p["name"] for p in partial.values() if p["independent"]], ["动量"])
+        self.assertEqual(partial["动量"]["known"], 2)
+        self.assertIn("量比 1.5", partial["突破"]["reasons"][1])
+        flow, liquidity, risk = partial["质量"]["reasons"]
+        self.assertIn("资金强度分值无效", flow)
+        self.assertIn("流动性 30 分", liquidity)
+        self.assertIn("未达", liquidity)
+        self.assertIn("个股风险 0 分，要求 ≤ 45 分，达到", risk)
+
     def test_raw_amount_gate_and_factor_proof_survive_the_real_entry(self):
         data, ref, permit = fixture()
         ev, = data["evidence"]

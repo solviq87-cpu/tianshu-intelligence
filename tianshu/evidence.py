@@ -119,7 +119,7 @@ def _trim(run):
     run.pop("next_session", None)
     run.pop("market_view", None)
     for row in run["rows"]:
-        for field in ("minutes", "book", "rules", "reasons", "measurements"):
+        for field in ("minutes", "book", "rules", "partial_rules", "reasons", "measurements"):
             row.pop(field, None)
 
 

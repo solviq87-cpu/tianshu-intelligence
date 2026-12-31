@@ -31,9 +31,25 @@ const changeClass = r => Number(r.pct)>0 ? "up" : Number(r.pct)<0 ? "down" : "";
 const hits = r => r.rules.filter(x=>x.hit);
 function ruleSummary(r){
   const checked=r.rules.length;
+  if(!checked && r.partial_rules?.some(s=>s.independent))return "动量达标<small>组合待核</small>";
   if(!checked)return "资料不足";
   const matched=hits(r).length;
   return checked===5?matched+" / 5":matched+" 项<small>"+(5-checked)+" 项待核</small>";
+}
+function ruleDetails(r){
+  const partial=r.partial_rules||[];
+  const note=partial.length?"待核策略只列出已有依据和缺项，不计入组合。":
+    r.rules.length<5?"缺少部分数据，仅展示可复算的策略。":"";
+  return (note?'<p class="check muted">'+note+'</p>':"")+[...r.rules,...partial].map(s=>{
+    const pending=s.known!=null;
+    const amount=pending?"已核 "+s.known+" / "+s.total+" 项":s.score+" 分 · 门槛 "+s.threshold;
+    const state=pending?(s.independent?"待核换手":"待核"):(s.hit?"命中":"未命中");
+    return `<details><summary class="rulehead"><b>${esc(s.name)}</b>
+      <span class="points">${esc(amount)}</span>
+      <span class="${!pending&&s.hit?"hit":"muted"}">${state}</span>${icon("down")}</summary>
+      ${pending?'<small>门槛 '+esc(s.threshold)+' 分'+(s.independent?' · 已达动量门槛，换手未核':'')+'</small>':""}
+      <ul>${s.reasons.map(x=>'<li>'+esc(readable(x))+'</li>').join("")}</ul></details>`;
+  }).join("");
 }
 const code = r => r.entity_id.replace(":stock:", " ");
 const count = (run, status) => run.rows.filter(x=>status==="all" || x.status===status).length;
@@ -253,12 +269,7 @@ function renderDetails(){
   wireLaterPrices(run,r);
   if(tab===0){
     $("evidence").innerHTML='<div class="check muted">个股因子 · '+attribution(r.stock_evidence)+
-      '<br>市场分项 · '+attribution(run.market_evidence)+'</div>'+
-      (r.rules.length<5?'<p class="check muted">缺少部分数据，仅展示可复算的策略。</p>':'')+
-      r.rules.map(s=>`<details><summary class="rulehead"><b>${esc(s.name)}</b>
-        <span class="points">${s.score} 分 · 门槛 ${s.threshold}</span>
-        <span class="${s.hit?"hit":"muted"}">${s.hit?"命中":"未命中"}</span>${icon("down")}</summary>
-        <ul>${s.reasons.map(x=>'<li>'+esc(readable(x))+'</li>').join("")}</ul></details>`).join("");
+      '<br>市场分项 · '+attribution(run.market_evidence)+'</div>'+ruleDetails(r);
   } else if(tab===1){
     $("evidence").innerHTML=r.risk.map(([name,state,reason])=>
       `<div class="check"><b>${esc(name)}</b><span class="badge ${state==="block"?"blocked":state==="clear"?"eligible":"observe"}">${state==="block"?"拦截":state==="clear"?"通过":"资料不足"}</span><p>${esc(reason)}</p><small>${riskEvidence(r,name,reason)}</small></div>`).join("");
