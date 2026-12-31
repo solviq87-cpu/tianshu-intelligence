@@ -7,9 +7,9 @@ from fractions import Fraction
 
 from contracts.daily_eligibility import DailyFacts, RiskReview, SnapshotKey, assess_daily, valid_score
 from contracts.observation import parse_timestamp, validate_observation
-from tools.verify_daily import CHINA, OBSERVATION_ONLY_FEEDS, _source_id, daily_measures, normalized_id, verified_close
+from tools.verify_daily import CHINA, daily_measures, normalized_id, verified_close
 from .facts import (_LOW_COVERAGE, _announcements, _risk, _bound_payload, _canonical, _check, _fingerprint,
-                    _scheduled_closure, _simulated_source, _text, snapshotter, traded_scope)
+                    _decision_sources, _scheduled_closure, _simulated_source, _text, snapshotter, traded_scope)
 from .strategy import _assess, market_regime, observed_breadth
 from .market import check_exact_amount, context_evidence, daily_bar
 from .charts import validate_minutes
@@ -66,11 +66,6 @@ def _packet_sources(packet):
     validate_observation(packet)
     _check(packet["quality"] == "available", "补充行情不可用")
     return packet["source"], packet["payload"]["upstream"]
-
-
-def _decision_sources(sources):
-    _check(OBSERVATION_ONLY_FEEDS.isdisjoint(map(_source_id, sources)),
-           "仅供观察的来源不能作为正式日线判定依据")
 
 
 def _evidence_sources(data):

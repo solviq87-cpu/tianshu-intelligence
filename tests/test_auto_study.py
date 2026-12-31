@@ -75,6 +75,20 @@ class ScheduledStudyTests(TestCase):
         self.assertEqual(list_runs(self.db, r.now), before)
         self.assertEqual(public_outbox(self.db, r.now, False), notices)
 
+    def test_observation_feed_cannot_confirm_trading_days_or_execution_via_a_wrapper(self):
+        reader = self.reader
+        feed = "api.tickflow.org"
+        reader.plan["sources"].append(feed)
+        reader.plan["study"]["grant"]["sources"].append(feed)
+        before = list_runs(self.db, reader.now)
+        for part in (reader.response["calendar"], reader.response["conditions"][0]):
+            with patch.dict(part, source=feed), self.assertRaisesRegex(ValueError, "仅供观察"):
+                collect_study(reader, self.db, None)
+            self.assertIsNone(reader.first)
+            self.assertFalse(public_studies(self.db, reader.now, False))
+        self.assertEqual(collect_study(reader, self.db, None)["simulated"], 1)
+        self.assertEqual(before, list_runs(self.db, reader.now))
+
     def test_invalid_grant_or_mismatched_close_stops_before_collection(self):
         r = self.reader
         opts = r.plan["study"]

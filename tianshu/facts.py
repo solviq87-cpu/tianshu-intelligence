@@ -9,7 +9,8 @@ import unicodedata
 
 from contracts.daily_eligibility import RISK_REASONS
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, STOCK, _reject_constant, _unique_object, normalized_id
+from tools.verify_daily import (CHINA, OBSERVATION_ONLY_FEEDS, STOCK, _reject_constant, _source_id,
+                                _unique_object, normalized_id)
 
 _LOW_COVERAGE = "全市场合格覆盖不足 80%，无法核实市场宽度"
 
@@ -33,6 +34,12 @@ _CLOSURES = {
 def _check(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def _decision_sources(sources):
+    """Use the same provider identities for decisions, official events and study evidence."""
+    _check(OBSERVATION_ONLY_FEEDS.isdisjoint(map(_source_id, sources)),
+           "仅供观察的来源不能作为正式判定、官方公告或成交条件依据")
 
 
 def _scheduled_closure(day):

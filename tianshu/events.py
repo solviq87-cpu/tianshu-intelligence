@@ -8,7 +8,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import normalized_id
 from .notice_log import change_reference
 from .journal import _checked_runs, _transaction, _utc
-from .facts import _canonical, _fingerprint, _simulated_source
+from .facts import _canonical, _decision_sources, _fingerprint, _simulated_source
 
 _SCOPE = {"mode", "trade_date", "batch_id"}
 _FIELDS = {"event_id", "previous_id", "action", "entity_id", "sector", "source", "kind",
@@ -72,7 +72,9 @@ def _validate(event, permit, now):
            and (event["kind"] != "official" or source in permit["official_sources"])
            and (permit["mode"] == "synthetic" or not _simulated_source(source)),
            "事件来源不在获准范围，或不能认定为官方事实")
-    _document(event["url"])
+    host = _document(event["url"])
+    if event["kind"] == "official" and permit["mode"] != "synthetic":
+        _decision_sources((source, host))
     published, received, known = (parse_timestamp(event[k])
                                   for k in ("published_at", "received_time", "known_at"))
     _check(published <= known <= now and published <= received <= now

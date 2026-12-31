@@ -61,6 +61,17 @@ class EventTests(unittest.TestCase):
         with _transaction(self.db, self.now) as (con, _):
             return event_holds(con, self.now)
 
+    def test_quote_hint_is_not_an_official_issuer_or_original_document(self):
+        self.permit["sources"].append("AShareAPI")
+        self.permit["official_sources"].append("AShareAPI")
+        for fields in (dict(source="AShareAPI"), dict(url="https://api.tickflow.org/example")):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "仅供观察"):
+                self.ingest(self.first | fields)
+            self.assertFalse(self.holds())
+            self.assertFalse(public_events(self.db, self.now, False))
+        self.ingest(self.first)
+        self.assertEqual(self.holds(), {self.signal: "block"})
+
     def test_history_correction_withdrawal_and_explicit_release(self):
         before = list_runs(self.db, self.now)
         self.assertEqual(self.ingest(self.first), 1)
