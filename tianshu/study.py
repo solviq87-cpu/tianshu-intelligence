@@ -11,7 +11,7 @@ from .evaluation import evaluate_factors
 from .events import events_for_connection, check_events
 from .outcomes import calendar_conflict, evaluate_outcomes
 from .review import _records as close_records
-from .facts import _canonical, _check, _fingerprint, _simulated_source
+from .facts import _canonical, _check, _decision_sources, _fingerprint, _simulated_source
 from . import pool_archive
 
 
@@ -28,6 +28,7 @@ def _authorize(spec, grant, now):
     _check(isinstance(days, dict) and days and isinstance(spec["conditions"], list),
            "缺少研究交易日历或逐日条件")
     sources = {calendar["source"], *(c["source"] for c in spec["conditions"])}
+    _decision_sources(sources)
     _check(isinstance(grant, dict) and grant.keys() == {"mode", "start_date", "through_date", "sources",
            "local_analysis_and_archive", "valid_until", "evidence_ref"}
            and grant["mode"] == spec["mode"] and grant["local_analysis_and_archive"] is True
