@@ -184,10 +184,11 @@ def _independent(left, right):
 
 class _Limited(ConnectionRefusedError):
     """HTTP throttling applies to the upstream, including other route names."""
-    def __init__(self, value, *, retry=0):
+    def __init__(self, value, *, retry=0, denied=False):
         super().__init__()
         self.value = value
         self.retry = retry
+        self.denied = denied
 
     def until(self, now, minimum):
         due = now + timedelta(seconds=max(minimum, self.retry or 0))
@@ -336,13 +337,14 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
             client.request("GET", url.path + ("?" + urlencode(query, doseq=True) if query else ""), headers=headers)
         with client.getresponse() as res:
             delay = res.getheader("Retry-After")
-            if hint and (delay or res.status in (429, 502, 503, 504)):
+            denied = hint and api_key is not None and res.status in (401, 403)
+            if hint and (denied or delay or res.status in (429, 502, 503, 504)):
                 retry = 0
                 with suppress(ValueError, HTTPException, OSError, RecursionError):
                     retry = _hint_retry(decode(_response_body(res, limit, content_type, True)))
                 # Even an unreadable or truncated body cannot cancel a hold.
-                if res.status == 429 or delay or retry != 0:
-                    raise _Limited(delay, retry=retry)
+                if denied or res.status == 429 or delay or retry != 0:
+                    raise _Limited(delay, retry=retry, denied=denied)
             if res.status in (502, 503, 504) and delay:
                 raise _Limited(delay)
             if res.status == 429 and api_key is None and not hint:
@@ -626,11 +628,9 @@ class Reader:
                     delay = _Limited(delays[0] if delays else None)
                 _check(secret.encode("ascii") not in raw, "原件包含受保护信息")
             elif tickflow:
-                status, raw, *unused = _download(url, query, timeout, plan["max_bytes"], api_key=secret, hint=True)
+                status, raw, *delays = _download(url, query, timeout, plan["max_bytes"], api_key=secret, hint=True)
                 if status in (401, 403):
-                    used["paused"] = "denied"
-                    self.save()
-                    raise ConnectionRefusedError()
+                    raise _Limited(delays[0] if delays else None, denied=True)
                 _check(status == 200 and secret.encode("ascii") not in raw, "TickFlow 回包状态或凭据回显不符")
                 value = decode(raw)
                 _check(secret not in _canonical(value), "拒绝保存回显凭据的响应")
@@ -661,7 +661,11 @@ class Reader:
                 after[symbol] = _utc(received + cooldown)
             if delay:
                 used["retry_at"] = _utc(delay.until(received, plan["retry_seconds"]))
-                if delay.retry is None:
+                # A credential refusal stops this provider for the day even if
+                # a shorter throttle accompanied it. Longer holds survive midnight.
+                if delay.denied:
+                    used["paused"] = "denied"
+                elif delay.retry is None:
                     used["paused"] = True
             if reserved or delay:
                 self.save()

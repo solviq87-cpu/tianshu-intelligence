@@ -35,8 +35,10 @@ function sessionEvidence(row){
   const fields=[];
   if(row.basic){
     const b=row.basic;
+    const timing=b.vendor_time?"供应商报时 "+esc(clock(b.vendor_time))+"，逐股源时刻待核":
+      b.trade_date?"原报日期 "+esc(b.trade_date)+"，缺逐股源时刻":"原表无逐股源端日期和时间";
     fields.push(["基础观察",esc(b.source)+" · "+esc(b.version)+" · 本机接收 "+esc(clock(b.received_time))],
-      ["时点待核",(b.trade_date?"原报日期 "+esc(b.trade_date)+"，缺逐股源时刻":"原表无逐股源端日期和时间")+"，仅供核对，不用于即时判定或估值。"],
+      ["时点待核",timing+"，仅供核对，不用于即时判定或估值。"],
       ["原报成交量",esc(b.volume_lots)+" 手"]);
     if(b.pct_basis)fields.push(["观察涨跌幅",esc(b.pct_basis)]);
     for(const [key,label,unit] of [["amount_cny","原报成交额"," 元"],["speed_raw","涨速原值（单位待核）",""],

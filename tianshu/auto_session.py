@@ -107,7 +107,7 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes, resume
     return True
 
 
-def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
+def _hint(reader, rows, basic, *, active_hints=None, deadline=None, tick_deadline=None):
     """One optional low-frequency observation, never a priority price lane."""
     from .quote_rows import hint_code
     now = reader.checked_time()
@@ -122,6 +122,13 @@ def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
         deadline = min(next_notice, deadline) if deadline else next_notice
         if now + HINT_WINDOW >= deadline:
             return None
+    # Check spare time before choosing between a public request and a local
+    # fallback. Neither can borrow time from the main quote queues.
+    bounds = [phase_end(now), parse_timestamp(reader.plan["valid_until"])]
+    bounds.extend(t for t in (deadline, tick_deadline) if t is not None)
+    cutoff = min(bounds) - timedelta(milliseconds=250)
+    public_ready = (tick_deadline is not None and reader.plan["timeout_ms"] >= 1000
+                    and cutoff >= now + timedelta(seconds=1))
     after = reader.state.get("hint_after", {})
     choices = []
     if "breadth_hint" in routes:
@@ -131,7 +138,9 @@ def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
             continue
         for row in rows:
             key = row["entity_id"]
+            current = active_hints and active_hints.get(key)
             if (row["status"] != "缺失" or row.get("previous_quote") or not _priority(row)
+                    or current and (name == "quote_hint" or current["source"] == "TickFlow")
                     or key in basic and now < parse_timestamp(basic[key]["display_until"])):
                 continue
             try:
@@ -147,6 +156,8 @@ def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
         _, due, name, _ = choice
         if due and now < parse_timestamp(due):
             return False
+        if routes[name]["url"].startswith("https://") and not public_ready:
+            return False
         if "tickflow_hint" in routes:
             provider = "tickflow" if name == "tickflow_hint" else "ashareapi"
             usage = reader.state.get("budgets", {}).get(provider, {})
@@ -157,20 +168,15 @@ def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
                          timedelta(milliseconds=route["min_interval_ms"])))
         return True
     choices = [c for c in choices if eligible(c)]
+    # Only suppress a time-free quote for the same stock. A live low-frequency
+    # hint never blocks an upgrade, and a throttled upgrade cannot block fallback.
+    upgrades = {key for _, _, name, key in choices if name == "tickflow_hint"}
+    choices = [c for c in choices if c[2] != "quote_hint" or c[3] not in upgrades]
     if not choices:
         return None
     _, _, name, entity = min(choices)
     query = {"entity_id": [entity]} if entity else {}
     if routes[name]["url"].startswith("https://"):
-        # Allow a longer public-network request only from measured spare time.
-        # An unavailable optional feed must never raise the normal tick budget.
-        bounds = [phase_end(now), parse_timestamp(reader.plan["valid_until"])]
-        bounds.extend(t for t in (deadline, tick_deadline) if t is not None)
-        if tick_deadline is None or reader.plan["timeout_ms"] < 1000:
-            return None
-        cutoff = min(bounds) - timedelta(milliseconds=250)
-        if (cutoff - now).total_seconds() < 1:
-            return None
         query["_hint_deadline"] = cutoff
     body, at, raw = reader.request(name, "intraday", phase=phase, **query)
     endpoint = "tickflow-quotes" if name == "tickflow_hint" else HINTS[name].split("-")[1]

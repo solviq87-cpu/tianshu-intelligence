@@ -879,7 +879,8 @@ class _Round:
             if now >= parse_timestamp(hints[key]["display_until"]):
                 del hints[key]
         try:
-            reply = fetch(self.view["rows"], self.data.get("basic_rows", {}), deadline=deadline)
+            reply = fetch(self.view["rows"], self.data.get("basic_rows", {}),
+                          active_hints=hints, deadline=deadline)
             if reply:
                 endpoint, body, raw, received, entity = reply
                 _check(now <= received <= self.now(), "低频观察实收时点不符")

@@ -83,7 +83,7 @@ def read_quote(body, raw, received, day, *, entity, stock):
             _check(turn >= 0, "TickFlow 换手率无效")
             result["turnover_pct"] = str(turn)
     return dict(result, trade_date=day, source="TickFlow", version="v1",
-                amount_cny=str(cash), received_time=_utc(received),
+                amount_cny=str(cash), vendor_time=_utc(at), received_time=_utc(received),
                 origin=sha256(raw).hexdigest(),
                 pct_basis="按名册适用前收和观察现价计算",
                 display_until=_utc(min(phase_end(received), received+timedelta(seconds=30),
