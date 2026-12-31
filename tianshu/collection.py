@@ -14,7 +14,7 @@ from urllib.parse import urlsplit, urlencode
 from urllib.request import getproxies_environment, proxy_bypass_environment
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA, _source_id, feed_host
+from tools.verify_daily import CHINA, OBSERVATION_ONLY_FEEDS, _source_id, feed_host
 from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _utc
 from .collection_state import (BASIC, HINTS, HINT_TIMEOUT_SECONDS, HINT_DIRECT_MAX_SECONDS, RequestPending, _replace, decode,
                                private_read, runtime)
@@ -83,8 +83,8 @@ def _endpoint(route, sources):
                and route["daily_limit"] <= 66 and route["min_interval_ms"] >= 31000,
                "低频观察仅接受官方免费 HTTPS 或本机核验，同源每日最多 66 次、每次至多 30 条、间隔至少 31 秒")
     else:
-        _check(not {"ashareapi", "multi"} & {upstream, _source_id(route["source"])},
-               "聚合来源仅可进入隔离观察")
+        _check(not OBSERVATION_ONLY_FEEDS & {upstream, _source_id(route["source"])},
+               "未核实源时和上游的来源仅可进入隔离观察")
     return target
 
 

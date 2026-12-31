@@ -169,11 +169,15 @@ _FEEDS = (
     ("xueqiu", ("xueqiu.com",), ("雪球", "akshare-xq")),
     ("baostock", ("baostock.com",), ("baostock-day",)),
     ("ashareapi", ("ashareapi.com",), ("ashare-api", "ashareapi-quote", "ashareapi-changedist")),
+    ("tickflow", ("tickflow.org",), ("tickflow-api", "tickflow-quote", "tickflow-quotes", "tickflow.free()")),
     ("fuyao.aicubes.cn", ("fuyao.aicubes.cn", "10jqka.com.cn"),
      ("ths", "同花顺", "同花顺金融", "扶摇", "同花顺扶摇", "hithink", "hithink-financial-api")),
     ("cninfo", ("cninfo.com.cn",), ("巨潮", "巨潮资讯", "巨潮资讯网")),
 )
 _IDENTITIES = {v: key for key, domains, names in _FEEDS for v in (key, *domains, *names)}
+# A provider's quote timestamp alone does not establish venue time or
+# independent upstream provenance. This restriction is shared by all readers.
+OBSERVATION_ONLY_FEEDS = frozenset(("ashareapi", "multi", "tickflow"))
 
 
 def _source_id(value):
@@ -266,7 +270,7 @@ def _attribution(source, origin, entities):
     partners = set()
     for pair in labels:
         names = set(map(_source_id, pair))
-        if names & {"ashareapi", "multi"}:
+        if names & OBSERVATION_ONLY_FEEDS:
             raise ValueError("聚合观察缺可核上游与逐股时点，不得参与独立核价")
         if names & partners:
             raise ValueError("备用来源与主来源共用上游")

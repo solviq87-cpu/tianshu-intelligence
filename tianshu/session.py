@@ -10,7 +10,7 @@ import re
 
 from contracts.daily_eligibility import DailyFacts, SnapshotKey, risk_reasons, warning_name
 from contracts.observation import parse_timestamp, validate_observation
-from tools.verify_daily import CHINA, _price, _source_id
+from tools.verify_daily import CHINA, OBSERVATION_ONLY_FEEDS, _price, _source_id
 from .facts import _canonical, _check, _fingerprint, _scheduled_closure, _simulated_source, _text, _utc
 from .market import _change, _percent, trade_detail, comparable, opening_result
 from .session_proof import corroborate, evidence_cap, market_minutes, validate_policy
@@ -66,13 +66,13 @@ def _natural(n):
 def _valid_label(name, mode):
     return (_text(name) and all(c.isalnum() or c in " ._-()（）·" for c in name)
             and _simulated_source(name) == (mode == "synthetic")
-            and (mode != "intraday" or _source_id(name) not in ("ashareapi", "multi")))
+            and (mode != "intraday" or _source_id(name) not in OBSERVATION_ONLY_FEEDS))
 
 
 def _source(name, sources, mode):
     _check(isinstance(name, str) and name in sources,
            "来源不在授权内或含请求信息")
-    _check(_valid_label(name, mode), "行情来源与演示用途不符")
+    _check(_valid_label(name, mode), "行情来源未核准用于当前用途")
 
 
 def validate_screen(snapshot, sources, cutoff):

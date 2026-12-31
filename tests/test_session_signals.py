@@ -331,6 +331,43 @@ class SessionSignalTests(TestCase):
         self.assertEqual((current["signal_id"], current["version"], current["state"]),
                          (signal["signal_id"], 2, "风险撤回"))
 
+    def test_observation_provider_in_a_consistent_scan_cannot_open_a_signal_or_queue(self):
+        for index, alias in enumerate(("TickFlow", "api.tickflow.org", "tickflow.org", "tickflow-quotes")):
+            db = self.db.with_name(f"source-{index}.db")
+            shutil.copyfile(self.base, db)
+            data, grant, now = confirmed()
+            grant["sources"].append(alias)
+            screen = data["screen"]["payload"]
+            screen["upstream"] = screen["confirmation"]["upstream"] = alias
+            for observation in data["observations"]:
+                observation["payload"]["upstream"] = alias
+            # Keep the scan's evidence internally consistent. Only the origin
+            # of this otherwise eligible fictional signal should rule it out.
+            for quote in screen["quotes"]["items"]:
+                trade, = [r for r in data["observations"] if r["entity_id"] == quote["entity_id"]
+                          and r["payload"]["kind"] == "trade"]
+                quote["observation_id"] = _fingerprint(trade)
+            with self.subTest(alias=alias):
+                with self.assertRaises(ValueError):
+                    ingest_session(db, data, grant, now)
+                self.assertIsNone(public_session(db, now, False))
+                self.assertEqual(pending(db, now), [])
+
+    def test_existing_pending_trigger_is_held_if_its_source_is_no_longer_eligible(self):
+        from tianshu.session import OBSERVATION_ONLY_FEEDS, _valid_label
+        data, grant, now = confirmed()
+        ingest_session(self.db, data, grant, now)
+        original, = pending(self.db, now)
+        self.assertEqual(original["state"], "待审核")
+        # Simulate a restart after the source restriction changed.
+        with patch("tianshu.session._valid_label", _valid_label.__wrapped__), \
+                patch("tianshu.session.OBSERVATION_ONLY_FEEDS", OBSERVATION_ONLY_FEEDS | {"unit-origin"}):
+            held, = pending(self.db, now)
+            self.assertEqual((held["state"], held["change"]), ("暂停待核", "原始证据待核"))
+            self.assertEqual(held["signal_id"], original["signal_id"])
+            expired, = pending(self.db, now + timedelta(minutes=1))
+            self.assertEqual(expired["state"], "已过期")
+
     def test_real_writer_atomic_eligibility_dedup_expiry_and_backup(self):
         data, grant, now = confirmed()
         with patch("tianshu.notice_queue.append_step", side_effect=ValueError("中断")):

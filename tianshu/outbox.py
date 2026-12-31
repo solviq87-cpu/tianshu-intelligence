@@ -12,7 +12,7 @@ from .notice_queue import (_LABELS, _entries, _present, capture_reviews, check_o
                            create_queue, record_change)
 from .notice_binding import TOPICS, action_id, active_binding, claimed_actions
 from . import notice_topics
-from .session_receipt import signal_chain
+from .session_receipt import reviewable_origin, signal_chain
 from .review import session_blocks
 
 _TRANSITIONS = {"派发中": {"accepted": "网关受理", "failed": "失败", "unknown": "状态未知"},
@@ -225,6 +225,7 @@ def _transition(con, signal_id, version, operation, now, policy=None, *, proof=N
 def _session_items(con, instant, steps):
     """Local review only. Never resolve an intraday key through a daily send route."""
     latest = {}
+    triggers = {}
     items = []
     rollback = False
     if con.execute("SELECT 1 FROM sqlite_master WHERE name='capture_clock'").fetchone():
@@ -251,4 +252,12 @@ def _session_items(con, instant, steps):
                     last_state=None, timings=public_steps(steps.get(s["event"], {}), instant))
         latest[key] = item
         items.append(item)
+        if state == "待审核" and s["status"] == "有效":
+            triggers[key] = s
+    checked = {}
+    for key, signal in triggers.items():
+        item = latest[key]
+        if (item["version"] == signal["version"] and item["state"] == "待审核"
+                and not reviewable_origin(con, signal, checked)):
+            item.update(state="暂停待核", change="原始证据待核")
     return items

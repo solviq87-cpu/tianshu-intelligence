@@ -8,7 +8,8 @@ import json
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _reject_constant, _unique_object
 from .facts import _canonical, _check, _fingerprint, _utc
-from .session import _SCREEN_FIELDS, market_phase
+from .session import _SCREEN_FIELDS, _source, analyze_session, market_phase
+from .session_proof import screen_risks
 
 
 def _verify_bytes(record):
@@ -413,6 +414,26 @@ def signal_chain(con, day=None, *, verify=False):
         last[key] = dict(data, event=event, signal_id=key, version=version, trade_date=trade, batch_id=batch,
                          entity_id=entity, expires_at=cap, expired=bool(expired), kind=kind, known_at=at, digest=digest)
         yield last[key]
+
+
+def reviewable_origin(con, signal, checked):
+    """Recheck a still-live trigger under current source rules, once per original capture."""
+    origin = signal["origin"]
+    digest = origin["capture"]
+    if digest not in checked:
+        record = con.execute("""SELECT * FROM captures WHERE mode='intraday' AND trade_date=?
+                              AND batch_id=? AND as_of=?""",
+                             (signal["trade_date"], origin["batch"], origin["as_of"])).fetchone()
+        _check(record and record[4] == digest, "待审信号缺原始观测")
+        snapshot, permit = _decode(record)
+        try:
+            analyze_session(snapshot, permit, parse_timestamp(signal["known_at"]))
+            screen_risks(snapshot["screen"]["payload"], permit, _source)
+        except ValueError:
+            checked[digest] = False
+        else:
+            checked[digest] = True
+    return checked[digest]
 
 
 def signal_scan(con, prior, scans):

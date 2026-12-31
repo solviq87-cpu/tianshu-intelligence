@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from contracts.observation import validate_observation
-from tools.verify_daily import daily_measures, verify_daily
+from tools.verify_daily import daily_measures, feed_host, verify_daily
 
 ROOT = Path(__file__).resolve().parents[1]
 SH = "SH:stock:000000"
@@ -68,9 +68,15 @@ class DailyAcceptanceTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "共用上游"):
             verify_daily(shared, rows, require_independent=True)
-        for opaque in ("AShareAPI", "api.ashareapi.com", "ashareapi-quote", "multi"):
+        for opaque in ("AShareAPI", "api.ashareapi.com", "ashareapi-quote", "multi", "TickFlow",
+                       "https://api.tickflow.org/v1/quotes", "tickflow-quotes", "TickFlow.free()"):
             with self.subTest(opaque=opaque), self.assertRaisesRegex(ValueError, "聚合观察"):
                 verify_daily(ref | {"benchmark": bench | {"upstream": opaque}}, rows, require_independent=True)
+            with self.subTest(primary=opaque), self.assertRaisesRegex(ValueError, "聚合观察"):
+                verify_daily(ref | {"quote_origin": origin | {"upstream": opaque}}, rows, require_independent=True)
+        for host in ("TickFlow", "tickflow.org", "api.tickflow.org", "HK-API。TickFlow。org."):
+            self.assertEqual(feed_host(host), "tickflow")
+        self.assertIsNone(feed_host("tickflow.org.example"))
         # DNS aliases are not two independent prices, even in different files.
         for name, relay in (("SSE", "https://www。sse。com。cn/table"),
                             ("北交所", "www.bse.cn"),
