@@ -81,7 +81,7 @@ def _quant(rows, priors, at):
     return [m for _, _, m in hits], gaps
 
 
-def _fourteen(rows):
+def _fourteen(rows, *, prescreened=False):
     matches, gaps = [], 0
     for row, facts in _decisions(rows, "十四条件", 14):
         if not facts:
@@ -95,7 +95,9 @@ def _fourteen(rows):
         count = len(names)
         if eligible is False or eligible is True and count + 14 - known < 6:
             continue
-        if eligible is None or count < 6:
+        # Outside the original four-pool scope, the 40 亿 float-cap floor
+        # still needs evidence. A known miss of the 50–100 亿 rule is fine.
+        if eligible is None or count < 6 or (not prescreened and facts[0]["hit"] is None):
             gaps += 1
             continue
         rate = (200 * count + known) // (2 * known)
@@ -367,7 +369,7 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
             annotations["十四条件"] = dict(reason="缺四池同批范围、主力门槛或板块资金，不以逐股通过代替入池")
         else:
             index = {row["entity_id"]: row for row in rows}
-            values["十四条件"] = _fourteen([index[key] for key in ids])
+            values["十四条件"] = _fourteen([index[key] for key in ids], prescreened=True)
             annotations["十四条件"] = dict(scanned=len(ids), reason="涨停、补涨、大单、趋势依次去重前120，按十四条件取前12")
     guarded = _pool_holds(rows, session, stops, holds)
     pools = []
