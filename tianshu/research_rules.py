@@ -219,13 +219,20 @@ def _indicator(x):
     return Decimal.from_float(x).quantize(Decimal(".0001"), context=Context(prec=300, rounding=ROUND_HALF_UP))
 
 
+def _traded_for_indicators(bar):
+    """Verified positive SZSE lots establish trading, never an exact share count."""
+    if bar["volume"] is not None:
+        return bar["volume"] > 0
+    return bar.get("_verified_lots") is True and bar.get("amount") is not None and bar["amount"] > 0
+
+
 def _price_indicators(bars, price):
     """Supply the same research fields as dated observations, each on its own window."""
     # Only the two consecutive MACD values need 27 complete candles. A gap
     # invalidates every window crossing it. Never skip a day to fill a gap.
     if not 10 <= len(bars) <= 5000:
         return {}
-    start = next((i + 1 for i in range(len(bars) - 1, -1, -1) if not bars[i]["volume"]), 0)
+    start = next((i + 1 for i in range(len(bars) - 1, -1, -1) if not _traded_for_indicators(bars[i])), 0)
     if len(bars) - start < 10:
         return {}
     data = [float(b["close"]) for b in bars[start:]]
@@ -357,7 +364,7 @@ def _aligned_values(bars, series, n, *, index=False):
             continue
         if not _numeric(value) or index and value <= 0:
             raise ValueError("主力净额须为实际金额，上证综指收盘点位须为正")
-        if bar["volume"] is not None:
+        if _traded_for_indicators(bar):
             values.append(Fraction(value))
     return values if len(values) == n else None
 
