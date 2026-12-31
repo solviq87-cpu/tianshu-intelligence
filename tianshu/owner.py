@@ -27,16 +27,23 @@ def _require(ok):
         raise _Denied()
 
 
+def private_uid():
+    """Fail before asking for secrets or opening private collection files."""
+    if not callable(getattr(os, "geteuid", None)) or not hasattr(os, "O_NOFOLLOW"):
+        raise ValueError("本机不支持所需的私有文件权限校验。请使用支持 POSIX 权限的个人目录，"
+                         "在 Windows 上可用已配置的 WSL 内部 Linux 主目录。")
+    return os.geteuid()
+
+
 def _paths(db, create=False):
-    if not hasattr(os, "geteuid") or not hasattr(os, "O_NOFOLLOW"):
-        raise ValueError("本机暂不支持所需的私有文件权限校验")
+    uid = private_uid()
     original = Path(db)
     path = Path(os.path.abspath(original))
     if original.is_symlink() or original.resolve() != path or path.parent.name == "credentials":
         raise ValueError(_UNAVAILABLE)
     if path.exists():
         info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != uid
                 or info.st_mode & 0o077):
             raise ValueError(_UNAVAILABLE)
     store = path.parent / "credentials" / (path.name + ".owner.sqlite")
@@ -51,14 +58,14 @@ def _paths(db, create=False):
         if folder.exists():
             info = folder.lstat()
             mask = 0o077 if folder == store.parent else 0o022
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & mask:
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & mask:
                 raise ValueError(_UNAVAILABLE)
     for file in (store, marker):
         if file.is_symlink():
             raise ValueError(_UNAVAILABLE)
         if file.exists():
             info = file.lstat()
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != uid
                     or stat.S_IMODE(info.st_mode) != 0o600):
                 raise ValueError(_UNAVAILABLE)
     return path, store, marker
@@ -122,14 +129,27 @@ def configured(db):
             return True
 
 
+def _initial_paths(db):
+    path, store, marker = _paths(db, create=True)
+    if store.exists() or marker.exists():
+        raise ValueError("已存在本人身份或绑定标记，不能重复初始化")
+    if marker.parent.stat().st_mode & 0o077:
+        raise ValueError("首次初始化的 runtime 目录须仅本人可用，请核对私有目录权限")
+    return path, store, marker
+
+
+def prepare_initialization(db):
+    """Check actual directory modes before prompting. Do not create any identity files."""
+    with _checked_storage():
+        _initial_paths(db)
+
+
 def initialize(db, password, now):
     """Explicit one-time setup. The caller shows recovery material on the owner TTY only."""
     _new_password(password)
     instant = _utc(now)
     with _checked_storage():
-        path, store, marker = _paths(db, create=True)
-        if store.exists() or marker.exists():
-            raise ValueError("已存在本人身份或绑定标记，不能重复初始化")
+        path, store, marker = _initial_paths(db)
         owner, salt, recovery = secrets.token_hex(16), secrets.token_bytes(16), secrets.token_urlsafe(32)
         _private_file(marker, owner.encode())
         _private_file(store)

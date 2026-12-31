@@ -20,6 +20,52 @@ class OwnerTests(unittest.TestCase):
         self.password = secrets.token_urlsafe(24)
         self.target = secrets.token_hex(32)
 
+    def test_first_setup_checks_private_storage_before_password_and_again_before_binding(self):
+        from unittest.mock import patch
+        from tianshu import owner_cli
+
+        runtime = self.db.parent / "runtime"
+        with patch.object(owner_cli, "_terminal"), patch.object(owner_cli, "_new_password",
+                                                              return_value=self.password) as prompt:
+            with patch.object(owner, "os", object()), self.assertRaisesRegex(ValueError, "权限校验"):
+                owner_cli.owner_command(self.db, "init")
+            prompt.assert_not_called()
+            runtime.mkdir(exist_ok=True)
+            runtime.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "runtime"):
+                owner_cli.owner_command(self.db, "init")
+            prompt.assert_not_called()
+            runtime.chmod(0o700)
+
+            def expose_directory():
+                runtime.chmod(0o755)
+                return self.password
+
+            prompt.side_effect = expose_directory
+            with self.assertRaisesRegex(ValueError, "runtime"):
+                owner_cli.owner_command(self.db, "init")
+            prompt.assert_called_once()
+            self.assertFalse(any(self.db.parent.rglob("*.owner*")))
+            runtime.chmod(0o700)
+            owner.initialize(self.db, self.password, self.now)
+            with self.assertRaisesRegex(ValueError, "不能重复初始化"):
+                owner_cli.owner_command(self.db, "init")
+            prompt.assert_called_once()
+            self.assertTrue(owner.configured(self.db))
+
+    def test_scheduler_without_posix_support_refuses_before_opening_private_files(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tianshu import collection_state, scheduler
+
+        args = SimpleNamespace(stop=False, once=True, profile=self.db)
+        with patch.object(owner, "os", object()), patch.object(collection_state, "os", object()):
+            with self.assertRaisesRegex(ValueError, "权限校验"):
+                scheduler.execute(args)
+            with self.assertRaisesRegex(ValueError, "权限校验"):
+                collection_state.runtime(self.db)
+        self.assertFalse((self.db.parent / "runtime").exists())
+
     def test_pair_exchange_is_single_use_and_revocable(self):
         self.assertFalse(owner.configured(self.db))
         with self.assertRaises(ValueError):

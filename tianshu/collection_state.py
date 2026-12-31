@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 
 from tools.verify_daily import _reject_constant, _unique_object
 from .facts import _check
+from .owner import private_uid
 
 
 # Shared wire contracts must not pull the active scheduler into archive readers.
@@ -28,10 +29,11 @@ def decode(raw):
 
 
 def private_read(path):
+    uid = private_uid()
     path = Path(path).absolute()
     info = path.lstat()
     _check(path == path.resolve() and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-           and info.st_uid == os.geteuid() and not info.st_mode & 0o077
+           and info.st_uid == uid and not info.st_mode & 0o077
            and not path.parent.stat().st_mode & 0o022, "采集配置和恢复记录须由本人私有保管")
     return path.read_bytes()
 
@@ -49,10 +51,11 @@ def _replace(path, raw):
 
 
 def runtime(db, *, create=True):
+    uid = private_uid()
     folder = db.parent / "runtime"
     if create:
         folder.mkdir(mode=0o700, exist_ok=True)
-    _check(folder.absolute() == folder.resolve() and folder.stat().st_uid == os.geteuid()
+    _check(folder.absolute() == folder.resolve() and folder.stat().st_uid == uid
            and not folder.stat().st_mode & 0o077, "采集运行目录须仅本人可用")
     return folder
 
