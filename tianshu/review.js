@@ -131,7 +131,7 @@ function renderReview(area,reviews){
           <p>竞价指示 ${t.indicative?price(t.indicative)+" 元":"缺证"} · 撮合 ${t.matched?price(t.matched)+" 元":"缺证"} · 收盘封板 ${t.streak?t.streak+" 板":"未确认"}</p>
           ${t.hits.length?"<p>原日线命中 · "+esc(t.hits.join("、"))+"</p>":""}
           ${t.trend_watch?"<p>次日趋势观察 · "+esc(t.trend_watch.pools.join("、"))+"，待核次日名册及风险，仅用重点余量。</p>":""}
-          ${t.research.length?"<p>独立研究 · "+esc(t.research.join("、"))+"</p>":""}
+          ${t.research.length?"<p>独立研究 · "+esc([...new Set(t.research)].join("、"))+"</p>":""}
           ${t.risk.map(([k,,why])=>`<p>${esc(k)} · ${esc(why)}</p>`).join("")}
         </details></article>`).join("")}</section>`;
     $("review-content").onclick=e=>{
