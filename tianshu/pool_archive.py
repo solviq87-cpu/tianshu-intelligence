@@ -389,7 +389,7 @@ def _research_basis(run, row, ref, ev):
             ev["adjustment"]["source"], adj["series"], Decimal(adj["factor"]))
 
 
-def _bar_source(con, run_id, *, research=False, measurements=False):
+def _bar_source(con, run_id, *, research=False, measurements=False, price_history=False):
     """Get the identity from the frozen decision, including for old unnamed bars."""
     record = con.execute("SELECT frozen,digest FROM pool_batches WHERE run_id=?", (run_id,)).fetchone()
     _check(bool(record), "日线来源批次缺失")
@@ -406,12 +406,15 @@ def _bar_source(con, run_id, *, research=False, measurements=False):
                    for entity, (name, _, _) in stocks.items()), "历史判定名称与当时证券名册冲突")
     observations = None
     bases = {}
+    lot_trades = set()
+    native = price_history and any("bar" not in r and r.get("quote_source", source.get("source")) == "SZSE"
+                                   for r in source["rows"])
     adjusted = measurements and any("adjustment" in r for r in source["rows"])
-    if (research or adjusted) and source.get("frozen_inputs"):
+    if (research or adjusted or native) and source.get("frozen_inputs"):
         ref, data = json.loads(source["frozen_inputs"], parse_float=Decimal)
         if research:
             observations = _research_observations(data["market"], source["as_of"])
-        if adjusted or observations and any(observations):
+        if adjusted or native or observations and any(observations):
             snapshot = snapshotter(data["market"])
             quotes = {i["entity_id"]: i for i in data["observations"]}
             evidence = {i["entity_id"]: i for i in data["evidence"]}
@@ -419,14 +422,22 @@ def _bar_source(con, run_id, *, research=False, measurements=False):
                 key = row["entity_id"]
                 _check(snapshot(quotes[key], evidence[key], row.get("derived")) == row["snapshot_id"],
                        "历史资金或指数、量价与当日原判不符")
+                if native and "bar" not in row and quotes[key]["source"] == "SZSE" and "raw_close" in quotes[key]:
+                    # Recheck the original lots and cash, including on older
+                    # archives. A provider name or a missing volume is insufficient.
+                    original, _ = _exchange_close(quotes[key])
+                    _check(original["entity_id"] == key and original["payload"]["trade_date"] == source["trade_date"],
+                           "历史成交手数与日线证券或交易日不符")
+                    lot_trades.add(key)
                 if "adjustment" in row:
                     bases[key] = _research_basis(source, row, ref, evidence[key])
     return (source["mode"], source["trade_date"], _utc(source["as_of"]),
             _utc(source.get("verified_at", source["as_of"])), stocks, observations, source.get("authorization_until"),
-            bases)
+            bases, lot_trades)
 
 
-def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at=None, bases=None):
+def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at=None, bases=None,
+               lot_dates=None):
     """Take only the contiguous suffix matching the current identity and reference chain."""
     result = []
     # Share compact identity indexes within one closing batch or live scan.
@@ -448,8 +459,9 @@ def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at
             break
         if run_id not in sources:
             sources[run_id] = _bar_source(con, run_id, research=samples is not None and len(result) < 60,
-                                          measurements=bases is not None and len(bases) < 21)
-        mode, date_key, stamp, verified_at, stocks, study, until, prior_bases = sources[run_id]
+                                          measurements=bases is not None and len(bases) < 21,
+                                          price_history=lot_dates is not None)
+        mode, date_key, stamp, verified_at, stocks, study, until, prior_bases, lot_trades = sources[run_id]
         _check((mode, date_key, stamp) == (run["mode"], previous, as_of)
                and (prior["entity_id"], prior["trade_date"], _utc(prior["as_of"])) == (entity, previous, as_of)
                and entity in stocks and stocks[entity][1] == prior["snapshot_id"], "历史行情与原判证券或快照不符")
@@ -465,6 +477,8 @@ def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at
             samples.append(study or (None, {}))
         if bases is not None and len(bases) < 21:
             bases.append(prior_bases.get(entity))
+        if lot_dates is not None and entity in lot_trades:
+            lot_dates.add(previous)
         adj = previous_adj
         if mode == "daily":
             prior["authorization_until"] = _utc(until)
@@ -618,8 +632,13 @@ def capture_pools(con, run_id, run, session, instant):
             current = _bar(run, row, bar)
             comparisons = [study] if study[0] or study[1] else None
             bases = [_research_basis(run, row, ref, ev)]
+            # _bar_for decoded the original before this point. Keep the
+            # verified dates separate from submitted and stored bar fields.
+            lot_dates = set()
+            if current and "bar" not in row and quotes[entity]["source"] == "SZSE":
+                lot_dates.add(run["trade_date"])
             window = prior_bars(con, run, row, sources=sources, samples=comparisons, bases=bases,
-                                access_at=instant) + [current] if current else []
+                                lot_dates=lot_dates, access_at=instant) + [current] if current else []
             if "derived" in row:
                 _, proof = _volume(run, row, window)
                 _check(proof is not None and row["derived"] == {"volume_ratio": proof},
@@ -661,7 +680,7 @@ def capture_pools(con, run_id, run, session, instant):
                     _check(actual == item["value"], "研究涨幅与适用前收冲突")
             time = dict(as_of=run["as_of"], trade_date=run["trade_date"])
             comparison = _research_window(window, comparisons, entity) if comparisons else {}
-            patterns = analyze_patterns(row, window, features, session_row=reading, ranks=ranks,
+            patterns = analyze_patterns(row, window, features, session_row=reading, ranks=ranks, lot_dates=lot_dates,
                                         industry_counts=width, **comparison, **time)
             rows.append(row | {"patterns": patterns})
             details.append(dict(signal_id=row["signal_id"], snapshot_id=row["snapshot_id"],

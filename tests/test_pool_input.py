@@ -671,7 +671,7 @@ class PoolInputTests(TestCase):
         from tests.test_workbench import exchange_fixture, measured_fixture
 
         days = [DAY]
-        for _ in range(20):
+        for _ in range(26):
             days.append(_previous(days[-1]))
         for day in reversed(days):
             # All receipts are fictional but go through the real native
@@ -686,16 +686,42 @@ class PoolInputTests(TestCase):
                 ref["closes"][stock["entity_id"]] = 10
             else:
                 stock["measurements"]["volume_ratio"]["payload"]["volume_ratio"] = Decimal("1.6")
+                unmeasured = self.db.with_name("without-shares.sqlite")
+                backup(self.db, unmeasured)
             run = analyze(data, ref, NOW, permit, db=self.db)
             save(self.db, run, NOW)
         row, = run["rows"]
         self.assertNotIn("derived", row)  # no exact-share ratio synthesized
         pool = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
         item, = pool["rows"]
-        self.assertEqual(item["history_count"], 21)
+        self.assertEqual(item["history_count"], 27)
         rules = {p["name"]: p for p in item["patterns"]}
+        self.assertTrue(rules["均线多头"]["hit"])
+        self.assertTrue(rules["MACD转强"]["hit"])
+        self.assertIs(rules["超跌修复"]["hit"], False)
+        self.assertIsNone(rules["动量加速"]["hit"])  # complete OHLCV still required
         self.assertTrue(rules["平台突破"]["hit"])
         self.assertTrue(rules["量价齐升"]["hit"])
+
+        # Same native receipts without independent turnover, ratio or scores.
+        from tianshu.review import public_reviews
+        data, ref, permit = json.loads(json.dumps(exchange_fixture("SZSE")).replace("2026-07-07", DAY))
+        data["evidence"][0].pop("factors")
+        data["market"].pop("scores")
+        run = analyze(data, ref, NOW, permit, db=unmeasured)
+        save(unmeasured, run, NOW)
+        row, = run["rows"]
+        self.assertEqual(row["status"], "observe")
+        self.assertNotIn("derived", row)
+        pool = public_pools(unmeasured, NOW, False, row["signal_id"], row["snapshot_id"])
+        rules = {p["name"]: p["hit"] for p in pool["rows"][0]["patterns"]}
+        self.assertIsNone(rules["平台突破"])
+        self.assertIsNone(rules["量价齐升"])
+        review, = public_reviews(unmeasured, NOW, False)[0]["rows"]
+        self.assertEqual(review["signal_id"], row["signal_id"])
+        self.assertFalse(review["candidate"])
+        self.assertIn("均线多头", review["research"])
+        self.assertIn("MACD转强", review["research"])
 
     def test_explicit_zero_or_missing_share_claim_is_rejected_at_raw_bar_entry(self):
         for value in (0, None):

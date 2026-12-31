@@ -57,7 +57,7 @@ def _result(name, hit, *why, group="形态", **extra):
     return dict(group=group, name=name, hit=hit, reasons=list(why), **extra)
 
 
-def _bars(history, row, day, cutoff):
+def _bars(history, row, day, cutoff, *, lot_dates=()):
     """The caller verifies continuity, calendar, licensing and bar ownership."""
     bars = []
     preceding = ""
@@ -71,6 +71,8 @@ def _bars(history, row, day, cutoff):
         preceding = stamp
         item = {k: _positive(record.get(k)) for k in ("open", "high", "low", "close", "prior", "limit_pct")}
         item.update({k: _number(record.get(k)) for k in ("amount", "turnover", "volume")})
+        if stamp in lot_dates and item["volume"] is None:
+            item["_verified_lots"] = True
         if any(item[k] is None for k in ("open", "high", "low", "close")):
             # A missing bar invalidates preceding windows. Never skip the hole.
             bars.clear()
@@ -541,7 +543,7 @@ def _price_streak(history):
 
 
 def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=None, ranks=None,
-                     main_inflows=None, shanghai_closes=None, industry_counts=None):
+                     main_inflows=None, shanghai_closes=None, industry_counts=None, lot_dates=()):
     """Once per frozen daily row. No delivery, qualification or score changes."""
     cutoff = parse_timestamp(as_of) if isinstance(as_of, str) else as_of
     f = features or {}
@@ -559,7 +561,7 @@ def analyze_patterns(row, history, features, *, as_of, trade_date, session_row=N
         if (streak is not None and (proof.get("field") == "limit_streak" and proof.get("value") != streak
                 or proof.get("field") == "sealed_at_close" and proof.get("value") is not (streak > 0))):
             raise ValueError("研究连板、收盘封板与原始依据冲突")
-    bars = _bars(history or [], row, trade_date, cutoff)
+    bars = _bars(history or [], row, trade_date, cutoff, lot_dates=lot_dates)
     ma, left = _averages(bars), _left_peak(bars)
     profit_info = _profit_info(bars, f)
     rules = _fourteen(row, bars, f, ma, left, session_row or {}, profit_info)
