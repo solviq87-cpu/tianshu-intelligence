@@ -127,7 +127,16 @@ def auto_close(db, permit, fetch, *, clock, required_bytes=None, decision_time=N
         with batch_guard(db, "run", run, now, required_bytes=required_bytes) as state:
             stamp = clock()
             _check(now <= stamp < end, "写入前时钟回拨或已过期")
-            save(db, run, stamp, closing=closing)
+            checked = stamp
+            end = min(end, parse_timestamp(run["expires_at"]))
+
+            def check_permission():
+                nonlocal checked
+                current = clock()
+                _check(checked <= current < end, "收盘提交前时钟回拨、数据或授权已过期")
+                checked = current
+
+            save(db, run, stamp, closing=closing, check_permission=check_permission)
         finished = perf_counter_ns()
         try:
             record_timings(db, {"load": [(loaded-begin)/1e6], "analyze": [(analyzed-loaded)/1e6],

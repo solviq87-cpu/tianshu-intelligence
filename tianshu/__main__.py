@@ -5,6 +5,7 @@ from pathlib import Path
 from time import perf_counter_ns
 import os
 
+from contracts.observation import parse_timestamp
 from tools.verify_daily import _load
 from .archive import backup, save
 from . import maintenance, scheduler
@@ -34,7 +35,19 @@ def ingest(db, snapshot, reference, authorization=None, *, demo=False, required_
     run = analyze(data, ref, now, permit, db=db)
     analyzed = perf_counter_ns()
     with batch_guard(db, "run", run, now, required_bytes=required_bytes) as state:
-        save(db, run, datetime.now(timezone.utc))
+        stamp = datetime.now(timezone.utc)
+
+        checked = stamp
+
+        def check_permission():
+            nonlocal checked
+            current = datetime.now(timezone.utc)
+            if not now <= checked <= current < parse_timestamp(permit["valid_until"]):
+                action = "历史回放" if run["mode"] == "historical" else "日线"
+                raise ValueError(action + "许可已到期或本机时钟回拨，暂停新增留档")
+            checked = current
+
+        save(db, run, stamp, check_permission=None if demo else check_permission)
     finished = perf_counter_ns()
     maintenance.timings(db, {"load": [(loaded-start)/1e6], "analyze": [(analyzed-loaded)/1e6],
                              "archive": [(finished-analyzed)/1e6]}, demo=demo)

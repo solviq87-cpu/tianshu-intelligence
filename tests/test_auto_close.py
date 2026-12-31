@@ -253,6 +253,22 @@ class AutomaticCloseTests(TestCase):
         self.assertEqual(verify_archive(self.db)["runs"], 0)
         self.assertEqual(public_reviews(self.db, self.now, False), [])
 
+    def test_expiry_during_pool_and_review_capture_rolls_back_the_entire_close(self):
+        from tianshu.review import capture_review
+
+        self.permit["valid_until"] = (self.at + timedelta(seconds=4)).isoformat()
+
+        def finish_after_expiry(*args, **kwargs):
+            capture_review(*args, **kwargs)
+            self.now += timedelta(seconds=2)
+
+        with patch("tianshu.review.capture_review", side_effect=finish_after_expiry):
+            with self.assertRaisesRegex(ValueError, "收盘提交前"):
+                self.collect()
+        self.assertEqual(verify_archive(self.db)["runs"], 0)
+        self.assertEqual(public_reviews(self.db, self.now, False), [])
+        self.assertEqual(self.requests, ["daily", "reference"])
+
     def test_reference_cannot_claim_another_batch_upstream_price_or_time(self):
         ref = self.sources["reference"]
         other = ref["benchmark"]

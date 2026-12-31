@@ -255,6 +255,36 @@ class WorkbenchTests(unittest.TestCase):
         with self.serve(restored) as port:
             self.assertEqual(json.loads(self.request(port)), payload)
 
+    def test_historical_import_requires_permission_through_first_commit(self):
+        from unittest.mock import patch
+        from tianshu.__main__ import ingest
+        from tianshu.archive import list_runs
+        from tianshu.review import capture_review
+
+        data, ref, permit = fixture()
+        paths = [self.directory / name for name in ("snapshot", "reference", "permit")]
+        expiry = AS_OF + timedelta(minutes=1)
+        for path, obj in zip(paths, (data, ref, permit | {"valid_until": expiry.isoformat()})):
+            path.write_text(json.dumps(obj), encoding="utf-8")
+
+        for target, original in (("tianshu.__main__.analyze", analyze),
+                                 ("tianshu.review.capture_review", capture_review)):
+            with self.subTest(target=target), patch("tianshu.__main__.datetime") as clock:
+                self.db = self.directory / (target + ".sqlite")
+                clock.now.return_value = AS_OF
+
+                def expire(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    clock.now.return_value = expiry
+                    return result
+
+                with patch(target, side_effect=expire), self.assertRaisesRegex(ValueError, "历史.*许可"):
+                    ingest(self.db, *paths)
+                self.assertEqual(list_runs(self.db, expiry), [])
+        self.ingest(data, ref, permit)
+        row, = list_runs(self.db, datetime.now(timezone.utc))[0]["rows"]
+        self.assertEqual(row["notification"], "不发送")
+
     def test_bad_proof_wrong_day_and_stale_never_open_archive(self):
         data, ref, permit = fixture()
         self.ingest(data, ref, permit | {"sources": []}, expected=1)

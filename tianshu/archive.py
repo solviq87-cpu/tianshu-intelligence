@@ -12,7 +12,7 @@ from .journal import _checked_runs, _header, _label, _signal, _transaction, _utc
 from .storage import layout
 
 
-def save(db: Path, run: dict, now: datetime, *, closing=None) -> None:
+def save(db: Path, run: dict, now: datetime, *, closing=None, check_permission=None) -> None:
     """Atomically freeze a complete batch and create eligible daily reviews."""
     with _transaction(db, now) as (con, instant):
         mode, day, batch, as_of, end = _header(run)
@@ -35,6 +35,8 @@ def save(db: Path, run: dict, now: datetime, *, closing=None) -> None:
             return
         if mode == "daily" and "authorization_until" in run and instant >= _utc(run["authorization_until"]):
             raise ValueError("本批日线授权已到期，不新增留档或待审记录")
+        if check_permission:
+            check_permission()
         if closing:
             from .session_store import capture_closing
             capture_closing(con, db, run, now, **closing)
@@ -68,6 +70,9 @@ def save(db: Path, run: dict, now: datetime, *, closing=None) -> None:
         if mode == "daily":
             from .notice_topics import capture_close
             capture_close(con, db, run_id, now)
+        if check_permission:
+            # Pool calculations and review capture can outlast the import grant.
+            check_permission()
 
 
 def list_runs(db: Path, now: datetime) -> list[dict]:
