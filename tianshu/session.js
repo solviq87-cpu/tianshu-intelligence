@@ -1,4 +1,13 @@
 "use strict";
+
+function signalChanges(signal){
+  return (signal.changes||[]).map(step=>{
+    const label=step.state==="有效"?"重新触发":esc(step.state);
+    const observed=step.source_time?" · 源时 "+esc(clock(step.source_time)):"";
+    const quote=step.price==null?"":" · "+price(step.price)+" 元";
+    return esc(clock(step.known_at))+" "+label+observed+quote;
+  }).join("<br>");
+}
 function marketWindow(m){
   if(!m)return "缺少独立完整名册，无法判断市场覆盖。";
   if(!m.valid)return esc(m.scope)+" 独立名册已过期。";
@@ -95,6 +104,7 @@ function sessionEvidence(row){
     fields.push(["盘中信号 "+esc(s.signal_id.slice(0,10)),esc(s.phase)+" · 第 "+s.version+" 版 · "+esc(s.state)],
       ["首次判断",esc(stamp(s.first_at))+" · "+price(s.first_price)+" 元 · 规则 "+esc(s.rule_version)],
       ["变化依据",esc(s.reasons.join(" · "))+" · 低于 "+price(s.invalid_below_cny)+" 元失效"]);
+    if(s.changes?.length)fields.push(["盘中变化",signalChanges(s)]);
     if(s.formal)fields.push(["本机待审","有效至 "+esc(stamp(s.expires_at))+" · 不会自动发送"]);
   }
   for(const e of row.prefilters||[])fields.push([esc(e.name),esc(e.phase)+" · "+esc(e.reasons.join(" · "))]);

@@ -440,8 +440,20 @@ def apply_screens(con, view, now):
     apply_signals(con, view, now)
 
 
-def _current(con, day):
-    return {s["signal_id"]: s for s in signal_chain(con, day)}
+def _current(con, day, *, include_changes=False):
+    """Read each existing version once. A closing verdict cannot date a prior withdrawal."""
+    current, changes = {}, {}
+    for item in signal_chain(con, day):
+        key = item["signal_id"]
+        current[key] = item
+        if (include_changes and item["kind"] in ("withdrawal", "risk", "recovery")
+                and "close" not in item["origin"] and "exclusion" not in item["origin"]):
+            change = dict(version=item["version"], state=item["status"], known_at=item["known_at"],
+                          source_time=item.get("reset_at") or item.get("source_time"), price=item.get("price"))
+            changes.setdefault(key, []).append(change)
+    for key, trail in changes.items():
+        current[key] = dict(current[key], changes=trail)
+    return current
 
 
 def signal_anchors(current, batch, phase):
@@ -704,14 +716,14 @@ def _summary(s, now):
                 first_reasons=first["reasons"], first_source_time=first["source_time"],
                 price=s["price"], known_at=s["known_at"], expires_at=s["expires_at"], reasons=s["reasons"],
                 rule_version=first["decision"]["version"], invalid_below_cny=first["decision"]["invalid_below_cny"],
-                formal=active)
+                formal=active, changes=s.get("changes", []))
 
 
 def apply_signals(con, view, now, *, anchors=None):
     if view["mode"] != "intraday":
         return
     rows = {r["entity_id"]: r for r in view["rows"]}
-    current = _current(con, view["trade_date"])
+    current = _current(con, view["trade_date"], include_changes=True)
     if anchors is not None:
         anchors.clear()
         anchors.update(signal_anchors(current, view["batch_id"], view["phase"]))
@@ -816,6 +828,6 @@ def reconcile_signals(con, run, session, now):
         revise_session(con, now, prior, kind, origin, status, [reason], price=row["price"], until=run["expires_at"])
     for reading in readings.values():
         reading.pop("intraday_signals", None)
-    for s in _current(con, day).values():
+    for s in _current(con, day, include_changes=True).values():
         if s["batch_id"] == run["batch_id"] and s["entity_id"] in readings and "close" in s["origin"]:
             readings[s["entity_id"]].setdefault("intraday_signals", []).append(_summary(s, now))

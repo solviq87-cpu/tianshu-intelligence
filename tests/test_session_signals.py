@@ -462,6 +462,11 @@ class SessionSignalTests(TestCase):
         second, later = tick(data, "10:00:01", 10)
         ingest_session(self.db, second, grant, later)
         changed, original = pending(self.db, later)
+        signal, = public_session(self.db, later, False)["rows"][0]["intraday_signals"]
+        withdrawal, = signal["changes"]
+        self.assertEqual((withdrawal["state"], withdrawal["version"], withdrawal["price"]), ("已撤回", 2, "10"))
+        self.assertEqual(datetime.fromisoformat(withdrawal["known_at"]), later)
+        self.assertEqual(datetime.fromisoformat(withdrawal["source_time"]), later)
         self.assertEqual(changed["signal_id"], original["signal_id"])
         self.assertEqual((changed["version"], changed["change"], original["state"]), (2, "已撤回", "已撤回"))
         closing_at = save_close(self.db)
@@ -470,6 +475,9 @@ class SessionSignalTests(TestCase):
         review = next(r for r in public_reviews(self.db, closing_at, False) if r["trade_date"] == DAY)["rows"][0]
         seen, = review["intraday_signals"]
         self.assertEqual(seen["state"], "收盘撤回")
+        self.assertEqual(seen["changes"], [withdrawal])
+        self.assertEqual(datetime.fromisoformat(seen["first_at"]), now)
+        self.assertEqual(datetime.fromisoformat(seen["known_at"]), closing_at)
         self.assertEqual(seen["signal_id"], original["signal_id"])
         backup(self.db, self.db.with_name("restored.db"))
 
@@ -552,6 +560,9 @@ class SessionSignalTests(TestCase):
                 self.assertEqual(len({i["signal_id"] for i in changes}), 1)
                 self.assertEqual(public_session(db, later, False)["formal"], expected)
                 if expected:
+                    signal, = public_session(db, later, False)["rows"][0]["intraday_signals"]
+                    self.assertEqual([(v["state"], datetime.fromisoformat(v["known_at"])) for v in signal["changes"]],
+                                     [("已撤回", stamp), ("有效", later)])
                     backup(db, db.with_suffix(".backup"))
 
     def test_close_board_join_is_per_stock_and_keeps_auction_distinct_from_daily_cash(self):

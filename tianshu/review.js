@@ -121,6 +121,7 @@ function renderReview(area,reviews){
           ${(t.intraday_signals||[]).some(e=>e.phase===s.phase&&e.name===s.name&&e.first_price===s.first_price&&e.first_source_time===s.first_source_time)?"":followPrice(s)}`).join("")}
         ${(t.intraday_signals||[]).map(s=>`<p>盘中信号 ${esc(s.signal_id.slice(0,10))} · 第 ${s.version} 版 · ${esc(s.state)}
           <br>原判 ${esc(clock(s.first_at))} · ${price(s.first_price)} 元 · 低于 ${price(s.invalid_below_cny)} 元失效
+          ${s.changes?.length?"<br>"+signalChanges(s):""}
           <br>${esc(s.reasons.join(" · "))}</p>${followPrice(s)}`).join("")}
         <p>原计划 · ${esc(t.plan)}${t.event_hold?" · 后续风险待复核，暂停适用":""}</p>
         ${laterOpening(r.later_openings?.[t.signal_id])}
