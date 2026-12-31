@@ -241,7 +241,7 @@ def _snapshot(run, instant, session, holds=None, *, con=None):
     readings = _session_rows(run, session)
     stops = {}
     if con is not None and run["mode"] == "daily":
-        from .session_selection import unresolved_stops
+        from .session_receipt import unresolved_stops
         stops = unresolved_stops(con, run, decision)
     projected, linkage, warnings = _linkage(con, run, holds, instant)
     cutoff = parse_timestamp(session["as_of"]) if session else None
