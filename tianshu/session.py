@@ -488,6 +488,13 @@ def _row(entity, stock, readings, current, focus, suspected, history, timelines=
     return row
 
 
+def _focus_exited(row):
+    """An exit stays recorded for this tape until superseded, even after its event expires."""
+    # _timeline has already sorted and checked the current batch by source time.
+    return next((e["kind"] == "focus_out" for e in reversed(row["events"])
+                 if e["kind"] in ("focus_in", "focus_out")), False)
+
+
 def _active_move(row, now=None):
     # A long preceding batch can outlive the event seen by the planner.
     return any(e["kind"] == "move" and e["active"]
@@ -565,7 +572,7 @@ def _watch_levels(snapshot, permit, rows, groups, market, current):
     for row in rows:
         if (not row["timely"] or row["kind"] != "trade" or row["status"] != "观察" or row["reasons"]
                 or (not fast and _already_tracked(row))
-                or any(e["kind"] == "focus_out" and e["active"] for e in row["events"])):
+                or _focus_exited(row)):
             continue
         key = row["entity_id"]
         limits = [(kind, levels[kind][key]) for kind in ("momentum", "preseal")

@@ -36,6 +36,49 @@ def live_profile(url, snapshot, permit):
 
 
 class SectorPriorityTests(TestCase):
+    def test_exit_and_reentry_use_the_last_source_change_for_automatic_focus(self):
+        from tests.test_refresh import controls
+        from tests.test_rotation import analyzed_linkage, linkage_fixture
+        from tianshu.archive import save
+        from tianshu.refresh import refresh_source
+        from tianshu.session_store import ingest_session
+
+        for case in ("sector", "level", "reentered"):
+            with self.subTest(case=case), TemporaryDirectory() as tmp:
+                db = Path(tmp) / "local.sqlite"
+                if case == "sector":
+                    prior = analyzed_linkage(linkage_fixture()[1], daily=True)
+                    save(db, prior, parse_timestamp(prior["as_of"]))
+                    data, permit, now = seed()
+                    data["observations"] = []
+                    permit["master"]["securities"][A].update(name="合成609999", sector="甲组",
+                        reference_close_cny=11, limit_down_cny=10, limit_up_cny=12)
+                else:
+                    data, permit, now = level_watch_fixture()
+                data.update(focus=[], suspected=[])
+                data["refresh"].update(focus_seconds=30, priority_seconds=10,
+                                       limits=dict(focus=1, market=0, event=0))
+                # The add arrives last. Only a genuinely newer change can replace an exit.
+                back = case == "reentered"
+                events = [packet(A, "09:59:45", "focus_out", "移出", end="10:15:00" if back else "10:00:01"),
+                          packet(A, "09:59:50" if back else "09:59:42", "focus_in", "进入", receipt="09:59:55")]
+                for item in events:
+                    item.update(source="unit-quote")
+                    item["payload"].update(upstream="unit-origin")
+                data["observations"].extend(events)
+                ingest_session(db, data, permit, now)
+                clock = Clock("10:00:10.5")
+                row = public_session(db, clock(), False)["rows"][0]
+                self.assertEqual(row["events"][-1]["focus_state"], "跟踪中" if back else "已退出")
+                self.assertEqual(row["focus"], back)
+                self.assertFalse(row.get("sector_watch") or row["formal"])
+                self.assertEqual(bool(row.get("level_watch")), back)
+                calls = []
+                policy = controls()
+                policy.pop("fallback")
+                refresh_source(db, policy, lambda _, ids: calls.append(ids) or [], clock=clock)
+                self.assertEqual(calls, [[A]] if back else [])
+
     def test_replaced_grant_cancels_prepared_level_check_before_request(self):
         from tests.test_refresh import controls
         from tianshu.refresh import _Round
@@ -296,8 +339,12 @@ class SessionWorkerTests(TestCase):
             local = rows[A].copy()
             _apply_priorities([local], withdrawal, self.clock())
             self.assertFalse(local.get("priority") or local.get("trend_watch"))
-        _apply_priorities([rows[A]], approval, parse_timestamp(ts("10:00:12")))
+        # The oldest contributing bar expires before the intraday licence.
+        expiry = parse_timestamp(ts("10:00:12"))
+        self.assertEqual(public_session(self.db, expiry - timedelta(seconds=2), False)["refresh_after_ms"], 2000)
+        _apply_priorities([rows[A]], approval, expiry)
         self.assertFalse(rows[A].get("priority") or rows[A].get("trend_watch"))
+        self.assertFalse(public_session(self.db, expiry, False)["rows"][0].get("trend_watch"))
 
     def test_untracked_level_uses_one_existing_focus_slot_per_source_print_across_restarts(self):
         data, self.permit, _ = level_watch_fixture()

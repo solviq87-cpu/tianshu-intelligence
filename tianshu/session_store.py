@@ -14,7 +14,8 @@ from tools.verify_daily import CHINA, _exchange_close, _independent_exchange
 from .journal import _transaction, _utc, daily_deadline
 from .facts import _canonical, _check, _fingerprint, traded_scope
 from .movement import focus_timeline
-from .session import _EVENTS, _reading, analyze_session, _already_tracked, _analyze, _priority, _refresh
+from .session import (_EVENTS, _reading, analyze_session, _already_tracked, _analyze, _focus_exited,
+                      _priority, _refresh)
 from .session_receipt import _decode, _freeze, _Resume, _risk_history, last_refresh
 
 
@@ -510,7 +511,7 @@ def _apply_priorities(rows, priorities, now):
             changed = True
         paused = (entity in risks or entity in holds or row.get("event_hold")
                   or row["status"] in ("暂停", "冲突", "风险拦截")
-                  or any(e["kind"] == "focus_out" and e["active"] for e in row["events"]))
+                  or _focus_exited(row))
         if entity in tracked:
             row["priority"] = True
         elif not paused and until and now < until and not _already_tracked(row):
@@ -551,15 +552,11 @@ def session_at(con, now, demo, *, cache=None):
         return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
     result = _analyze(data, rights, now, history=_other_quotes(con, data, rights, now), cache=cache)
     result["checked_at"] = now.isoformat() if data["mode"] == "intraday" else result["as_of"]
-    if data["mode"] == "intraday":
-        # Even a view with no active signal can contain licensed observations.
-        until = daily_deadline(data["trade_date"], until)
-        result["refresh_after_ms"] = ceil((until - now).total_seconds() * 1000)
     result["last_refresh"] = last
     from .session_selection import apply_screens
     apply_screens(con, result, now if data["mode"] == "intraday" else parse_timestamp(result["as_of"]))
-    changed = data["mode"] == "intraday" and _apply_priorities(
-        result["rows"], _priorities(con, now, rights, viewer=True), now)
+    priorities = _priorities(con, now, rights, viewer=True) if data["mode"] == "intraday" else None
+    changed = priorities is not None and _apply_priorities(result["rows"], priorities, now)
     if changed or basic or schedule:
         budget = data.get("refresh")
         result["refresh"] = _refresh(result["rows"], budget | schedule if budget else budget,
@@ -589,9 +586,20 @@ def session_at(con, now, demo, *, cache=None):
     checked = parse_timestamp(result["checked_at"])
     for row in result["rows"]:
         row.pop("trade_detail", None)
+        if priorities and (row.get("trend_watch") or row.get("sector_watch")):
+            # An inferred watch can depend on an earlier, shorter daily grant.
+            until = min(until, priorities.watch_until)
+            if row.get("trend_watch"):
+                until = min(until, parse_timestamp(priorities.trends[row["entity_id"]]["until"]))
         if row["events"]:
             for event, state in focus_timeline(row["events"], checked):
                 event["focus_state"] = state
+                if state == "跟踪中":
+                    until = min(until, parse_timestamp(event["valid_until"]))
         for detail in (row, *row["events"], row["auction"].get("indicative", {}), row["auction"].get("matched", {})):
             detail.pop("observation_id", None)
+    if priorities:
+        # Keep any earlier signal deadline, even in the absence of a watch.
+        remaining = ceil((daily_deadline(data["trade_date"], until) - now).total_seconds() * 1000)
+        result["refresh_after_ms"] = min(result.get("refresh_after_ms", remaining), remaining)
     return result
