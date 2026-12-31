@@ -10,7 +10,7 @@ from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import CHINA, daily_measures, normalized_id, verified_close
 from .facts import (_LOW_COVERAGE, _announcements, _risk, _bound_payload, _canonical, _check, _fingerprint,
                     _decision_sources, _scheduled_closure, _simulated_source, _text, snapshotter, traded_scope)
-from .strategy import _assess, market_regime, observed_breadth
+from .strategy import _MARKET_FIELDS, _assess, market_regime, observed_breadth
 from .market import check_exact_amount, context_evidence, daily_bar
 from .charts import validate_minutes
 from .chart_evidence import validate_chart_evidence
@@ -312,6 +312,8 @@ def _run(data, ref, now, permit, history):
     rows = []
     snapshot = snapshotter(market)
     regime = market_regime(market_scores)
+    regime["observed"] = {label: str(market_scores[field]) for field, label in _MARKET_FIELDS.items()
+                          if label not in regime["missing"]}
     scope = dict(mode=data["mode"], trade_date=day.isoformat(), as_of=decision_at, verified_at=ref["as_of"])
     for original in data["observations"]:
         entity = original["entity_id"]
@@ -387,10 +389,10 @@ def _run(data, ref, now, permit, history):
         facts = DailyFacts(key, obs["quality"], quote["trade_status"], ev.get("is_st"),
                            ev.get("tradable"), turnover, amount, unit, factors.get("riskScore"), name=ev["name"])
         review = RiskReview(key, market_state, sector, announcements)
-        gaps = []
+        gaps, partial = [], []
         ensemble, rules = _assess(key, pct, turnover, factors, regime,
                                   amount_cny=amount if facts.amount_unit == "CNY" else None,
-                                  volume_ratio=ratio, gaps=gaps)
+                                  volume_ratio=ratio, gaps=gaps, partial=partial)
         result = assess_daily(facts, review, ensemble)
         reasons = list(result.reasons)
         if ensemble is None:
@@ -406,6 +408,7 @@ def _run(data, ref, now, permit, history):
             **chart,
             **({"derived": derived} if derived is not None else {}),
             **({"measurements": measurements} if measurements else {}),
+            **({"partial_rules": partial} if partial else {}),
             "reasons": reasons, "rules": rules, "price": str(price), "prior": str(prior),
             "pct": f"{Decimal(pct.numerator) / pct.denominator:+.2f}",
             "amount": str(facts.amount) if facts.amount_unit == "CNY"

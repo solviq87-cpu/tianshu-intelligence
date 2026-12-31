@@ -180,7 +180,7 @@ def evaluate(key: SnapshotKey, pct: Decimal | Fraction, turnover: Decimal | None
                    amount_cny=amount_cny, volume_ratio=volume_ratio, gaps=gaps)
 
 
-def _assess(key, pct, turnover, factors, environment, *, amount_cny, volume_ratio, gaps):
+def _assess(key, pct, turnover, factors, environment, *, amount_cny, volume_ratio, gaps, partial=None):
     """All securities in one batch share the same verified regime."""
     values = factors.copy() if isinstance(factors, dict) else {}
     if values.keys() - {name for _, _, rules in _RULES.values() for name, *_ in rules}:
@@ -193,37 +193,43 @@ def _assess(key, pct, turnover, factors, environment, *, amount_cny, volume_rati
     with localcontext(Context(prec=34, rounding=ROUND_HALF_UP)):
         origins = _derive_scores(values, pct, turnover, amount_cny, volume_ratio)
         for family, (name, threshold, rules) in _RULES.items():
-            missing = [(field, label) for field, label, *_ in rules
-                       if field not in origins and not valid_score(values.get(field))]
-            if missing:
-                # Missing raw turnover already has a dedicated eligibility reason.
-                labels = [label for field, label in missing
-                          if field != "turnoverQualityScore" or field in values]
-                if gaps is not None and labels:
-                    gaps.append(name + "因子缺失或无效（" + "、".join(labels) + "）")
-                # The two measured momentum conditions alone can reach the
-                # original threshold. Never impute turnover or discard a bad
-                # direct score. Keep this evidence outside the ensemble.
-                if labels or family != "momentum" or turnover is not None or gaps is None:
-                    continue
-                rules = [rule for rule in rules if rule[0] != "turnoverQualityScore"]
+            missing = {field: label for field, label, *_ in rules
+                       if field not in origins and not valid_score(values.get(field))}
             score = 0
             reasons = []
             for field, label, limit, points in rules:
-                value = values[field]
                 maximum = field == "riskScore"
-                if (value <= limit if maximum else value >= limit):
-                    score += points
                 op = "≤" if maximum else "≥"
+                if field in missing:
+                    state = "分值无效" if field in values else "缺证"
+                    reasons.append(f"{label}{state}，要求 {op} {limit} 分")
+                    continue
+                value = values[field]
+                satisfied = value <= limit if maximum else value >= limit
+                if satisfied:
+                    score += points
                 display = _display(value)
                 if value != limit and abs(Fraction(value) - limit) < Fraction(1, 10000):
                     display = ("略低于" if value < limit else "略高于") + str(limit)
-                reasons.append(f"{label} {display} 分{origins.get(field, '')}，要求 {op} {limit} 分")
+                reason = f"{label} {display} 分{origins.get(field, '')}，要求 {op} {limit} 分"
+                if missing:
+                    reason += f"，达到（+{points}）" if satisfied else "，未达"
+                reasons.append(reason)
             hit = score >= threshold
             if missing:
-                if hit:
+                # Keep observed conditions separate from complete rules. Even
+                # a proven momentum threshold does not supply missing turnover.
+                labels = [label for field, label in missing.items()
+                          if field != "turnoverQualityScore" or field in values]
+                independent = hit and not labels and family == "momentum" and turnover is None
+                if partial is not None:
+                    partial.append(dict(name=name, threshold=threshold, known=len(rules) - len(missing),
+                                        total=len(rules), independent=independent, reasons=reasons))
+                if gaps is not None and labels:
+                    gaps.append(name + "因子缺失或无效（" + "、".join(labels) + "）")
+                if gaps is not None and independent:
                     gaps.append(f"{name}独立命中，已核 {score} 分，门槛 {threshold} 分。"
-                                + "。".join(reasons) + "。换手质量缺证，不计入组合")
+                                + "。".join(reasons) + "，不计入组合")
                 continue
             evidence.append(dict(name=name, hit=hit, score=score, threshold=threshold, reasons=reasons))
             if multipliers is not None:
