@@ -401,6 +401,22 @@ class WorkbenchTests(unittest.TestCase):
             with self.subTest(part=part), self.assertRaisesRegex(ValueError, "合成或模拟"):
                 analyze(data, ref, datetime.now(timezone.utc), permit)
 
+    def test_observation_feed_cannot_supply_daily_decision_inputs_via_a_licensed_wrapper(self):
+        for field in ("master", "calendar", "market", "stock", "notice", "measure"):
+            data, ref, permit = measured_fixture()
+            data["mode"] = permit["mode"] = "daily"
+            stock, = data["evidence"]
+            feed = "api.tickflow.org"
+            permit["sources"].append(feed)
+            if field in ("master", "calendar"):
+                data[field + "_source"] = permit[field]["source"] = feed
+            elif field == "measure":
+                stock["measurements"]["volume_ratio"]["payload"]["upstream"] = feed
+            else:
+                {"notice": stock["announcements"], "stock": stock, "market": data["market"]}[field]["source"] = feed
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "仅供观察"):
+                analyze(data, ref, datetime.fromisoformat(ref["as_of"]), permit)
+
     def test_missing_or_unapproved_sources_do_not_enter_archive(self):
         data, ref, permit = fixture()
         for invalid in ("未知", "未核实", "Ｎ／Ａ", "unknown", "?", "-"):

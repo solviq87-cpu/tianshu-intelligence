@@ -209,6 +209,20 @@ class CollectionTests(TestCase):
         self.assertEqual(verify_archive(self.db)["runs"], 1)
         self.assertEqual(len(public_reviews(self.db, self.at, False)), 1)
 
+    def test_observation_only_master_and_next_session_never_pin_or_spend_a_reference(self):
+        feed = "AShareAPI"
+        self.plan["sources"].append(feed)
+        master = self.values["context"]["master"]
+        payload = self.values["daily"]["snapshot"]["market"]["next_session"]["payload"]
+        for key, record, field in (("context", master, "source"), ("daily", payload, "upstream")):
+            with patch.dict(record, {field: feed}):
+                result = self.cycle()["close"]
+            self.assertEqual(result["state"], "rejected")
+            self.assertNotIn(key, Reader(self.db, self.plan, lambda: self.at).state["receipts"])
+            self.at = datetime.fromisoformat(result["next"])
+        self.assertEqual(self.cycle()["close"]["eligible"], 1)
+        self.assertEqual([k for k, _ in self.calls], ["context", "context", "daily", "daily", "reference"])
+
     def test_null_prices_are_not_receipts_or_a_reason_to_switch_sources(self):
         self.enable_backup("daily")
         self.enable_backup("reference")

@@ -11,7 +11,7 @@ from .auto_close import EvidenceConflict
 from .collection_state import RequestPending, decode
 from .market import check_exact_amount
 from .facts import _canonical, _check, _fingerprint, _text, _utc, traded_scope
-from .pipeline import _proof
+from .pipeline import _evidence_sources, _proof
 
 
 def _exchange(data, route, batch, day, stocks, received):
@@ -332,6 +332,7 @@ def raw_daily_snapshot(reader, snapshot, at, quotes):
            and parse_timestamp(calendar["session_close"]) <= _proof(market, day, batch, at)
            and len(rows) == len(quotes) and {r["entity_id"] for r in rows} == quotes.keys() == stocks.keys(),
            "日线补充证据与收盘批次、时点或名册不符")
+    _evidence_sources(snapshot)
     for row in rows:
         key = row["entity_id"]
         stock = stocks[key]

@@ -11,6 +11,7 @@ from tools.verify_daily import CHINA, normalized_id
 from .facts import _check, _scheduled_closure, _utc, traded_scope
 from . import background, owner, owner_cli
 from .auto_close import EvidenceConflict, _window, auto_close
+from .pipeline import _evidence_sources
 from .auto_events import collect_events, next_events
 from .auto_session import collect_session, next_tick
 from .auto_study import collect_study
@@ -126,6 +127,7 @@ def collect_close(reader, db, required_bytes):
                and all(p["source"] == origin.get("origins", {}).get(p["entity_id"], route)["source"]
                    and parse_timestamp(p["received_time"]) <= at for p in snapshot["observations"]),
                "日线原件与本次请求不符")
+        _evidence_sources(snapshot)
         quote.update(source=route["source"], quote_origin=origin)
         return snapshot
 

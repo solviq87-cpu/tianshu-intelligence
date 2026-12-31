@@ -11,7 +11,7 @@ from .archive import _checked_runs, daily_deadline, save
 from .evidence import project_evidence
 from .operations import _read, batch_guard, record_timings
 from .facts import _canonical, _check, _scheduled_closure, _simulated_source, traded_scope
-from .pipeline import _authorize, analyze
+from .pipeline import _authorize, _decision_sources, analyze
 from .pool_archive import check_pools
 from .review import _records
 
@@ -44,6 +44,7 @@ def _window(permit, now):
     for item in (calendar, master):
         _check(item["trade_date"] == permit["trade_date"] and item["source"] in permit["sources"]
                and parse_timestamp(item["known_at"]) <= now, "日历或名册尚未核准")
+    _decision_sources((calendar["source"], master["source"]))
     traded_scope(master)
     return end
 
