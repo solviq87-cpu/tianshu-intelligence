@@ -104,6 +104,19 @@ class DailyPools(TestCase):
                 self.assertIsNone(get(row, "研究", "平台突破"))
                 # The final six sessions are intact; keep their independent evidence.
                 self.assertTrue(get(row, "研究", "量价齐升"))
+                # The supplemental field is identity- and time-bound, but
+                # does not itself establish a traded historical window.
+                claimed = analyzed(broken, {"research": [
+                    packet("close_over_prior_20_high", D("1.05"), "ratio")]})
+                self.assertIsNone(get(claimed, "研究", "平台突破"))
+                self.assertTrue(get(claimed, "研究", "量价齐升"))
+        # SZSE's verified positive monetary turnover can prove a traded price
+        # even where exact shares are unavailable. Never synthesize those shares.
+        rounded = deepcopy(bars)
+        rounded[6]["volume"] = None
+        self.assertTrue(get(analyzed(rounded), "研究", "平台突破"))
+        rounded[-2]["volume"] = None
+        self.assertIsNone(get(analyzed(rounded), "研究", "量价齐升"))
         self.assertTrue(get(analyzed(bars), "研究", "平台突破"))
 
     def test_three_playbooks_and_their_similar_36_rules_have_distinct_boundaries(self):

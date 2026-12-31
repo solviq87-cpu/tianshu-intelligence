@@ -263,6 +263,20 @@ def _price_indicators(bars, price):
     return result
 
 
+def _traded_price_window(bars):
+    """Price-only windows can use verified positive turnover without exact shares.
+
+    The native SZSE close reports lots rather than exact shares. Its verified
+    positive turnover proves trading, but never provides an exact volume ratio.
+    An explicit zero share count or an absent count AND absent turnover is not
+    a traded price-window observation.
+    """
+    return bool(bars) and all(
+        b["volume"] > 0 if b["volume"] is not None else
+        b.get("amount") is not None and b["amount"] > 0
+        for b in bars)
+
+
 def _technical(bars):
     # Range, prior highs and volume do not depend on the MACD warm-up.
     if not bars:
@@ -283,7 +297,7 @@ def _technical(bars):
     for n in (5, 20, 60):
         # A recorded but untraded/missing-volume session is not a traded
         # platform or high. Only invalidate the windows that cross that gap.
-        if len(bars) > n and all(b["volume"] for b in bars[-n-1:]):
+        if len(bars) > n and _traded_price_window(bars[-n-1:]):
             result[f"close_over_prior_{n}_high"] = price / max(b["high"] for b in bars[-n-1:-1])
     if len(bars) >= 6 and all(b["volume"] and b.get("action", "none") == "none" for b in bars[-6:]):
         result["volume_ratio"] = _indicator(observed_volume_ratio(bars, research=True))
@@ -293,7 +307,7 @@ def _technical(bars):
 
 def _prior_setup(bars):
     """Same closed bars as the existing 36 rules. Never use today as a retest."""
-    if len(bars) < 21 or not all(b["volume"] for b in bars[-21:]):
+    if len(bars) < 21 or not _traded_price_window(bars[-21:]):
         return {}
 
     def width_squared(window):
@@ -313,7 +327,7 @@ def _prior_setup(bars):
         result["prior_weak_close"] = (p["close"] <= bars[-3]["close"]
                                       and 20 * (p["close"] - p["low"]) <= 7 * (p["high"] - p["low"]))
 
-    if len(bars) >= 36 and all(b["volume"] for b in bars[-36:]):
+    if len(bars) >= 36 and _traded_price_window(bars[-36:]):
         held = False
         for i in range(len(bars) - 2, len(bars) - 12, -1):
             level = max(b["high"] for b in bars[i-20:i])
@@ -632,6 +646,14 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
             raise ValueError("研究量比与同股日线原件冲突")
         computed.setdefault("volume_ratio", raw_ratio)
     computed.update(_prior_setup(bars))
+    # A scalar supplement cannot establish a traded window across an observed
+    # no-trade/missing-price-volume entry. Keep independent shorter rules.
+    fields = [(n + 1, f"close_over_prior_{n}_high") for n in (5, 20, 60)]
+    fields += [(21, "band_width_ratio"), (21, "prior_weak_close"),
+               (36, "prior_breakout_retest_held")]
+    for size, field in fields:
+        if bars and not _traded_price_window(bars[-size:]):
+            data.pop(field, None)
     comparisons = _market_comparisons(bars, main_inflows, shanghai_closes)
     if "flow_coverage_days" in comparisons:
         # Compare only the five days we actually observed. Do not claim a

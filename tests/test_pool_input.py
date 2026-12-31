@@ -658,6 +658,48 @@ class PoolInputTests(TestCase):
                 self.assertIs(rules["N字反转"]["hit"], None if split else False)
                 self.assertEqual("缺少证据" in rules["平台突破"]["reasons"][0], split)
 
+    def test_native_szse_traded_price_window_does_not_require_invented_exact_shares(self):
+        from tests.test_workbench import exchange_fixture, measured_fixture
+
+        days = [DAY]
+        for _ in range(20):
+            days.append(_previous(days[-1]))
+        for day in reversed(days):
+            # All receipts are fictional but go through the real native
+            # close parser, archive and public pool projection.
+            inputs = measured_fixture() if day == DAY else exchange_fixture("SZSE")
+            data, ref, permit = json.loads(json.dumps(inputs).replace("2026-07-07", day))
+            stock, = data["evidence"]
+            if day != DAY:
+                q = data["observations"][0]["raw_close"]["data"]
+                q.update(now="10", close="10", delta="0", high="10.1", low="9.9",
+                         amountAhT=1000, picupdata=[["15:00", "10"], ["15:30", "10"]])
+                ref["closes"][stock["entity_id"]] = 10
+            else:
+                stock["measurements"]["volume_ratio"]["payload"]["volume_ratio"] = Decimal("1.6")
+            run = analyze(data, ref, NOW, permit, db=self.db)
+            save(self.db, run, NOW)
+        row, = run["rows"]
+        self.assertNotIn("derived", row)  # no exact-share ratio synthesized
+        pool = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
+        item, = pool["rows"]
+        self.assertEqual(item["history_count"], 21)
+        rules = {p["name"]: p for p in item["patterns"]}
+        self.assertTrue(rules["平台突破"]["hit"])
+        self.assertTrue(rules["量价齐升"]["hit"])
+
+    def test_explicit_zero_or_missing_share_claim_is_rejected_at_raw_bar_entry(self):
+        for value in (0, None):
+            data, ref, permit = research_record(_previous(DAY))
+            stock, = data["evidence"]
+            stock["bar"]["payload"]["volume"] = value
+            stock["amount"] = 0
+            stock["research"] = [research_packet(
+                stock, "close_over_prior_20_high", Decimal("1.05"), "ratio")]
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "成交股数"):
+                save(self.db, analyze(data, ref, NOW, permit, db=self.db), NOW)
+        self.assertFalse(self.db.exists())
+
     def test_industry_width_is_complete_dated_and_independent_of_the_concept(self):
         from tests.test_rotation import D, E, analyzed_linkage, linkage_fixture
         raw, _ = linkage_fixture(fading=True)
