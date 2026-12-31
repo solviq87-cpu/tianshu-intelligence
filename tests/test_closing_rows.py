@@ -535,10 +535,20 @@ class CloseWireTests(TestCase):
     def test_unavailable_optional_tq_method_does_not_cancel_a_verified_day(self):
         replies = {}
         received, _, _ = self.tq_more(replies)
-        for code in (404, 405, 501):
-            with self.subTest(status=code):
-                self.db = self.db.with_name(f"unsupported-{code}.sqlite")
-                replies["get_more_info_batch"] = (code, b"")
+        error = dict(code=-32601, message="Method not found")
+        rpc = dict(id=2, error=error)
+        unsupported = [(404, b""), (405, b""), (501, b""), rpc, dict(rpc, jsonrpc="2.0")]
+        for i, response in enumerate(unsupported):
+            with self.subTest(response=response):
+                self.db = self.db.with_name(f"unsupported-{i}.sqlite")
+                replies["get_more_info_batch"] = response
+                # Losing another source after the optional request must not
+                # spend another slot on this method when the batch resumes.
+                with patch.dict(self.replies, daily_inputs=503):
+                    self.assertEqual(self.cycle()["state"], "unavailable")
+                self.at += timedelta(seconds=6)
+                self.snapshot["evidence"][0]["known_at"] = self.at.isoformat()
+                self.replies["reference"]["as_of"] = self.at.isoformat()
                 self.assertEqual(self.cycle()["state"], "new")
                 self.assertEqual(self.cycle()["state"], "complete")
                 report, = public_runs(self.db, self.at, False)
@@ -548,13 +558,16 @@ class CloseWireTests(TestCase):
                 review, = public_reviews(self.db, self.at, False)
                 self.assertEqual(review["rows"][0]["signal_id"], row["signal_id"])
         self.assertEqual([r[1]["method"] for r in received],
-                         ["get_market_data", "get_more_info_batch"] * 3)
-        for method, response in (("get_more_info_batch", (404, b'{"result":{"Value":{}}}')),
-                                 ("get_market_data", (404, b""))):
-            self.db = self.db.with_name(method+".sqlite")
-            replies[method] = response
-            self.assertEqual(self.cycle()["state"], "rejected")
-            self.assertFalse(self.db.exists())
+                         ["get_market_data", "get_more_info_batch"] * len(unsupported))
+        invalid = [(404, b'{"result":{"Value":{}}}'), dict(rpc, id=1), dict(rpc, result={"Value": {}}),
+                   dict(rpc, error=dict(error, code=-32602)), dict(rpc, error=dict(error, data={"fHSL": "2"}))]
+        for method, responses in (("get_more_info_batch", invalid), ("get_market_data", [(404, b""), dict(rpc, id=1)])):
+            for i, response in enumerate(responses):
+                with self.subTest(method=method, response=response):
+                    self.db = self.db.with_name(f"{method}-{i}.sqlite")
+                    replies[method] = response
+                    self.assertEqual(self.cycle()["state"], "rejected")
+                    self.assertFalse(self.db.exists())
 
     def test_tq_fields_share_daily_budget_and_bind_exact_measures_but_never_a_score(self):
         received, _, pub = self.tq_more()

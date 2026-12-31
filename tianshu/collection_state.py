@@ -67,6 +67,10 @@ def runtime(db, *, create=True):
     return folder
 
 
+class TQMethodUnavailable(ConnectionRefusedError):
+    """The local client explicitly lacks the optional closing method."""
+
+
 class RequestPending(ConnectionRefusedError):
     """A scheduled wait for the next permitted request, not a failed batch."""
     def __init__(self, due, *, limited=False):
