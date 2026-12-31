@@ -393,6 +393,9 @@ def session_hold(con, now, entity, hold, digest, permission):
         if prior["status"] in ("风险撤回", "收盘撤回") or (prior["kind"] == "review" and hold != "block"):
             continue
         hard = hold == "block"
+        # Pending news must not downgrade an observed withdrawal. Append
+        # the review without carrying a price reset into a later clearance.
+        status = "已撤回" if prior["status"] == "已撤回" else "暂停待核"
         revise_session(con, now, prior, "risk" if hard else "review", {"news": digest},
-                       "风险撤回" if hard else "暂停待核", ["公告硬风险" if hard else "公告待核"],
+                       "风险撤回" if hard else status, ["公告硬风险" if hard else "公告待核"],
                        until=permission)

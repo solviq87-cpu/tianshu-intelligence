@@ -494,6 +494,39 @@ class SessionSignalTests(TestCase):
         self.assertFalse(public_session(self.db, later, False)["formal"])
         backup(self.db, self.db.with_name("risk.db"))
 
+    def test_pending_news_cannot_weaken_a_price_withdrawal(self):
+        from tests.test_events import revision
+        data, grant, now = confirmed(reentry=True)
+        ingest_session(self.db, data, grant, now)
+        lower, stamp = tick(data, "10:00:01", 10)
+        ingest_session(self.db, lower, grant, stamp)
+        batch, rights = event_fixture(list_runs(self.db, stamp)[0])
+        event, = batch["events"]
+        event["impact"] = "unknown"
+        checked = stamp + timedelta(seconds=1)
+        ingest_events(self.db, batch, rights, checked)
+        latest, withdrawal, original = pending(self.db, checked)
+        self.assertEqual((latest["version"], latest["change"], latest["state"]), (3, "已撤回", "暂停待核"))
+        self.assertEqual(latest["signal_id"], original["signal_id"])
+        self.assertEqual(withdrawal["price"], "10")
+        other = self.db.with_name("veto.db")
+        backup(self.db, other)
+        checked += timedelta(seconds=1)
+        veto = revision(event, "veto", "correct", "risk", "合成证实风险")
+        ingest_events(other, batch | {"events": [veto]}, rights, checked)
+        self.assertEqual(pending(other, checked)[0]["change"], "风险撤回")
+
+        released = revision(event, "verified", "resolve", "resolved", "合成核清")
+        ingest_events(self.db, batch | {"events": [released]}, rights, checked)
+        row = public_session(self.db, checked, False)["rows"][0]
+        self.assertFalse(row.get("event_hold") or row["formal"])
+        signal, = row["intraday_signals"]
+        self.assertEqual((signal["state"], signal["version"]), ("已撤回", 3))
+        change, = signal["changes"]
+        self.assertEqual(datetime.fromisoformat(change["known_at"]), stamp)
+        end = save_close(self.db)
+        self.assertEqual(pending(self.db, end)[0]["change"], "收盘撤回")
+
     def test_reentry_needs_post_reset_event_cooldown_and_hysteresis(self):
         for label, pos, price, new_move, measured in (
                 ("ok", "10:00:05", 10, "10:00:04", True),
