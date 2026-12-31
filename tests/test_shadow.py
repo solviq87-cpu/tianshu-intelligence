@@ -164,6 +164,29 @@ class ShadowTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_shadows(con)
 
+    def test_other_stock_cannot_cover_a_late_holding_batch(self):
+        runs, report, now = _study("daily", date(2026, 1, 19), 60)
+        for run in runs:
+            at = datetime.fromisoformat(run["as_of"])
+            if run is runs[-2]:
+                # Only a third stock was frozen on time. The two stocks in the
+                # study arrived after expiry, before the next day's close.
+                parts = fixture("daily", day=run["trade_date"])
+                data, ref, permit = json.loads(_canonical(parts).replace(
+                    "SZ:stock:990099", "SZ:stock:990097").replace("test-only", "other-batch"))
+                permit["valid_until"] = "2027-12-30T15:00:00+08:00"
+                save(self.db, analyze(data, ref, at, permit), at)
+                at = datetime.fromisoformat(run["expires_at"])
+            save(self.db, run, at)
+        key = _store(self.db, report, now)
+        verify_shadow(self.db, self.key, key, now)
+        view, = public_shadows(self.db, now, False)
+        self.assertEqual((view["days"], view["verified_days"]), (62, 60))
+        self.assertFalse(view["ready"])
+        self.assertTrue(any("同股按时前向留档" in failure for failure in view["failures"]))
+        with self.assertRaises(ValueError):
+            shadow_target(self.db, self.key, "shadow_approve", now)
+
     def test_interrupted_research_does_not_discard_daily_or_gain_credit(self):
         run = _run("daily", "2026-01-19", 0)
         now = datetime.fromisoformat(run["as_of"])
