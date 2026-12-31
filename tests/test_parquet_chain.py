@@ -62,7 +62,9 @@ class ParquetChain(unittest.TestCase):
         self.calls = []
         self.enterContext(patch("tianshu.collection._download", self.download))
 
-    def download(self, url, query, timeout, size, *, api_key=None):
+    def download(self, url, query, timeout, size, *, api_key=None, before_send=None):
+        if before_send:
+            before_send()
         name = url.path.split("/")[-1]
         self.calls.append(name)
         if url.geturl() == ENDPOINTS["daily-k-10d"]:

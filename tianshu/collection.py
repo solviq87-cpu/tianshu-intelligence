@@ -293,7 +293,8 @@ def _connect_before(client, remaining):
         raise errors[0]
 
 
-def _download(url, query, timeout, limit, *, api_key=None, content_type="application/json", tq=None, hint=False):
+def _download(url, query, timeout, limit, *, api_key=None, content_type="application/json",
+              tq=None, hint=False, before_send=None):
     if api_key is not None:
         from .ths_schedule import ENDPOINTS
         from .tickflow import URL
@@ -310,7 +311,7 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
     limited = False
     try:
         try:
-            if hint and url.scheme == "https":
+            if (hint or api_key is not None) and url.scheme == "https":
                 _connect_before(client, timeout - (monotonic() - start))
             else:
                 client.connect()
@@ -322,6 +323,10 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
             with suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
 
+        if before_send:
+            # A slow connect must not send a credential or local RPC after
+            # recovery, revocation, or the approved collection window.
+            before_send()
         remaining = timeout - (monotonic() - start)
         if remaining <= 0:
             raise TimeoutError()
@@ -410,7 +415,17 @@ class Reader:
     Responses never supply endpoints, permissions, budgets or the decision clock.
     """
     def __init__(self, db, plan, clock, current=None):
-        validate(plan)
+        from .quote_check import QuoteCheck
+        # Only the interactive scheduler can supply this immutable capability.
+        # A JSON profile always goes through the full collection contract.
+        self._one_quote = plan if type(plan) is QuoteCheck else None
+        if self._one_quote:
+            _check(callable(current), "临时核对须绑定本人身份及授权状态")
+            plan = self._one_quote.settings()
+            for route in plan["routes"].values():
+                _endpoint(route, set(plan["sources"]))
+        else:
+            validate(plan)
         self.clock, self.plan, self.current = clock, plan, current
         now = clock()
         self.day = now.astimezone(CHINA).date().isoformat()
@@ -485,6 +500,8 @@ class Reader:
     def _read_route(self, kind, mode, filters, *, native=None, switch=True, slot=None, hint_deadline=None,
                     sweep_at=None):
         plan = self.plan
+        if self._one_quote:
+            self._one_quote.guard(plan, kind, mode, filters, native)
         backup = kind + "_fallback"
         can_switch = (switch and native is None and mode == "daily" and kind in ("daily", "reference")
                       and backup in plan["routes"])
@@ -549,7 +566,10 @@ class Reader:
                 # An ordinary scheduling interval is neither upstream failure
                 # nor permission to spend a backup request.
                 raise RequestPending(due)
-        if native is not None:
+        if self._one_quote:
+            secret = self._one_quote.credential()
+            now = self.checked_time()
+        elif native is not None:
             from .ths_schedule import credential
             secret = credential(plan)
         elif tickflow:
@@ -623,15 +643,25 @@ class Reader:
                 timeout = min(HINT_TIMEOUT_SECONDS, timeout)
         # Only switch when a whole leg is unavailable. Never retry a local
         # journal failure, invalid document or conflicting price via another source.
+        def before_send():
+            current = self.checked_time()
+            _check(current >= sent, "建连期间时钟回拨")
+            if (current - sent).total_seconds() >= timeout:
+                raise TimeoutError()
+            if mode == "intraday":
+                _check(market_phase(current) == phase, "建连期间交易阶段已变化")
+
         failure = delay = None
         try:
             if native is not None:
-                status, raw, *delays = _download(url, query, timeout, plan["max_bytes"], api_key=secret)
+                status, raw, *delays = _download(url, query, timeout, plan["max_bytes"],
+                                                api_key=secret, before_send=before_send)
                 if status == 429:
                     delay = _Limited(delays[0] if delays else None)
                 _check(secret.encode("ascii") not in raw, "原件包含受保护信息")
             elif tickflow:
-                status, raw, *delays = _download(url, query, timeout, plan["max_bytes"], api_key=secret, hint=True)
+                status, raw, *delays = _download(url, query, timeout, plan["max_bytes"], api_key=secret,
+                                                hint=True, before_send=before_send)
                 if status in (401, 403):
                     raise _Limited(delays[0] if delays else None, denied=True)
                 _check(status == 200 and secret.encode("ascii") not in raw, "TickFlow 回包状态或凭据回显不符")
@@ -643,7 +673,7 @@ class Reader:
             elif route.get("format") in _TQ:
                 request_id = used["count"]
                 tq = (route["format"], filters["entity_id"], request_id, self.day)
-                raw = _download(url, {}, timeout, plan["max_bytes"], tq=tq)
+                raw = _download(url, {}, timeout, plan["max_bytes"], tq=tq, before_send=before_send)
             elif route.get("format") in _RAW:
                 raw = _download(url, query, timeout, plan["max_bytes"], content_type=_RAW[route["format"]])
             else:

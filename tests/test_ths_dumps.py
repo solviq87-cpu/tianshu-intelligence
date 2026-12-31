@@ -59,7 +59,9 @@ class DumpBoundaries(TestCase):
                     adjusted="none", high_price=102, open_price=102, close_price=102, low_price=102,
                     volume=100000, turnover=10200000)]
 
-    def download(self, url, query, timeout, size, *, api_key=None):
+    def download(self, url, query, timeout, size, *, api_key=None, before_send=None):
+        if before_send:
+            before_send()
         self.calls.append(url.path)
         if url.hostname != HOST:
             self.assertIsNone(api_key)
