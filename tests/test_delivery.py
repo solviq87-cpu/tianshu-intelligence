@@ -425,7 +425,8 @@ class WindowTests(TestCase):
         self.write()
         requested = []
 
-        def download(url, *_):
+        def download(url, *_, before_send):
+            before_send()
             key = url.path[1:]
             requested.append(key)
             received = c.clock().isoformat()

@@ -324,8 +324,8 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
                 sock.shutdown(socket.SHUT_RDWR)
 
         if before_send:
-            # A slow connect must not send a credential or local RPC after
-            # recovery, revocation, or the approved collection window.
+            # Even an unauthenticated request carries a private query. Recheck
+            # the owner, grant and time window after connection setup.
             before_send()
         remaining = timeout - (monotonic() - start)
         if remaining <= 0:
@@ -650,6 +650,8 @@ class Reader:
                 raise TimeoutError()
             if mode == "intraday":
                 _check(market_phase(current) == phase, "建连期间交易阶段已变化")
+            if kind == "events":
+                _check(next_events(plan, current, {}) == current, "建连期间已过公告订阅时段")
 
         failure = delay = None
         try:
@@ -668,16 +670,17 @@ class Reader:
                 value = decode(raw)
                 _check(secret not in _canonical(value), "拒绝保存回显凭据的响应")
             elif hint:
-                raw = _download(url, query, timeout, plan["max_bytes"], hint=True)
+                raw = _download(url, query, timeout, plan["max_bytes"], hint=True, before_send=before_send)
                 value = decode(raw)
             elif route.get("format") in _TQ:
                 request_id = used["count"]
                 tq = (route["format"], filters["entity_id"], request_id, self.day)
                 raw = _download(url, {}, timeout, plan["max_bytes"], tq=tq, before_send=before_send)
             elif route.get("format") in _RAW:
-                raw = _download(url, query, timeout, plan["max_bytes"], content_type=_RAW[route["format"]])
+                raw = _download(url, query, timeout, plan["max_bytes"], content_type=_RAW[route["format"]],
+                                before_send=before_send)
             else:
-                raw = _download(url, query, timeout, plan["max_bytes"])
+                raw = _download(url, query, timeout, plan["max_bytes"], before_send=before_send)
         except OSError as exc:
             failure = exc
             if isinstance(exc, _Limited):

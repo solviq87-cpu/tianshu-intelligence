@@ -93,7 +93,8 @@ class AutomaticCloseTests(TestCase):
         replies["daily"]["snapshot"] = self.sources["daily"]
         replies["reference"].update(closes=ref["closes"], reference_closes=ref["reference_closes"])
 
-        def download(url, *_):
+        def download(url, *_, before_send):
+            before_send()
             kind = url.path[1:]
             self.requests.append(kind)
             return json.dumps(replies[kind]).encode()
