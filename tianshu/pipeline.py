@@ -136,19 +136,21 @@ def _market_breadth(market, scores, quotes, close, verified, known, replay, *, e
     counts = {key: payload[key] for key in fields}
     score = observed_breadth(**counts)
     missing = counts["universe_size"] - counts["qualified_observed"]
-    unavailable = {key for key, ev in evidence.items() if ev.get("tradable") is False}
-    reserved = len(excluded) + len(unavailable)
-    _check(counts["universe_size"] >= len(quotes) + len(excluded) and missing >= reserved,
-           "独立市场分母或合格覆盖与已证未交易、不可交易名册冲突")
+    reserved = len(excluded)
     # Overlap can disprove a claimed partition, never supply its denominator.
     directions = {"qualified_up": 0, "qualified_down": 0, "qualified_flat": 0}
     for entity, (observation, _) in quotes.items():
-        if entity in unavailable:
-            continue
         quote = observation["payload"]
         price, prior = quote["close_cny_unadjusted"], quote["reference_close_cny"]
+        # The original breadth partition admits returns in [-100%, +100%].
+        # Both prices are positive. Keep any larger move as a quote only.
+        if evidence[entity].get("tradable") is False or Fraction(price) > 2 * Fraction(prior):
+            reserved += 1
+            continue
         key = "qualified_up" if price > prior else "qualified_down" if price < prior else "qualified_flat"
         directions[key] += 1
+    _check(counts["universe_size"] >= len(quotes) + len(excluded) and missing >= reserved,
+           "独立市场分母或合格覆盖与已证未交易、不可交易或涨幅超出统计范围的证券冲突")
     # Confirmed exclusions are already outside the qualified partition.
     # They cannot absorb a contradictory traded return as well.
     unobserved = missing - reserved
