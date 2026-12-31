@@ -35,7 +35,8 @@ from .session import MOMENTUM_FIELDS
 from .session_receipt import _decode, reconcile_preseal, reconcile_screen, unresolved_stops
 from .wash_pool import WASH_POOL_FIELDS, wash_pool_projection
 from .wash import WASH_FIELDS, wash_evidence
-from .research_rules import extended_observations, public_observations, research_evidence, research_start
+from .research_rules import (block_playbooks, extended_observations, public_observations,
+                             research_evidence, research_start)
 
 
 _FIELDS = {
@@ -767,11 +768,18 @@ def capture_pools(con, run_id, run, session, instant):
             from .events import event_holds
             stops = unresolved_stops(con, run, cutoff)
             holds = event_holds(con, run["as_of"], decision_run_id=run_id)
-        pools = project_pools(scored, session=session, relay_reviews=receipts, market=source,
-                              stops=stops, holds=holds,
-                              wash=(wash, annotations), prepared_relay=relay, quant_priors=quant_priors,
-                              frontier=frontier, histories=histories,
-                              previous_day=_prior_day(con, run, source.get("shortline")))
+        pools, guarded = project_pools(
+            scored, session=session, relay_reviews=receipts, market=source, stops=stops, holds=holds,
+            wash=(wash, annotations), prepared_relay=relay, quant_priors=quant_priors,
+            frontier=frontier, histories=histories, with_guards=True,
+            previous_day=_prior_day(con, run, source.get("shortline")))
+        # Review and study share these original patterns. Apply exactly the
+        # same decision-time veto, never a later resolution or an advisory hold.
+        if guarded:
+            for detail in details:
+                verdict = guarded.get(detail["signal_id"])
+                if verdict and verdict[0] == "blocked":
+                    block_playbooks(detail["patterns"], "、".join(verdict[1]))
         if unavailable:
             preseal = next(p for p in pools if p["name"] == "封板前哨")
             preseal.update(state="missing", reason="原盘中扫描未齐或已过授权窗口，不能事后覆盖")

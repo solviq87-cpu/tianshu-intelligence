@@ -251,7 +251,7 @@ def _guard_members(pool, guarded, manual):
 
 def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_day=None,
                   frontier=None, histories=None, wash=None, prepared_relay=None, quant_priors=None,
-                  stops=None, holds=None):
+                  stops=None, holds=None, with_guards=False):
     """Do not recompute a rule during filtering or promote a candidate to a signal."""
     rows = run["rows"]
     if len({r["entity_id"] for r in rows}) != len(rows) or len({r["signal_id"] for r in rows}) != len(rows):
@@ -384,4 +384,4 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
         pools.append(dict(name=name, state=state, reason=reason, members=members, missing=missing)
                      | annotations.get(name, {}))
         _guard_members(pools[-1], guarded, name == "重点跟踪" and scan is None)
-    return pools
+    return (pools, guarded) if with_guards else pools
