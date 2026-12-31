@@ -46,7 +46,11 @@ function syncNavigation(){
   if(direct)$("return-page").textContent="← 返回"+pages[priorPage.section][0];
 }
 function localSearch(r,q){
-  return !q||[r.name,code(r),code(r).replaceAll(" ",""),r.sector].some(t=>t.toLowerCase().includes(q));
+  if(!q)return true;
+  const symbol=code(r);
+  const quote=q.match(/^(\d{6})\.(sh|sz|bj)$/);
+  if(quote)return symbol===quote[2].toUpperCase()+" "+quote[1];
+  return [r.name,symbol,symbol.replaceAll(" ",""),r.sector].some(t=>t.toLowerCase().includes(q));
 }
 function signed(value){
   return `<b class="${changeClass({pct:value})}">${Number(value)>0&&!String(value).startsWith("+")?"+":""}${esc(value)}%</b>`;

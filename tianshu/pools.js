@@ -103,7 +103,7 @@ function renderPools(area,data){
       <p class="muted">仅用于下一交易日核对连续性。原始资金与跟踪记录留在本机。</p>
       <code>${esc(data.wash_digest)}</code></details>`:""}`;
     const search=poolSearch.trim().toLowerCase();
-    const visible=r=>[r.name,code(r),r.sector].some(x=>x.toLowerCase().includes(search));
+    const visible=r=>localSearch(r,search);
     const rows=batch.rows.filter(visible);
     const members=pool.members.filter(m=>visible(records.get(m.signal_id)));
     const inactive=(pool.inactive||[]).filter(m=>visible(records.get(m.signal_id)));
