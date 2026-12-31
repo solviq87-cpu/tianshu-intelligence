@@ -269,9 +269,11 @@ def _receipts(run, p, rows, seals, session, histories, scan_at):
         if conflict := _relay_conflict(run, key, level, histories.get(key) or ()):
             raise ValueError(conflict)
         heights[row["sector"]] = max(heights[row["sector"]], level)
+        turnover = (run["_relay_turnovers"].get(row["snapshot_id"])
+                    if "_relay_turnovers" in run else row.get("turnover"))
         result[key] = dict(item, seal=_positive(row["price"]) * board["seal_shares"],
                           first_at=board["first_at"], breaks=board["breaks"], amount=amount,
-                          turnover=_number(row.get("turnover")), main_pct=share, main_inflow_cny=flow,
+                          turnover=_number(turnover), main_pct=share, main_inflow_cny=flow,
                           cap=closing_float_cap(run, row, scan_at),
                           blocked=observed["status"] == "风险拦截" or row["status"] == "blocked")
     _check(all(tape[k]["relay"]["sector_streak"] == heights[b["sector"]] for k, b in result.items()),
