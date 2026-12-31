@@ -374,7 +374,7 @@ def arguments(commands):
     parser.add_argument("profile", type=Path, nargs="?")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="只处理当前到期的一轮")
-    mode.add_argument("--check-quote", action="store_true", help="本人在机核准，仅检查单只行情回包一次")
+    mode.add_argument("--check-quote", action="store_true", help="本人在机核准，一次核对单股盘中快照或 15:30 后当日日 K")
     mode.add_argument("--background", action="store_true", help="本人核准后脱离终端持续运行")
     mode.add_argument("--notice-auto", type=Path, metavar="FILE",
                       help="本人另行核准后，仅本次前台调度按限额派发当日新项，默认关闭")

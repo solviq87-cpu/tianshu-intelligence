@@ -55,8 +55,8 @@ class QuoteCheckTests(TestCase):
         item = dict(Now=102, LastClose=100, Volume=100, Amount="unverified", Zaf=2)
         return json.dumps(dict(id=1, result=dict(ErrorId=0, Value={"609999.SH": item}))).encode()
 
-    def call(self, source="1", *, code="609999.SH", grant="确认", password=None):
-        answers = [source, code] + (["未回报"] if source == "3" else []) + ["仅隔离验证", grant]
+    def call(self, source="1", *, code="609999.SH", grant="确认", password=None, version="未回报"):
+        answers = [source, code] + ([version] if source == "3" else []) + ["仅隔离验证", grant]
         hidden = [password or self.password] + ([] if source == "3" else [self.secret])
         with patch("builtins.input", side_effect=answers), patch("tianshu.owner_cli.read_secret", side_effect=hidden):
             scheduler.execute(self.args)
@@ -93,6 +93,83 @@ class QuoteCheckTests(TestCase):
         self.assertIn("10:00:08", view)
         self.assertIn("未核实交易所源时", view)
         self.network.assert_called_once()
+
+    def test_close_checks_only_today_unadjusted_without_using_the_snapshot_or_followup(self):
+        self.at = self.at.replace(hour=15, minute=30, second=0)
+        def reply(url, query, timeout, limit, **options):
+            options.pop("before_send")()
+            self.assertEqual(options, dict(api_key=self.secret))
+            self.assertEqual(url.geturl(), ths_schedule.ENDPOINTS["daily"])
+            start = int(self.at.replace(hour=0, minute=0).timestamp()*1000)
+            self.assertEqual(query, dict(thscodes="609999.SH", interval="1d", adjust="none",
+                                         start=start, end=start+86400000-1))
+            return 200, json.dumps(fixture("daily", [ENTITY], self.at, batch=True)).encode()
+        self.network.side_effect = reply
+        view = self.call()
+        self.assertIn("2026-07-07 不复权日 K", view)
+        self.assertIn("供应商报时 15:30:00", view)
+        self.assertIn("适用前收和独立核价待核", view)
+        self.assertNotIn(b"10200000", private_read(self.receipt))
+        with self.assertRaises((ValueError, ConnectionRefusedError)):
+            self.call()
+        self.network.assert_called_once()
+
+    def test_close_tq_uses_native_one_bar_and_keeps_auction_units_and_date_only(self):
+        self.at = self.at.replace(hour=22)
+        def reply(url, query, timeout, limit, **options):
+            options.pop("before_send")()
+            self.assertEqual(url.geturl(), "http://127.0.0.1:17709/")
+            self.assertEqual(options, dict(tq=("tdx-tq-day", [ENTITY], 1, "2026-07-07")))
+            point = dict(Date=["20260707"], Time=["0"], ErrorId="0", ForwardFactor=["1.0"],
+                         Open=["10.00"], High=["11.00"], Low=["9.80"], Close=["11.00"],
+                         Volume=["500000.00"], Amount=["500.00"])
+            data = dict(id=1, result=dict(ErrorId="0", has_more=False, KlinePaged=True, stock_total=1,
+                        KlineTotal={"609999.SH": 1}, Value={"609999.SH": point}))
+            return json.dumps(data).encode()
+        self.network.side_effect = reply
+        with self.assertRaises(ValueError):
+            self.call("3")
+        view = self.call("3", version="1.3.6")
+        self.assertIn("竞价 500000 股、原报 500.00 万元，不含盘后成交", view)
+        self.assertIn("只有日期，缺发布时刻", view)
+        self.assertNotIn("涨跌", view)
+        self.assertNotIn(b"500000", private_read(self.receipt))
+        self.network.assert_called_once()
+
+    def test_daily_probe_blocks_early_or_invalid_bars_and_never_leaves_the_approved_day(self):
+        self.at = self.at.replace(hour=15, minute=29, second=59)
+        with self.assertRaises(ValueError):
+            self.call()
+        self.at += timedelta(seconds=1)
+        with self.assertRaises(ValueError):
+            self.call("2")
+        late = self.at.replace(hour=23, minute=59, second=59)
+        scope = QuoteCheck("1", ENTITY, late, "isolated", lambda _: self.secret)
+        clock = [late]
+        reader = Reader(self.db, scope, lambda: clock[0], lambda: True)
+        clock[0] += timedelta(seconds=1)
+        with self.assertRaises(ValueError):
+            inspect_quote(reader, scope)
+        self.network.assert_not_called()
+        for case in ("wrong-day", "early", "future", "wrong-stock", "missing"):
+            with self.subTest(case=case):
+                doc = fixture("daily", [ENTITY], self.at, batch=True)
+                group = doc["data"]["item"][0]
+                if case == "wrong-day":
+                    group["item"][0]["date_ms"] -= 86400000
+                elif case == "wrong-stock":
+                    group["thscode"] = "609998.SH"
+                elif case == "missing":
+                    del group["item"][0]["open_price"]
+                else:
+                    group["timestamp"] += 1 if case == "future" else -1
+                self.network.side_effect = None
+                self.network.return_value = (200, json.dumps(doc).encode())
+                scope = QuoteCheck("1", ENTITY, self.at, "isolated", lambda _: self.secret)
+                reader = Reader(self.db.with_name(case+".sqlite"), scope, lambda: self.at, lambda: True)
+                with self.assertRaises(ValueError):
+                    inspect_quote(reader, scope)
+        self.assertFalse(self.receipt.exists())
 
     def test_keyboard_time_cannot_consume_network_budget_or_extend_approval(self):
         for seconds in (15, 121):
