@@ -16,6 +16,13 @@ from .owner import private_uid
 
 # Shared wire contracts must not pull the active scheduler into archive readers.
 BASIC = {"akshare-spot-em": "eastmoney", "tdx-tq-pricevol": "tdx"}
+# Zjl is net active buying, not main inflow. fLianB is not the five-close ratio.
+TQ_MORE = {
+    "Zjl_HB": ("main_inflow_cny", "wan_cny", 10_000),
+    "Ltsz": ("float_cap_cny", "yi_cny", 100_000_000),
+    "Zsz": ("total_cap_cny", "yi_cny", 100_000_000),
+    "fHSL": ("turnover_pct", "percent", 1),
+}
 HINTS = {"quote_hint": "ashareapi-quote", "breadth_hint": "ashareapi-changedist",
          "tickflow_hint": "tickflow-quotes"}
 HINT_TIMEOUT_SECONDS = 1

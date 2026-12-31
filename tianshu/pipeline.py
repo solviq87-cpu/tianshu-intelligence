@@ -7,8 +7,8 @@ from fractions import Fraction
 
 from contracts.daily_eligibility import DailyFacts, RiskReview, SnapshotKey, assess_daily, valid_score
 from contracts.observation import parse_timestamp, validate_observation
-from tools.verify_daily import CHINA, daily_measures, normalized_id, verified_close
-from .facts import (_LOW_COVERAGE, _announcements, _risk, _bound_payload, _canonical, _check, _fingerprint,
+from tools.verify_daily import CHINA, _in_units, daily_measures, normalized_id, verified_close
+from .facts import (CLOSING_AMOUNTS, _LOW_COVERAGE, _announcements, _risk, _bound_payload, _canonical, _check, _fingerprint,
                     _decision_sources, _scheduled_closure, _simulated_source, _text, snapshotter, traded_scope)
 from .strategy import _MARKET_FIELDS, _assess, market_regime, observed_breadth
 from .market import check_exact_amount, context_evidence, daily_bar
@@ -82,8 +82,8 @@ def _evidence_sources(data):
         for packet in stock.get("research", []):
             sources.update(_packet_sources(packet))
         extra = stock.get("measurements", {})
-        _check(isinstance(extra, dict) and extra.keys() <= {"turnover_pct", "volume_ratio"},
-               "补充行情仅接受换手率和量比")
+        _check(isinstance(extra, dict) and extra.keys() <= CLOSING_AMOUNTS | {"turnover_pct", "volume_ratio"},
+               "补充行情只接受换手率、量比、主力净额及两种市值")
         for packet in extra.values():
             sources.update(_packet_sources(packet))
     for record in [data["market"], *data["evidence"]]:
@@ -181,18 +181,29 @@ def _measurements(ev, turnover, close, verified, known, replay):
     values = {"turnover_pct": turnover, "volume_ratio": ev.get("volume_ratio")}
     evidence = {}
     for field, packet in ev.get("measurements", {}).items():
-        payload = _bound_payload(packet, ev, ev["entity_id"], (field,), close, verified, known, replay)
+        cash = field in CLOSING_AMOUNTS
+        fields = (field, "value_basis", "trading_scope") if cash else (field,)
+        payload = _bound_payload(packet, ev, ev["entity_id"], fields, close, verified, known, replay)
         value = payload[field]
-        # A zero can be a provider's no-data sentinel on a traded day.
         _check(type(value) in (int, Decimal), "补充行情数值格式有误")
         number = Decimal(value)
-        _check(number.is_finite() and number > 0
-               and abs(number.as_tuple().exponent) <= 256 and number.adjusted() <= 256,
-               "补充行情须为口径明确的正数，零占位不可补缺")
-        previous = values[field]
-        _check(previous is None or (type(previous) in (int, Decimal) and previous == value),
-               "补充行情与原始换手率或量比冲突")
-        values[field] = value
+        if cash:
+            _in_units(number.copy_abs(), 100)
+            stamp = parse_timestamp(packet["source_time"]).astimezone(CHINA)
+            _check(payload["value_basis"] == "exact" and payload["trading_scope"] == "full_day"
+                   and stamp.date().isoformat() == ev["trade_date"]
+                   and (ev["trade_date"] < "2026-07-06" or stamp.time() >= time(15, 30))
+                   and (field == "main_inflow_cny" or number > 0),
+                   "主力净额或市值缺全日准确金额、有效市值或最终发布时间")
+        else:
+            # A zero can be a provider's no-data sentinel on a traded day.
+            _check(number.is_finite() and number > 0
+                   and abs(number.as_tuple().exponent) <= 256 and number.adjusted() <= 256,
+                   "补充行情须为口径明确的正数，零占位不可补缺")
+            previous = values[field]
+            _check(previous is None or (type(previous) in (int, Decimal) and previous == value),
+                   "补充行情与原始换手率或量比冲突")
+            values[field] = value
         evidence[field] = {"source": packet["source"], "source_time": packet["source_time"],
                            "received_time": packet["received_time"], "value": str(value)}
     return values["turnover_pct"], values["volume_ratio"], evidence
@@ -361,9 +372,11 @@ def _run(data, ref, now, permit, history):
                    "日线限价与当日适用前收冲突")
         chart.update(validate_chart_evidence(ev, close_time, verified, known, "decision_at" in data,
                                              prior=prior, bar=bar))
-        if any(k in ev for k in ("pattern_inputs", "research", "relay_review", "wash")):
+        if (any(k in ev for k in ("pattern_inputs", "research", "relay_review", "wash"))
+                or CLOSING_AMOUNTS.intersection(measurements)):
             from .pool_archive import validate_inputs
-            validate_inputs(ev, close_time, verified, known, "decision_at" in data)
+            validate_inputs(ev, close_time, verified, known, "decision_at" in data,
+                            bar=bar, amount=valid_amount)
         if "minutes" in ev:
             # A 15:00 minute cannot contain later fixed-price trades. Keep the
             # verified full-day figures intact for daily rules and archives.

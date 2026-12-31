@@ -103,6 +103,21 @@
 - 换手率单位为百分点，2 表示 2%。补充值必须为正数。零占位、质量不明、口径不明时省去该包，保留缺项。若和同批直接值、基点换算值或原表有冲突则整批拒绝。原件索引、上游和原始包仅在本机冻结。
 - [通达信函数说明](https://www.tdx.com.cn/products/helpfile/tdxw/chm/第三章%20%20版面和公式/3-3/3-3-2/3-3-2-16/3-3-2-16.htm)中 DYNAINFO(37) 原始比例乘 100 得百分点，屏幕已显示为百分数时不能再乘。该函数使用最近流通股本，不能倒推历史。不得改用 (36) 自由流通换手。量比 (17) 仅在已证实与原规则口径一致时使用。[富途快照](https://open.futunn.com/zh-cn/api/quote/realtime/market-snapshot)的 turnover_rate 已是百分点，volume_ratio 是倍数，两项无数据都可能返回 0。字段说明不授予使用权。
 
+### 通达信盘后补数
+
+用 [官方本机 HTTP](https://help.tdx.com.cn/quant/docs/markdown/mindoc-1hdhbmi50d038.html) 的 [get_more_info_batch](https://help.tdx.com.cn/quant/docs/markdown/mindoc-1ctuhthaq5qmg/mindoc-1hlnup4o0ei68.html)。它与已验证的基础价量接口不同。仅在本人确认本机版本、对应字段权限、可自动分析留档且不新增费用后，才在原私有采集计划中设置 `routes.tq_more`。格式为 `tdx-tq-more`，与本机日线路由一样只认固定回环地址、获准来源和 `tdx` 上游、实际模块版本及统一额度。每批最多 100 股。`fields` 只列获准字段名，程序另取行情日期 `HqDate`。日线主路或扶摇主路取完行情后，统一调度按当日已核名册分组补数，随原日线凭据一起防重和恢复。
+
+| 字段 | units 口径 | 转入同股 measurements 的数值 |
+| --- | --- | --- |
+| Zjl_HB | wan_cny | 主力净流入 `main_inflow_cny`，万元乘 10000，保留正负 |
+| Ltsz | yi_cny | 流通市值 `float_cap_cny`，亿元乘 100000000 |
+| Zsz | yi_cny | 总市值 `total_cap_cny`，亿元乘 100000000 |
+| fHSL | percent | 已核实的换手率百分点 `turnover_pct`，只收正值 |
+
+只提供日期无法确认当日最终值。获准的 `daily_inputs` 可另带 `tq_more`，以证券标识为键，对应独立的 v0 发布凭据。每股来源、上游、身份、日期、批次、版本须一致，源时刻在当日 15:30 或之后，不晚于实收，可知时刻不晚于该股资料齐备时刻。payload 包括 `entity_id`、`trade_date`、`batch_id`、`upstream`、`version`、`evidence_ref`、`trading_scope=full_day`、`value_basis=exact`、已证字段到上表单位的映射 `units` 及 `row_sha256`。行摘要按仅含该股带市场后缀代码及完整原行的对象计算，使用 UTF-8、键排序、无空白的原值 JSON，见[隔离接线样例](../tests/test_closing_rows.py)。摘要核对原行，无法代替发布依据。显示精度、口径或权限不明时省去相应字段的证明，不将舍入显示声明为精确金额。
+
+三项人民币金额各自使用原 v0 分源观测包，保留来源、时点和原件索引，payload 随数值保留上述全日范围和精确口径。主力净额还要核对相应日成交额和已有原件，流通市值不得超过总市值。缺证、未供给或额度用尽不填数，其他独立日线照常核对。如与已收原件冲突则停用该批。主买净额 `Zjl`、快照量比和厂商安全分不代入原策略。
+
 ## 独立核价
 
 上面的最小例子仅供字段比对和合成演示。实际工作台 `run` 要求在核对文件中同时提供下列两组原始证据。完整的隔离样例见 [fixture](../tests/test_workbench.py)。

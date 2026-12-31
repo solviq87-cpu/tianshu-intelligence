@@ -436,7 +436,7 @@ def check_cached_quote(reader, traded, snapshot):
 
 def daily_quote(reader, securities):
     """Use one approved data leg, without ever using it as its own benchmark."""
-    from .closing_rows import closing_leg, raw_daily_snapshot
+    from .closing_rows import closing_leg, daily_inputs, raw_daily_snapshot
 
     opts = reader.plan["financial_api"]
     queries = _queries(opts, reader.checked_time())
@@ -476,5 +476,5 @@ def daily_quote(reader, securities):
                                     for ev in snapshot["evidence"]]
         _reconcile(reader, proofs, snapshot)
         return dict(snapshot=snapshot, quote_origin=dict(upstream=HOST, evidence_ref=origin)), at
-    quote, received = reader.once("daily_inputs", inputs)
+    quote, received = daily_inputs(reader, entities, inputs)
     return "daily", quote, received, _canonical(quote).encode()

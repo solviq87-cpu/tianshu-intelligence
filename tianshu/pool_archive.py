@@ -13,7 +13,7 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close, _quote_number, normalized_id
 from .batch import _read as read_archive
 from .chart_evidence import _visible
-from .facts import _bound_payload, _canonical, _check, _fingerprint, _previous, snapshotter
+from .facts import CLOSING_AMOUNTS, _bound_payload, _canonical, _check, _fingerprint, _previous, snapshotter
 from .journal import _checked_runs, _transaction, _utc
 from .pool_filters import RELAY_FIELDS, _board, _relay_conflict, scan_prefilter
 from .daily_patterns import QuantRanks, _bars
@@ -70,6 +70,23 @@ def validate_market_packets(market, close, verified, known, replay):
                 sealed = current
 
 
+def _pattern_values(ev, bar=None, amount=None):
+    values = dict(ev.get("pattern_inputs", {}).get("payload", {}).get("values", {}))
+    for field, packet in ev.get("measurements", {}).items():
+        if field in CLOSING_AMOUNTS:
+            value = packet["payload"][field]
+            _check(values.setdefault(field, value) == value, "同股选股原件与分源主力净额或市值冲突")
+    if "main_inflow_cny" in values and amount is not None:
+        _check(abs(Fraction(values["main_inflow_cny"])) <= Decimal(amount), "同股主力净额超出当日成交额")
+    for key in ("float_cap_cny", "total_cap_cny"):
+        if bar and key in bar:
+            _check(key not in values or Decimal(bar[key]) == values[key], "市值原件冲突")
+            values[key] = bar[key]
+    if "float_cap_cny" in values and "total_cap_cny" in values:
+        _check(Decimal(values["float_cap_cny"]) <= Decimal(values["total_cap_cny"]), "流通市值超过总市值")
+    return values
+
+
 def _closing_facts(market, evidence, run):
     """Compare the same closing facts, never an earlier intraday observation."""
     facts, inputs = {}, {}
@@ -79,7 +96,7 @@ def _closing_facts(market, evidence, run):
             _check(facts.setdefault((key, field), value) == value, "同股或同板块收盘原件有冲突")
 
     for entity, ev in evidence.items():
-        measures = ev.get("pattern_inputs", {}).get("payload", {}).get("values", {})
+        measures = _pattern_values(ev)
         for k in ("float_cap_cny", "main_inflow_cny", "streak"):
             bind(entity, k, measures.get(k))
         if "wash" in ev:
@@ -214,7 +231,7 @@ def _prior_day(con, run, packet):
     return verified
 
 
-def validate_inputs(evidence, close, verified, known, replay):
+def validate_inputs(evidence, close, verified, known, replay, *, bar, amount):
     entity = evidence["entity_id"]
 
     def validate(packet, fields):
@@ -240,6 +257,8 @@ def validate_inputs(evidence, close, verified, known, replay):
                                "竞价成交量须为股数")
             else:
                 _quote_number(value)
+    if CLOSING_AMOUNTS.intersection(evidence.get("measurements", {})):
+        _pattern_values(evidence, bar, amount)
     if "wash" in evidence:
         _check(validate(evidence["wash"], WASH_FIELDS)["sector"] == evidence["sector"], "洗盘行业与本批不符")
     if "relay_review" in evidence:
@@ -393,7 +412,9 @@ def _research_basis(run, row, ref, ev):
 def _pattern_fund(run, row, ev):
     """One closing receipt, keyed by its original decision snapshot, never by ticker alone."""
     packet = ev.get("pattern_inputs")
-    if not packet or "main_inflow_cny" not in packet["payload"]["values"] or not run.get("version"):
+    if not packet or "main_inflow_cny" not in packet["payload"]["values"]:
+        packet = ev.get("measurements", {}).get("main_inflow_cny")
+    if not packet or not run.get("version"):
         return None
     p = packet["payload"]
     _check(packet["entity_id"] == p["entity_id"] == row["entity_id"]
@@ -404,7 +425,8 @@ def _pattern_fund(run, row, ev):
     if (_utc(packet["received_time"]) > _utc(p["known_at"])
             or not _visible(run, dict(packet, known_at=p["known_at"]))):
         return None
-    return (run["version"], packet["schema_version"], packet["source"], p["upstream"]), p["values"]["main_inflow_cny"]
+    basis = run["version"], packet["schema_version"], packet["source"], p["upstream"]
+    return basis, p.get("values", p)["main_inflow_cny"]
 
 
 def _bar_source(con, run_id, *, research=False, measurements=False, price_history=False, funds=None):
@@ -553,13 +575,7 @@ def decision_history(db, now):
 
 
 def _features(evidence, bar, session_row, row, cutoff):
-    values = dict(evidence.get("pattern_inputs", {}).get("payload", {}).get("values", {}))
-    if "main_inflow_cny" in values and row["amount"] is not None:
-        _check(abs(Fraction(values["main_inflow_cny"])) <= Decimal(row["amount"]), "同股主力净额超出当日成交额")
-    for key in ("float_cap_cny", "total_cap_cny"):
-        if key in bar:
-            _check(key not in values or Decimal(bar[key]) == values[key], "市值原件冲突")
-            values[key] = bar[key]
+    values = _pattern_values(evidence, bar, row["amount"])
     if "open" in bar and "auction_price" in values:
         _check(values["auction_price"] == Decimal(bar["open"]), "撮合开盘与日线开盘冲突")
     if "upper_limit" in bar and values.get("streak", 0) > 0:

@@ -13,6 +13,7 @@ from tools.verify_daily import (CHINA, OBSERVATION_ONLY_FEEDS, STOCK, _reject_co
                                 _unique_object, normalized_id)
 
 _LOW_COVERAGE = "全市场合格覆盖不足 80%，无法核实市场宽度"
+CLOSING_AMOUNTS = frozenset(("main_inflow_cny", "float_cap_cny", "total_cap_cny"))
 
 _RISK_MARKERS = {
     "停牌", "不可交易", "风险警示证券", "触发硬风险", "存在已确认的公告风险",

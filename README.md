@@ -76,6 +76,7 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
   - `akshare-day-em` 对应东财上游 `stock_zh_a_hist_em` 的已获准原列 JSON 数组。GET 增加 `period=daily`、空 `adjust`、同日 `start_date` 和 `end_date`，保留六位代码。需确认 `bar_scope=full_day` 和成交额单位为元，手数只与实际股数交叉检查，不把整手换算成精确成交。
   - `tdx-tq-day` 在同机 TQ 固定地址调用 [get_market_data](https://help.tdx.com.cn/quant/docs/markdown/mindoc-1ctuhthaq5qmg/mindoc-1h10g60jt68sc.html)。单批至多 100 股，按日取 1 根不复权 K 线，禁止补空。原表 `bar_scope=auction`，股数和万元金额均不含盘后固定价格成交。另核 `after_hours_shares` 和原合同的 `amount_parts`，`auction_amount_basis` 仅接收有依据的 `exact_wan` 或 `half_up_0.01_wan`。不从显示万元推造精确金额。
 - 原格式日线须配 `daily_inputs`，返回去掉 observations 的 `snapshot`，保留市场与个股原始依据。上述日期表和 CSV 还须带逐股 `publications`，每份 v0 发布证据绑定同股、同日、同批、实际来源和上游、原件 `raw_sha256` 和 `evidence_ref`。自 2026-07-06 起还需确认 `trading_scope` 为 `full_day` 及 15:30 起的实际发布时间。禁止用下载时刻或预计收盘时间代填。
+- 如有逐股发布依据，可在使用 `daily_inputs` 的原表或扶摇收盘路由上选配 [通达信本机批量补数](contracts/observation.md#通达信盘后补数)。主力净流入仅供原资金条件，不能充当资金强度分。默认关闭，不需要专业版日统计。
 - 日线使用明确的当天最终口径。15:00 的收盘价格与盘后成交合计分开核对。交易所原表用于独立核价时，本机用同一份逐股原件复核明确披露的分项和限价，分钟图与封板共用竞价口径。盘后日总数没有分项时不倒推竞价成交额，收盘价时间也不能代替量额时间。
 
 ### 同花顺 Financial-API（可选）

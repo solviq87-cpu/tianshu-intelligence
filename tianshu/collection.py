@@ -16,17 +16,18 @@ from urllib.request import getproxies_environment, proxy_bypass_environment
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, OBSERVATION_ONLY_FEEDS, _source_id, feed_host
 from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _utc
-from .collection_state import (BASIC, HINTS, HINT_TIMEOUT_SECONDS, HINT_DIRECT_MAX_SECONDS, RequestPending, _replace, decode,
-                               private_read, runtime)
+from .collection_state import (BASIC, HINTS, HINT_TIMEOUT_SECONDS, HINT_DIRECT_MAX_SECONDS, TQ_MORE,
+                               RequestPending, _replace, decode, private_read, runtime)
 
 
 _TQ_URL = "http://127.0.0.1:17709/"
 _SPOT = {"eastmoney-clist": "eastmoney", "tencent-quote": "tencent", "sina-quote": "sina", **BASIC}
 _DAY = {"tdx-tq-day": "tdx", "akshare-day-em": "eastmoney"}
-_TQ = {"tdx-tq-pricevol", "tdx-tq-day"}
+_TQ = {"tdx-tq-pricevol", "tdx-tq-day", "tdx-tq-more"}
 _CLOSE = {"sse-close": "sse", "szse-close": "szse", "baostock-day": "baostock", **_DAY}
 _RAW = {"tencent-quote": "text/plain", "sina-quote": "text/plain", "baostock-day": "text/csv",
-        "eastmoney-clist": "application/json", "akshare-day-em": "application/json", "tdx-tq-day": "application/json"}
+        "eastmoney-clist": "application/json", "akshare-day-em": "application/json", "tdx-tq-day": "application/json",
+        "tdx-tq-more": "application/json"}
 
 
 def _endpoint(route, sources):
@@ -36,10 +37,10 @@ def _endpoint(route, sources):
         fields.add("format")
     elif "format" in route:
         wire = route["format"]
-        expected = (_SPOT | _CLOSE).get(wire)
+        expected = "tdx" if wire == "tdx-tq-more" else (_SPOT | _CLOSE).get(wire)
         _check(expected and _source_id(route["upstream"]) == expected
                and feed_host(route["source"]) in (None, expected), "原始格式与获准来源或上游不符")
-        if wire in _DAY or wire in BASIC:
+        if wire in _DAY or wire in BASIC or wire == "tdx-tq-more":
             from .quote_rows import tq_unreported
             fields.add("version")
             version = route.get("version")
@@ -47,6 +48,11 @@ def _endpoint(route, sources):
                    "须登记实际软件版本，仅通达信本机基础价量可显式标记 TQ模块版本未回报")
         if wire in _TQ:
             _check(route["url"] == _TQ_URL, "通达信仅接受本人已核准的本机客户端地址")
+        if wire == "tdx-tq-more":
+            fields.add("fields")
+            names = route.get("fields")
+            _check(isinstance(names, list) and names and all(isinstance(k, str) and k in TQ_MORE for k in names)
+                   and len(set(names)) == len(names), "须逐项核准通达信收盘补充字段")
         if wire in _SPOT:
             fields.update({"format", "valid_seconds"})
             _check(type(route["valid_seconds"]) is int and 0 < route["valid_seconds"] <= 86400,
@@ -54,8 +60,8 @@ def _endpoint(route, sources):
         else:
             fields.update({"format", "batch_size"})
             _check(type(route["batch_size"]) is int and route["batch_size"] > 0
-                   and (wire == "baostock-day" or wire in _DAY or route["source"] == expected.upper())
-                   and (wire != "tdx-tq-day" or route["batch_size"] <= 100),
+                   and (wire == "baostock-day" or wire in _DAY or wire in _TQ or route["source"] == expected.upper())
+                   and (wire not in _TQ or route["batch_size"] <= 100),
                    "收盘原件来源或请求批量不符")
     _check(route.keys() == fields
            and type(route["daily_limit"]) is int and route["daily_limit"] > 0
@@ -126,7 +132,9 @@ def validate(plan):
         if "format" in route:
             wire = route["format"]
             _check(wire not in HINTS.values(), "低频观察不得进入主备、校时或独立核价")
-            if wire in _SPOT:
+            if wire == "tdx-tq-more":
+                _check(name == "tq_more", "通达信扩展字段不能充当日线、盘中或独立核价")
+            elif wire in _SPOT:
                 _check(name == "primary" or name == "fallback" and wire not in BASIC,
                        "基础观察只能作主路，独立补采须有逐股时刻")
             elif name in ("daily", "daily_fallback"):
@@ -142,6 +150,13 @@ def validate(plan):
         from .ths_schedule import validate_routes
         if validate_routes(plan):
             required.add("daily_inputs")
+    if "tq_more" in routes:
+        more = routes["tq_more"]
+        _check("daily_inputs" in required and more.get("format") == "tdx-tq-more"
+               and all(r.get("version") in (more.get("version"), "TQ模块版本未回报") for r in routes.values()
+                       if r.get("format") in _TQ),
+               "通达信扩展字段须绑定同版本本机接口及收盘补充依据")
+        optional.add("tq_more")
     if "events" in plan:
         from .auto_events import validate_settings as check_subscription
         check_subscription(plan)
@@ -164,6 +179,10 @@ def validate(plan):
     legs = ("daily", "reference", "daily_fallback", "reference_fallback")
     for left, right in combinations((routes[k] for k in legs if k in routes), 2):
         _independent(left, right)
+    if "tq_more" in routes:
+        for leg in ("reference", "reference_fallback"):
+            if leg in routes:
+                _independent(routes["tq_more"], routes[leg])
     if "closing_at" in plan:
         _independent(routes["context"], routes["reference"])
         if "reference_fallback" in routes:
@@ -215,12 +234,17 @@ def _response_body(res, limit, content_type, allow_error):
     return raw
 
 
-def _tq_request(wire, entities, request_id, day):
+def _tq_request(wire, entities, request_id, day, fields=None):
     # Only enumerated local read operations. No free-form client commands.
     _check(isinstance(entities, list) and entities and len(entities) == len(set(entities))
            and all(re.fullmatch(r"(?:SH:stock:(?:60[0-9]|688)|SZ:stock:(?:00|30)[0-9])[0-9]{3}", e)
                    for e in entities), "通达信请求须为已核实的沪深 A 股")
     codes = [e[-6:]+"."+e[:2] for e in entities]
+    if wire == "tdx-tq-more":
+        _check(len(codes) <= 100 and fields and set(fields) <= TQ_MORE.keys(),
+               "通达信扩展字段或数量超过本机可核验范围")
+        return dict(id=request_id, method="get_more_info_batch", params=dict(
+            stock_list=codes, field_list=["HqDate", *fields], return_df=False))
     if wire == "tdx-tq-day":
         _check(len(codes) <= 100, "日线单批超过本机可核验范围")
         return dict(id=request_id, method="get_market_data", params=dict(
@@ -235,6 +259,12 @@ def _tq_result(data, expected, route):
     _check(isinstance(data, dict) and data.get("id") == expected and type(data["id"]) is int
            and not data.get("error") and isinstance(data.get("result"), dict), "通达信本机请求与返回不匹配")
     result = data["result"]
+    if (route.get("format") == "tdx-tq-more" and isinstance(result.get("ErrorId"), str)
+            and result["ErrorId"] not in ("", "0") and result.get("Value") in (None, {})
+            and result.keys() <= {"ErrorId", "ErrorInfo", "ErrorMsg", "Value"}):
+        # This optional operation returned only a client error. A malformed
+        # or contradictory data-bearing response must still fail validation.
+        raise ConnectionRefusedError("通达信未提供本次扩展字段")
     _check(tq_success(result, route) and result.get("has_more", False) is False,
            "通达信本机返回失败或仍有分页")
     return result.get("Value", result)
@@ -514,6 +544,10 @@ class Reader:
         url = _endpoint(route, set(plan["sources"]))
         now = self.clock()
         self._valid(now)
+        if route.get("format") == "tdx-tq-more":
+            local = now.astimezone(CHINA)
+            _check(kind == "tq_more" and mode == "daily" and (local.hour, local.minute) >= (15, 30),
+                   "通达信扩展字段只在盘后最终统计时段读取")
         key = _source_id(route["upstream"])
         used = self.state["budgets"].setdefault(key, dict(count=0))
         if native is not None:
@@ -675,6 +709,8 @@ class Reader:
             elif route.get("format") in _TQ:
                 request_id = used["count"]
                 tq = (route["format"], filters["entity_id"], request_id, self.day)
+                if route["format"] == "tdx-tq-more":
+                    tq += (route["fields"],)
                 raw = _download(url, {}, timeout, plan["max_bytes"], tq=tq, before_send=before_send)
             elif route.get("format") in _RAW:
                 raw = _download(url, query, timeout, plan["max_bytes"], content_type=_RAW[route["format"]],
@@ -735,7 +771,7 @@ class Reader:
             pins = self.state.setdefault("pinned_legs", {})
             _check(pins.setdefault(slot or leg, kind) == kind, "已到件的来源不允许切换")
             self.save()
-        if route.get("format") == "tdx-tq-day":
+        if route.get("format") in ("tdx-tq-day", "tdx-tq-more"):
             _tq_result(decode(raw), request_id, route)
         return kind, raw if route.get("format") in _RAW else decode(raw), received, raw
 
