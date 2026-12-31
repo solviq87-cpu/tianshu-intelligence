@@ -53,6 +53,42 @@ class OwnerTests(unittest.TestCase):
             prompt.assert_called_once()
             self.assertTrue(owner.configured(self.db))
 
+    def test_failed_first_setup_can_retry_after_space_is_available(self):
+        import errno
+        import sqlite3
+        from unittest.mock import patch
+
+        def one_page(path):
+            con = sqlite3.connect(path)
+            con.execute("PRAGMA max_page_count=1")
+            return con
+
+        for fault in (patch.object(owner.os, "fsync", side_effect=OSError(errno.ENOSPC, "disk full")),
+                      patch.object(owner, "_connect", side_effect=one_page)):
+            with fault, self.assertRaises(ValueError):
+                owner.initialize(self.db, self.password, self.now)
+            self.assertFalse(owner.configured(self.db))
+            self.assertEqual(self.db.read_bytes(), b"")
+        owner.initialize(self.db, self.password, self.now)
+        self.assertTrue(owner.configured(self.db))
+
+    def test_failed_first_setup_preserves_replaced_binding(self):
+        from unittest.mock import patch
+
+        marker = self.db.parent / "runtime" / (self.db.name + ".owner-bound")
+
+        def changed(_):
+            marker.unlink()
+            marker.touch(mode=0o600)
+            marker.write_bytes(b"replacement")
+            raise OSError("interrupted")
+
+        with patch.object(owner, "_connect", side_effect=changed), self.assertRaises(ValueError):
+            owner.initialize(self.db, self.password, self.now)
+        self.assertEqual(marker.read_bytes(), b"replacement")
+        with self.assertRaises(ValueError):
+            owner.initialize(self.db, self.password, self.now)
+
     def test_scheduler_without_posix_support_refuses_before_opening_private_files(self):
         from types import SimpleNamespace
         from unittest.mock import patch
