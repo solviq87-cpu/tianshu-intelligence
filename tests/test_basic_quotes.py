@@ -38,8 +38,9 @@ def loopback_tq(case, response):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, request))
-            data = json.dumps(response(request)).encode()
-            self.send_response(200)
+            reply = response(request)
+            status, data = reply if isinstance(reply, tuple) else (200, json.dumps(reply).encode())
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
