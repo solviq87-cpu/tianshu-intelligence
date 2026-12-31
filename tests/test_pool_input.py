@@ -566,6 +566,15 @@ class PoolInputTests(TestCase):
         self.assertEqual(trend["flow_rank"], 30)
         self.assertEqual([m["entity_id"] for m in pool["members"]], [entity])
         self.assertFalse(pool["members"][0]["formal"])
+        # A small dividend can leave the reference price at the same cent.
+        # The raw scan and trend still cannot join the two price bases.
+        action = stock_packet(stock, method="cumulative_ratio", factor=Decimal("1.0001"),
+                              base_date=days[0], previous_trade_date=days[-2], covered_through=DAY,
+                              reference_close_cny=10, action="dividend")
+        with patch.dict(stock, adjustment=action):
+            trend, pool = check("dividend")
+            self.assertIsNone(trend["hit"])
+            self.assertEqual((pool["state"], pool["members"]), ("missing", []))
 
     def test_early_flows_are_not_observations_and_rename_breaks_volume_chain(self):
         self.previous(5, at="15:09")
