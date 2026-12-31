@@ -292,6 +292,18 @@ def _verify(item, base, report, recorded):
     tracked = {b["trade_date"] for b in item["batches"] if b["at"] <= recorded}
     if any(r["exit_date"] not in tracked for r in labels):
         issues.append("持有窗口尚未在本地前向记录中成熟")
+    # Cohort batches were matched above. A different stock captured on the
+    # same day cannot certify a late fill anywhere in the remaining window.
+    through = {}
+    for label in labels:
+        if label["status"] == "eligible" and label["exit_date"] and label["exit_date"] > last:
+            entity = label["entity_id"]
+            through[entity] = max(through.get(entity, ""), label["exit_date"])
+    captured = {b["original"] for b in item["batches"] if b["at"] <= recorded}
+    if any(b["trade_date"] > last and b["original"] not in captured
+           and any(through.get(r["entity_id"], "") >= b["trade_date"] for r in b["rows"])
+           for b in report["inputs"]):
+        issues.append("持有窗口缺少同股按时前向留档，不能用事后补录的日线复验")
     if (any(r["status"] == "eligible" and r["hit"] is None for r in rows)
             or any(r["status"] == "eligible" and (r["state"] != "mature" or r["execution"] != "simulated"
                    or r["net_pct"] is None or r["stress_pct"] is None) for r in labels)):
