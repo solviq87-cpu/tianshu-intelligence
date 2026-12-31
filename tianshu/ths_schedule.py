@@ -403,12 +403,19 @@ def _collect_parts(reader, entities, use_dump):
         _closing_part(reader, "snapshot", [key], timed_bar=timed_bar)
 
 
-def _reconcile(proofs, snapshot):
-    news = []
+def _reconcile(reader, proofs, snapshot):
+    news, market = [], []
     for module, kind, result in proofs:
+        if module is ths_market:
+            market.append((kind, result))
+            continue
         module.reconcile(kind, result, snapshot)
         if module is ths_news:
             news.append(result)
+    if market:
+        _check("context" in reader.state["receipts"], "补证缺同批已核名册")
+        securities = reader.once("context", lambda data, at: data["master"]["securities"])
+        ths_market.reconcile_batch(market, snapshot, securities, HOST)
     if news:
         ths_news.reconcile_batch(news, snapshot, HOST)
 
@@ -424,7 +431,7 @@ def check_cached_quote(reader, traded, snapshot):
         _closing_part(reader, "snapshot", [entity], replay=True)
     queries = _queries(reader.plan["financial_api"], reader.checked_time())
     _check(queries.keys() <= reader.state["receipts"].keys(), "缺少已登记的收盘补证")
-    _reconcile((_supplement(reader, key, kind, query) for key, (kind, query) in queries.items()), snapshot)
+    _reconcile(reader, (_supplement(reader, key, kind, query) for key, (kind, query) in queries.items()), snapshot)
 
 
 def daily_quote(reader, securities):
@@ -467,7 +474,7 @@ def daily_quote(reader, securities):
         origin = _fingerprint([receipts, scope])
         snapshot["observations"] = [_stock(reader, ev, bars[ev["entity_id"]], ticks[ev["entity_id"]], origin, scope)
                                     for ev in snapshot["evidence"]]
-        _reconcile(proofs, snapshot)
+        _reconcile(reader, proofs, snapshot)
         return dict(snapshot=snapshot, quote_origin=dict(upstream=HOST, evidence_ref=origin)), at
     quote, received = reader.once("daily_inputs", inputs)
     return "daily", quote, received, _canonical(quote).encode()

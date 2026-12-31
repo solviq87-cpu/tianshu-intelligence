@@ -116,6 +116,35 @@ class ReferenceTests(TestCase):
             with self.assertRaises(ValueError):
                 parse("index-snapshot", q, payload | dict(item=[item | patch]), AT)
 
+    def test_sector_name_is_checked_only_against_the_same_current_catalog(self):
+        from tianshu.ths_market import reconcile_batch
+        from tianshu.ths_schedule import HOST
+
+        data = snapshot()
+        context = data["market"]["context"]["payload"]
+        context["upstream"] = "同花顺扶摇"
+        local, = context["indexes"]
+        local["name"] = "合成板块"
+        index = dict(thscode=CODE, name=local["name"])
+        catalog = parse("ths-index-list", dict(tag="industry"), dict(timestamp=ms(), item=[index]), AT)
+        packet = dict(timestamp=ms(clock="15:00:00"), item=[dict(thscode=CODE, ticker=CODE[:6], last_price=999)],
+                      total=1)
+        quote = parse("index-snapshot", dict(thscodes=CODE), packet, AT)
+        proofs = [("index-snapshot", quote), ("ths-index-list", catalog)]
+        with self.assertRaisesRegex(ValueError, "同日指数"):
+            reconcile_batch(proofs, data, {}, HOST)
+        reconcile_batch(proofs, data, {}, "unit-other")
+        yesterday = dict(catalog, ready_time=datetime.fromtimestamp(ms(PREVIOUS)/1000, AT.tzinfo).isoformat())
+        reconcile_batch([proofs[0], ("ths-index-list", yesterday)], data, {}, HOST)
+        self.assertEqual(local["close"], 1010)
+        local["close"] = 999
+        reconcile_batch(proofs, data, {}, HOST)
+        catalog["items"].append(dict(catalog["items"][0], thscode="886043.TI"))
+        with self.assertRaisesRegex(ValueError, "多个代码"):
+            reconcile_batch(proofs, data, {}, HOST)
+        local["name"] = CODE
+        reconcile_batch(proofs, data, {}, HOST)
+
     def test_index_labels_cannot_hide_a_conflicting_same_close(self):
         from tianshu.market import context_evidence
         data = snapshot()

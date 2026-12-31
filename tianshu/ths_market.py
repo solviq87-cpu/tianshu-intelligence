@@ -10,7 +10,7 @@ from datetime import datetime, time
 from fractions import Fraction
 import re
 
-from tools.verify_daily import CHINA, _in_units, _price
+from tools.verify_daily import CHINA, _in_units, _price, _source_id
 from .facts import _check, _scheduled_closure, _text
 from .market import index_identity
 from .ths import _date, _EPOCH, _MS, _number, _single_snapshot, _stamp
@@ -240,7 +240,28 @@ def parse(kind, params, data, received):
     return result
 
 
-def reconcile(kind, result, snapshot):
+def _current(result, day):
+    ready = result.get("ready_time")
+    return ready and ready[:10] == day == result["received_time"][:10]
+
+
+def reconcile_batch(proofs, snapshot, securities, upstream):
+    """Bind named sector indexes only to unambiguous same-day, same-feed catalog entries."""
+    market = snapshot["market"]
+    context = (market.get("context") or {}).get("payload", {})
+    aliases = {}
+    if context.get("upstream") and _source_id(context["upstream"]) == _source_id(upstream):
+        for kind, result in proofs:
+            if result.get("current_only") and _current(result, market["trade_date"]):
+                for item in result["items"]:
+                    if item["asset_type"] == "a-share-index":
+                        name, code = index_identity(item["name"]), index_identity(item["thscode"])
+                        aliases.setdefault(name, set()).add(code)
+    for kind, result in proofs:
+        reconcile(kind, result, snapshot, securities=securities, aliases=aliases)
+
+
+def reconcile(kind, result, snapshot, *, securities=None, aliases=None):
     """Check same-day corroboration only. No mutation of master, risk, or denominators."""
     market = snapshot["market"]
     day = market["trade_date"]
@@ -249,17 +270,30 @@ def reconcile(kind, result, snapshot):
         if ready and result["window_start"] <= day <= ready[:10]:
             _check(day in result["items"], "当批日期不在同花顺交易日序列")
     elif result.get("current_only"):
-        if ready and ready[:10] == day == result["received_time"][:10]:
+        if _current(result, day):
             names = {e["entity_id"]: e["name"] for e in snapshot["evidence"]}
             for record in result["items"]:
                 key = record.get("entity_id")
                 if key in names:
                     _check(record["name"] == names[key] and (record.get("list_date") or day) <= day
                            and (record.get("last_trade_date") or day) >= day, "同日名册或成分与证券证据冲突")
+                elif securities and key in securities:
+                    # Suspended and no-trade names remain in the dated roster.
+                    # Their last actual trade may legitimately precede today.
+                    _check(record["name"] == securities[key]["name"] and (record.get("list_date") or day) <= day,
+                           "同日名册或成分与未交易证券身份冲突")
     else:
         indexes = (market.get("context") or {}).get("payload", {}).get("indexes", [])
-        by_code = {index_identity(item["name"]): item for item in indexes}
-        _check(len(by_code) == len(indexes), "指数对照重复")
+        by_code = {}
+        for item in indexes:
+            name = index_identity(item["name"])
+            codes = (aliases or {}).get(name, {name})
+            _check(len(codes) == 1, "同日板块指数名称对应多个代码，须按代码核对")
+            code, = codes
+            _check(name == code or not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ|TI)", name, re.I),
+                   "名册不能改写已核指数代码")
+            _check(code not in by_code, "指数对照重复")
+            by_code[code] = item
         for row in result["items"]:
             source = row["source_time"]
             local = by_code.get(index_identity(row["thscode"]))

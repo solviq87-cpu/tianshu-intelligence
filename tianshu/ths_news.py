@@ -321,6 +321,32 @@ def verify_disclosure(indicator, statement, packet):
     return packet
 
 
+def _check_notices(listings, snapshot, upstream):
+    """A same-feed list can contradict full coverage, never establish it."""
+    stocks = {r["entity_id"]: r for r in snapshot["evidence"]}
+    day = snapshot["market"]["trade_date"]
+    seen, covered = {}, {}
+    for item in listings:
+        key = item["entity_id"]
+        # Adjacent approved pages can overlap. An exact repeat adds no fact.
+        prior = seen.setdefault((key, item["seq"]), {})
+        for field in ("title", "guid", "published_date"):
+            value = item.get(field)
+            if value:
+                _check(prior.setdefault(field, value) == value, "同股同序号的公告清单互相冲突")
+        if item.get("published_date") != day:
+            continue
+        if key not in covered:
+            review = stocks[key].get("announcements") or {}
+            covered[key] = None
+            if (review.get("covered") is True and review.get("source")
+                    and _source_id(review["source"]) == _source_id(upstream) and "items" in review):
+                covered[key] = {r["title"] for r in review["items"] if r["entity_id"] == key
+                                and parse_timestamp(r["published_at"]).astimezone(CHINA).date().isoformat() == day}
+        _check(covered[key] is None or item["title"] in covered[key],
+               "同源公告覆盖声明缺少清单内当日同股公告，须核对原件")
+
+
 def reconcile_batch(results, snapshot, upstream):
     """Compare overlapping receipts only. Never fill in a risk label or release time."""
     listings, details, statements, indicators = [], {}, {}, {}
@@ -339,6 +365,8 @@ def reconcile_batch(results, snapshot, upstream):
     for item in listings:
         if item["seq"] in details:
             link_notice(item, details[item["seq"]])
+    if listings:
+        _check_notices(listings, snapshot, upstream)
     if not statements or not indicators:
         return
     fields = {field for _, field in _INDICATORS.values()}

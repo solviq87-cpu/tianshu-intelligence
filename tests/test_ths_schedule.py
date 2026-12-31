@@ -477,6 +477,35 @@ class NativeSchedule(TestCase):
         return self._news_supplements([("notice-list", dict(thscode="990099.SZ"), listing),
                                        ("notice-detail", dict(seq=base["seq"]), detail)])
 
+    def test_same_feed_cannot_claim_no_notices_then_ignore_a_reviewed_hard_risk(self):
+        stock, = self.bodies["daily_inputs"]["snapshot"]["evidence"]
+        stock["announcements"]["source"] = HOST
+        self.assertEqual(self._notice("unit"), "rejected")
+        self.assertNotIn("reference", self.calls)
+        self.assertFalse(self.db.exists())
+        # An independent review supplies the actual timestamp and classification.
+        stock["announcements"]["items"].append(dict(
+            entity_id=stock["entity_id"], title="虚构公告", published_at=self.at.isoformat(),
+            known_at=self.at.isoformat(), blocked=True))
+        self.at += timedelta(seconds=4)
+        stock["known_at"] = self.at.isoformat()
+        self.assertEqual(self.cycle(), "new")
+        row, = list_runs(self.db, self.at)[0]["rows"]
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "notice-list", "notice-detail",
+                                      "daily_inputs", "daily_inputs", "reference"])
+
+    def test_excluded_stock_is_not_priced_but_must_match_the_same_day_constituent_name(self):
+        stocks = self.bodies["context"]["master"]["securities"]
+        stocks["SZ:stock:990098"] = dict(name="停牌甲", sector="测试板块", is_st=False,
+                                        tradable=False, trade_status="suspended")
+        item = dict(name="另一只", thscode="990098.SZ", ticker="990098")
+        group = dict(timestamp=int(self.at.timestamp())*1000, item=[item])
+        result = self._news_supplements([("ths-stock-list", dict(thscode="886042.TI"), group)])
+        self.assertEqual(result, "rejected")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "ths-stock-list", "daily_inputs"])
+        self.assertFalse(self.db.exists())
+
     def test_notice_and_detail_cannot_disagree_before_the_close(self):
         self.assertEqual(self._notice("another"), "rejected")
         self.assertNotIn("reference", self.calls)
