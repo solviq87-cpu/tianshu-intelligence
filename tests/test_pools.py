@@ -89,6 +89,36 @@ class DailyPools(TestCase):
             normalized = _bars(incomplete, analyzed(incomplete), DAY, parse_timestamp(CUT))
             self.assertIn("reason", public_observations(normalized))
 
+    def test_research_breakout_requires_traded_history_without_hiding_shorter_signals(self):
+        bars = candles(21)
+        bars[-1].update(close="10.3", high="10.3", volume=16000, amount="164800")
+        self.assertTrue(get(analyzed(bars), "研究", "平台突破"))
+        for missing in (0, None):
+            with self.subTest(missing=missing):
+                broken = deepcopy(bars)
+                # A no-trade or unverified-volume session inside the preceding
+                # 20 sessions cannot prove a traded platform high.
+                broken[6]["volume"] = missing
+                broken[6]["amount"] = "0" if missing == 0 else None
+                row = analyzed(broken)
+                self.assertIsNone(get(row, "研究", "平台突破"))
+                # The final six sessions are intact; keep their independent evidence.
+                self.assertTrue(get(row, "研究", "量价齐升"))
+                # The supplemental field is identity- and time-bound, but
+                # does not itself establish a traded historical window.
+                claimed = analyzed(broken, {"research": [
+                    packet("close_over_prior_20_high", D("1.05"), "ratio")]})
+                self.assertIsNone(get(claimed, "研究", "平台突破"))
+                self.assertTrue(get(claimed, "研究", "量价齐升"))
+        # SZSE's verified positive monetary turnover can prove a traded price
+        # even where exact shares are unavailable. Never synthesize those shares.
+        rounded = deepcopy(bars)
+        rounded[6]["volume"] = None
+        self.assertTrue(get(analyzed(rounded), "研究", "平台突破"))
+        rounded[-2]["volume"] = None
+        self.assertIsNone(get(analyzed(rounded), "研究", "量价齐升"))
+        self.assertTrue(get(analyzed(bars), "研究", "平台突破"))
+
     def test_three_playbooks_and_their_similar_36_rules_have_distinct_boundaries(self):
         def replay(prices, size):
             bars = candles(len(prices))
