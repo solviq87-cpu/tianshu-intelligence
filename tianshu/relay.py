@@ -19,7 +19,7 @@ from .auction import _JUNK
 from .daily_patterns import _bars, _count, _fmt, _number, _positive
 from .frontier import _SCAN, _bins, _predict_scan
 from .pool_filters import _board, _relay_conflict
-from .pool_receipt import identities, market_receipt, sequence, sector_roles
+from .pool_receipt import closing_float_cap, identities, market_receipt, sequence, sector_roles
 from .wash import _rounded
 
 
@@ -224,7 +224,7 @@ def _window(run, row, history):
     return bars
 
 
-def _receipts(run, p, rows, seals, session, histories):
+def _receipts(run, p, rows, seals, session, histories, scan_at):
     records = sequence(p["boards"])
     if records is None:
         return None
@@ -272,7 +272,7 @@ def _receipts(run, p, rows, seals, session, histories):
         result[key] = dict(item, seal=_positive(row["price"]) * board["seal_shares"],
                           first_at=board["first_at"], breaks=board["breaks"], amount=amount,
                           turnover=_number(row.get("turnover")), main_pct=share, main_inflow_cny=flow,
-                          cap=_positive((row.get("bar") or {}).get("float_cap_cny")),
+                          cap=closing_float_cap(run, row, scan_at),
                           blocked=observed["status"] == "风险拦截" or row["status"] == "blocked")
     _check(all(tape[k]["relay"]["sector_streak"] == heights[b["sector"]] for k, b in result.items()),
            "接力板块梯队与同批全量封板名单不符")
@@ -290,7 +290,7 @@ def prepare_relay(run, packet, *, session, histories):
     if not source:
         return dict(reason="缺当日完整市场覆盖或收盘封板原序")
     p, rows, seals = source
-    boards = _receipts(run, p, rows, seals, session, histories)
+    boards = _receipts(run, p, rows, seals, session, histories, parse_timestamp(packet["source_time"]))
     if boards is None:
         return dict(reason="缺同批收盘封板、梯队、有效归属或资金原件")
     roles, leaders, themes = _themes(boards)

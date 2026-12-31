@@ -87,6 +87,23 @@ def _pattern_values(ev, bar=None, amount=None):
     return values
 
 
+def _closing_caps(rows, evidence):
+    # _pattern_values has reconciled both values. Retain the first point at
+    # which an equal receipt was actually available, even on historical replay.
+    caps = {}
+    for row in rows:
+        stock = evidence[row["entity_id"]]
+        key = row["snapshot_id"]
+        for packet in (stock.get("bar"), stock.get("measurements", {}).get("float_cap_cny")):
+            if not packet or "float_cap_cny" not in packet["payload"]:
+                continue
+            p = packet["payload"]
+            stamp = max(map(parse_timestamp, (packet["source_time"], packet["received_time"], p["known_at"])))
+            if key not in caps or stamp < caps[key][0]:
+                caps[key] = stamp, p["float_cap_cny"]
+    return caps
+
+
 def _closing_facts(market, evidence, run):
     """Compare the same closing facts, never an earlier intraday observation."""
     facts, inputs = {}, {}
@@ -830,7 +847,10 @@ def capture_pools(con, run_id, run, session, instant):
                             fact["zt_pct"] = model["predicted_pct"]
                             fact["reasons"].append(f"同日模型封板频率 {fact['zt_pct']}%，仅作同连涨天数排序")
         scored = run | {"rows": rows}
-        relay = prepare_relay(scored, source["relay"], session=session, histories=histories) if "relay" in source else None
+        scope = scored
+        if "auction" in source or "relay" in source:
+            scope = scored | {"_closing_caps": _closing_caps(rows, evidence)}
+        relay = prepare_relay(scope, source["relay"], session=session, histories=histories) if "relay" in source else None
         ranks.finish(scored, relay)
         wash, annotations, journal = wash_pool_projection(
             scored, source.get("wash_pool"), member=_member, samples=samples,
@@ -841,7 +861,7 @@ def capture_pools(con, run_id, run, session, instant):
             stops = unresolved_stops(con, run, cutoff)
             holds = event_holds(con, run["as_of"], decision_run_id=run_id)
         pools, guarded = project_pools(
-            scored, session=session, relay_reviews=receipts, market=source, stops=stops, holds=holds,
+            scope, session=session, relay_reviews=receipts, market=source, stops=stops, holds=holds,
             wash=(wash, annotations), prepared_relay=relay, quant_priors=quant_priors,
             frontier=frontier, histories=histories, with_guards=True,
             previous_day=_prior_day(con, run, source.get("shortline")))

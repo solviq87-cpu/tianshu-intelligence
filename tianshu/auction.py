@@ -17,7 +17,8 @@ from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA
 from .facts import _check, _previous, _text
 from .daily_patterns import _bars, _count, _number, _positive
-from .pool_receipt import identities, market_receipt, missing, projection, reviewed_members, sequence, sector_roles as _roles
+from .pool_receipt import (closing_float_cap, identities, market_receipt, missing, projection,
+                           reviewed_members, sequence, sector_roles as _roles)
 from .wash import _profile, _rounded, _volumes
 
 
@@ -334,7 +335,7 @@ def _resonance(run, p, rows, boards, strong, roles, histories, stamp):
         row = rows[key]
         if key not in boards or warning_name(key, row["name"]) or _JUNK.search(row["name"]):
             continue
-        cap = _positive((row.get("bar") or {}).get("float_cap_cny"))
+        cap = closing_float_cap(run, row, source)
         if _need(cap, "缺收盘流通市值") < 4_000_000_000:
             continue
         rank, proof = sectors[row["sector"]]
