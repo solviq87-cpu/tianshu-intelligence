@@ -49,6 +49,8 @@ function renderTracking(area,data){
       ${pos?.unmatched_name?`<p>原持仓名称为「${esc(pos.unmatched_name)}」，暂停估值。核实后请重新申报持仓。</p>`:""}
       ${watch?.basis_change?`<p class="warning">${esc(watch.basis_change)} 起价格口径待核，暂停价格提醒。请按最新收盘记录重新设置提醒价。</p>`:""}
       ${pos?.basis_change?`<p class="warning">${esc(pos.basis_change)} 起暂停估值。请核对权益变动，按最新收盘记录重新申报数量、成本及可卖量。</p>`:""}
+      ${entry.watch_risks?.length?`<p class="warning">自选风险 · ${esc(entry.watch_risks.join(" · "))}
+        <small>核对时点 ${esc(stamp(entry.watch_checked_at))}</small></p>`:""}
       ${current(entry)}
       <p>${esc(entry.trade_date)} · ${mode(batch)}　收盘 ${cash(entry.price)}</p>
       <p>原判 ${badge(entry.status)} ${entry.expired?" · 已过期":""}</p>
@@ -77,5 +79,5 @@ function renderTracking(area,data){
     const [batch,row]=locateSignal(item.mode,item.signal_id);
     if(row)openStock(batch,row,item.kind==="event"?4:1);
   };
-  if(intraday?.live)return 5000;
+  if(intraday?.live||items.some(entry=>entry.watch_risks?.length))return 5000;
 }

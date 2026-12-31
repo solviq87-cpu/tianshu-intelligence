@@ -37,12 +37,12 @@ def _low_open(quote, recorded, cutoff):
         return False
 
 
-def _warnings(quote, session, position, now):
-    """A verified holding can have known risks even without an exact quantity."""
+def _warnings(quote, session, declaration, now):
+    """Risk evidence must belong to the current declaration, watch or holding."""
     day, phase = session["trade_date"], session.get("phase")
     try:
         cutoff, checked = (parse_timestamp(session[k]) for k in ("as_of", "checked_at"))
-        effective, known, recorded = (parse_timestamp(position[k]) for k in ("effective_at", "known_at", "recorded_at"))
+        effective, known, recorded = (parse_timestamp(declaration[k]) for k in ("effective_at", "known_at", "recorded_at"))
         if not (effective <= known <= recorded <= cutoff <= checked <= now and _day(cutoff) == day
                 and market_phase(cutoff) == phase == market_phase(now)):
             return
@@ -78,7 +78,7 @@ def _selection_warning(quote, session, recorded, cutoff, checked, now):
     signal = max((s for s in quote.get("intraday_signals") or () if isinstance(s, dict) and s.get("signal_id") == key
                   and s.get("phase") == phase and _natural(s.get("version")) and s["version"]),
                  key=lambda s: s["version"], default=None)
-    withdrawn = None
+    warning = None
     if signal:
         try:
             first, at, end = (parse_timestamp(signal[k]) for k in ("first_at", "known_at", "expires_at"))
@@ -89,7 +89,9 @@ def _selection_warning(quote, session, recorded, cutoff, checked, now):
                 if signal["formal"] is False and signal["state"] == "风险撤回":
                     return "盘中信号因风险撤回"
                 if signal["formal"] is False and signal["state"] == "已撤回":
-                    withdrawn = "盘中信号已撤回"
+                    warning = "盘中信号已撤回"
+                if signal["formal"] is False and signal["state"] == "暂停待核" and not quote.get("risk_stop"):
+                    warning = "盘中信号暂停待核"
         except (KeyError, TypeError, ValueError):
             pass
 
@@ -111,7 +113,7 @@ def _selection_warning(quote, session, recorded, cutoff, checked, now):
                     return "盘中筛选风险拦截"
             except (IndexError, KeyError, TypeError, ValueError):
                 continue
-    return withdrawn
+    return warning
 
 
 def _reading(row, item, session, readings, now):
@@ -180,6 +182,32 @@ def _reading(row, item, session, readings, now):
     return "基础观察，未达即时要求"
 
 
+def _quotes(session):
+    quotes = defaultdict(list)
+    for row in (session or {}).get("rows", []):
+        quotes[row["entity_id"]].append(row)
+    return quotes
+
+
+def watch_warnings(items, session, holdings, now):
+    """Show a verified risk once per stock, without inferring a position."""
+    if (not session or session.get("unavailable") or session.get("mode") != "intraday"
+            or session.get("trade_date") != _day(now)):
+        return
+    shown = {row["signal_id"]: row["risks"] for row in holdings}
+    quotes = _quotes(session)
+    for item in items:
+        watch = item.get("watch")
+        if item["mode"] != "daily" or not watch or not watch.get("active") or watch.get("unmatched_name"):
+            continue
+        rows = quotes[item["entity_id"]]
+        if len(rows) != 1 or rows[0].get("name") != item["name"]:
+            continue
+        risks = [r for r in _warnings(rows[0], session, watch, now) if r not in shown.get(item["signal_id"], ())]
+        if risks:
+            yield item, risks
+
+
 def holding_view(items, session, now):
     """Only a complete set of held quantities and valid prices has weights.
 
@@ -189,9 +217,7 @@ def holding_view(items, session, now):
     if now.utcoffset() is None:
         raise ValueError("持仓估值须使用带时区的本机时刻")
     day = _day(now)
-    quotes = defaultdict(list)
-    for row in (session or {}).get("rows", []):
-        quotes[row["entity_id"]].append(row)
+    quotes = _quotes(session)
     rows, inputs, seen = [], [], set()
     for item in items:
         position = item.get("position")

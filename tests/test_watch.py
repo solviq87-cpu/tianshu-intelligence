@@ -61,6 +61,70 @@ class WatchTests(TestCase):
         del change["position"]
         save_tracking(self.db, change, self.now)
 
+    def test_low_open_is_visible_once_until_watch_removed_or_access_expires(self):
+        warning = "实际撮合低于当日适用前收"
+        joint = public_tracking(self.db, self.now, False)
+        self.assertEqual(joint["intraday"]["rows"][0]["risks"].count(warning), 1)
+        self.assertNotIn("watch_risks", joint["items"][0])
+
+        db = self.db.with_name("watch.sqlite")
+        run = sample(code=A[-6:], price=100)
+        run["rows"][0]["name"] = self.change["name"]
+        prior = datetime.fromisoformat(run["as_of"])
+        save(db, run, prior)
+        declaration = dict(self.change)
+        del declaration["position"]
+        save_tracking(db, declaration, prior)
+        end = self.now + timedelta(milliseconds=120)
+        ingest_session(db, self.snapshot, self.permit | {"valid_until": end.isoformat()}, self.now)
+        result = public_tracking(db, self.now, False)
+        item, = result["items"]
+        self.assertEqual(result["refresh_after_ms"], 120)
+        self.assertEqual(item["watch_risks"], [warning])
+        self.assertEqual(item["watch_checked_at"], self.now.isoformat())
+        self.assertNotIn("intraday", result)
+        self.assertTrue(all(item[k] is None for k in ("position", "market_value", "pnl", "weight_pct")))
+        restored = db.with_name("restored.sqlite")
+        backup(db, restored)
+        expired = public_tracking(restored, end, False)
+        self.assertNotIn("watch_risks", expired["items"][0])
+        self.assertNotIn("refresh_after_ms", expired)
+        declaration.update(change_id="cancel", known_at=self.now.isoformat(),
+                           watch=dict(active=False, above=None, below=None))
+        save_tracking(db, declaration, self.now)
+        self.assertEqual(public_tracking(db, self.now, False)["items"], [])
+
+    def test_watch_follows_the_same_local_signal_from_pause_to_sector_withdrawal(self):
+        from tests.test_session_signals import confirmed, history, pending, repeat
+        from tianshu.archive import list_runs
+
+        db = self.db.with_name("selection.sqlite")
+        history(db)
+        data, permit, now = confirmed()
+        original = list_runs(db, now)[0]
+        declaration = tracking_fixture(original)
+        del declaration["position"]
+        save_tracking(db, declaration, datetime.fromisoformat(original["as_of"]))
+        ingest_session(db, data, permit, now)
+        first, = pending(db, now)
+        self.assertNotIn("watch_risks", public_tracking(db, now, False)["items"][0])
+        for clock, state, change, warning in (
+                ("10:00:01", "暂停待核", "暂停待核", "盘中信号暂停待核"),
+                ("10:00:02", "待审核", "风险撤回", "盘中信号因风险撤回")):
+            updated, later = repeat(data, clock)
+            payload = updated["screen"]["payload"]
+            if change == "暂停待核":
+                payload.pop("confirmation")
+            else:
+                payload["confirmation"]["securities"][A]["sector_risk"]["blocked"] = True
+            ingest_session(db, updated, permit, later)
+            latest = pending(db, later)[0]
+            self.assertEqual((latest["signal_id"], latest["state"], latest["change"]),
+                             (first["signal_id"], state, change))
+            item, = public_tracking(db, later, False)["items"]
+            self.assertEqual(item["watch_risks"], [warning])
+            self.assertEqual(item["price"], original["rows"][0]["price"])
+
     def test_unmeasured_chatter_and_batch_switch_do_not_rearm_one_direction(self):
         for price in (107, 108, 107, 108):
             self.step(price)
