@@ -304,7 +304,8 @@ def reconcile_preseal(con, run, packet, *, available):
             quote.pop("observation_id")
         _check(index < len(shots) and shots[index] == dict(captured_at=p["captured_at"], quotes=p["quotes"]),
                "前哨收盘快照与原盘中时点或量价不符")
-        verified.append(dict(at=p["captured_at"], events=screen["preseal_events"], opening=origin,
+        verified.append(dict(at=p["captured_at"], checked_at=screen["checked_at"],
+                             events=screen["preseal_events"], opening=origin,
                              veto=screen.get("veto", {}), entries=screen["entries"]))
     _check(shots is None or len(verified) == len(shots), "不可在本机前哨留档之后追加未验证的快照")
     return tuple(verified)

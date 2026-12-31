@@ -116,7 +116,7 @@ function renderReview(area,reviews){
         ${t.risk_stop?`<p class="warning">${esc(t.risk_stop.reasons.join(" · "))} · 已知于 ${esc(stamp(t.risk_stop.known_at))}，收盘仍未解除。</p>`:""}
         ${t.limit_state?`<p>${esc(t.limit_state)}${t.unsealed_strong?" · 未涨停强势股":""}${t.comparison?" · "+esc(t.comparison):""}</p>`:""}
         ${t.board?`<p>首封 ${esc(clock(t.board.first_at))} · 末封 ${esc(clock(t.board.last_at))} · 开板 ${t.board.breaks} 次 · 收盘封单 ${t.board.seal_shares} 股</p>`:""}
-        ${(t.screens||[]).map(s=>`<p>${esc(s.name)} · ${esc(s.phase)}　首次 ${esc(clock(s.first_at))}
+        ${(t.screens||[]).map(s=>`<p>${esc(s.name)} · ${esc(s.phase)}　首次${screenTime(s.first_at,s.first_checked_at)}
           按 ${price(s.first_price)} 元筛出${s.first_source_time?" · 源时 "+esc(clock(s.first_source_time)):""} · 筛选留档状态 ${esc(s.state)}</p>
           ${(t.intraday_signals||[]).some(e=>e.phase===s.phase&&e.name===s.name&&e.first_price===s.first_price&&e.first_source_time===s.first_source_time)?"":followPrice(s)}`).join("")}
         ${(t.intraday_signals||[]).map(s=>`<p>盘中信号 ${esc(s.signal_id.slice(0,10))} · 第 ${s.version} 版 · ${esc(s.state)}
