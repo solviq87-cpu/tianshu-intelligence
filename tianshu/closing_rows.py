@@ -1,6 +1,7 @@
 """Licensed closing replies on the existing Reader, scheduler and v0 contracts."""
 
 from datetime import time
+from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
 
@@ -8,7 +9,7 @@ from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import (CHINA, SSE_COLUMNS, _exchange_close, _in_units, _price, _reported_number,
                                 daily_measures, normalized_id)
 from .auto_close import EvidenceConflict
-from .collection_state import RequestPending, decode
+from .collection_state import TQ_MORE, RequestPending, decode
 from .market import check_exact_amount
 from .facts import _canonical, _check, _fingerprint, _text, _utc, traded_scope
 from .pipeline import _evidence_sources, _proof
@@ -355,6 +356,109 @@ def raw_daily_snapshot(reader, snapshot, at, quotes):
     return snapshot
 
 
+def _tq_fields(reader, entities, route):
+    """Optional same-machine rows share the TDX budget and daily receipt digest."""
+    receipts = reader.state["receipts"]
+    size = route["batch_size"]
+    stocks = sorted(k for k in entities if k.startswith(("SH:stock:", "SZ:stock:")))
+    extra = {}
+    for i in range(0, len(stocks), size):
+        group = stocks[i:i + size]
+        key = "daily-part-tq-" + _fingerprint(group)
+        if key not in receipts and "daily_inputs" in receipts:
+            continue  # Never enrich a pinned input set on restart.
+
+        def load():
+            _, raw, at, _ = reader._read_route("tq_more", "daily", {"entity_id": group}, switch=False)
+            return key, raw, at, raw
+
+        def check(raw, at):
+            result = decode(raw)["result"]
+            data = result.get("Value", result)
+            codes = {e[-6:] + "." + e[:2]: e for e in group}
+            _check(isinstance(data, dict) and data.keys() <= codes.keys(), "通达信扩展字段含批外证券")
+            for code, item in data.items():
+                _check(isinstance(item, dict) and item.keys() - {"HqDate", "ErrorId"} <= set(route["fields"])
+                       and item.get("ErrorId", "0") == "0" and item["HqDate"] == reader.day.replace("-", ""),
+                       "通达信扩展字段、行情日期或数据状态不符")
+                extra[codes[code]] = (item, at, _fingerprint({code: item}))
+
+        try:
+            reader.once(key, check, load=load, binary=True)
+        except RequestPending as delay:
+            if (not delay.limited and delay.due < parse_timestamp(reader.plan["valid_until"])
+                    and delay.due.astimezone(CHINA).date().isoformat() == reader.day):
+                raise
+            break
+        except (ConnectionError, TimeoutError):
+            # No substitute value and no switch of a successfully received price leg.
+            break
+    return extra
+
+
+def _bind_tq_fields(route, ev, publication, receipt):
+    """Only a matching final publication may promote a dated, possibly rounded display."""
+    item, received, digest = receipt
+    validate_observation(publication)
+    proof = publication["payload"]
+    scope = {k: ev[k] for k in ("entity_id", "batch_id", "trade_date")}
+    units = proof["units"]
+    _check(publication["quality"] == "available" and publication["source"] == route["source"]
+           and publication["entity_id"] == ev["entity_id"] and all(proof[k] == v for k, v in scope.items())
+           and proof.keys() == scope.keys() | {"upstream", "version", "row_sha256", "evidence_ref", "units",
+                                                "trading_scope", "value_basis"}
+           and proof["upstream"] == route["upstream"] and proof["version"] == route["version"]
+           and _text(proof["evidence_ref"]) and proof["row_sha256"] == digest
+           and proof["value_basis"] == "exact" and proof["trading_scope"] == "full_day"
+           and isinstance(units, dict) and units and units.keys() <= set(route["fields"]),
+           "通达信扩展字段缺同股、同版、全日精确值的原件依据")
+    stamp = parse_timestamp(publication["source_time"]).astimezone(CHINA)
+    known = max(received, parse_timestamp(publication["received_time"]))
+    _check(stamp.date().isoformat() == ev["trade_date"] and stamp.time() >= time(15, 30)
+           and stamp <= received and known <= parse_timestamp(ev["known_at"]),
+           "通达信扩展字段的发布、收件或判定可知时点冲突")
+    packet = dict(publication, received_time=_utc(received))
+    basis = dict(scope, upstream=route["upstream"], known_at=_utc(known), evidence_ref=_fingerprint(publication))
+    readings = ev.setdefault("measurements", {})
+    for field, unit in units.items():
+        name, expected, scale = TQ_MORE[field]
+        _check(unit == expected and isinstance(item.get(field), str), "通达信扩展字段缺少原值或单位不符")
+        raw = _reported_number(item[field])
+        if field == "fHSL":
+            _check(raw > 0, "通达信补充换手须为已证正值")
+            value = raw
+            payload = dict(basis, turnover_pct=value)
+        else:
+            cents = _in_units(raw.copy_abs(), scale * 100)
+            value = Decimal(f"{-cents if raw < 0 else cents}e-2")
+            payload = dict(basis, trading_scope=proof["trading_scope"], value_basis=proof["value_basis"])
+            payload[name] = value
+        # Keep each issuer and clock separate, even when another source
+        # supplied other pattern inputs for the same security.
+        reading = readings.setdefault(name, dict(packet, payload=payload))
+        _check(reading["payload"][name] == value, "同股补充行情与通达信原件冲突")
+
+
+def daily_inputs(reader, entities, verify):
+    """Attach verified optional TQ fields before freezing the first supplemental reply."""
+    route = reader.plan["routes"].get("tq_more")
+    if not route:
+        return reader.once("daily_inputs", verify)
+    extra = _tq_fields(reader, entities, route)
+
+    def inputs(data, at):
+        proofs = data.pop("tq_more", {})
+        _check(isinstance(proofs, dict) and proofs.keys() <= set(entities), "通达信发布原件超出已核名册")
+        result, known = verify(data, at)
+        for ev in result["snapshot"]["evidence"]:
+            entity = ev["entity_id"]
+            if entity in extra and entity in proofs:
+                _bind_tq_fields(route, ev, proofs[entity], extra[entity])
+        return result, known
+
+    return reader.once("daily_inputs", inputs)
+
+
 def _daily(reader, records, origin, dated):
 
     def inputs(data, at):
@@ -373,7 +477,7 @@ def _daily(reader, records, origin, dated):
         digest = _fingerprint([origin["evidence_ref"], data.get("publications")])
         return dict(snapshot=snapshot, quote_origin=dict(origin, evidence_ref=digest)), at
 
-    return reader.once("daily_inputs", inputs)
+    return daily_inputs(reader, records, inputs)
 
 
 def check_distinct_receipts(reader, reference):
@@ -396,7 +500,8 @@ def check_distinct_receipts(reader, reference):
         # Read only the already pinned, digest-checked file. No provider request.
         def publications(data, _at):
             refs = {normalized_id(item["payload"]["evidence_ref"])
-                    for item in data.get("publications", {}).values()}
+                    for group in ("publications", "tq_more") for item in data.get(group, {}).values()}
+            refs.update(normalized_id(item["payload"]["row_sha256"]) for item in data.get("tq_more", {}).values())
             if data.get("trading_scope"):
                 refs.add(normalized_id(data["trading_scope"]["evidence_ref"]))
             return refs

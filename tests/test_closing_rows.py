@@ -505,6 +505,93 @@ class CloseWireTests(TestCase):
         self.assertEqual(len(received), 2)
         self.assertEqual([k for k, _ in self.calls].count("daily_inputs"), 2)
 
+    def tq_more(self):
+        from tests.test_basic_quotes import loopback_tq
+        from tianshu.facts import _fingerprint
+        body, _ = self.native_day(True)
+        row, = self.snapshot["evidence"]
+        del row["turnover_pct"], row["factors"]["fundFlowScore"]
+        units = dict(Zjl_HB="wan_cny", Ltsz="yi_cny", Zsz="yi_cny", fHSL="percent")
+        self.routes["tq_more"] = dict(self.routes["daily"], format="tdx-tq-more", fields=list(units))
+        item = dict(HqDate="20260707", Zjl_HB="-10.00", Ltsz="58.10", Zsz="88.08", fHSL="2.00")
+        lines = {"609999.SH": item}
+        original = self.replies["daily_inputs"]["publications"][self.entity]
+        payload = dict(entity_id=self.entity, trade_date=DAY, batch_id=row["batch_id"], upstream="tdx",
+                       row_sha256=_fingerprint(lines), evidence_ref="unit-more", version="1.3.6",
+                       units=units, trading_scope="full_day", value_basis="exact")
+        pub = dict(original, payload=payload)
+        self.replies["daily_inputs"]["tq_more"] = {self.entity: pub}
+        received = loopback_tq(self, lambda req: body if req["method"] == "get_market_data"
+                               else dict(id=req["id"], result=dict(ErrorId="0", Value=lines)))
+        return received, item, pub
+
+    def test_tq_fields_share_daily_budget_and_bind_exact_measures_but_never_a_score(self):
+        received, _, pub = self.tq_more()
+        for key in ("daily", "tq_more"):
+            self.routes[key]["min_interval_ms"] = 500
+        self.assertEqual(self.cycle()["state"], "waiting")
+        self.at += timedelta(milliseconds=500)
+        self.snapshot["evidence"][0]["known_at"] = self.at.isoformat()
+        reference = self.replies.pop("reference")
+        self.replies["reference"] = 503
+        self.assertNotEqual(self.cycle()["state"], "new")
+        self.assertEqual(len(received), 2)
+        self.replies["reference"] = reference
+        self.at += timedelta(seconds=5)
+        self.assertEqual(self.cycle()["state"], "new")
+        self.assertEqual(self.cycle()["state"], "complete")
+        self.assertEqual(len(received), 2)
+        self.assertEqual(received[1], ("/", dict(id=2, method="get_more_info_batch", params=dict(
+            stock_list=["609999.SH"], field_list=["HqDate", "Zjl_HB", "Ltsz", "Zsz", "fHSL"], return_df=False))))
+        self.assertEqual([k for k, _ in self.calls].count("daily_inputs"), 1)
+        run, = list_runs(self.db, self.at)
+        _, snapshot = json.loads(run["frozen_inputs"])
+        ev, = snapshot["evidence"]
+        expected = dict(main_inflow_cny=-100_000, float_cap_cny=5_810_000_000, total_cap_cny=8_808_000_000)
+        for name, value in expected.items():
+            supplement = ev["measurements"][name]
+            self.assertEqual(supplement["payload"][name], value)
+            self.assertEqual(supplement["source_time"], pub["source_time"])
+        self.assertNotIn("fundFlowScore", ev["factors"])
+        view, = public_runs(self.db, self.at, False)
+        row, = view["rows"]
+        self.assertEqual((row["turnover"], row["status"]), ("2.00", "observe"))
+        self.assertEqual(row["measurements"]["main_inflow_cny"]["value"], "-100000.00")
+        self.assertIn("资金强度", "".join(row["reasons"]))
+        self.assertNotIn(pub["payload"]["row_sha256"], json.dumps(view))
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_tq_fields_cannot_borrow_day_bar_time_units_or_unsupported_permissions(self):
+        received, item, pub = self.tq_more()
+        route = self.routes["tq_more"]
+        for invalid in (dict(fields=["Zjl"]), dict(fields=["SafeValue"]), dict(version="1.3.7"),
+                        dict(batch_size=101), dict(daily_limit=13), dict(url=self.url+"wrong")):
+            with patch.dict(route, invalid), self.assertRaises(ValueError):
+                validate(self.plan)
+        proof = pub["payload"]
+        for i, (target, change) in enumerate((
+                (pub, dict(source_time=DAY+"T15:00:00+08:00")), (proof, dict(units={"Zjl_HB": "CNY"})),
+                (proof, dict(value_basis="rounded")), (proof, dict(row_sha256="0"*64)),
+                (proof, dict(batch_id="another")), (item, dict(HqDate="20260706")), (item, dict(Zjl="5")))):
+            self.db = self.db.with_name(f"wrong-{i}.sqlite")
+            with self.subTest(change=change), patch.dict(target, change):
+                self.assertEqual(self.cycle()["state"], "rejected")
+                self.assertFalse(self.db.exists())
+        received.clear()
+        for name in ("quota", "no-proof"):
+            self.db = self.db.with_name(name+".sqlite")
+            if name == "quota":
+                route["daily_limit"] = self.routes["daily"]["daily_limit"] = 1
+            else:
+                route["daily_limit"] = self.routes["daily"]["daily_limit"] = 2
+                del self.replies["daily_inputs"]["tq_more"]
+            self.assertEqual(self.cycle()["state"], "new")
+            run, = list_runs(self.db, self.at)
+            self.assertIsNone(run["rows"][0]["turnover"])
+            self.assertNotIn("measurements", json.loads(run["frozen_inputs"])[1]["evidence"][0])
+        self.assertEqual([r[1]["method"] for r in received],
+                         ["get_market_data", "get_market_data", "get_more_info_batch"])
+
     def test_quote_cannot_reuse_the_fallback_exchange_receipt(self):
         self.use_exchange_check()
         self.routes["reference_fallback"] = dict(self.routes["reference"], url=self.url+"reference_fallback")
