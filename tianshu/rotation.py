@@ -387,7 +387,11 @@ def _leadership(sector, old, ready, comparable, moves, strength, flow):
     if net is None:
         sector["leadership_basis"] = "缺板块同口径非估算净流，成交额不能替代"
         return
+    # A comparable disclosed flow does not resolve yesterday's conflicting
+    # leadership evidence. Today can still qualify on its own observations.
     last = old["sector"] if sector["flow_change_cny"] is not None else {}
+    if last.get("mainline_conflict"):
+        last = {}
     if (last.get("leadership") == "active"
             and net < 0 and strength < 0 and middle < 0 and sector["sealed"] < last["sealed"]):
         sector.update(leadership="fading", leadership_basis="前期强势，今日跑输市场、中位数转负、封板减少且净流转负")
@@ -471,7 +475,8 @@ def _sectors(run, view, rows, evidence, day, prior):
         point = dict(trade_date=run["trade_date"], count=sector["count"], size=sector["size"],
                      effective_at=at, relative_pct=sector["relative_pct"], volume=sector["volume"],
                      amount_cny=sector["amount_cny"], sealed=sector["sealed"],
-                     leadership=sector["leadership"], net_cny=sector["net_cny"], breadth_pct=sector["breadth_pct"])
+                     leadership=None if sector["mainline_conflict"] else sector["leadership"],
+                     net_cny=sector["net_cny"], breadth_pct=sector["breadth_pct"])
         track = old.get("track", [])
         track.append(point)
         result[key] = dict(ids=ids, strength=strength, track=track, sector=sector, ready=ready,

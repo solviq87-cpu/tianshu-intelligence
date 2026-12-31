@@ -368,6 +368,42 @@ class RotationTests(TestCase):
         self.assertTrue(any("退潮" in reason for reason in displayed["sector_warnings"]))
         self.assertTrue(any("掉队" in reason for reason in displayed["sector_warnings"]))
 
+    def test_disputed_previous_mainline_cannot_extend_a_run_or_prove_a_retreat(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tianshu.archive import save
+        from tianshu.chart_reader import read_chart
+        from tianshu.review import public_reviews
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        for retreat in (False, True):
+            with self.subTest(retreat=retreat):
+                db = folder / f"conflict-{retreat}.sqlite"
+                current, previous = linkage_fixture(fading=retreat)
+                previous["rotation_evidence"]["memberships"][0]["mainline"] = dict(
+                    state="fading", basis="与合成收盘结果相反")
+                for item in (previous, current):
+                    run = analyzed_linkage(item, daily=True)
+                    now = datetime.fromisoformat(run["as_of"])
+                    save(db, run, now)
+                latest, older = public_reviews(db, now, False)
+                prior = concept(older["linkage"])
+                self.assertTrue(prior["mainline_conflict"])
+                self.assertEqual(prior["leadership"], "active")
+                self.assertEqual(older["linkage"]["focus"], [])
+                row = run["rows"][0]
+                chart = read_chart(db, now, False, row["signal_id"], row["snapshot_id"], sectors=True)
+                self.assertIsNone(concept(chart)["track"][0]["leadership"])
+                for view in (chart, latest["linkage"]):
+                    group = concept(view)
+                    self.assertEqual(group["flow_change_cny"], "-5000" if retreat else "2000")
+                    self.assertEqual(group["leadership"], None if retreat else "active")
+                    self.assertEqual(group["leading_days"], None if retreat else 1)
+                    self.assertEqual(view["focus"], [] if retreat else [A, B, C])
+                if retreat:
+                    leader = next(r for r in latest["rows"] if r["entity_id"] == A)
+                    self.assertFalse(any("退潮" in reason for reason in leader["sector_warnings"]))
+                    self.assertTrue(any("掉队" in reason for reason in leader["sector_warnings"]))
+
     def test_same_close_without_prefilled_labels_has_a_ladder_and_independent_money(self):
         current, previous = linkage_fixture()
         before = deepcopy((current, previous))
