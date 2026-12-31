@@ -741,6 +741,9 @@ class Reader:
 
     def once(self, kind, verify, *, with_route=False, load=None, binary=False):
         """Keep an accepted leg across retries, including the first local receipt."""
+        if kind == "daily_inputs" and getattr(self, "close_stage", None) == "daily":
+            self.close_stage = "daily_inputs"
+
         def check(value, received, selected):
             if with_route:
                 _check(selected in (kind, kind + "_fallback"), "日线原件路径不符")

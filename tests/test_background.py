@@ -184,6 +184,34 @@ class BackgroundTests(TestCase):
         self.assertEqual([json.loads(item.args[0])["close"]["state"] for item in output.call_args_list],
                          ["rejected", "new"])
 
+    def test_status_follows_missing_close_inputs_and_clears_on_completion(self):
+        replies, calls, states, stop = {}, [], [], Event()
+        url = self.enterContext(feeds(replies, calls))
+        plan, packets, self.at = inputs(url)
+        keys = ("context", "daily", "reference")
+        replies.update(dict.fromkeys(keys, 503))
+
+        def advance(seconds):
+            current = schedule_status(self.db)
+            self.assertNotIn("private-", json.dumps(current))
+            self.assertNotIn(url, json.dumps(current))
+            job = current["jobs"]["close"]
+            if len(states) == len(keys):
+                self.assertEqual(job["state"], "new")
+                self.assertNotIn("stage", job)
+                stop.set()
+                return
+            key = keys[len(states)]
+            self.assertEqual((job["state"], job["stage"]), ("unavailable", key))
+            states.append(job["stage"])
+            replies[key] = packets[key]
+            self.at += timedelta(seconds=seconds)
+
+        with patch.object(stop, "wait", advance):
+            run(self.db, plan, stop=stop, clock=lambda: self.at)
+        self.assertEqual(states, list(keys))
+        self.assertEqual([key for key, _ in calls], [k for k in keys for _ in range(2)])
+
     def test_waiting_and_space_shortage_expose_the_actual_pause(self):
         states, stop = [], Event()
 

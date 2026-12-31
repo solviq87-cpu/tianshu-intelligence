@@ -13,6 +13,15 @@ _STATES = {"closed", "waiting", "conflict", "timeout", "rate_limit", "unavailabl
            "rejected", "prepared", "observed", "partial", "new", "resume", "complete", "events"}
 
 
+def _job_status(key, job):
+    """Old receipts have no stage. Never expose provider details or exception text."""
+    result = dict(state=job["state"], at=_utc(job["at"]))
+    if key == "close" and job.get("stage") in ("context", "archive", "daily", "daily_inputs",
+                                                "reference", "decision"):
+        result["stage"] = job["stage"]
+    return result
+
+
 def _file(db, kind):
     return runtime(db, create=False) / (db.name + "." + kind)
 
@@ -66,7 +75,7 @@ def schedule_status(db):
         for key in _JOBS:
             job = record["jobs"].get(key)
             if job and job["state"] in _STATES:
-                jobs[key] = dict(state=job["state"], at=_utc(job["at"]))
+                jobs[key] = _job_status(key, job)
         wake = record.get("next_at")
         condition = record.get("condition")
         return dict(state=state, jobs=jobs, checked_at=_utc(record["checked_at"]),
@@ -116,7 +125,7 @@ class Worker:
         for key in _JOBS:
             if key in result:
                 job = result[key]
-                self.record["jobs"][key] = dict(state=job["state"], at=job["at"])
+                self.record["jobs"][key] = _job_status(key, job)
         self.record.update(checked_at=_utc(now), condition=result.get("state"))
         self._save("running", _utc(wake))
 
