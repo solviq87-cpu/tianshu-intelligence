@@ -456,10 +456,10 @@ def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at
         if (verified_at > through or not stocks[entity][0] or stocks[entity][0] != row.get("name")
                 or mode == "daily" and (not until or _utc(until) <= access)):
             break
-        # An undisclosed jump in the same factor series invalidates this
-        # link even when the two rounded reference prices happen to match.
+        # Pool bars are unadjusted. A declared action or an unexplained
+        # factor jump starts a new window even when rounded prices match.
         previous_adj = stocks[entity][2]
-        if adj and adj["action"] == "none" and basis_changed(adj, previous_adj):
+        if basis_changed(adj, previous_adj):
             break
         if samples is not None and len(samples) < 61:
             samples.append(study or (None, {}))
@@ -672,7 +672,7 @@ def capture_pools(con, run_id, run, session, instant):
                 details[-1]["extended"] = extended
             if len(window) >= 21 or "adjustment" in row:
                 if len(window) < 21:
-                    observed = dict(reason="同股连续日线不足 21 个交易日。")
+                    observed = dict(reason="同股同口径连续日线不足 21 个交易日。")
                 elif None in bases or len(set(bases)) != 1:
                     observed = dict(reason="量价来源或复权依据不齐、口径变化或存在权益事件，暂停比较。")
                 else:

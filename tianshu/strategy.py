@@ -201,7 +201,12 @@ def _assess(key, pct, turnover, factors, environment, *, amount_cny, volume_rati
                           if field != "turnoverQualityScore" or field in values]
                 if gaps is not None and labels:
                     gaps.append(name + "因子缺失或无效（" + "、".join(labels) + "）")
-                continue
+                # The two measured momentum conditions alone can reach the
+                # original threshold. Never impute turnover or discard a bad
+                # direct score. Keep this evidence outside the ensemble.
+                if labels or family != "momentum" or turnover is not None or gaps is None:
+                    continue
+                rules = [rule for rule in rules if rule[0] != "turnoverQualityScore"]
             score = 0
             reasons = []
             for field, label, limit, points in rules:
@@ -215,6 +220,11 @@ def _assess(key, pct, turnover, factors, environment, *, amount_cny, volume_rati
                     display = ("略低于" if value < limit else "略高于") + str(limit)
                 reasons.append(f"{label} {display} 分{origins.get(field, '')}，要求 {op} {limit} 分")
             hit = score >= threshold
+            if missing:
+                if hit:
+                    gaps.append(f"{name}独立命中，已核 {score} 分，门槛 {threshold} 分。"
+                                + "。".join(reasons) + "。换手质量缺证，不计入组合")
+                continue
             evidence.append(dict(name=name, hit=hit, score=score, threshold=threshold, reasons=reasons))
             if multipliers is not None:
                 # Cap before the market adjustment, round only after applying it.

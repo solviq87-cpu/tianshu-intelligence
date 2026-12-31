@@ -102,6 +102,37 @@ class PipelineTests(unittest.TestCase):
             context.prec = 3
             self.assertEqual(self.rows(self.data)[entity], original)
 
+    def test_missing_turnover_preserves_only_a_proven_momentum_hit(self):
+        # The original +2% case earns 30 + 20 before any turnover points.
+        stock = self.data["evidence"][0]
+        entity = stock["entity_id"]
+        quote = self.data["observations"][0]["payload"]
+        del stock["turnover_pct"]
+        for prior, close, proven in ((100, 102, True), (60, 61, True),
+                                     (Decimal("60.01"), Decimal("61.01"), False)):
+            with self.subTest(prior=prior):
+                self.ref["reference_closes"][entity] = quote["reference_close_cny"] = prior
+                self.ref["closes"][entity] = quote["close_cny_unadjusted"] = close
+                row = self.rows(self.data)[entity]
+                self.assertEqual(row["status"], "observe")
+                self.assertIsNone(row["turnover"])
+                self.assertNotIn("动量", [r["name"] for r in row["rules"]])
+                self.assertEqual("动量独立命中" in "".join(row["reasons"]), proven)
+                if proven:
+                    reason = next(r for r in row["reasons"] if "动量独立命中" in r)
+                    for label in ("已核 50 分", "动量强度", "收盘强度", "换手质量缺证", "不计入组合"):
+                        self.assertIn(label, reason)
+
+        self.ref["closes"][entity] = quote["close_cny_unadjusted"] = 62
+        stock["factors"] = {"riskScore": 85}
+        row = self.rows(self.data)[entity]
+        self.assertEqual((row["status"], row["rules"]), ("blocked", []))
+        self.assertIn("动量独立命中", "".join(row["reasons"]))
+        for key, value in (("momentumScore", 0), ("closeStrengthScore", False),
+                           ("turnoverQualityScore", None)):
+            stock["factors"] = {key: value}
+            self.assertNotIn("动量独立命中", "".join(self.rows(self.data)[entity]["reasons"]))
+
     def test_conflicting_or_future_evidence_rejects_whole_batch(self):
         late = (self.now + timedelta(seconds=1)).isoformat()
         for path, patch in [
