@@ -698,6 +698,31 @@ class SessionSignalTests(TestCase):
         with self.assertRaises(ValueError):
             backup(self.db, self.db.with_name("invalid.db"))
 
+    def test_late_morning_dip_only_withdraws_its_original_window(self):
+        for stamp, price, lost in (("10:00:01", "9.8", True), ("10:00:01", "9.9", False),
+                                   ("10:00:06", "9.8", False), ("13:00:00", "9.8", False)):
+            with self.subTest(stamp=stamp, price=price):
+                db = self.db.with_name(stamp.replace(":", "") + price + ".db")
+                shutil.copyfile(self.base, db)
+                data, grant, now = confirmed(reentry=True)
+                grant["signal_policy"]["levels"]["momentum"][A].update(
+                    price_cny=10, invalid_below_cny=Decimal("9.9"))
+                ingest_session(db, data, grant, now)
+                original, = pending(db, now)
+                late, at = tick(data, "13:00:01", Decimal("10.4"))
+                late["observations"].append(dict(observed(stamp, value=Decimal(price)), received_time=ts("13:00:01")))
+                grant["calendar"]["phase"] = "下午连续竞价"
+                ingest_session(db, late, grant, at)
+                row = public_session(db, at, False)["rows"][0]
+                signal, = row["intraday_signals"]
+                self.assertEqual((row["price"], row["formal"], signal["signal_id"]), ("10.4", False, original["signal_id"]))
+                self.assertEqual(signal["state"], "已撤回" if lost else "已过期")
+                if lost:
+                    event, = signal["changes"]
+                    self.assertEqual((event["source_time"], datetime.fromisoformat(event["known_at"])), (ts(stamp), at))
+                end = save_close(db)
+                self.assertEqual(pending(db, end)[0]["change"], "收盘撤回" if lost else "收盘确认")
+
     def test_expiry_does_not_hide_late_conflicting_receipts_from_closing_review(self):
         # Synthetic timeline. A discrepancy in a peer at the ranking instant
         # invalidates the same evidence as one in the candidate itself.

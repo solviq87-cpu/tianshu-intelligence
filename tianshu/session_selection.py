@@ -621,22 +621,40 @@ def update_signals(con, snapshot, permit, view, screen, now, digest):
             if _actionable(prior, now):
                 revise_session(con, now, prior, "review", origin, "暂停待核", ["批次或交易阶段已切换"],
                                until=permit["valid_until"])
-            continue
+                continue
+            # A receipt can cross lunch or the closing boundary. Only a loss
+            # inside the original window can still restrict that same batch.
+            if prior["batch_id"] != batch or prior["status"] != "有效":
+                continue
+            # Avoid revalidating a whole earlier scan at every afternoon tick.
+            floor = Decimal(first["decision"]["invalid_below_cny"])
+            start, end = map(parse_timestamp, (prior["source_time"], prior["expires_at"]))
+            if not any((p := tick["payload"]) and p["phase"] == first["phase"]
+                       and p["kind"] in ("trade", "matched") and p["price_cny_unadjusted"] < floor
+                       and start <= parse_timestamp(tick["source_time"]) < end for tick in active[entity]):
+                continue
         if prior["status"] != "有效" and not prior.get("reset_at"):
             continue
-        resets[entity], broken = _crossed(prior, active[entity], permit, now, con, scans)
+        dips, broken = _crossed(prior, active[entity], permit, now, con, scans)
+        if same:
+            resets[entity] = dips
         if _actionable(prior, now):
             original = prior["origin"]["capture"]
             if original not in revised:
                 revised[original] = _changed_scan(signal_scan(con, prior, scans), snapshot, permit, now)
             broken |= revised[original]
-        if resets[entity] and prior["status"] == "有效":
-            reset = resets[entity][0]
+        if dips and prior["status"] == "有效":
+            reset = dips[0]
+            if not same and parse_timestamp(reset["source_time"]) >= parse_timestamp(prior["expires_at"]):
+                continue
             level = first["decision"]["invalid_below_cny"]
-            stamp = reset["source_time"] if not broken and row["timely"] and not row["reasons"] else None
+            allow_reset = same and not broken and row["timely"] and not row["reasons"]
             revise_session(con, now, prior, "withdrawal", origin, "已撤回",
-                           [f"实报低于原失效价 {level} 元"], price=reset["price"], reset_at=stamp,
+                           [f"实报低于原失效价 {level} 元"], price=reset["price"], source_time=reset["source_time"],
+                           reset_at=reset["source_time"] if allow_reset else None,
                            trigger_id=prior.get("trigger_id"), until=permit["valid_until"])
+            continue
+        if not same:
             continue
         roster = view["coverage"]["market"]
         complete = roster and roster["valid"] and not roster["absent"] and not roster["outside"]
