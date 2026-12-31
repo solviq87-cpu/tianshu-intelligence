@@ -488,6 +488,8 @@ class PoolInputTests(TestCase):
     def test_trend_borrows_only_the_same_verified_three_day_scan_window(self):
         days = [DAY]
         partial = self.db.with_name("no-amount.sqlite")
+        daily = self.db.with_name("funds.sqlite")
+        gap = self.db.with_name("funds-gap.sqlite")
         for _ in range(94):
             days.insert(0, _previous(days[0]))
         for day in days:
@@ -497,13 +499,18 @@ class PoolInputTests(TestCase):
             bar = stock["bar"]["payload"]
             bar.update(high=Decimal("10.04"), low=Decimal("9.96"))
             if day != DAY:
-                if day == days[-3]:
-                    backup(self.db, partial)
-                    del stock["amount"]
-                    save(partial, analyze(data, ref, NOW, permit, db=partial), NOW)
-                    stock["amount"] = 10_000_000
-                elif day == days[-2]:
-                    save(partial, analyze(data, ref, NOW, permit, db=partial), NOW)
+                if day in days[-3:-1]:
+                    for db in (daily, partial, gap):
+                        if day == days[-3]:
+                            backup(self.db, db)
+                        with patch.dict(stock):
+                            if db == partial and day == days[-3]:
+                                del stock["amount"]
+                            if db != gap or day != days[-2]:
+                                net = -500_000 if day == days[-3] else 100_000
+                                stock["pattern_inputs"] = stock_packet(
+                                    stock, sector=stock["sector"], values=dict(main_inflow_cny=net))
+                            save(db, analyze(data, ref, NOW, permit, db=db), NOW)
                 save(self.db, analyze(data, ref, NOW, permit, db=self.db), NOW)
         price = Decimal("10.30")
         data["observations"][0]["payload"]["close_cny_unadjusted"] = ref["closes"][entity] = price
@@ -531,6 +538,41 @@ class PoolInputTests(TestCase):
             trend = next(r for r in result["rows"][0]["patterns"] if r["name"] == "趋势轨道")
             pool = next(p for p in result["pools"] if p["name"] == "趋势轨道")
             return trend, pool
+
+        # The same closing field can be frozen with each day's actual bar.
+        # No scan or wash is required, but neither can be contradicted or bypassed.
+        values = dict(main_inflow_cny=100_000)
+        packet = stock_packet(stock, sector=stock["sector"], values=values)
+        with patch.dict(stock, pattern_inputs=packet), patch.dict(market):
+            with patch.dict(market["system_picks"]["payload"]["raw_scan"]["universe"], count=2):
+                trend, _ = check("funds-partial-scan", daily)
+                self.assertIsNone(trend["hit"])
+            with (patch.dict(funds[0], main_net_cny=-400_000), patch.dict(funds[1], main_net_cny=0),
+                  self.assertRaisesRegex(ValueError, "逐日主力净额冲突")):
+                check("funds-disagree", daily)
+            del market["system_picks"]
+            trend, pool = check("funds-negative", daily)
+            self.assertIs(trend["hit"], False)
+            self.assertIn("三日主力净额 -300000 元", trend["reasons"][1])
+            self.assertEqual((pool["state"], pool["members"]), ("ready", []))
+            with patch.dict(values, main_inflow_cny=400_000):
+                trend, _ = check("funds-zero", daily)
+                self.assertIs(trend["hit"], False)
+            with patch.dict(values, main_inflow_cny=500_000):
+                trend, pool = check("funds-positive", daily)
+                self.assertEqual((trend["hit"], trend["flow_rank"]), (True, 10))
+                self.assertFalse(pool["members"][0]["formal"])
+            with (patch.dict(values, main_inflow_3d_cny=1), self.assertRaisesRegex(ValueError, "净入汇总")):
+                check("funds-conflict", daily)
+            with (patch.dict(values, main_inflow_cny=-10_000_001), self.assertRaisesRegex(ValueError, "超出当日成交额")):
+                check("funds-amount", daily)
+            trend, _ = check("funds-no-cash", partial)
+            self.assertIsNone(trend["hit"])
+            for key, origin, override in (("gap", gap, {}), ("source", daily, {"source": "unit-partition"}),
+                                          ("upstream", daily, {"payload": dict(packet["payload"], upstream="unit-bars")})):
+                with patch.dict(packet, override):
+                    trend, _ = check("funds-" + key + "-fallback", origin)
+                    self.assertIn("当日主力净额 100000 元", trend["reasons"][1])
 
         with patch.dict(stock, pattern_inputs=stock_packet(
                 stock, sector=stock["sector"], values={"main_inflow_3d_cny": 300_001})):
