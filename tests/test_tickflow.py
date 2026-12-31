@@ -49,6 +49,7 @@ class TickFlowTests(TestCase):
             self.assertNotIn("api_key", kwargs)
             return _download(url, query, timeout, limit, **kwargs)
         self.requests.append(query)
+        kwargs.pop("before_send")()
         self.assertEqual(kwargs, dict(api_key=self.secret, hint=True))
         self.assertEqual(query, query_for([B]))
         self.assertLessEqual(timeout, 5)

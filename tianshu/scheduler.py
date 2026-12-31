@@ -374,6 +374,7 @@ def arguments(commands):
     parser.add_argument("profile", type=Path, nargs="?")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="只处理当前到期的一轮")
+    mode.add_argument("--check-quote", action="store_true", help="本人在机核准，仅检查单只行情回包一次")
     mode.add_argument("--background", action="store_true", help="本人核准后脱离终端持续运行")
     mode.add_argument("--notice-auto", type=Path, metavar="FILE",
                       help="本人另行核准后，仅本次前台调度按限额派发当日新项，默认关闭")
@@ -386,6 +387,19 @@ def arguments(commands):
 
 def execute(args):
     window = getattr(args, "notice_auto", None)
+    if getattr(args, "check_quote", False):
+        from .quote_check import approve, inspect_quote
+        _check(not args.profile and not any(getattr(args, key, None) for key in (
+            "stop", "once", "background", "preview_10d", "request_preview_10d", "import_dump", "notice_auto")),
+            "单股核对仅限本人在机确认，不能联用采集配置或其他操作")
+        revision = owner.recovery_revision(args.db)
+        owner_cli.verify(args.db)
+        current = lambda: owner.recovery_revision(args.db) == revision
+        with _exclusive(args.db, "scheduler", args.required_bytes):
+            scope = approve(owner_cli.now, owner_cli.read_secret)
+            reader = Reader(args.db, scope, owner_cli.now, current)
+            print(inspect_quote(reader, scope))
+        return
     if window is not None:
         _check(not any(getattr(args, key, None) for key in (
             "stop", "once", "background", "preview_10d", "request_preview_10d", "import_dump")),

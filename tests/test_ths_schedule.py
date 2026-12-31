@@ -51,7 +51,9 @@ class NativeSchedule(TestCase):
         self.plan["routes"][kind] = endpoint(ENDPOINTS[kind], HOST, HOST) | dict(min_interval_ms=500)
         self.plan["financial_api"] = dict(key_file=str(self.key), valid_seconds=12, auction=kind == "primary")
 
-    def download(self, url, query, timeout, limit, *, api_key=None):
+    def download(self, url, query, timeout, limit, *, api_key=None, before_send=None):
+        if before_send:
+            before_send()
         key = url.path.split("/")[-1]
         self.calls.append(key)
         if url.hostname == "example.invalid":
@@ -271,7 +273,9 @@ class NativeSchedule(TestCase):
         day = self.at.date()
         self.plan["financial_api"]["supplements"] = [
             dict(kind="trading-days", params={}, evidence_ref="isolated-scope")]
-        def download(url, query, timeout, size, *, api_key=None):
+        def download(url, query, timeout, size, *, api_key=None, before_send=None):
+            if before_send:
+                before_send()
             if url.geturl() != ENDPOINTS["trading-days"]:
                 return self.download(url, query, timeout, size, api_key=api_key)
             self.assertEqual((api_key, query), (self.placeholder, {}))
@@ -311,7 +315,9 @@ class NativeSchedule(TestCase):
             dict(kind=k, params=q, evidence_ref="unit-scope") for k, q, _ in requested]
         replies = {ENDPOINTS[k]: (k, data) for k, _, data in requested}
 
-        def download(url, query, timeout, size, *, api_key=None):
+        def download(url, query, timeout, size, *, api_key=None, before_send=None):
+            if before_send:
+                before_send()
             if url.geturl() not in replies:
                 return self.download(url, query, timeout, size, api_key=api_key)
             kind, data = replies[url.geturl()]
@@ -458,7 +464,9 @@ class NativeSchedule(TestCase):
         self.plan["financial_api"]["supplements"] = [
             dict(kind="index-snapshot", params=dict(thscodes="000001.SH"), evidence_ref="unit-index")]
 
-        def download(url, query, timeout, size, *, api_key=None):
+        def download(url, query, timeout, size, *, api_key=None, before_send=None):
+            if before_send:
+                before_send()
             if url.geturl() != ENDPOINTS["index-snapshot"]:
                 return self.download(url, query, timeout, size, api_key=api_key)
             self.calls.append("index")

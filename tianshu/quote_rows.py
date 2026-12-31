@@ -190,11 +190,14 @@ def _basic_price(value, reference, stock):
     return price, prior
 
 
-def _summary(stock, code, price, prior, lots):
+def _reported_summary(price, prior, lots):
     from .market import _change, _percent
     _check(0 < lots < 2**53, "基础观察缺实报手数")
-    return dict(entity_id=code, name=stock["name"], value=str(price), reference=str(prior),
-                pct=_percent(_change(price, prior)), volume_lots=lots)
+    return dict(value=str(price), reference=str(prior), pct=_percent(_change(price, prior)), volume_lots=lots)
+
+
+def _summary(stock, code, price, prior, lots):
+    return dict(_reported_summary(price, prior, lots), entity_id=code, name=stock["name"])
 
 
 _AK_SPOT = frozenset(("序号", "代码", "名称", "最新价", "涨跌幅", "涨跌额", "成交量", "成交额", "振幅",
@@ -202,12 +205,21 @@ _AK_SPOT = frozenset(("序号", "代码", "名称", "最新价", "涨跌幅", "�
                       "流通市值", "涨速", "5分钟涨跌", "60日涨跌幅", "年初至今涨跌幅"))
 
 
-def _basic_range(low_value, high_value, open_value, price, stock, lots, amount):
+def _reported_range(low_value, high_value, open_value, price, lots, amount):
     low, high, opening = map(_yuan, (low_value, high_value, open_value))
     _check(low <= min(price, opening) <= max(price, opening) <= high
-           and stock.get("limit_down_cny", low) <= low and stock.get("limit_up_cny", high) >= high
            and Fraction(low)*(lots*100-99) <= amount <= Fraction(high)*(lots*100+99),
            "基础观察高低价与量额冲突")
+    return low, high
+
+
+def _range_limits(stock, low, high):
+    _check(stock.get("limit_down_cny", low) <= low and stock.get("limit_up_cny", high) >= high,
+           "基础观察高低价与名册限制冲突")
+
+
+def _basic_range(low_value, high_value, open_value, price, stock, lots, amount):
+    _range_limits(stock, *_reported_range(low_value, high_value, open_value, price, lots, amount))
 
 
 def _ak_summary(raw, stock, entity):
@@ -249,6 +261,32 @@ def tq_success(item, route):
     return error == "0" or (tq_unreported(route) and type(error) is int and error == 0)
 
 
+def check_pricevol(route, data, *, entity):
+    """Check a single raw get_pricevol row, without asserting a trading date or master."""
+    _check(isinstance(route, dict) and route.get("format") == "tdx-tq-pricevol"
+           and (tq_unreported(route) or isinstance(route.get("version"), str)
+                and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", route["version"]))
+           and isinstance(entity, str) and _STOCK.fullmatch(entity), "通达信价量格式、版本或证券不符")
+    code = entity[-6:] + "." + entity[:2]
+    _check(isinstance(data, dict) and data.keys() == {code}, "通达信价量须为请求的单只证券")
+    item = data[code]
+    # Amount has no verified unit. An echoed identity must agree with its key.
+    optional = {"Zaf", "ErrorId"}
+    if tq_unreported(route):
+        optional.update({"Code", "Amount"})
+    _check(isinstance(item, dict) and item.keys() - optional == {"Now", "LastClose", "Volume"}
+           and item.get("Code", code) == code and tq_success(item, route), "通达信本地价量字段不符")
+    price, prior = _yuan(item["Now"]), _yuan(item["LastClose"])
+    result = _reported_summary(price, prior, _in_units(_reported_number(item["Volume"]), 1))
+    if item.get("Zaf") not in (None, ""):
+        pct = _reported_number(item["Zaf"])
+        _check((Fraction(pct)*100).denominator == 1 and abs(Fraction(pct) -
+                   100*(Fraction(price)/Fraction(prior) - 1)) <= Fraction(1, 200),
+               "通达信涨幅口径不符")
+        result["pct"] = f"{pct:+.2f}"
+    return result
+
+
 def basic_rows(route, data, raw, stocks, requested, received):
     """Identify each returned row before it may enter the observation-only display."""
     fmt = route["format"]
@@ -281,22 +319,10 @@ def basic_rows(route, data, raw, stocks, requested, received):
             if ak:
                 result = _ak_summary(item, stock, entity)
             else:
-                # Never project Amount without a verified unit. A supplied
-                # per-row identifier must match the requested exchange too.
-                optional = {"Zaf", "ErrorId"}
-                if tq_unreported(route):
-                    optional.update({"Code", "Amount"})
-                _check(isinstance(item, dict) and item.keys() - optional == {"Now", "LastClose", "Volume"}
-                       and item.get("Code", code) == code and tq_success(item, route), "通达信本地价量字段不符")
-                price, prior = _basic_price(item["Now"], item["LastClose"], stock)
-                result = _summary(stock, entity, price, prior, _in_units(_reported_number(item["Volume"]), 1))
-                if item.get("Zaf") not in (None, ""):
-                    pct = _reported_number(item["Zaf"])
-                    _check((Fraction(pct)*100).denominator == 1 and abs(Fraction(pct) -
-                               100*(Fraction(price)/Fraction(prior) - 1)) <= Fraction(1, 200),
-                           "通达信涨幅口径不符")
-                    result.update(pct=f"{pct:+.2f}")
-                else:
+                result = check_pricevol(route, {code: item}, entity=entity)
+                _basic_price(item["Now"], item["LastClose"], stock)
+                result.update(entity_id=entity, name=stock["name"])
+                if item.get("Zaf") in (None, ""):
                     result["pct_basis"] = "按现价与适用前收计算"
             result.update(received_time=_utc(received), source=route["source"], version=route["version"],
                           origin=digest, display_until=_utc(min(phase_end(received),
