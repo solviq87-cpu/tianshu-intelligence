@@ -152,6 +152,17 @@ routes.study 按已登记来源取回 trade_date、batch_id、source、upstream�
 - `breadth_hint` 采用 `ashareapi-changedist`。只读顶层 `structured` 汇总，缺源日期明确标示。涨跌停家数含风险警示股，不等于封板池，也不作为市场分母。过期、降级、字段矛盾、错股、错日不展示。
 - 两者沿用原 Reader 的同上游预算及冷却。依[指南](https://ashareapi.com/docs/guides/free-a-share-data/)及端点问答对脚本采用更严格的限制。合计间隔至少 31 秒、每次按最多 30 条预留、每日最多 66 次，同一证券或汇总至少隔 5 分钟，重启不重置。此上限仅约束同一私有库，不代表获得 2,000 条独占额度。 服务端提示限流或降级时还须遵守其等待时间。网络耗时与行情距源时长分开判断，响应快不能证明行情新。
 
+### 同花顺扶摇、通达信与 TickFlow：统一入口和使用边界
+
+本节属于现有 TS-0001；不新增引擎、第二份配置或正式验收计数。授权采集配置中的来源、额度、数据使用/本机保存许可证与交易日期需本人逐项核准；以下只是字段说明，不是可直接启用的授权书。
+
+- **同花顺扶摇 Financial-API：沿用已有原生 Reader 接线。** 已实现 `financial_api.key_file`（本人私有 0600 文件）、`valid_seconds`、`auction`，以及 `routes.primary.url=https://fuyao.aicubes.cn/api/a-share/prices/snapshot`（source/upstream 同为 `fuyao.aicubes.cn`），需要盘中单股批量设置。见前文同花顺配置、[官方公开合同](https://github.com/Hithink-Tech-Org/Financial-API/tree/cb8ea21d0a66863ab5824921a38a34d9c58e534f/docs/api)及 [原调度入口测试](tests/test_ths_schedule.py)。单股回包、量额、可用时标、权限及原独立核价门槛不变。拥有密钥不等于本机已配置或实际调用成功；密钥不得填入公开配置、聊天或源码。绝不以其他同平台路径伪作独立核价。
+- **通达信本机 TQ：沿用已有 `tdx-tq-pricevol` 基础观察入口。** [本机真实实测记录](https://github.com/solviq87-cpu/tianshu-intelligence/issues/2#issuecomment-8244866302) 已取得 V7.73 盘中变化及 `get_pricevol`，后者与本系统现有固定只读调用一致。按前文注册到 `routes.primary`（`source=tdx-tq`、`upstream=tdx`、`format=tdx-tq-pricevol`、`version=1.3.6` 应以实际模块版本为准，`url=http://127.0.0.1:17709/`，`valid_seconds` 仅限制展示寿命）。该路径和独立时标缺口已有 [实走 scheduler 的回环测试](tests/test_basic_quotes.py)。不得依据本机响应快或盘口时间猜测源时；无独立授权与计量单位合同的成交额不接入。当前私有库仍要求 POSIX 文件权限，自动后台调度需要 fork；Windows 客户端单机报价成功不等于整套调度已能在 Windows 运行。未核准跨机保存或转发时，不代理、不暴露端口、不把 Windows 本机原件上传云端。需要先在满足本机与私有运行条件的环境核验。
+- **TickFlow：新增官方 HTTPS 单股补观察。** 在同一 `private/collection.json` 的已有配置上，增加 `sources` 中的 `TickFlow` 和 `api.tickflow.org`，添加 `"tickflow_api": {"key_file": "本人私有密钥文件的绝对路径"}`（同样 0600，不能放在仓库），在 routes 增加 `"tickflow_hint": {"url": "https://api.tickflow.org/v1/quotes", "source": "TickFlow", "upstream": "api.tickflow.org", "format": "tickflow-quotes", "daily_limit": 20, "min_interval_ms": 6000}`。20 仅示例，应按本人实际剩余免费额度设更小值或停用；单股一次、两请求结束后至少间隔 6 秒、同股至少 30 秒、每天不得超过 2400 次，此为本库上限而非账户独占额度。仅在现有重点缺价的盘中空闲窗口内尝试，最多 5 秒，不抢占主备、公告或下一轮预算。响应 429 服从退避，401/403 暂停当日源；不能经其他主机重试或转发。不需时删除配置并按原流程重新核准；旧配置完全不变。正式可用范围依 [官方报价](https://docs.tickflow.org/zh-Hans/api-reference/实时行情/查询实时行情.md) 和 [FAQ](https://docs.tickflow.org/zh-Hans/faq.md)。此处用源商报告毫秒时间戳检查同日同阶段和 60 秒内新鲜度，不能证明交易所源时；最多展示 30 秒，不能进入正式成交价、策略、持仓估值、独立核价或即时信号。手数保留为手，金额为人民币元；原件不向其他用户或第三方 API 再分发。[测试](tests/test_tickflow.py) 只用虚构行情与私有虚构密钥。
+
+按现有 `python3 -m tianshu schedule private/collection.json --once` / 前台调度入口，先核身份与许可，再核实收结果和工作台基础观察来源。同花顺和通达信的 primary 择一配置。TickFlow 可以与其中任一以及 AShareAPI 低频观察共存。同股有效期内优先保留带有供应商报时的 TickFlow 观察，详情分列报时和本机接收时间。额度不足时，AShareAPI 可以在展示期结束后补空，也可补其他缺价重点股。身份被拒时，即使服务同时要求等待，也会暂停当日请求并保留更长的跨日等待。生产、正式即时和新费用均未授权，本节不勾选五项真实业务验收。
+
+
 ## 使用获准的私有快照
 
 在受信任的个人电脑本机操作。先由使用者核实来源允许本次用途、本地计算和保存，参考[来源与字段说明](contracts/daily_eligibility.md)。不得通过复制样例、改换标签或手填不存在的授权来获得真实结果。没有被授权的行情和完整点时证据时，请只运行 demo。
