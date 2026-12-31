@@ -281,7 +281,9 @@ def _technical(bars):
         if len(bars) >= 3:
             result["prior_daily_return_pct"] = 100 * (Fraction(before["close"]) / bars[-3]["close"] - 1)
     for n in (5, 20, 60):
-        if len(bars) > n:
+        # A recorded but untraded/missing-volume session is not a traded
+        # platform or high. Only invalidate the windows that cross that gap.
+        if len(bars) > n and all(b["volume"] for b in bars[-n-1:]):
             result[f"close_over_prior_{n}_high"] = price / max(b["high"] for b in bars[-n-1:-1])
     if len(bars) >= 6 and all(b["volume"] and b.get("action", "none") == "none" for b in bars[-6:]):
         result["volume_ratio"] = _indicator(observed_volume_ratio(bars, research=True))
@@ -291,7 +293,7 @@ def _technical(bars):
 
 def _prior_setup(bars):
     """Same closed bars as the existing 36 rules. Never use today as a retest."""
-    if len(bars) < 21 or any(b["volume"] is None for b in bars[-21:]):
+    if len(bars) < 21 or not all(b["volume"] for b in bars[-21:]):
         return {}
 
     def width_squared(window):
@@ -311,7 +313,7 @@ def _prior_setup(bars):
         result["prior_weak_close"] = (p["close"] <= bars[-3]["close"]
                                       and 20 * (p["close"] - p["low"]) <= 7 * (p["high"] - p["low"]))
 
-    if len(bars) >= 36 and all(b["volume"] is not None for b in bars[-36:]):
+    if len(bars) >= 36 and all(b["volume"] for b in bars[-36:]):
         held = False
         for i in range(len(bars) - 2, len(bars) - 12, -1):
             level = max(b["high"] for b in bars[i-20:i])
