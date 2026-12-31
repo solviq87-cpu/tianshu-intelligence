@@ -727,8 +727,10 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
             # A genuinely new event still has its own priority above.
             queues["focus"].append(entity)
             if timed and policy["limits"]["focus"]:
-                # An untimed market hint cannot fulfil a queued focus slot.
-                continue
+                # A carry-over watch that gets no spare focus slot may still
+                # receive its ordinary market display. Never replace a quote.
+                if entity not in leaders or row["status"] != "缺失" or row.get("previous_quote"):
+                    continue
         # With an explicitly slower sweep, an expired base print stays
         # unavailable until its slot. Events and focus keep their own budget.
         if fixed:
@@ -760,6 +762,9 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
             # Fill only the remaining slots. Keep each group's round-robin order.
             candidates.sort(key=lambda e: 2 if e in supplemental else int(e in leaders))
         selected = candidates[:policy["limits"][lane]]
+        if timed and lane == "focus" and policy["limits"]["focus"]:
+            # A time-free market receipt cannot settle a pending timed check.
+            waiting.update(leaders.intersection(candidates[len(selected):]))
         size = policy["batch_size"]
         for i in range(0, len(selected), size):
             plan["batches"].append(dict(lane=lane, entities=selected[i:i + size]))

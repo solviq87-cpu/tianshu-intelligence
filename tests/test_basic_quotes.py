@@ -371,6 +371,36 @@ class BasicTests(TestCase):
         self.assertEqual([k for k, _ in self.calls], ["fallback"])
         self.assertEqual(self.view()["coverage"]["untimed"], 0)
 
+    def test_daily_watch_without_a_spare_timed_slot_keeps_its_base_quote(self):
+        from tests.test_rotation import analyzed_linkage, linkage_fixture
+        from tianshu.archive import save
+        prior = analyzed_linkage(linkage_fixture()[1], daily=True)
+        save(self.db, prior, datetime.fromisoformat(prior["as_of"]))
+        self.replies["context"]["master"]["securities"][A].update(
+            name="合成609999", sector="甲组", reference_close_cny=11, limit_up_cny=12, limit_down_cny=10)
+        self.plan["intraday"]["focus"] = [B, C]
+        self.plan["intraday"]["refresh"].update(focus_seconds=30, batch_size=1)
+
+        def answer(q):
+            self.assertEqual(q["params"]["stock_list"], ["609999.SH"])
+            quote = dict(LastClose=11, Now=11, Volume=100)
+            return dict(id=q["id"], result=dict(ErrorId="0", Value={"609999.SH": quote}))
+
+        self.use_local(answer)
+        for basic, personal in ((1, B), (0, C)):
+            result = self.cycle()
+            self.assertEqual((result["accepted"], result["basic_received"]), (1, basic))
+            view = self.view()
+            row = view["rows"][0]
+            self.assertTrue(row["sector_watch"])
+            self.assertEqual(row["basic"]["value"], "11")
+            self.assertFalse(row["price"] or row["formal"] or row["timely"])
+            self.assertIn(A, view["last_refresh"]["waiting"])
+            self.assertEqual([q["entity_id"] for k, q in self.calls if k == "fallback"], [[personal]])
+            self.calls.clear()
+            self.clock.time += timedelta(seconds=30)
+        self.assertEqual(len(self.native), 1)
+
     def test_market_hint_does_not_clear_unserved_focus_from_the_queue(self):
         self.plan["intraday"]["focus"] = [A, B]
         self.plan["intraday"]["refresh"].update(batch_size=1, limits=dict(event=1, focus=1, market=1))
