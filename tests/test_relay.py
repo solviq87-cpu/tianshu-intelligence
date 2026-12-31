@@ -206,6 +206,84 @@ class ClosingRelay(TestCase):
         hit, = pools["pools"][17]["members"]
         self.assertEqual(hit["ranking_score"], 87)
 
+    def test_previous_event_chain_is_checked_at_close_not_at_import_or_display(self):
+        from tests.test_events import event_fixture, revision
+        from tianshu.events import ingest_events
+        from tianshu.operations import verify_archive
+
+        db = Path(self.enterContext(TemporaryDirectory())) / "prior.sqlite"
+        (data, ref, grant), closing = prepare(db, automatic=True)
+        now = datetime.fromisoformat(ref["as_of"])
+        run = analyze(data, ref, now, grant)
+        row, = run["rows"]
+        self.assertEqual(row["status"], "eligible")
+        batch, rights = event_fixture(list_runs(db, now)[0])
+        first, = batch["events"]
+        correction = revision(first, "correct", "correct", "catalyst", "更正")
+        withdrawal = revision(correction, "void", "withdraw", "unknown", "撤回")
+        release = revision(withdrawal, "clear", "resolve", "resolved", "官方解除")
+        rights["valid_until"] = (now + timedelta(hours=1)).isoformat()
+        ingest_events(db, batch | dict(events=[first, correction, withdrawal]), rights, now - timedelta(minutes=15))
+        for delta in (-1, 1):
+            with self.subTest(release_seconds=delta):
+                copy = db.with_name(f"event-{delta}.sqlite")
+                backup(db, copy)
+                stamp = now + timedelta(seconds=delta)
+                ingest_events(copy, batch | dict(events=[release]), rights, stamp)
+                end = max(now, stamp)
+                save(copy, run, end, closing=dict(packet=closing, received=now - timedelta(minutes=7),
+                     permit=grant, upstream=ref["quote_origin"]["upstream"]))
+                view = public_pools(copy, end, False, row["signal_id"], row["snapshot_id"])
+                pool = next(p for p in view["pools"] if p["name"] == "一进二")
+                item, = pool["members"] + pool["inactive"]
+                self.assertEqual((item["active"], bool(pool["members"]), pool["screen"][0]["hit"]), (delta < 0,) * 3)
+                self.assertEqual((item["rank"], item["ranking_score"]), (1, 87))
+                if delta > 0:
+                    self.assertIn("关联事件风险未解除", item["reasons"])
+                    self.assertEqual(item["status"], "blocked")
+                verify_archive(copy)
+
+    def test_published_second_board_cannot_contradict_an_existing_prior_close(self):
+        from tianshu.operations import verify_archive
+        from tianshu.review import public_reviews
+
+        db = Path(self.enterContext(TemporaryDirectory())) / "published.sqlite"
+        (data, ref, grant), closing = prepare(db, automatic=True, history=1)
+        now = datetime.fromisoformat(ref["as_of"])
+        prior = list_runs(db, now)[0]["rows"][0]["bar"]
+        self.assertNotEqual(prior["close"], prior["upper_limit"])
+        del data["market"]["relay"]
+        stock, = data["evidence"]
+        bar = stock["bar"]
+        proof = {k: bar["payload"][k] for k in ("entity_id", "upstream", "trade_date", "batch_id",
+                                              "known_at", "evidence_ref")}
+        proof.update(archive="relay", level=2, target_level=3, sector=stock["sector"], market_height=2,
+                     reasons=["合成接力归档"], valid_from=at("15:01:00"), valid_until=at("16:00:00"), revoked_at=None)
+        stock["relay_review"] = bar | dict(payload=proof)
+        closing["observations"][0]["payload"]["board"].update(previous_streak=1, sector_streak=2)
+        receipt = dict(packet=closing, received=now - timedelta(minutes=7), permit=grant,
+                       upstream=ref["quote_origin"]["upstream"])
+        with self.assertRaisesRegex(ValueError, "收盘限价不符"):
+            save(db, analyze(data, ref, now, grant), now, closing=receipt)
+        self.assertEqual(len(list_runs(db, now)), 1)
+        self.assertEqual(verify_archive(db)["captures"], 0)
+
+        # An unsolicited ladder conflict without a relay claim cannot erase
+        # the verified close, invent a different height or enter the review.
+        del stock["relay_review"]
+        run = analyze(data, ref, now, grant)
+        save(db, run, now, closing=receipt)
+        row, = run["rows"]
+        view = public_pools(db, now, False, row["signal_id"], row["snapshot_id"])
+        chart = next(p for p in view["pools"] if p["name"] == "涨停图谱")
+        self.assertEqual((chart["state"], chart["missing"]), ("partial", 1))
+        self.assertIn("板次待核", chart["members"][0]["reasons"][0])
+        review = public_reviews(db, now, False)[0]
+        self.assertEqual(review["ladder"], [])
+        self.assertIsNone(review["rows"][0]["streak"])
+        self.assertTrue(review["rows"][0]["board"]["sealed"])
+        self.assertEqual(verify_archive(db)["captures"], 1)
+
     def test_original_caps_risk_no_backfill_and_no_second_ranking(self):
         data = sample([1] * 9 + [2, 3, 2, 2, 3, 2, 2, 7])
         run, packet, tape, _ = data
@@ -225,6 +303,17 @@ class ClosingRelay(TestCase):
         self.assertIn("超出前 6", relay["screen"][-2]["reasons"][-1])
         self.assertIn("仅核首板", relay["screen"][-1]["reasons"][-1])
         self.assertNotIn("private-", str(pools))
+
+        # An ordinary quote is not clearance of an earlier hard stop.
+        run["rows"][9].update(status="eligible", reasons=[])
+        tape["rows"][9].update(status="观察", risk_stop=dict(reasons=["个股风险分达到85"]))
+        guarded = views(*data)
+        self.assertEqual(guarded["连板接力"]["members"], relay["members"])
+        self.assertEqual(guarded["二进三"]["inactive"], guarded["连板接力"]["inactive"])
+        veto, = guarded["二进三"]["inactive"]
+        self.assertEqual((veto["status"], veto["active"], veto["rank"]), ("blocked", False, 1))
+        self.assertIn("个股风险分达到85", veto["reasons"])
+        self.assertFalse(guarded["连板接力"]["screen"][0]["hit"])
 
     def test_equal_seals_do_not_take_each_others_roles_or_affect_an_independent_pool(self):
         data = sample([1, 2, 2], tied=True)

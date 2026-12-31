@@ -18,7 +18,7 @@ from .facts import _check, _fingerprint, _previous, _text
 from .auction import _JUNK
 from .daily_patterns import _bars, _count, _fmt, _number, _positive
 from .frontier import _SCAN, _bins, _predict_scan
-from .pool_filters import _board
+from .pool_filters import _board, _relay_conflict
 from .pool_receipt import identities, market_receipt, sequence, sector_roles
 from .wash import _rounded
 
@@ -266,15 +266,8 @@ def _receipts(run, p, rows, seals, session, histories):
         _check(type(eligible) is bool and abs(flow) <= amount
                and (share is None or abs(share) <= 100 and share * flow >= 0), "接力资金与成交额或方向冲突")
         board = observed["relay"]
-        height = (run.get("rotation_evidence") or {}).get("previous_streaks", {}).get(key)
-        _check(height in (None, level - 1), "接力与前日梯队冲突")
-        window = histories.get(key) or []
-        for offset, prior in enumerate(reversed(window[:-1]), 1):
-            if offset > level:
-                break
-            if prior.get("upper_limit") is not None:
-                _check((_positive(prior["close"]) == _positive(prior["upper_limit"])) == (offset < level),
-                       "接力板次与同库相邻交易日的收盘限价不符")
+        if conflict := _relay_conflict(run, key, level, histories.get(key) or ()):
+            raise ValueError(conflict)
         heights[row["sector"]] = max(heights[row["sector"]], level)
         result[key] = dict(item, seal=_positive(row["price"]) * board["seal_shares"],
                           first_at=board["first_at"], breaks=board["breaks"], amount=amount,

@@ -154,7 +154,12 @@ def _session_members(rows, session, name, cutoff, past):
             elif Decimal(item["price"]) != Decimal(row["price"]):
                 raise ValueError("盘中收盘与已核日线价格冲突")
             elif relay.get("confirmed_close") is True:
-                hits.append(_member(row, [f"收盘封板，{relay['streak']} 连板，开板 {relay['breaks']} 次"]))
+                if conflict := item.get("_streak_conflict"):
+                    gaps += 1
+                    level = "板次待核，" + conflict
+                else:
+                    level = f"{relay['streak']} 连板"
+                hits.append(_member(row, [f"收盘封板，{level}，开板 {relay['breaks']} 次"]))
             elif relay.get("sealed") is not False:
                 gaps += 1
             continue
@@ -182,8 +187,71 @@ def _session_members(rows, session, name, cutoff, past):
     return hits, gaps
 
 
+def _pool_holds(rows, session, stops, holds):
+    """Use decision-time risk only, including a veto without a matching quote."""
+    if not (session or stops or holds):
+        return {}
+    readings = {r["entity_id"]: r for r in session["rows"]} if session else {}
+    guarded = {}
+    for row in rows:
+        key = row["entity_id"]
+        seen = readings.get(key, {})
+        hold = holds.get(row["signal_id"]) if holds is not None else seen.get("event_hold")
+        reasons = []
+        if seen.get("risk_stop"):
+            reasons.extend(seen["risk_stop"]["reasons"])
+        elif stops and key in stops:
+            reasons.append("既有硬风险缺后续实报与更新依据")
+        if seen.get("status") in ("暂停", "风险拦截"):
+            reasons.append("盘中" + seen["status"])
+        if hold == "block":
+            reasons.append("关联事件风险未解除")
+        if reasons:
+            guarded[row["signal_id"]] = "blocked", reasons
+        elif hold:
+            guarded[row["signal_id"]] = "observe", ["关联事件待复核"]
+    return guarded
+
+
+def _guard_members(pool, guarded, manual):
+    """Keep original ranks and historical facts. Never refill a vacated slot."""
+    if not guarded:
+        return
+
+    def checked(item):
+        verdict = guarded.get(item["signal_id"])
+        if not verdict or item["status"] == "blocked":
+            return item
+        status, reasons = verdict
+        if status == "observe" and item["status"] != "eligible":
+            status = item["status"]
+        # Members can be shared between views, e.g. relay and its level-two subset.
+        return dict(item, active=False, status=status,
+                    reasons=list(dict.fromkeys([*item["reasons"], *reasons])))
+
+    for key in ("inactive", "session_focus"):
+        if key in pool:
+            pool[key] = [checked(item) for item in pool[key]]
+    kept = []
+    for item in pool["members"]:
+        current = checked(item)
+        if current is not item and current["status"] == "blocked" and "inactive" in pool and not manual:
+            pool["inactive"].append(current)
+        else:
+            kept.append(current)
+    pool["members"] = kept
+    for fact in pool.get("screen", ()):
+        verdict = guarded.get(fact["signal_id"])
+        if fact["hit"] and verdict and verdict[0] == "blocked":
+            fact["hit"] = False
+            fact["reasons"].extend([*verdict[1], "风险否决，不递补"])
+    if pool["name"] in ("一进二", "二进三", "连板接力") and pool.get("inactive"):
+        pool["inactive"].sort(key=lambda m: m.get("rank", 0))
+
+
 def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_day=None,
-                  frontier=None, histories=None, wash=None, prepared_relay=None, quant_priors=None):
+                  frontier=None, histories=None, wash=None, prepared_relay=None, quant_priors=None,
+                  stops=None, holds=None):
     """Do not recompute a rule during filtering or promote a candidate to a signal."""
     rows = run["rows"]
     if len({r["entity_id"] for r in rows}) != len(rows) or len({r["signal_id"] for r in rows}) != len(rows):
@@ -218,7 +286,7 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
             run, market["relay"], session=session, member=_member, histories=histories or {},
             frontier=frontier, model_receipt=market.get("frontier"), prepared=prepared_relay)
     else:
-        archives, annotations = relay_projections(run, session, relay_reviews, _member)
+        archives, annotations = relay_projections(run, session, relay_reviews, _member, histories=histories)
     values.update(archives)
     roster = scan.get("prescreen") if scan is not None else None
     for name in ("趋势轨道", "小阳线"):
@@ -301,6 +369,7 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
             index = {row["entity_id"]: row for row in rows}
             values["十四条件"] = _fourteen([index[key] for key in ids])
             annotations["十四条件"] = dict(scanned=len(ids), reason="涨停、补涨、大单、趋势依次去重前120，按十四条件取前12")
+    guarded = _pool_holds(rows, session, stops, holds)
     pools = []
     for name, reason in _DEPENDENCIES.items():
         members, missing = values.get(name, ([], len(rows)))
@@ -314,4 +383,5 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
             state = "ready"
         pools.append(dict(name=name, state=state, reason=reason, members=members, missing=missing)
                      | annotations.get(name, {}))
+        _guard_members(pools[-1], guarded, name == "重点跟踪" and scan is None)
     return pools
