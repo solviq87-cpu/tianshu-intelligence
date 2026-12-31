@@ -576,6 +576,39 @@ class PoolInputTests(TestCase):
             self.assertIsNone(trend["hit"])
             self.assertEqual((pool["state"], pool["members"]), ("missing", []))
 
+        # The same three daily amounts can already be in the wash receipt.
+        # Check individual days even when the sum and today's flow agree.
+        bar["float_cap_cny"] = 5_000_000_000
+        flows = [dict(trade_date=d, main_net_cny=100_000) for d in days[-10:]]
+        stock["wash"] = stock_packet(stock, sector=stock["sector"], sector_hot=False, negative_news=False,
+            market_mean_pct=3, main_pct=1, main_net_cny=100_000, big_net_cny=100_000, super_net_cny=0,
+            flow_history=flows)
+        with (patch.dict(flows[-3], main_net_cny=0), patch.dict(flows[-2], main_net_cny=200_000),
+              self.assertRaisesRegex(ValueError, "逐日主力净额冲突")):
+            check("conflicting-days")
+        with patch.dict(market["system_picks"]["payload"]["raw_scan"]["universe"], count=2):
+            trend, _ = check("incomplete-with-wash")
+            self.assertIsNone(trend["hit"])
+        del market["system_picks"]
+        trend, pool = check("wash-only")
+        self.assertEqual((trend["hit"], trend["flow_rank"]), (True, 30))
+        self.assertFalse(pool["members"][0]["formal"])
+        with patch.dict(stock["wash"]["payload"], flow_history=[]):
+            trend, _ = check("wash-today")
+            self.assertIn("当日主力净额 100000 元", trend["reasons"][1])
+        stock["pattern_inputs"] = stock_packet(stock, sector=stock["sector"], values={"main_inflow_cny": 100_000})
+        for net in (-200_000, -500_000):
+            with patch.dict(flows[-3], main_net_cny=net):
+                trend, pool = check(f"wash-{net}")
+                self.assertIs(trend["hit"], False)
+                self.assertEqual((pool["state"], pool["members"]), ("ready", []))
+        trend, pool = check("wash-missing-amount", partial)
+        self.assertIsNone(trend["hit"])
+        self.assertEqual((pool["state"], pool["members"]), ("missing", []))
+        with (patch.dict(stock["pattern_inputs"]["payload"]["values"], main_inflow_3d_cny=1),
+              self.assertRaisesRegex(ValueError, "三日净入冲突")):
+            check("wash-conflict")
+
     def test_early_flows_are_not_observations_and_rename_breaks_volume_chain(self):
         self.previous(5, at="15:09")
         data, ref, permit = research_record(DAY, last=True)
