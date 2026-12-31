@@ -612,7 +612,9 @@ def update_signals(con, snapshot, permit, view, screen, now, digest):
             broken |= revised[original]
         if dips and prior["status"] == "有效":
             reset = dips[0]
-            if not same and parse_timestamp(reset["source_time"]) >= parse_timestamp(prior["expires_at"]):
+            # A first loss belongs to the original live window, regardless of
+            # receipt phase. Later dips still reset the clock after a real withdrawal.
+            if parse_timestamp(reset["source_time"]) >= parse_timestamp(prior["expires_at"]):
                 continue
             level = first["decision"]["invalid_below_cny"]
             allow_reset = same and not broken and row["timely"] and not row["reasons"]

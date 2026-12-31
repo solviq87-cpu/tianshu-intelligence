@@ -536,6 +536,7 @@ class SessionSignalTests(TestCase):
                 ("second-dip", "10:00:05", 10, "10:00:04.8", True),
                 ("old-event", "10:00:09", 10, "10:00:04", True),
                 ("same", "10:00:05", 10, "10:00:01", True),
+                ("expired", "10:00:10", 10, "10:00:09", True),
                 ("no_policy", "10:00:05", 10, "10:00:04", False)):
             with self.subTest(case=label):
                 db = self.db.with_name(label + ".db")
@@ -543,7 +544,8 @@ class SessionSignalTests(TestCase):
                 data, grant, now = confirmed(reentry=measured)
                 data["observations"].append(observed("09:59:59", "move", "原回撤前的另一异动"))
                 ingest_session(db, data, grant, now)
-                lower, stamp = tick(data, "10:00:01", price)
+                # A first dip after expiry cannot create a withdrawal or a right to re-enter.
+                lower, stamp = tick(data, "10:00:06" if label == "expired" else "10:00:01", price)
                 ingest_session(db, lower, grant, stamp)
                 if label in ("second-dip", "old-event"):
                     rebound, _ = tick(lower, "10:00:03", Decimal("10.4"))
@@ -589,7 +591,7 @@ class SessionSignalTests(TestCase):
                 ingest_session(db, fresh, grant, later)
                 changes = pending(db, later)
                 expected = label == "ok"
-                self.assertEqual(changes[0]["version"], 3 if expected else 2)
+                self.assertEqual(changes[0]["version"], {"ok": 3, "expired": 1}.get(label, 2))
                 self.assertEqual(len({i["signal_id"] for i in changes}), 1)
                 self.assertEqual(public_session(db, later, False)["formal"], expected)
                 if expected:
@@ -699,19 +701,23 @@ class SessionSignalTests(TestCase):
             backup(self.db, self.db.with_name("invalid.db"))
 
     def test_late_morning_dip_only_withdraws_its_original_window(self):
-        for stamp, price, lost in (("10:00:01", "9.8", True), ("10:00:01", "9.9", False),
-                                   ("10:00:06", "9.8", False), ("13:00:00", "9.8", False)):
-            with self.subTest(stamp=stamp, price=price):
-                db = self.db.with_name(stamp.replace(":", "") + price + ".db")
+        # The same source print must mean the same thing before and after lunch.
+        for stamp, price, receipt, lost in (
+                ("10:00:01", "9.8", "13:00:01", True), ("10:00:01", "9.9", "13:00:01", False),
+                ("10:00:06", "9.8", "13:00:01", False), ("13:00:00", "9.8", "13:00:01", False),
+                ("10:00:06", "9.8", "10:00:08", False), ("10:00:04.998500", "9.8", "10:00:08", True),
+                ("10:00:04.998501", "9.8", "10:00:08", False)):
+            with self.subTest(stamp=stamp, price=price, receipt=receipt):
+                db = self.db.with_name((stamp + receipt).replace(":", "") + price + ".db")
                 shutil.copyfile(self.base, db)
                 data, grant, now = confirmed(reentry=True)
                 grant["signal_policy"]["levels"]["momentum"][A].update(
                     price_cny=10, invalid_below_cny=Decimal("9.9"))
                 ingest_session(db, data, grant, now)
                 original, = pending(db, now)
-                late, at = tick(data, "13:00:01", Decimal("10.4"))
-                late["observations"].append(dict(observed(stamp, value=Decimal(price)), received_time=ts("13:00:01")))
-                grant["calendar"]["phase"] = "下午连续竞价"
+                late, at = tick(data, receipt, Decimal("10.4"))
+                grant["calendar"]["phase"] = late["observations"][-1]["payload"]["phase"]
+                late["observations"].append(dict(observed(stamp, value=Decimal(price)), received_time=ts(receipt)))
                 ingest_session(db, late, grant, at)
                 row = public_session(db, at, False)["rows"][0]
                 signal, = row["intraday_signals"]
