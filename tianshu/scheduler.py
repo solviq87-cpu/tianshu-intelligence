@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Event
 
 from contracts.observation import parse_timestamp
-from tools.verify_daily import CHINA
+from tools.verify_daily import CHINA, normalized_id
 from .facts import _check, _scheduled_closure, _utc, traded_scope
 from . import background, owner, owner_cli
 from .auto_close import EvidenceConflict, _window, auto_close
@@ -82,12 +82,16 @@ def collect_close(reader, db, required_bytes):
     quote = {}
 
     def suppliers(kind, proof):
+        # An unfinished document must not become the immutable first receipt.
+        # Source selection remains pinned by Reader, even across a restart.
+        normalized_id(proof["evidence_ref"])
         if "origins" not in proof:
             return
         approved = {(routes[k]["source"], routes[k]["upstream"])
                     for k in (kind, kind+"_fallback") if "format" in routes.get(k, {})}
         origins = proof["origins"]
         _check(isinstance(origins, dict) and origins.keys() == traded.keys() and len(approved) == 2
+               and all(normalized_id(v["evidence_ref"]) for v in origins.values())
                and {(v["source"], v["upstream"]) for v in origins.values()} == approved,
                "逐股收盘来路必须逐一绑定获准的原表路由")
 
@@ -98,6 +102,16 @@ def collect_close(reader, db, required_bytes):
         snapshot = data["snapshot"]
         origin = data["quote_origin"]
         suppliers("daily", origin)
+        normalized_id(snapshot["calendar_source"])
+        normalized_id(snapshot["master_source"])
+        normalized_id(snapshot["market"]["source"])
+        for row in snapshot["observations"]:
+            if "raw_close" not in row:
+                # The exchange original has a separate, native time/price contract.
+                parse_timestamp(row["source_time"])
+                _check(row["payload"]["close_cny_unadjusted"] is not None
+                       and row["payload"]["reference_close_cny"] is not None,
+                       "日线收盘或适用前收尚未齐备")
         _check(data.keys() == {"snapshot", "quote_origin"}
                and origin["upstream"] == route["upstream"]
                and snapshot["mode"] == "daily" and at < parse_timestamp(snapshot["expires_at"])
@@ -117,10 +131,17 @@ def collect_close(reader, db, required_bytes):
     def benchmark(data, at, route):
         proof = data["benchmark"]
         suppliers("reference", proof)
+        # Check presence here. A complete but contradictory clock or price
+        # still goes through the ordinary conflict check on frozen evidence.
+        normalized_id(proof["batch_id"])
+        parse_timestamp(proof["source_time"])
+        parse_timestamp(proof["known_at"])
         _check(data.keys() == {"benchmark", "closes", "reference_closes", "as_of", "session_close"}
                and all(proof[k] == route[k] for k in ("source", "upstream"))
                and ("format" not in route or "exchange_rows" in proof)
                and data["closes"].keys() == data["reference_closes"].keys() == traded.keys()
+               and all(data["closes"][k] is not None and data["reference_closes"][k] is not None
+                       for k in traded)
                and proof["trade_date"] == reader.day and parse_timestamp(data["as_of"]) <= at
                and parse_timestamp(proof["received_time"]) <= parse_timestamp(data["as_of"])
                and parse_timestamp(data["session_close"]) == parse_timestamp(permit["calendar"]["session_close"]),

@@ -182,6 +182,72 @@ class CollectionTests(TestCase):
         self.assertEqual(len(public_outbox(self.db, self.at, False)["items"]), 1)
         self.assertNotIn("private-", json.dumps(result))
 
+    def test_late_close_proofs_retry_only_the_incomplete_original_route(self):
+        self.enable_backup("daily")
+        self.enable_backup("reference")
+        daily = self.values["daily"]
+        snapshot = daily["snapshot"]
+        proof = self.values["reference"]["benchmark"]
+        for route, record, field in (
+                ("daily", snapshot, "calendar_source"), ("daily", snapshot, "master_source"),
+                ("daily", snapshot["market"], "source"), ("daily", daily["quote_origin"], "evidence_ref"),
+                ("reference", proof, "source_time"), ("reference", proof, "known_at"),
+                ("reference", proof, "evidence_ref")):
+            with patch.dict(record):
+                del record[field]
+                job = self.cycle()["close"]
+            self.assertEqual(job["state"], "rejected")
+            self.assertNotIn(route, Reader(self.db, self.plan, lambda: self.at).state["receipts"])
+            self.at = datetime.fromisoformat(job["next"])
+        with patch.dict(self.values, reference=503):
+            job = self.cycle()["close"]
+        self.assertEqual(job["state"], "unavailable")
+        self.at = datetime.fromisoformat(job["next"])
+        self.assertEqual(self.cycle()["close"]["state"], "new")
+        self.assertEqual(self.cycle()["close"]["state"], "complete")
+        self.assertEqual([k for k, _ in self.calls], ["context"] + ["daily"] * 5 + ["reference"] * 5)
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+        self.assertEqual(len(public_reviews(self.db, self.at, False)), 1)
+
+    def test_null_prices_are_not_receipts_or_a_reason_to_switch_sources(self):
+        self.enable_backup("daily")
+        self.enable_backup("reference")
+        row, = self.values["daily"]["snapshot"]["observations"]
+        ref, stock = self.values["reference"], row["entity_id"]
+        for route, record, field in (
+                ("daily", row, "source_time"),
+                ("daily", row["payload"], "close_cny_unadjusted"),
+                ("daily", row["payload"], "reference_close_cny"),
+                ("reference", ref["closes"], stock),
+                ("reference", ref["reference_closes"], stock)):
+            with patch.dict(record, {field: None}):
+                job = self.cycle()["close"]
+            self.assertEqual(job["state"], "rejected")
+            self.assertNotIn(route, Reader(self.db, self.plan, lambda: self.at).state["receipts"])
+            self.at = datetime.fromisoformat(job["next"])
+        self.assertEqual(self.cycle()["close"]["state"], "new")
+        self.assertEqual([k for k, _ in self.calls], ["context"] + ["daily"] * 4 + ["reference"] * 3)
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_contradictory_final_reference_clocks_cannot_be_replaced_on_retry(self):
+        self.enable_backup("reference")
+        proof = self.values["reference"]["benchmark"]
+        with patch.dict(proof, known_at=proof["source_time"]):
+            self.assertEqual(self.cycle()["close"]["state"], "conflict")
+        self.at += timedelta(minutes=1)
+        self.assertEqual(self.cycle()["close"]["state"], "conflict")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily", "reference"])
+        self.assertFalse(self.db.exists())
+
+    def test_reference_not_known_by_its_own_cutoff_remains_a_conflict(self):
+        proof = self.values["reference"]["benchmark"]
+        with patch.dict(proof, known_at=(self.at + timedelta(seconds=1)).isoformat()):
+            self.assertEqual(self.cycle()["close"]["state"], "conflict")
+        self.at += timedelta(minutes=5)
+        self.assertEqual(self.cycle()["close"]["state"], "conflict")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily", "reference"])
+        self.assertFalse(self.db.exists())
+
     def test_no_network_without_rights_or_before_close_and_no_following_redirects(self):
         for change in (dict(no_added_cost=1), dict(automated_collection=False), dict(valid_until=self.at.isoformat()),
                        dict(local_analysis_and_archive=False), dict(daily_at="11:00")):
