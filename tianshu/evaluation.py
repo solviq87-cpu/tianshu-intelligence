@@ -11,6 +11,7 @@ from tools.verify_daily import CHINA
 from .facts import _check, _fingerprint
 
 VERSION = "1.0.0"
+_MEASUREMENT_VERSION = "1.0.0"
 _PARAMS = {"train_days", "test_days", "min_samples", "min_folds", "correlation_pct", "shift_points"}
 
 
@@ -82,6 +83,8 @@ def _join(runs, outcomes, spec):
                            row.get("rules", []), row.get("patterns", [])])
             if row.get("research_values"):
                 stamps[-1].append(row["research_values"])
+                if row.get("measurement_basis"):
+                    stamps[-1].append([_MEASUREMENT_VERSION, row["measurement_basis"]])
     seen, groups = set(), defaultdict(lambda: defaultdict(list))
     labels = sorted(outcomes["rows"], key=lambda s: (s["signal_id"], s["horizon"]))
     for result in labels:
@@ -108,11 +111,37 @@ def _join(runs, outcomes, spec):
                     stress = _value(result["stress_pct"])
                     _check(stress <= net, "压力成本反而增加收益")
         groups[version, horizon][day].append(dict(features=features, as_of=as_of, known=known,
-            measurements=row.get("research_values", []),
+            measurements=row.get("research_values", []), basis=row.get("measurement_basis"),
             eligible=row["status"] == "eligible", net=net, stress=stress, state=state))
     _check(len(seen) == len(originals) * len(horizons), "后验遗漏原信号或持有期")
     dates = [day for day in days if spec["start_date"] <= day <= spec["end_date"]]
     return dates, groups, _fingerprint([VERSION, spec, sorted(stamps), labels, days])
+
+
+def _ranks(values):
+    """Twice the centered midranks, including exact ties."""
+    order = sorted(range(len(values)), key=values.__getitem__)
+    ranks = [0] * len(values)
+    start = 0
+    while start < len(order):
+        end = start + 1
+        while end < len(order) and values[order[end]] == values[order[start]]:
+            end += 1
+        for i in order[start:end]:
+            ranks[i] = start + end - len(order)
+        start = end
+    return ranks, sum(x*x for x in ranks)
+
+
+def _rank_ic(left, right):
+    a, aa = left
+    b, bb = right
+    if not (aa and bb):
+        return None
+    with localcontext(Context(prec=34)) as context:
+        correlation = Decimal(sum(x*y for x, y in zip(a, b))) / Decimal(aa*bb).sqrt()
+        context.prec = 16
+        return str(+correlation)
 
 
 def _daily(version, horizon, day, rows, minimum):
@@ -134,9 +163,9 @@ def _daily(version, horizon, day, rows, minimum):
                   executable=len(usable), missing=eligible-len(usable), mature=count["mature"],
                   pending=count["pending"], unknown=count["unknown"], net_pct=_display(net),
                   stress_pct=_display(stress), summary=note + "。未调整正式权重。", weights_changed=False)
-    # Coverage only. A signed continuous value is neither a hit nor an
-    # orientation, and missing values remain in the full cohort denominator.
-    coverage = {}
+    # A continuous observation is neither a hit nor a direction. Keep missing
+    # and vetoed names in coverage, but never select survivors for correlation.
+    coverage, values, bases = {}, defaultdict(list), defaultdict(set)
     for row in rows:
         seen = set()
         for item in row["measurements"]:
@@ -148,9 +177,30 @@ def _daily(version, horizon, day, rows, minimum):
                 entry["measured"] += 1
                 entry["mature"] += row["state"] == "mature"
                 entry["executable"] += row["net"] is not None
+                if net is not None and row["net"] is not None and row["basis"]:
+                    values[key].append(_value(item["value"]))
+                    bases[key].add((row["as_of"], row["basis"], item.get("version")))
     if coverage:
         result["measurement_coverage"] = list(coverage.values())
-    return result
+        if any(r["basis"] for r in rows):
+            result["measurement_version"] = _MEASUREMENT_VERSION
+    definitions = {}
+    if values:
+        # Same order as usable. All eligible names must be executable and
+        # measured at one decision time, under one immutable definition.
+        returns = _ranks([r["net"] for r in usable])
+        stressed = _ranks([r["stress"] for r in usable]) if stress is not None else None
+        for key, observations in values.items():
+            if len(observations) == eligible and len(bases[key]) == 1:
+                _, pool, score = next(iter(bases[key]))
+                definitions[key] = (pool, score)
+                ranks = _ranks(observations)
+                coverage[key]["rank_ic"] = _rank_ic(ranks, returns)
+                coverage[key]["stress_rank_ic"] = _rank_ic(ranks, stressed) if stressed else None
+    # Keep the measurement keys and versions internal to the evaluator.
+    if "measurement_version" not in result:
+        return result, {}
+    return result, {key: (definitions.get(key), entry) for key, entry in coverage.items()}
 
 
 def _duplicates(bits, n, retained, percent):
@@ -245,11 +295,12 @@ def _windows(days, horizon, by_day, opts):
         yield train, test, window
 
 
-def _profiles(version, horizon, by_day, days, opts):
+def _profiles(version, horizon, by_day, days, opts, windows):
     rows = [r for samples in by_day.values() for r in samples]
     keys = sorted({key for r in rows for key in r["features"]}, key=lambda k: (k[0] != "原规则", k))
     folds, values = defaultdict(list), defaultdict(list)
     for train, test, window in _windows(days, horizon, by_day, opts):
+        windows.append(window)
         retained = {}
         for key in keys:
             info, gains = _fold(key, train, test, retained, window, opts)
@@ -278,17 +329,72 @@ def _profiles(version, horizon, by_day, days, opts):
                    max_gain_pct=_display(max(gains)) if comparable else None)
 
 
+def _icir(values):
+    """Unannualized descriptive ratio of frozen daily ICs, not a significance test."""
+    with localcontext(Context(prec=34)) as context:
+        observations = [Decimal(x) for x in values]
+        average = sum(observations) / len(observations)
+        deviation = (sum((x-average)**2 for x in observations) / (len(observations)-1)).sqrt()
+        ratio = average / deviation if deviation else None
+        context.prec = 16
+        return dict(mean=str(+average), stdev=str(+deviation), icir=str(+ratio) if ratio is not None else None)
+
+
+def _stability(version, horizon, days, series, windows, opts):
+    """One fixed calendar grid per original out-of-sample period and holding horizon."""
+    dates = [d for d in days if windows and d >= windows[0]["test_start"]]
+    # Start at the first test decision, never at the first successful result.
+    # The next simulated entry is strictly after the preceding exit.
+    anchors = dates[::horizon]
+    covered_windows = len({i // opts["test_days"] for i in range(0, len(dates), horizon)})
+    failures = {reason for w in windows for reason in w["failures"]}
+    if series.keys() - set(days):
+        failures.add("原判日期缺开市日历")
+    if any(min(w["train_n"], w["test_n"]) < opts["min_samples"] for w in windows):
+        failures.add("训练或测试窗原入选样本不足")
+    if covered_windows < opts["min_folds"]:
+        failures.add("不重叠取样覆盖的完整测试窗不足")
+    if len(anchors) < 2:
+        failures.add("不重叠取样不足两日，无法计算样本标准差")
+    result = dict(version=version, horizon=horizon, last_date=max(series), test_start=dates[0] if dates else None,
+                  test_days=len(dates), sampled_days=len(anchors), sampled_windows=covered_windows,
+                  failures=sorted(failures), measures=[])
+    if failures:
+        return result
+    keys = {key for data in series.values() for key in data}
+    for key in sorted(keys):
+        names = {data[key][1]["name"] for data in series.values() if key in data}
+        definitions = {series[day].get(key, (None,))[0] for day in dates}
+        item = dict(name=min(names), net=None, stress=None)
+        result["measures"].append(item)
+        if None in definitions or len(definitions) != 1 or len(names) != 1:
+            item["reason"] = "测试日缺原入选量值或版本口径不同"
+            continue
+        for field, metric in (("net", "rank_ic"), ("stress", "stress_rank_ic")):
+            # Even an unsampled test date must have complete comparable evidence.
+            if all(series[d][key][1][metric] is not None for d in dates):
+                item[field] = _icir([series[d][key][1][metric] for d in anchors])
+    return result
+
+
 def evaluate_factors(runs, outcomes, spec):
     """Compare frozen predicates with equal-weight executable original selections only."""
     try:
         opts = _settings(spec)
         days, groups, digest = _join(runs, outcomes, spec)
-        daily, factors = [], []
+        daily, factors, summaries = [], [], []
         for (version, horizon), samples in sorted(groups.items()):
-            daily.extend(_daily(version, horizon, day, rows, opts["min_samples"])
-                         for day, rows in sorted(samples.items()))
-            factors.extend(_profiles(version, horizon, samples, days, opts))
-        return dict(version=VERSION, baseline=opts["baseline"], digest=digest, weights_changed=False,
-                    promoted=False, daily=daily, factors=factors)
+            series, windows = {}, []
+            for day, rows in sorted(samples.items()):
+                report, series[day] = _daily(version, horizon, day, rows, opts["min_samples"])
+                daily.append(report)
+            factors.extend(_profiles(version, horizon, samples, days, opts, windows))
+            if any(series.values()):
+                summaries.append(_stability(version, horizon, days, series, windows, opts))
+        result = dict(version=VERSION, baseline=opts["baseline"], digest=digest, weights_changed=False,
+                      promoted=False, daily=daily, factors=factors)
+        if summaries:
+            result.update(measurement_stability=summaries, digest=_fingerprint([digest, "ICIR-1.0.0"]))
+        return result
     except (KeyError, TypeError, AttributeError, InvalidOperation, OverflowError, RecursionError) as exc:
         raise ValueError("评价配置、标签或原规则证据无效") from exc
