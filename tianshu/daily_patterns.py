@@ -502,7 +502,7 @@ def _trends(row, bars, f, strong):
     three_day = _number(f.get("main_inflow_3d_cny"))
     flow = three_day if three_day is not None else _number(f.get("main_inflow_cny"))
     if f.get("scan_funds_missing"):
-        trend = result("趋势轨道", None, "同批原始扫描的三日净额、成交额或名册未齐，不能用汇总代替")
+        trend = result("趋势轨道", None, "三日净额、对应成交额或原始扫描名册未齐，不能用汇总代替")
     elif not two_days or flow is None or len(bars) < 60:
         trend = result("趋势轨道", None, "缺两日换手、主力净额或 60 根日线")
     elif pending:

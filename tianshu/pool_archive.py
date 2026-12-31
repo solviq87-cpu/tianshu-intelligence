@@ -390,7 +390,24 @@ def _research_basis(run, row, ref, ev):
             ev["adjustment"]["source"], adj["series"], Decimal(adj["factor"]))
 
 
-def _bar_source(con, run_id, *, research=False, measurements=False, price_history=False):
+def _pattern_fund(run, row, ev):
+    """One closing receipt, keyed by its original decision snapshot, never by ticker alone."""
+    packet = ev.get("pattern_inputs")
+    if not packet or "main_inflow_cny" not in packet["payload"]["values"] or not run.get("version"):
+        return None
+    p = packet["payload"]
+    _check(packet["entity_id"] == p["entity_id"] == row["entity_id"]
+           and p["trade_date"] == run["trade_date"] and p["batch_id"] == run["batch_id"],
+           "逐日主力净额与原判证券、交易日或批次不符")
+    # An authorised historical replay can have a much later receipt. It
+    # cannot supply a newly reconstructed point-in-time three-day sum.
+    if (_utc(packet["received_time"]) > _utc(p["known_at"])
+            or not _visible(run, dict(packet, known_at=p["known_at"]))):
+        return None
+    return (run["version"], packet["schema_version"], packet["source"], p["upstream"]), p["values"]["main_inflow_cny"]
+
+
+def _bar_source(con, run_id, *, research=False, measurements=False, price_history=False, funds=None):
     """Get the identity from the frozen decision, including for old unnamed bars."""
     record = con.execute("SELECT frozen,digest FROM pool_batches WHERE run_id=?", (run_id,)).fetchone()
     _check(bool(record), "日线来源批次缺失")
@@ -411,11 +428,11 @@ def _bar_source(con, run_id, *, research=False, measurements=False, price_histor
     native = price_history and any("bar" not in r and r.get("quote_source", source.get("source")) == "SZSE"
                                    for r in source["rows"])
     adjusted = measurements and any("adjustment" in r for r in source["rows"])
-    if (research or adjusted or native) and source.get("frozen_inputs"):
+    if (research or adjusted or native or funds is not None) and source.get("frozen_inputs"):
         ref, data = json.loads(source["frozen_inputs"], parse_float=Decimal)
         if research:
             observations = _research_observations(data["market"], source["as_of"])
-        if adjusted or native or observations and any(observations):
+        if adjusted or native or funds is not None or observations and any(observations):
             snapshot = snapshotter(data["market"])
             quotes = {i["entity_id"]: i for i in data["observations"]}
             evidence = {i["entity_id"]: i for i in data["evidence"]}
@@ -423,6 +440,8 @@ def _bar_source(con, run_id, *, research=False, measurements=False, price_histor
                 key = row["entity_id"]
                 _check(snapshot(quotes[key], evidence[key], row.get("derived")) == row["snapshot_id"],
                        "历史资金或指数、量价与当日原判不符")
+                if funds is not None and (fund := _pattern_fund(source, row, evidence[key])):
+                    funds[row["snapshot_id"]] = fund
                 if native and "bar" not in row and quotes[key]["source"] == "SZSE" and "raw_close" in quotes[key]:
                     # Recheck the original lots and cash, including on older
                     # archives. A provider name or a missing volume is insufficient.
@@ -438,7 +457,7 @@ def _bar_source(con, run_id, *, research=False, measurements=False, price_histor
 
 
 def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at=None, bases=None,
-               lot_dates=None):
+               lot_dates=None, funds=None):
     """Take only the contiguous suffix matching the current identity and reference chain."""
     result = []
     # Share compact identity indexes within one closing batch or live scan.
@@ -461,7 +480,8 @@ def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at
         if run_id not in sources:
             sources[run_id] = _bar_source(con, run_id, research=samples is not None and len(result) < 60,
                                           measurements=bases is not None and len(bases) < 21,
-                                          price_history=lot_dates is not None)
+                                          price_history=lot_dates is not None,
+                                          funds=funds if len(result) < 2 else None)
         mode, date_key, stamp, verified_at, stocks, study, until, prior_bases, lot_trades = sources[run_id]
         _check((mode, date_key, stamp) == (run["mode"], previous, as_of)
                and (prior["entity_id"], prior["trade_date"], _utc(prior["as_of"])) == (entity, previous, as_of)
@@ -534,6 +554,8 @@ def decision_history(db, now):
 
 def _features(evidence, bar, session_row, row, cutoff):
     values = dict(evidence.get("pattern_inputs", {}).get("payload", {}).get("values", {}))
+    if "main_inflow_cny" in values and row["amount"] is not None:
+        _check(abs(Fraction(values["main_inflow_cny"])) <= Decimal(row["amount"]), "同股主力净额超出当日成交额")
     for key in ("float_cap_cny", "total_cap_cny"):
         if key in bar:
             _check(key not in values or Decimal(bar[key]) == values[key], "市值原件冲突")
@@ -565,6 +587,29 @@ def _features(evidence, bar, session_row, row, cutoff):
     if session_row and session_row.get("kind") == "close" and session_row.get("price") and bar:
         _check(Decimal(session_row["price"]) == Decimal(bar["close"]), "封板行情与日线冲突")
     return values
+
+
+def _daily_trend_funds(features, window, funds, scan):
+    """Only use the three actual snapshots accepted by prior_bars, including today's."""
+    if len(window) < 3 or features.get("scan_funds_missing"):
+        return
+    bars = window[-3:]
+    samples = [funds.get(b["snapshot_id"]) for b in bars]
+    if None in samples or len({basis for basis, _ in samples}) != 1:
+        return
+    amounts = [net for _, net in samples]
+    for net, bar in zip(amounts, bars):
+        if bar["amount"] is not None:
+            _check(abs(Fraction(net)) <= Decimal(bar["amount"]), "逐日主力净额超出对应交易日成交额")
+    if any(bar["amount"] is None for bar in bars):
+        features["scan_funds_missing"] = True
+        return
+    for history in ((scan or {}).get("funds"), features.get("wash", {}).get("flow_history")):
+        if history:
+            _check(amounts == [f["main_net_cny"] for f in history[-3:]], "趋势与同批逐日主力净额冲突")
+    with localcontext(Context(prec=544)):
+        total = sum(Decimal(net) for net in amounts)
+    _check(features.setdefault("main_inflow_3d_cny", total) == total, "逐日主力净额与三日净入汇总冲突")
 
 
 def _wash_trend_funds(features, window, scan):
@@ -616,6 +661,15 @@ def capture_pools(con, run_id, run, session, instant):
         readings = {r["entity_id"]: r for r in session["rows"]} if session else {}
         source = data["market"]
         study = _research_observations(source, run["as_of"])
+        funds = {}
+        for row in run["rows"]:
+            key = row["entity_id"]
+            if fund := _pattern_fund(run, row, evidence[key]):
+                if not funds:
+                    snapshot = snapshotter(source)
+                _check(snapshot(quotes[key], evidence[key], row.get("derived")) == row["snapshot_id"],
+                       "主力净额与本批原判快照不符")
+                funds[row["snapshot_id"]] = fund
         industries = _industry_counts(run)
         frontier = prepare_frontier(source.get("frontier"), run)
         histories, samples, sources, movements = {}, {}, {}, {}
@@ -663,7 +717,7 @@ def capture_pools(con, run_id, run, session, instant):
             if current and "bar" not in row and quotes[entity]["source"] == "SZSE":
                 lot_dates.add(run["trade_date"])
             window = prior_bars(con, run, row, sources=sources, samples=comparisons, bases=bases,
-                                lot_dates=lot_dates, access_at=instant) + [current] if current else []
+                                lot_dates=lot_dates, funds=funds or None, access_at=instant) + [current] if current else []
             if run["mode"] == "daily" and run.get("authorization_until") and window:
                 # A next-session observation must not outlive the daily
                 # evidence that produced the pool membership.
@@ -725,6 +779,8 @@ def capture_pools(con, run_id, run, session, instant):
             if "wash" in features:
                 features["wash_fact"] = wash_evidence(row, window, features, **time)
                 _wash_trend_funds(features, window, scan_inputs.get(entity))
+            if funds and current and current["snapshot_id"] in funds:
+                _daily_trend_funds(features, window, funds, scan_inputs.get(entity))
             comparison = _research_window(window, comparisons, entity) if comparisons else {}
             patterns = analyze_patterns(row, window, features, session_row=reading, ranks=ranks, lot_dates=lot_dates,
                                         industry_counts=width, **comparison, **time)
