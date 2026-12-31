@@ -237,6 +237,18 @@ def _ak_summary(raw, stock, entity):
     return result
 
 
+def tq_unreported(route):
+    # A terminal build is not an SDK version. This explicit status is only
+    # valid for the fixed, display-only get_pricevol contract.
+    return (route.get("format") == "tdx-tq-pricevol" and route.get("source") == "tdx-tq"
+            and route.get("upstream") == "tdx" and route.get("version") == "TQ模块版本未回报")
+
+
+def tq_success(item, route):
+    error = item.get("ErrorId", "0")
+    return error == "0" or (tq_unreported(route) and type(error) is int and error == 0)
+
+
 def basic_rows(route, data, raw, stocks, requested, received):
     """Identify each returned row before it may enter the observation-only display."""
     fmt = route["format"]
@@ -269,8 +281,13 @@ def basic_rows(route, data, raw, stocks, requested, received):
             if ak:
                 result = _ak_summary(item, stock, entity)
             else:
-                _check(isinstance(item, dict) and item.keys() - {"Zaf", "ErrorId"} == {"Now", "LastClose", "Volume"}
-                       and item.get("ErrorId", "0") == "0", "通达信本地价量字段不符")
+                # Never project Amount without a verified unit. A supplied
+                # per-row identifier must match the requested exchange too.
+                optional = {"Zaf", "ErrorId"}
+                if tq_unreported(route):
+                    optional.update({"Code", "Amount"})
+                _check(isinstance(item, dict) and item.keys() - optional == {"Now", "LastClose", "Volume"}
+                       and item.get("Code", code) == code and tq_success(item, route), "通达信本地价量字段不符")
                 price, prior = _basic_price(item["Now"], item["LastClose"], stock)
                 result = _summary(stock, entity, price, prior, _in_units(_reported_number(item["Volume"]), 1))
                 if item.get("Zaf") not in (None, ""):

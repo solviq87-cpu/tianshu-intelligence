@@ -40,9 +40,11 @@ def _endpoint(route, sources):
         _check(expected and _source_id(route["upstream"]) == expected
                and feed_host(route["source"]) in (None, expected), "原始格式与获准来源或上游不符")
         if wire in _DAY or wire in BASIC:
+            from .quote_rows import tq_unreported
             fields.add("version")
-            _check(isinstance(route.get("version"), str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", route["version"]),
-                   "采集须登记实际软件版本")
+            version = route.get("version")
+            _check(tq_unreported(route) or isinstance(version, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", version),
+                   "须登记实际软件版本，仅通达信本机基础价量可显式标记 TQ模块版本未回报")
         if wire in _TQ:
             _check(route["url"] == _TQ_URL, "通达信仅接受本人已核准的本机客户端地址")
         if wire in _SPOT:
@@ -228,11 +230,12 @@ def _tq_request(wire, entities, request_id, day):
     return dict(id=request_id, method="get_pricevol", params=dict(stock_list=codes))
 
 
-def _tq_result(data, expected):
+def _tq_result(data, expected, route):
+    from .quote_rows import tq_success
     _check(isinstance(data, dict) and data.get("id") == expected and type(data["id"]) is int
            and not data.get("error") and isinstance(data.get("result"), dict), "通达信本机请求与返回不匹配")
     result = data["result"]
-    _check(result.get("ErrorId", "0") == "0" and result.get("has_more", False) is False,
+    _check(tq_success(result, route) and result.get("has_more", False) is False,
            "通达信本机返回失败或仍有分页")
     return result.get("Value", result)
 
@@ -691,7 +694,7 @@ class Reader:
         if hint:
             return kind, value, received, raw
         if route.get("format") == "tdx-tq-pricevol":
-            return kind, _tq_result(decode(raw), request_id), received, raw
+            return kind, _tq_result(decode(raw), request_id, route), received, raw
         leg = kind.removesuffix("_fallback")
         if mode == "daily" and leg in ("daily", "reference") and leg + "_fallback" in plan["routes"]:
             # A delivered but invalid document must never become a usable
@@ -700,7 +703,7 @@ class Reader:
             _check(pins.setdefault(slot or leg, kind) == kind, "已到件的来源不允许切换")
             self.save()
         if route.get("format") == "tdx-tq-day":
-            _tq_result(decode(raw), request_id)
+            _tq_result(decode(raw), request_id, route)
         return kind, raw if route.get("format") in _RAW else decode(raw), received, raw
 
     def once(self, kind, verify, *, with_route=False, load=None, binary=False):

@@ -185,6 +185,77 @@ class BasicTests(TestCase):
         self.assertEqual(len(self.native), 1)
         self.assertEqual([q["entity_id"] for k, q in self.calls if k == "fallback"], [[B], [C], [B]])
 
+    def test_unreported_module_is_explicit_private_pricevol_only(self):
+        from tianshu.collection import _endpoint
+        status = "TQ模块版本未回报"
+        with patch.dict(self.routes["primary"], version=status), self.assertRaises(ValueError):
+            validate(self.plan)  # AKShare still needs its installed version.
+        self.use_local(lambda q: self.fail("validation cannot request prices"))
+        local = self.routes["primary"]
+        for wrong in ("V7.73", "7.73", "unknown", "", None, status + " "):
+            with patch.dict(local, version=wrong), self.assertRaises(ValueError):
+                validate(self.plan)
+        del local["version"]
+        with self.assertRaises(ValueError):
+            validate(self.plan)
+        local["version"] = status
+        validate(self.plan)
+        daily = dict(local, format="tdx-tq-day", batch_size=1)
+        del daily["valid_seconds"]
+        with self.assertRaises(ValueError):
+            _endpoint(daily, set(self.plan["sources"]))
+        _endpoint(dict(daily, version="1.3.6"), set(self.plan["sources"]))
+        with patch.dict(local, url=self.url), self.assertRaises(ValueError):
+            validate(self.plan)
+        self.assertFalse(self.native)
+
+    def test_pricevol_without_module_version_stays_untimed_and_ignores_unverified_amount(self):
+        def answer(q):
+            rows = {code: dict(Code=code, LastClose="100", Now="98.62", Volume=450, Zaf="-1.38",
+                               Amount="987654321.21", ErrorId=0) for code in q["params"]["stock_list"]}
+            return dict(id=q["id"], result=dict(ErrorId=0, Value=rows))
+        self.use_local(answer)
+        del self.routes["fallback"]
+        self.routes["primary"]["version"] = "TQ模块版本未回报"
+        job = self.cycle()
+        self.assertEqual((job["basic_received"], job["accepted"], job["formal"]), (3, 0, False))
+        self.assertEqual([query["method"] for _, query in self.native], ["get_pricevol"] * 2)
+        view = self.view()
+        self.assertEqual((view["coverage"]["untimed"], view["coverage"]["timely"]), (3, 0))
+        for row in view["rows"]:
+            observation = row["basic"]
+            self.assertEqual(observation["version"], "TQ模块版本未回报")
+            self.assertEqual((observation["value"], observation["reference"], observation["pct"],
+                              observation["volume_lots"]), ("98.62", "100", "-1.38", "450"))
+            self.assertFalse({"trade_date", "source_time", "amount_cny", "Amount"} & observation.keys())
+            self.assertIsNone(row["price"])
+            self.assertIsNone(row["source_time"])
+            self.assertFalse(row["formal"] or row["timely"])
+        for path in self.db.parent.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"987654321.21", path.read_bytes())
+        self.clock.time += timedelta(seconds=61)
+        self.assertFalse(any(row.get("basic") for row in self.view()["rows"]))
+
+    def test_pricevol_unreported_module_cannot_hide_invalid_evidence(self):
+        from tianshu.collection import _tq_result
+        from tianshu.quote_rows import basic_rows
+        route = dict(source="tdx-tq", upstream="tdx", format="tdx-tq-pricevol",
+                     version="TQ模块版本未回报", valid_seconds=60)
+        stocks = self.replies["context"]["master"]["securities"]
+        code = A[-6:] + ".SH"
+        quote = dict(Now="99.00", LastClose="100", Volume=450, Zaf="-1.00")
+        for bad in (dict(Code="609999.SZ"), dict(ErrorId=False), dict(ErrorId=1), dict(LastClose="99"),
+                    dict(Volume=None), dict(Zaf="0.00"), dict(other=1), dict(Date="20000101")):
+            data = {code: quote | bad}
+            result = basic_rows(route, data, json.dumps(data).encode(), stocks, [A], self.clock())
+            self.assertEqual((result.rows, result.rejected), ({}, 1), bad)
+        for error in (False, 1, "1", None):
+            with self.assertRaises(ValueError):
+                _tq_result(dict(id=1, result=dict(ErrorId=error)), 1, route)
+        with self.assertRaises(ValueError):
+            _tq_result(dict(id=1, result=dict(ErrorId=0)), 1, dict(route, version="1.3.6"))
+
     def test_unmatched_rpc_incomplete_or_wrong_provider_cannot_be_used(self):
         self.use_local(lambda q: dict(id=q["id"] + 1, result={}))
         for bad in (dict(version=""), dict(url=self.url), dict(upstream="eastmoney")):
