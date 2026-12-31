@@ -150,6 +150,40 @@ class NativeSchedule(TestCase):
         _, frozen = json.loads(decision["frozen_inputs"])
         self.assertEqual(datetime.fromisoformat(frozen["evidence"][0]["bar"]["source_time"]).minute, 35)
 
+    def test_date_only_bar_needs_a_timed_final_snapshot_before_pinning(self):
+        self.failures["daily"] = 200, fixture("daily", [A], self.at.replace(hour=0, minute=0), batch=True)
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(milliseconds=500)
+        self.failures["snapshot"] = 200, fixture("snapshot", [A], self.at.replace(minute=0))
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertNotIn("daily_inputs", self.calls)
+        self.at += timedelta(seconds=self.plan["retry_seconds"])
+        final = self.at.replace(minute=30, second=0, microsecond=0)
+        self.failures["snapshot"] = 200, fixture("snapshot", [A], final)
+        self.bodies["daily_inputs"]["snapshot"]["evidence"][0]["known_at"] = self.at.isoformat()
+        self.assertEqual(self.cycle(), "new")
+        self.assertEqual(self.cycle(), "complete")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "snapshot",
+                                      "daily_inputs", "reference"])
+        decision, = list_runs(self.db, self.at)
+        _, frozen = json.loads(decision["frozen_inputs"])
+        self.assertEqual(datetime.fromisoformat(frozen["evidence"][0]["bar"]["source_time"]), final)
+
+    def test_explicit_intraday_clock_is_not_a_date_only_bar(self):
+        packet = fixture("daily", [A], self.at.replace(hour=14), batch=True)
+        self.failures["daily"] = 200, packet
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertEqual(self.calls, ["context", "historical-batch"])
+        self.at += timedelta(seconds=self.plan["retry_seconds"])
+        packet["data"]["item"][0]["timestamp"] = None
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(milliseconds=500)
+        self.bodies["daily_inputs"]["snapshot"]["evidence"][0]["known_at"] = self.at.isoformat()
+        self.assertEqual(self.cycle(), "new")
+        decision, = list_runs(self.db, self.at)
+        _, frozen = json.loads(decision["frozen_inputs"])
+        self.assertEqual(datetime.fromisoformat(frozen["evidence"][0]["bar"]["source_time"]), self.at)
+
     def test_total_amount_or_time_does_not_override_a_contrary_full_day_print(self):
         self.failures["daily"] = 200, fixture("daily", [A], self.at, volume=110000, amount=11220000, batch=True)
         self.assertEqual(self.cycle(), "waiting")
@@ -206,11 +240,14 @@ class NativeSchedule(TestCase):
         self.assertNotIn("reference", self.calls)
         self.assertFalse(self.db.exists())
 
-    def _partial_daily(self, *, empty=False):
+    def _partial_daily(self, *, empty=False, late=False):
         self._add_stock(B, "ST合成乙", st=True)
         first = fixture("daily", [A], self.at, batch=True)
         if empty:
             first["data"]["item"].append(dict(thscode="990098.SH", timestamp=None, item=[]))
+        if late:
+            early = fixture("daily", [B], self.at.replace(minute=29, second=59), batch=True)
+            first["data"]["item"].extend(early["data"]["item"])
         self.failures["daily"] = 200, first
         requests = []
 
@@ -222,6 +259,38 @@ class NativeSchedule(TestCase):
         self.enterContext(patch("tianshu.collection._download", download))
         self.assertEqual(self.cycle(), "waiting")
         return requests, first
+
+    def test_unfinished_day_and_missing_prices_retry_only_the_outstanding_stock(self):
+        requests, _ = self._partial_daily(late=True)
+        self.at += timedelta(milliseconds=500)
+        packet = fixture("daily", [B], self.at.replace(minute=30, microsecond=0), batch=True)
+        packet["data"]["item"][0]["item"][0]["close_price"] = None
+        self.failures["daily"] = 200, packet
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertEqual(requests, ["990098.SH,990099.SZ", "990098.SH"])
+        self.assertNotIn("snapshot", self.calls)
+        self.at += timedelta(seconds=self.plan["retry_seconds"])
+        packet["data"]["item"][0]["item"][0]["close_price"] = 102
+        self.assertEqual(self.cycle(), "waiting")
+        self.assertEqual(requests[-1], "990098.SH")
+        self.at += timedelta(milliseconds=500)
+        tick = fixture("snapshot", [B], self.at)
+        tick["data"]["item"][0]["high_price"] = None
+        self.failures["snapshot"] = 200, tick
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertNotIn("daily_inputs", self.calls)
+        self.assertFalse(self.db.exists())
+        self.failures.clear()
+        self.at += timedelta(seconds=self.plan["retry_seconds"])
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(milliseconds=500)
+        for row in self.bodies["daily_inputs"]["snapshot"]["evidence"]:
+            row["known_at"] = self.at.isoformat()
+        self.assertEqual(self.cycle(), "new")
+        self.assertEqual(self.cycle(), "complete")
+        self.assertEqual(self.calls, ["context"] + ["historical-batch"] * 3 + ["snapshot"] * 3
+                         + ["daily_inputs", "reference"])
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
 
     def test_partial_daily_restarts_with_only_gaps_and_empty_retry_waits(self):
         requests, first = self._partial_daily(empty=True)
@@ -453,6 +522,20 @@ class NativeSchedule(TestCase):
         with patch.object(ths, "_single_snapshot", return_value=True):
             self.assertEqual(self.cycle(), "timeout")
         self.assertIn("daily", Reader(self.db, self.plan, lambda: self.at).state["receipts"])
+        self.failures.clear()
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle(), "rejected")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot", "daily_inputs", "reference"])
+        self.assertFalse(self.db.exists())
+
+    def test_pre_upgrade_intraday_bar_cannot_resume_from_a_receipt_digest(self):
+        self.failures["daily"] = 200, fixture("daily", [A], self.at.replace(hour=14), batch=True)
+        self.failures["reference"] = TimeoutError()
+        with patch("tianshu.ths_schedule._unfinished_bar", return_value=False):
+            self.assertEqual(self.cycle(), "waiting")
+            self.at += timedelta(milliseconds=500)
+            self.bodies["daily_inputs"]["snapshot"]["evidence"][0]["known_at"] = self.at.isoformat()
+            self.assertEqual(self.cycle(), "timeout")
         self.failures.clear()
         self.at += timedelta(seconds=4)
         self.assertEqual(self.cycle(), "rejected")
