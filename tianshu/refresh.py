@@ -18,7 +18,7 @@ from .facts import _canonical, _check, _fingerprint, _previous, _text
 from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source, _priority, _market_slot, _focus_seconds,
                       _active_move, _analyze, _focus_due, _pending_move, _timeline, _trial, market_phase, validate_screen)
 from .session_proof import market_minutes
-from .session_receipt import _decode, _Resume, _refresh_state as _state, last_refresh
+from .session_receipt import _decode, _Resume, _refresh_state as _state, _risk_history, last_refresh
 from .session_store import _apply_priorities, _exists, _other_quotes, _persist, _priorities
 
 _FAILURES = {"timeout", "rate_limit", "zero_fields", "conflict"}
@@ -318,7 +318,6 @@ class _Round:
         _check(digest, "本批已经处理")
         if screen is not None:
             # A new scan can veto subsequent batches of this very round.
-            from .session_selection import _risk_history
             risks, _ = _risk_history(con, self.permit, _utc(now))
             self.priorities = self.priorities._replace(risks=risks)
         self.snapshot, self.capture = snapshot, digest

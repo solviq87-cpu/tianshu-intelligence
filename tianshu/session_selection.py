@@ -21,10 +21,11 @@ from .daily_patterns import _count
 from .momentum import momentum_ranking
 from .pool_archive import _POOL_VERSION, _exists as has_bars, prior_bars
 from .session_proof import confirmation, evidence_cap, scan_deadline, screen_risks
-from .session import (RISK_STOP_REASONS, _source, _timeline, _reading, market_phase, phase_end,
+from .session import (_source, _timeline, _reading, market_phase, phase_end,
                       validate_screen as validate_screen)
-from .session_receipt import (_decode, _read_screen, _screens_exist, check_aggregates,
-                              reconcile_screen as reconcile_screen, signal_chain, signal_key, signal_scan)
+from .session_receipt import (_decode, _read_screen, _risk_history, _screens_exist, check_aggregates,
+                              reconcile_screen as reconcile_screen, signal_chain, signal_key, signal_scan,
+                              unresolved_stops)
 
 _NAMES = {"opening": "开盘强势", "momentum": "盘中动量", "preseal": "封板前哨"}
 
@@ -155,40 +156,6 @@ def _key(snapshot):
     packet = snapshot["screen"]["payload"]
     return (snapshot["mode"], snapshot["trade_date"], snapshot["batch_id"], _utc(snapshot["as_of"]),
             packet["kind"], _utc(packet["captured_at"]))
-
-
-def _latest_screen(con, p, cutoff=None):
-    """A clearance that was checked later must not release an earlier stop."""
-    if not _screens_exist(con):
-        return {}
-    for previous in con.execute("""SELECT s.*,c.digest FROM session_screens s JOIN captures c
-            USING(mode,trade_date,batch_id,as_of) WHERE s.mode=? AND s.trade_date=?
-            AND (? IS NULL OR s.as_of<=?) ORDER BY s.as_of DESC,s.rowid DESC""",
-            (p["mode"], p["trade_date"], cutoff, cutoff)):
-        earlier = _read_screen(previous[:6], previous[8], *previous[6:8])
-        if cutoff is None or _utc(earlier["checked_at"]) <= cutoff:
-            return earlier
-    return {}
-
-
-def _risk_history(con, p, cutoff=None):
-    """Share the latest carried vetoes with the scheduler as well as the next screen."""
-    earlier = _latest_screen(con, p, cutoff)
-    return earlier.get("risk_stops", {}), earlier.get("risk_gaps", {})
-
-
-def unresolved_stops(con, view, now):
-    """Keep an unresolved veto without borrowing another batch's ranking or prices."""
-    mode, day = view["mode"], view["trade_date"]
-    scope = dict(mode="intraday" if mode == "daily" else mode, trade_date=day)
-    latest = _latest_screen(con, scope, _utc(now))
-    result = {}
-    for key, (known, source) in latest.get("risk_stops", {}).items():
-        reasons = latest.get("veto", {}).get(key) or ["既有硬风险缺后续实报与更新依据"]
-        _check(set(reasons) <= RISK_STOP_REASONS, "盘中硬风险原因与原规则不符")
-        result[key] = dict(trade_date=day, entity_id=key, known_at=known,
-                           source_time=source, checked_at=latest["checked_at"], reasons=reasons)
-    return result
 
 
 def _risk_stops(con, p, rows, frozen, risk, records):

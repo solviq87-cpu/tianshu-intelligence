@@ -15,7 +15,7 @@ from .journal import _transaction, _utc, daily_deadline
 from .facts import _canonical, _check, _fingerprint, traded_scope
 from .movement import focus_timeline
 from .session import _EVENTS, _reading, analyze_session, _already_tracked, _analyze, _priority, _refresh
-from .session_receipt import _decode, _freeze, _Resume, last_refresh
+from .session_receipt import _decode, _freeze, _Resume, _risk_history, last_refresh
 
 
 def _exists(con):
@@ -488,7 +488,7 @@ class _Priorities(NamedTuple):
 def _priorities(con, now, permit, *, viewer=False):
     """Only the current licensed roster can receive an existing focus slot."""
     from .review import session_watches
-    from .session_selection import _holds, _risk_history
+    from .session_selection import _holds
     stocks = permit["master"]["securities"]
     risks, _ = _risk_history(con, permit, _utc(now))
     holds = {} if viewer else _holds(con, permit, now)

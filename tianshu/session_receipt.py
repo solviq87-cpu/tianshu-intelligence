@@ -8,7 +8,7 @@ import json
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _reject_constant, _unique_object
 from .facts import _canonical, _check, _fingerprint, _utc
-from .session import _SCREEN_FIELDS, _source, analyze_session, market_phase
+from .session import RISK_STOP_REASONS, _SCREEN_FIELDS, _source, analyze_session, market_phase
 from .session_proof import screen_risks
 
 
@@ -125,6 +125,40 @@ def _screens_exist(con):
 def _read_screen(key, digest, frozen, proof):
     _check(frozen and proof == _fingerprint([*key, digest, frozen]), "盘中筛选留档缺失或与原回包不符")
     return json.loads(frozen)
+
+
+def _latest_screen(con, p, cutoff=None):
+    """A clearance that was checked later must not release an earlier stop."""
+    if not _screens_exist(con):
+        return {}
+    for previous in con.execute("""SELECT s.*,c.digest FROM session_screens s JOIN captures c
+            USING(mode,trade_date,batch_id,as_of) WHERE s.mode=? AND s.trade_date=?
+            AND (? IS NULL OR s.as_of<=?) ORDER BY s.as_of DESC,s.rowid DESC""",
+            (p["mode"], p["trade_date"], cutoff, cutoff)):
+        earlier = _read_screen(previous[:6], previous[8], *previous[6:8])
+        if cutoff is None or _utc(earlier["checked_at"]) <= cutoff:
+            return earlier
+    return {}
+
+
+def _risk_history(con, p, cutoff=None):
+    """Share the latest carried vetoes with the scheduler as well as the next screen."""
+    earlier = _latest_screen(con, p, cutoff)
+    return earlier.get("risk_stops", {}), earlier.get("risk_gaps", {})
+
+
+def unresolved_stops(con, view, now):
+    """Keep an unresolved veto without borrowing another batch's ranking or prices."""
+    mode, day = view["mode"], view["trade_date"]
+    scope = dict(mode="intraday" if mode == "daily" else mode, trade_date=day)
+    latest = _latest_screen(con, scope, _utc(now))
+    result = {}
+    for key, (known, source) in latest.get("risk_stops", {}).items():
+        reasons = latest.get("veto", {}).get(key) or ["既有硬风险缺后续实报与更新依据"]
+        _check(set(reasons) <= RISK_STOP_REASONS, "盘中硬风险原因与原规则不符")
+        result[key] = dict(trade_date=day, entity_id=key, known_at=known,
+                           source_time=source, checked_at=latest["checked_at"], reasons=reasons)
+    return result
 
 
 def _opening_scope(permit):

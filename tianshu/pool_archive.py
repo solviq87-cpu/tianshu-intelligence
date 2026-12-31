@@ -32,7 +32,7 @@ from .system_picks import SYSTEM_PICKS_FIELDS, scan_receipt
 from .reserve import RESERVE_FIELDS
 from .auction import AUCTION_FIELDS
 from .session import MOMENTUM_FIELDS
-from .session_receipt import _decode, reconcile_preseal, reconcile_screen
+from .session_receipt import _decode, reconcile_preseal, reconcile_screen, unresolved_stops
 from .wash_pool import WASH_POOL_FIELDS, wash_pool_projection
 from .wash import WASH_FIELDS, wash_evidence
 from .research_rules import extended_observations, public_observations, research_evidence, research_start
@@ -765,7 +765,6 @@ def capture_pools(con, run_id, run, session, instant):
         stops = holds = None
         if run["mode"] == "daily":
             from .events import event_holds
-            from .session_selection import unresolved_stops
             stops = unresolved_stops(con, run, cutoff)
             holds = event_holds(con, run["as_of"], decision_run_id=run_id)
         pools = project_pools(scored, session=session, relay_reviews=receipts, market=source,
