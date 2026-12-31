@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from http.client import HTTPConnection
 import json
 import os
@@ -693,6 +694,23 @@ class WorkbenchTests(unittest.TestCase):
             self.assertEqual(row["status"], "blocked" if blocked else "observe")
             self.assertEqual(row["risk"][0][1], "block" if blocked else "unknown")
             self.assertEqual(sum(s["hit"] for s in row["rules"]), 5)
+
+    def test_breadth_reserves_out_of_range_returns_without_dropping_the_close(self):
+        data, ref, permit = breadth_fixture("daily")
+        counts = data["market"]["breadth"]["payload"]
+        counts.update(qualified_observed=5, qualified_up=3)
+        quote = data["observations"][0]["payload"]
+        entity = quote["entity_id"]
+        ref["reference_closes"][entity] = quote["reference_close_cny"] = 250
+        ref["closes"][entity] = quote["close_cny_unadjusted"] = 500
+        self.assertEqual(analyze(data, ref, AS_OF, permit)["breadth"]["score"], "60.00")
+        # +100.004% displays as +100.00%, but cannot count in the original partition.
+        ref["closes"][entity] = quote["close_cny_unadjusted"] = Decimal("500.01")
+        with self.assertRaisesRegex(ValueError, "合格覆盖"):
+            analyze(data, ref, AS_OF, permit)
+        counts.update(qualified_observed=4, qualified_up=0, qualified_down=3)
+        run = analyze(data, ref, AS_OF, permit)
+        self.assertEqual((run["breadth"]["score"], run["rows"][0]["price"]), ("0.00", "500.01"))
 
     def test_market_coverage_conflict_or_bad_provenance_cannot_be_ignored(self):
         data, ref, permit = breadth_fixture()
