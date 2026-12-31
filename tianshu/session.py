@@ -488,16 +488,59 @@ def _row(entity, stock, readings, current, focus, suspected, history, timelines=
     return row
 
 
-def _already_tracked(row):
-    return row["focus"] or row.get("priority") or any(
-        e["kind"] == "move" and e["active"] for e in row["events"])
+def _active_move(row, now=None):
+    # A long preceding batch can outlive the event seen by the planner.
+    return any(e["kind"] == "move" and e["active"]
+               and (now is None or e.get("valid_until") and now < parse_timestamp(e["valid_until"]))
+               for e in row["events"])
+
+
+def _already_tracked(row, now=None):
+    return row["focus"] or row.get("priority") or _active_move(row, now)
 
 
 def _priority(row, now=None):
     # A request for more evidence has no pool or signal authority.
     watch = row.get("level_watch")
-    return _already_tracked(row) or bool(watch and not row.get("event_hold") and
-                                         (now is None or now < parse_timestamp(watch["expires_at"])))
+    return _already_tracked(row, now) or bool(watch and not row.get("event_hold") and
+                                              (now is None or now < parse_timestamp(watch["expires_at"])))
+
+
+def _focus_seconds(row, policy, now, checked=None):
+    """One interval per stock for planning, the sweep boundary and independent gap filling."""
+    normal = policy["focus_seconds"]
+    fast = policy.get("priority_seconds")
+    tracked = _already_tracked(row, now)
+    if fast and tracked and (market_phase(now) in _ALLOWED["indicative"] or _active_move(row, now)):
+        return fast
+    watch = row.get("level_watch")
+    if (watch and not row.get("event_hold") and now < parse_timestamp(watch["expires_at"])
+            and (not checked or parse_timestamp(checked) < parse_timestamp(row["source_time"]))):
+        return fast or normal
+    return normal if tracked else None
+
+
+def _retry_delay(failure):
+    # Attempts and grants are scoped to this trade date. Longer waits are
+    # equivalent within a day and must not materialize an unbounded power.
+    delay = failure["base_seconds"] * 2**min(17, failure["consecutive"] - 1)
+    return timedelta(seconds=min(86400, delay))
+
+
+def _focus_due(row, now, seconds, failure=None, move_check=None):
+    """An expired price and a failed request both consumed a real slot."""
+    last = parse_timestamp(row["received_time"]) if row["received_time"] else None
+    if move_check:
+        attempted = parse_timestamp(move_check)
+        last = max(last, attempted) if last else attempted
+    due = now
+    if failure:
+        at = parse_timestamp(failure["at"])
+        last = max(last, at) if last else at
+        due = max(due, at + _retry_delay(failure))
+    if last and market_phase(last) == market_phase(now):
+        due = max(due, last + timedelta(seconds=seconds))
+    return due
 
 
 def _watch_levels(snapshot, permit, rows, groups, market, current):
@@ -518,9 +561,11 @@ def _watch_levels(snapshot, permit, rows, groups, market, current):
     # Missing fields on another screen cannot erase the observed trade.
     # The shared risk overlay and one-attempt ledger still apply by stock.
     published = snapshot.get("screen", {}).get("payload", {}).get("kind")
+    fast = snapshot["refresh"].get("priority_seconds")
     for row in rows:
         if (not row["timely"] or row["kind"] != "trade" or row["status"] != "观察" or row["reasons"]
-                or _already_tracked(row) or any(e["kind"] == "focus_out" and e["active"] for e in row["events"])):
+                or (not fast and _already_tracked(row))
+                or any(e["kind"] == "focus_out" and e["active"] for e in row["events"])):
             continue
         key = row["entity_id"]
         limits = [(kind, levels[kind][key]) for kind in ("momentum", "preseal")
@@ -550,6 +595,8 @@ def _watch_levels(snapshot, permit, rows, groups, market, current):
         end = evidence_cap(snapshot, permit, _utc(end), row)
         if not hard and current < end:
             row["level_watch"] = dict(levels=reached, volume_shares=detail["volume"], expires_at=_utc(end))
+            if fast:
+                row["level_watch"]["priority_seconds"] = fast
 
 
 def _pending_move(row, received=None):
@@ -564,6 +611,10 @@ def _check_pacing(policy):
     minutes = market_minutes(policy)
     seconds = policy["focus_seconds"]
     _check(type(seconds) is int and 5 <= seconds < minutes * 60, "重点间隔须至少五秒且短于基础观察窗口")
+    if "priority_seconds" in policy:
+        fast = policy["priority_seconds"]
+        _check(type(fast) is int and 10 <= fast <= 15 and fast < seconds,
+               "优先补核间隔须为 10 至 15 秒且短于常规重点间隔")
     if "market_at" in policy:
         slots = policy["market_at"]
         _check("market_minutes" not in policy and isinstance(slots, list) and len(slots) in (2, 3)
@@ -590,7 +641,7 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
     _check_pacing(policy)
     minutes = market_minutes(policy)
     window = timedelta(minutes=minutes)
-    interval = timedelta(seconds=policy["focus_seconds"])
+    normal = timedelta(seconds=policy["focus_seconds"])
     fixed = "market_at" in policy
     slot = _market_slot(policy, current) if fixed else None
     sweep = (progress or {}).get("market_sweep", {})
@@ -598,11 +649,14 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
     bulk_only = sweep.get("bulk_only")
     if fixed:
         plan.update(market_at=policy["market_at"].copy(), focus_seconds=policy["focus_seconds"])
+    if "priority_seconds" in policy:
+        plan.update(focus_seconds=policy["focus_seconds"], priority_seconds=policy["priority_seconds"])
     if not slot or not sweep or sweep.get("at") != _utc(slot):
         sweep = {}
     primary = sweep.get("primary", {})
     backup = sweep.get("fallback", {})
-    _check(set(policy) <= {"limits", "batch_size", "focus_seconds", "market_minutes", "market_at", "after", "failures", "in_flight"}
+    _check(set(policy) <= {"limits", "batch_size", "focus_seconds", "priority_seconds",
+                           "market_minutes", "market_at", "after", "failures", "in_flight"}
            and set(policy["limits"]) == set(_LANES)
            and all(_natural(n) for n in policy["limits"].values())
            and _natural(policy["batch_size"]) and policy["batch_size"],
@@ -625,10 +679,7 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
                and failure["reason"] in ("timeout", "rate_limit", "zero_fields", "conflict")
                and at <= current and at.astimezone(CHINA).date() == current.astimezone(CHINA).date(),
                "异常类别、退避参数或时点无效")
-        # All attempts are from this trade date. Once a backoff exceeds
-        # the remaining day, no larger power needs to be materialized.
-        elapsed = (current - at) // timedelta(seconds=1)
-        if n > elapsed.bit_length() or elapsed < base * 2**(n - 1):
+        if current - at < _retry_delay(failure):
             waiting.add(entity)
             plan["backoff"].append(dict(entity_id=entity, reason=failure["reason"], at=failure["at"]))
     queues = {lane: [] for lane in _LANES}
@@ -645,28 +696,33 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
         if moves.get(entity):
             attempted = parse_timestamp(moves[entity])
             checked = max(checked, attempted) if checked else attempted
+        failure = policy.get("failures", {}).get(entity) if "priority_seconds" in policy else None
+        if failure:
+            # A move already present in an imported snapshot has no live
+            # subscription cursor. Only a newer arrival may jump this wait.
+            failed_at = parse_timestamp(failure["at"])
+            checked = max(checked, failed_at) if checked else failed_at
         if not bulk_only and _pending_move(row, checked):
             queues["event"].append(entity)
-        cooling = not timed and received and current - received < interval
-        priority = not bulk_only and _priority(row, current)
+        # A table without individual source times never gets the faster interval.
+        cooling = not timed and received and current - received < normal
+        seconds = None if bulk_only else _focus_seconds(row, policy, current, attempted_levels.get(entity))
+        priority = seconds is not None
         if priority and row.get("sector_watch"):
             leaders.add(entity)
-        if priority and row.get("level_watch") and not _already_tracked(row):
-            tried = attempted_levels.get(entity)
-            priority = not tried or parse_timestamp(tried) < parse_timestamp(row["source_time"])
-            if priority:
-                supplemental.add(entity)
+        if priority and row.get("level_watch") and not _already_tracked(row, current):
+            supplemental.add(entity)
         receipt = parse_timestamp(row["received_time"]) if (fixed or priority) and row["received_time"] else None
-        if (priority and receipt and (fixed or entity in supplemental or policy["focus_seconds"] > 10)
-                and current - receipt < interval
-                and market_phase(receipt) == market_phase(current)):
+        if (priority and (fixed or entity in supplemental or "priority_seconds" in policy or seconds > 10)
+                and current < _focus_due(row, current, seconds, failure,
+                                         moves.get(entity) if "priority_seconds" in policy else None)):
             # A shorter validity period must blank the price, never quietly
             # accelerate a deliberately slower focus lane. Moves stay first.
             if policy["limits"]["focus"]:
                 continue
             cooling = True
         if priority and not cooling and (row["price"] is None or (
-                age >= 1000 * policy["focus_seconds"] and current - receipt >= timedelta(seconds=5))):
+                age >= 1000 * seconds and current - receipt >= timedelta(seconds=5))):
             # An old source clock cannot spend the next focus slot twice.
             # A genuinely new event still has its own priority above.
             queues["focus"].append(entity)

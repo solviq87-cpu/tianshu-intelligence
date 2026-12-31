@@ -241,7 +241,7 @@ function renderSession(area,data,elapsed){
     ["重点证券",c.focus],["最慢接收",delays.length?delays.at(-1)+" 毫秒":"无有效回包"]];
   const exceptions=[["缺失",c.missing],["过期",c.stale],["阶段不符",c.phase_mismatch],["冲突",c.conflict],
     ["暂停",c.paused],["无有效载荷的回包",c.failed]].filter(([,n])=>n).map(([k,n])=>k+" "+n);
-  const why={timeout:"超时",rate_limit:"限流",zero_fields:"字段为空",conflict:"冲突"};
+  const why={timeout:"超时",rate_limit:"限流",zero_fields:"字段为空",conflict:"冲突",archive:"竞价资料已归档，不计作报价"};
   area.innerHTML=`<div class="panel figures">${statistics.map(([k,v])=>`<div><small>${k}</small><strong>${v}</strong></div>`).join("")}</div>
     <div class="panel data-panel"><h2>时点与覆盖</h2>
       <p>${esc(data.time_proof.state)}${data.time_proof.measured_at?" · 测于 "+esc(clock(data.time_proof.measured_at))+"，偏差 "+data.time_proof.offsets_ms.at(-1)+" 毫秒":""}。${data.time_proof.valid?"核对时满足报价时效 "+c.timely+" 只。":"即时资格暂停。"}</p>
@@ -254,7 +254,8 @@ function renderSession(area,data,elapsed){
     ${watch.length?`<p>量价待核 · 仅供观察　${watch.map(r=>`<button type="button" class="text-link" data-screen-stock="${esc(r.entity_id)}">${esc(r.name)} · ${esc(code(r))} →</button>`).join(" ")}</p>`:""}
     ${sessionRows(data.rows,open,daily,true)}</div>
     <div class="panel data-panel"><div class="section-head"><h2>刷新安排</h2><small>按本批预算核算，页面本身不采集行情</small></div>
-    ${plan.market_at?`<p>基础轮转按北京时间 ${plan.market_at.map(esc).join("、")} 安排。重点间隔设为 ${esc(plan.focus_seconds)} 秒。实际覆盖与时效以逐股回包为准。</p>`:""}
+    ${plan.market_at?`<p>基础轮转按北京时间 ${plan.market_at.map(esc).join("、")} 安排。</p>`:""}
+    ${plan.focus_seconds?`<p>常规重点间隔 ${esc(plan.focus_seconds)} 秒${plan.priority_seconds?"，优先补核间隔 "+esc(plan.priority_seconds)+" 秒":""}。间隔受来源额度和退避限制，行情时效以逐股源时间为准。</p>`:""}
     ${plan.batches.map(s=>`<p class="check">${lanes[s.lane]}　${s.entities.map(ticker).join("、")}</p>`).join("")||'<p class="muted">当前没有可执行的刷新批次</p>'}
     ${plan.waiting.length?'<p>在途或等待　'+plan.waiting.map(ticker).join("、")+'</p>':""}
     ${plan.cancelled.length?'<p>已超时　'+plan.cancelled.map(ticker).join("、")+'</p>':""}

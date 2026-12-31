@@ -514,7 +514,10 @@ def _apply_priorities(rows, priorities, now):
         # The screen may already have stripped a deferred check. Rebuild the
         # displayed plan too, including after a manual capture with no log.
         if row.get("priority") or paused and (row.get("level_watch") or row.get("risk_stop")):
-            row.pop("level_watch", None)
+            # A registered level can shorten an existing slot only by permission.
+            # A later risk still withdraws it without erasing a personal watch.
+            if paused or not row.get("level_watch", {}).get("priority_seconds"):
+                row.pop("level_watch", None)
             changed = True
     return changed
 

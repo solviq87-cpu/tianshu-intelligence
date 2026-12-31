@@ -601,6 +601,52 @@ class NativeSchedule(TestCase):
             self.assertEqual(reader.state["auction"][A]["stage"], stage)
         self.assertEqual(len(self.calls), 2)
 
+    def auction_plan(self):
+        data, rights, _ = seed()
+        data["refresh"].update(batch_size=1, market_at=["10:20", "13:15"], focus_seconds=30, priority_seconds=10)
+        self.plan = live_profile("https://example.invalid/", data, rights)
+        self.enable("primary")
+        self.bodies["context"] = dict(calendar=rights["calendar"], master=rights["master"])
+        self.target, = data["focus"]
+
+    def auction_cycle(self, stamp, kind=None):
+        from tests.test_auto_session import wire
+        from tests.test_session import packet
+        from tianshu.session import market_phase
+        from tianshu.session_store import public_session
+        clock = Clock(stamp)
+        self.at = clock.time
+        self.calls.clear()
+        self.bodies["context"]["calendar"]["phase"] = market_phase(self.at)
+        if kind:
+            evidence = wire(packet(self.target, stamp, kind, 103))
+            evidence["source"], evidence["payload"]["upstream"] = "unit-fill", "unit-other"
+            self.bodies["fallback"] = [evidence]
+        stats = run(self.db, self.plan, clock=clock, once=True)["session"]
+        return stats, public_session(self.db, clock(), False)
+
+    def test_archive_only_auction_is_paced_without_tripping_the_opening_quote_circuit(self):
+        self.auction_plan()
+        self.plan["routes"].pop("fallback")
+        for stamp, requests in (("09:15:02", 1), ("09:15:10", 0), ("09:15:12.2", 1), ("09:19:58", 1),
+                                ("09:20:02", 1), ("09:24:59", 1), ("09:25:03", 1), ("09:25:36", 0),
+                                ("09:29:59", 0), ("09:30:02", 1), ("14:57:01", 0)):
+            with self.subTest(stamp=stamp):
+                stats, view = self.auction_cycle(stamp)
+                self.assertEqual(self.calls.count("snapshot"), requests)
+                summary = view["last_refresh"]
+                self.assertEqual(summary["circuits"]["primary"]["consecutive"], 0)
+                self.assertFalse(stats["formal"] or summary["backoff"])
+                if stamp < "09:30":
+                    self.assertFalse(stats["accepted"] or any(r["auction"] or r["price"] for r in view["rows"]))
+                    self.assertEqual(stats["state"], "partial")
+                    if requests:
+                        self.assertEqual(summary["batches"][0]["status"], "archive")
+                elif stamp == "09:30:02":
+                    self.assertEqual(stats["accepted"], 1)
+                else:
+                    self.assertEqual(stats["accepted"], 0)
+
     def test_native_daily_sweep_does_not_repeat_a_short_lived_snapshot(self):
         from tianshu.facts import _utc
         from tianshu.ths_schedule import session_prices
@@ -618,6 +664,47 @@ class NativeSchedule(TestCase):
         with self.assertRaisesRegex(ValueError, "本轮已预留"):
             session_prices(reader, [A], "上午连续竞价", sweep_at=start)
         self.assertEqual(self.calls, ["snapshot"])
+
+    def test_live_auction_archive_allows_only_independently_timed_gap_filling(self):
+        self.auction_plan()
+        for at, expected in (("09:17:01", ["context", "snapshot", "fallback"]),
+                             ("09:17:10", []), ("09:17:11.1", ["snapshot", "fallback"]),
+                             ("14:57:01", ["context", "fallback"])):
+            with self.subTest(at=at):
+                stats, view = self.auction_cycle(at, "indicative")
+                self.assertEqual(self.calls, expected)
+                self.assertEqual(stats["accepted"], int("fallback" in expected))
+                row, = [r for r in view["rows"] if r["entity_id"] == self.target]
+                self.assertEqual((row["price"], row["source"], row["kind"]), ("103", "unit-fill", "indicative"))
+                self.assertFalse(row["fresh"] or row["formal"] or row["pct"] or row["auction"].get("matched"))
+
+    def test_auction_archive_cannot_starve_a_timed_fallback_or_respend_its_shared_subscription(self):
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                self.db = self.root / f"auction-{shared}.sqlite"
+                self.auction_plan()
+                routes = self.plan["routes"]
+                if shared:
+                    routes["fallback"]["min_interval_ms"] = 11000
+                    routes["moves"] = dict(routes["fallback"], url="https://example.invalid/moves")
+                    self.bodies["moves"] = []
+                    cases = (("09:17:01", ["context", "moves", "snapshot"]),
+                             ("09:17:12.2", ["snapshot", "fallback"]))
+                else:
+                    routes["primary"]["min_interval_ms"] = 20000
+                    cases = (("09:24:59", ["context", "snapshot", "fallback"]),
+                             ("09:25:00.5", ["context", "fallback"]))
+                for at, expected in cases:
+                    kind = "indicative" if at < "09:25" else "matched"
+                    stats, view = self.auction_cycle(at, kind)
+                    self.assertEqual(self.calls, expected)
+                    if "fallback" not in expected:
+                        self.assertEqual(stats["state"], "waiting")
+                        continue
+                    self.assertEqual(stats["accepted"], 1)
+                    row, = [r for r in view["rows"] if r["entity_id"] == self.target]
+                    self.assertEqual((row["source"], row["kind"]), ("unit-fill", kind))
+                    self.assertFalse(row["formal"])
 
     def test_native_wait_between_two_stocks_does_not_hide_a_new_move(self):
         from tests.test_auto_session import wire

@@ -152,6 +152,12 @@ def _supplement(reader, key, kind, query):
     return reader.once(key, verify, load=load)
 
 
+def auction_receipt(reader, entity):
+    """Expose only the local spending cursor, never an exchange price or time."""
+    entry = reader.state.get("auction", {}).get(entity)
+    return (parse_timestamp(entry["at"]), entry["final"]) if entry else None
+
+
 def session_prices(reader, entities, phase, *, sweep_at=None):
     opts = reader.plan["financial_api"]
     _check(len(entities) == 1, "快照须逐股核时")

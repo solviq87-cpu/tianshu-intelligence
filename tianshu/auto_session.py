@@ -24,11 +24,12 @@ def validate_settings(plan):
            and start.tzinfo is None and start <= _PHASES[0][0]
            and all(type(opts[k]) is int and 0 < opts[k] <= 86400
                    for k in ("context_seconds", "tick_seconds", "base_seconds", "trip_after", "probe_size"))
-           and budget.keys() - {"market_minutes", "market_at"} == {"limits", "batch_size", "focus_seconds"}
+           and budget.keys() - {"market_minutes", "market_at", "priority_seconds"} == {"limits", "batch_size", "focus_seconds"}
            and set(budget["limits"]) == {"event", "focus", "market"}
            and all(type(n) is int and n >= 0 for n in budget["limits"].values())
            and type(budget["batch_size"]) is int and budget["batch_size"] > 0
-           and opts["tick_seconds"] <= budget["focus_seconds"] and isinstance(opts["focus"], list),
+           and opts["tick_seconds"] <= budget.get("priority_seconds", budget["focus_seconds"])
+           and isinstance(opts["focus"], list),
            "须核准盘前时刻、重点、分组、退避和采集预算")
 
 
@@ -62,6 +63,7 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes, resume
                    and previous.get("focus", []) == opts["focus"]
                    and market_minutes(previous["refresh"]) == market_minutes(opts["refresh"])
                    and previous["refresh"].get("market_at") == opts["refresh"].get("market_at")
+                   and previous["refresh"].get("priority_seconds") == opts["refresh"].get("priority_seconds")
                    and all(previous["refresh"].get(k) == v for k, v in opts["refresh"].items()),
                    "当日获准批次或预算已变更")
     now = reader.checked_time()
@@ -173,7 +175,8 @@ def collect_session(reader, db, rights, validate_context, required_bytes, *, res
             from .ths_schedule import native_route, session_prices
             if native_route(reader.plan, kind):
                 prices = session_prices(reader, entities, phase, sweep_at=sweep_at)
-                reader.state.pop("moves_before_quotes", None)
+                if prices:
+                    reader.state.pop("moves_before_quotes", None)
                 return prices
         query = {} if route.get("format") == "akshare-spot-em" else {"entity_id": entities}
         data, at, raw = reader.request(kind, "intraday", phase=phase, _sweep_at=sweep_at, **query)
@@ -211,16 +214,24 @@ def collect_session(reader, db, rights, validate_context, required_bytes, *, res
             missed = True
     inactive = {k for k in ("primary", "fallback") if "format" in reader.plan["routes"].get(k, {})
                 and phase not in ("上午连续竞价", "下午连续竞价")}
+    auction = None
+    if "financial_api" in reader.plan and phase not in ("上午连续竞价", "下午连续竞价"):
+        from .ths_schedule import auction_receipt, native_route
+        if native_route(reader.plan, "primary"):
+            if reader.plan["financial_api"]["auction"] and phase in ("开盘竞价可撤单", "开盘竞价不可撤单", "开盘撮合"):
+                auction = partial(auction_receipt, reader)
+            else:
+                inactive.add("primary")
     hint = partial(_hint, reader, tick_deadline=tick_deadline) if HINTS.keys() & reader.plan["routes"].keys() else None
     sweep = reader.state.setdefault("market_sweep", {}) if "market_at" in reader.plan["intraday"]["refresh"] else None
 
     with writer(db, required_bytes=required_bytes):
         stats = refresh_source(db, _controls(reader), fetch, clock=reader.checked_time, events=moves,
-                               inactive=inactive, _resume=resume, _hint=hint, _sweep=sweep)
+                               inactive=inactive, _resume=resume, _hint=hint, _sweep=sweep, _auction=auction)
     reader.state.pop("moves_before_quotes", None)
     degraded = (missed or stats.get("primary_retry_at") or stats.get("fallback_retry_at") or stats.get("bulk_backoff")
                 or stats.get("hint_unavailable") or stats["rejected"] or stats["cancelled"] or stats["backoff"]
-                or inactive and stats["waiting"]
+                or inactive and stats["waiting"] or auction is not None and stats["coverage"]["missing"]
                 or any(c["state"] != "正常" for c in stats["circuits"].values())
                 or any(b["status"] != "ok" for b in stats["batches"]))
     return dict(state="partial" if degraded else "observed",

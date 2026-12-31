@@ -81,7 +81,7 @@ python3 -B -m tianshu status --db private/tianshu.sqlite
 - 加入 `financial_api`，必填 `key_file`（本人私有目录下 0600 普通文件绝对路径，单行密钥）、`valid_seconds`（按获准时效取 1 至 86400 的整数秒，原 15 秒及时性标准不变）、`auction`（只有获准竞价及盘中主路才设为 true）。密钥仅经白名单 HTTPS 请求头传送，不写入配置正文或命令行。更换密钥后重新核准启动。
 - 将 `fuyao.aicubes.cn` 列入 `sources`，相应路由的 `source` 和 `upstream` 均填该域名。日线 `daily.url` 用 `https://fuyao.aicubes.cn/api/a-share/prices/historical-batch`。盘中 `primary.url` 用 `https://fuyao.aicubes.cn/api/a-share/prices/snapshot`，`intraday.refresh.batch_size` 设为 1。平台按自身协议传参。同库日线、快照与竞价共用相同的 `daily_limit` 和正数 `min_interval_ms`，请求发出前记账。请预留其他客户端用量，本库不能核算全账户余额。触发日限额或鉴权拒绝后当日停止向该平台请求。
 - 收盘按同日不复权日线每批至多十只，另需逐股快照，核实北京时间 15 点起的源时刻、适用前收、开高低收、股数与人民币成交额。日线另配已授权的 `routes.daily_inputs`，返回 `snapshot`，保留市场、风险及逐股依据等原字段，省略 `observations`。自 2026-07-06 起一并提供 `trading_scope`，绑定 `trade_date`、`batch_id`、`upstream`、口径原件 `evidence_ref`。要求 `daily` 为 `full_day`，`snapshot` 为 `full_day` 或 `auction`。若快照只含竞价，须另有逐股实际盘后股数 `after_hours_shares`、个股 `amount_parts` 及带最终源时刻的日线。程序用核对后的原件填入报价和缺省的量价数据。仍需 `context` 及独立 `reference`，不可将同平台重复用作核价或备用。等候间隔或重启时复用已收原件。
-- 连续竞价逐股核时。开盘竞价启用后使用同域 `/api/a-share/auction/snapshot` 的 live 与 final，保留原始回包。响应组装时刻不能证明交易所撮合时刻，缺证不出正式信号。
+- 连续竞价逐股核时。开盘竞价获准后使用同域 `/api/a-share/auction/snapshot` 的 live 与 final。组装时间不能证明交易所撮合时刻，回包只归档，不计入价格覆盖或信号。已收齐的 final 不再重取。独立备用源可按原预算填补有时标的报价。
 
 **可选收盘补证**　仅在逐项取得自动采集、使用及留档许可后，给上述日线路由的 `financial_api` 增加 `supplements` 数组。每项由 `kind`、`params`、`evidence_ref` 组成。后一项填写本机的许可索引，严禁填密钥。只取明列的页和窗口，不自动翻页。比如交易日历使用 `{"kind":"trading-days","params":{},"evidence_ref":"本人留存的许可索引"}`。日期参数可用 `$day`（上海日期 YYYY-MM-DD）、`$compact_day`（YYYYMMDD）、`$midnight_ms`（当日上海零点毫秒）。相同查询仅登记一次，额度须涵盖当天报价、补证和重试。
 
@@ -128,7 +128,9 @@ routes.study 按已登记来源取回 trade_date、batch_id、source、upstream�
 
 使用同一个 schedule 进程。没有盘中许可就不配置 intraday。仅获准盘中时省略 daily_at、routes.daily 与 routes.reference，收盘后不发日线请求。无需先运行 session 或 refresh，原有命令仍可作离线核对。
 
-- 在 `intraday` 填写盘前北京时间 prepare_at、定时检查 tick_seconds、名册复核 context_seconds、异常退避基数 base_seconds、熔断次数 trip_after、探测上限 probe_size、起始重点证券数组 focus 和 refresh 分组预算（limits、batch_size、focus_seconds）。重点间隔至少 5 秒，短于基础观察窗口。检查间隔不得更长。可按实测延时、剩余额度和筛选需要调慢，例如设 60 秒。新异动优先补缺。过期立即退出有效覆盖，正式信号仍须逐股核对源端 15 秒及独立校时。按实际授权填各路额度和统一超时，可另提供获准的独立 clock_policy。
+- 在 `intraday` 填写盘前北京时间 prepare_at、定时检查 tick_seconds、名册复核 context_seconds、异常退避基数 base_seconds、熔断次数 trip_after、探测上限 probe_size、起始重点证券数组 focus 和 refresh 分组预算（limits、batch_size、focus_seconds）。常规重点轮询以 30 秒为目标，按授权、额度和实测延时设置，至少 5 秒，短于基础观察窗口。按实际授权填各路额度和统一超时，可另提供获准的独立 clock_policy。
+- 仅当有合适数据源和明确预算时，在 `intraday.refresh` 设 `"focus_seconds": 30, "priority_seconds": 10`。优先间隔可选 10 至 15 的整数秒，须短于常规间隔，省略时沿用原节奏。集合竞价中的重点股、有效异动及已核到原登记价量的个股共用原重点名额。新异动仍可优先补缺，未跟踪的量价待核股只用余量，同一笔最多补核一轮。退避、额度和阶段限制照常生效。
+- `tick_seconds` 不得长于最短已设间隔。每轮按逐股实收检查，等待回包也会耗时。为短效补核留出余量时，可在订阅预算许可下用 1 至 3 秒检查，注意异动订阅也可能随检查发起。间隔是请求目标，不能证明源端更新。正式即时信号仍需源端 15 秒内的有效证据及独立校时。过期后立即退出有效覆盖。
 - 基础市场轮转在 `intraday.refresh` 二选一。原 `market_minutes` 缺省 10 分钟，可选 10、20、30、60。按日限次时改填 `"market_at": ["09:45", "14:30"]` 或 `"market_at": ["09:45", "10:45", "14:30"]`。仅示意北京时间，两至三个时刻需递增、不重复，限定在连续竞价内。调度只执行当前时段最近一轮，分批续取，午后不追补上午。这里的近十分钟覆盖仍按原件计算。
 - 每轮逐股预留主路，整表接口每轮只预留一次，独立备用仅补缺。请求失败或重启不重买这次请求。已收后过期不会再补一轮。重点、事件和其他任务仍计入各自上游总额度。轮次、HTTP 次数、供应商的按股或按条计费不同，配置前需分别核对。限次不会激活任何付费服务。
 - routes 的 primary 为主源，fallback 为可选独立补缺源，moves 为可单独核准来源与上游的异动与市场筛选订阅。context 按 mode=intraday、phase 返回适用交易阶段的 calendar 和 master，可附 market_roster、clock_samples。无独立证据时不确认全市场覆盖或即时资格。程序在阶段切换时重新确认日历名册，午休停止取价。
