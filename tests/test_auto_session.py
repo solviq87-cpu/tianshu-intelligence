@@ -249,6 +249,56 @@ class SessionWorkerTests(TestCase):
                 if at == "10:00:14":
                     self.assertNotIn("level_watch", row)
 
+    def test_fast_budget_must_be_explicit_and_stay_the_same_after_a_manual_capture(self):
+        from tianshu.auto_session import validate_settings
+        from tianshu.collection import Reader
+        from tianshu.scheduler import _rights
+        from tianshu.session_store import ingest_session
+        opts = self.plan["intraday"]
+        for normal, fast, tick in ((30, True, 1), (30, None, 1), (30, 9, 1), (30, 16, 1),
+                                   (30, 10.0, 1), (10, 10, 1), (30, 10, 11)):
+            opts["tick_seconds"] = tick
+            opts["refresh"].update(focus_seconds=normal, priority_seconds=fast)
+            with self.subTest(normal=normal, fast=fast, tick=tick), self.assertRaises(ValueError):
+                validate_settings(self.plan)
+        opts["tick_seconds"] = 1
+        opts["refresh"].update(focus_seconds=30, priority_seconds=15)
+        validate_settings(self.plan)
+        data, permit, now = seed()
+        reader = Reader(self.db, self.plan, self.clock)
+        permit.update(_rights(reader, "intraday"))
+        data["refresh"] = opts["refresh"].copy()
+        ingest_session(self.db, data, permit, now)
+        del opts["refresh"]["priority_seconds"]
+        self.assertEqual(self.cycle()["session"]["state"], "rejected")
+        self.assertFalse(self.calls)
+
+    def test_approved_fast_slot_does_not_rebuy_same_level_or_speed_up_ordinary_focus(self):
+        data, self.permit, _ = level_watch_fixture()
+        self.samples = data["clock_samples"]
+        data["focus"] = [A, B]
+        data["refresh"].update(focus_seconds=30, priority_seconds=10)
+        data["refresh"]["limits"].update(focus=2, market=0)
+        self.plan = live_profile(self.url, data, self.permit)
+        self.plan["intraday"]["signal_policy"] = self.permit["signal_policy"]
+        self.plan["routes"].pop("fallback")
+        self.values["primary"] = lambda q: _canonical(
+            [wire(p) for p in data["observations"] if p["entity_id"] in q["entity_id"]]).encode()
+        for at, expected in (("10:00:00.200", 1), ("10:00:10", 1), ("10:00:11", 2),
+                             ("10:00:12.9", 2), ("10:00:29", 2), ("10:00:30.3", 3), ("10:00:41.1", 4)):
+            with self.subTest(at=at):
+                self.clock = Clock(at)
+                reply = self.cycle()["session"]
+                self.assertFalse(reply["formal"])
+                self.assertEqual([q["entity_id"] for k, q in self.calls if k == "primary"],
+                                 [[A, B], [A], [B], [A]][:expected])
+                current = public_session(self.db, self.clock(), False)
+                self.assertFalse(current["formal"] or current["refresh"]["batches"])
+                self.assertEqual(current["refresh"]["priority_seconds"], 10)
+                if at == "10:00:11":
+                    self.assertEqual(reply["state"], "partial")
+                    self.assertEqual(current["rows"][0]["source_time"], data["observations"][0]["source_time"])
+
     def test_fixed_sweeps_skip_missed_slots_and_only_fill_gaps_once_across_restarts(self):
         self.plan["intraday"]["focus"] = []
         self.plan["intraday"]["refresh"].update(market_at=["10:00", "10:20", "13:15"], focus_seconds=30)

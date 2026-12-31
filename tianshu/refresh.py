@@ -15,8 +15,8 @@ from tools.verify_daily import CHINA, _reject_constant, _source_id, _unique_obje
 from .collection_state import BASIC, HINT_WINDOW, RequestPending
 from .journal import _transaction, _utc
 from .facts import _canonical, _check, _fingerprint, _previous, _text
-from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source, _priority, _market_slot,
-                      _analyze, _pending_move, _timeline, _trial, market_phase, validate_screen)
+from .session import (_EVENTS, _millis, _natural, _reading, _refresh, _source, _priority, _market_slot, _focus_seconds,
+                      _active_move, _analyze, _focus_due, _pending_move, _timeline, _trial, market_phase, validate_screen)
 from .session_proof import market_minutes
 from .session_receipt import _decode, _Resume, _refresh_state as _state, last_refresh
 from .session_store import _apply_priorities, _exists, _other_quotes, _persist, _priorities
@@ -543,13 +543,30 @@ class _Round:
                 current.append(screen)
         return arrivals, current, None, None
 
+    def _focus_ready(self, row, now):
+        if not _priority(row, now):
+            return False
+        if "priority_seconds" not in self.budget:
+            return True
+        # Recheck a queued fast slot if its move or level has since expired.
+        # A new, delayed primary response can still require the independent
+        # gap fill belonging to this same request.
+        if row["received_time"] and parse_timestamp(row["received_time"]) > self.planned_at:
+            return True
+        failure = self.planned_failures.get(row["entity_id"])
+        return now >= _focus_due(row, now, _focus_seconds(row, self.budget, now), failure,
+                                 self.planned_moves.get(row["entity_id"]))
+
     def _batch(self, lane, route, entities, arrivals, fetch=None, *, limited=False):
         now = self.now()
         circuit = self.data["circuits"][route]
         phase = _circuit(circuit, self.policy, now)
         if phase == "熔断":
             return
-        focus_seconds = self.budget["focus_seconds"] if fetch is not None else None
+
+        def interval(row):
+            return _focus_seconds(row, self.budget, now) if fetch is not None else None
+
         scheduled = self.sweep is not None and (lane == "market" or self.full_table and route == "primary")
         if scheduled:
             # One whole-table export consumes a full sweep even when a
@@ -588,7 +605,8 @@ class _Round:
 
             def missing(entity):
                 row = by_id[entity]
-                if (lane == "event" and row["status"] == "观察" and entity in self.data.get("move_checks", {})
+                if (lane == "event" and row["status"] == "观察" and entity in self.planned_moves
+                        and self.planned_moves[entity] is None
                         and _pending_move(row)):
                     return True
                 failed = primary_down or self.data["failed_by"].get(entity) == "primary"
@@ -614,7 +632,7 @@ class _Round:
                     # isolated until an independently timed newer print.
                     return True
                 repeat = (failed or self.basic) and (lane == "focus" or row["focus"] or row.get("priority"))
-                if _gap(row, now, self.window, focus_seconds if repeat else None):
+                if _gap(row, now, self.window, interval(row) if repeat else None):
                     return True
                 # Late focus trades remain observation-only. Other lanes
                 # cannot spend the extra quota for immediate decisions.
@@ -630,17 +648,43 @@ class _Round:
         if lane == "focus":
             # Use the same request clock for permission, eligibility and timeout.
             now = self._check_watches((by_id[e] for e in entities), self.now())
-            entities = [e for e in entities if _priority(by_id[e], now)]
+            entities = [e for e in entities if self._focus_ready(by_id[e], now)]
             if not entities:
                 return
+        archive = self.auction is not None and route == "primary"
+        if archive:
+            entity, = entities
+            previous = self.auction(entity)
+            if previous:
+                at, final = previous
+                # The reader owns the actual receipt even after a rollback.
+                # The timed fallback, if licensed, retains its own gap.
+                seconds = interval(by_id[entity]) or self.window.total_seconds()
+                if market_phase(at) == self.phase and (final or now - at < timedelta(seconds=seconds)):
+                    return
         basic = None
         if fetch is not None:
             start = now if lane == "focus" else self.now()
+            if lane == "event":
+                entities = [e for e in entities if _active_move(by_id[e], start)]
+                if not entities:
+                    return
             arrivals, screens, failure, basic = self._pull(fetch, route, entities, start)
             if self.full_table and route == "primary":
                 # One upstream export per round, even on timeout or malformed data.
                 self.bulk_attempted = True
             now = self.now()
+            if archive and not failure:
+                entry = self.auction(entity)
+                _check(entry and start <= entry[0] <= now and not arrivals and not screens,
+                       "竞价归档与本次请求不符")
+                # Assembly is neither a timed quote nor a provider conflict.
+                # It cannot clear a failure or trip the opening price circuit.
+                self.data["after"][lane] = entity
+                self.stats["batches"].append(dict(lane=lane, route=route, source=self.routes[route]["source"],
+                    entities=entities, status="archive", accepted=0, probe=phase == "试探",
+                    received_time=_utc(entry[0]), oldest_age_ms=None))
+                return
         touched, errors, packets, receipts = [], {}, [], []
         proposed, corrections, staged = set(), set(), {}
         for entity in entities:
@@ -704,7 +748,8 @@ class _Round:
                     staged[id(packet)] = key, at.isoformat()
             # A replay with a new receipt cannot fill a gap or prove recovery.
             if fetch is not None and len(packets) == before and (
-                    scheduled or phase == "试探" or _gap(row, now, self.window, focus_seconds)):
+                    scheduled or phase == "试探" or lane == "event" and _pending_move(row)
+                    or _gap(row, now, self.window, interval(row))):
                 errors.setdefault(entity, "conflict")
             if phase == "试探" and len(touched) >= self.policy["probe_size"]:
                 break
@@ -798,12 +843,12 @@ class _Round:
                 for entity in touched:
                     if by_id[entity].get("level_watch"):
                         self.data.setdefault("level_checks", {})[entity] = by_id[entity]["source_time"]
-            if lane == "event" and fetch is not None and (route == "fallback" or "fallback" not in self.routes):
-                # One priority attempt per live move. A lagging or empty
-                # reply stays unconfirmed; the ordinary focus clock resumes.
-                checks = self.data.get("move_checks", {})
-                for entity in checks.keys() & set(touched):
-                    checks[entity] = _utc(now)
+            if lane == "event" and fetch is not None and not hint_only:
+                # Spend the attempt even for an imported move or a replay.
+                # Only the original live subscription may open an additional
+                # gap in this round. A reader wait never reaches this point.
+                checks = self.data.setdefault("move_checks", {})
+                checks.update(dict.fromkeys(touched, _utc(now)))
             if scheduled and (basic is not None or packets):
                 # This journal protects spending, never availability. Only
                 # a validated, current batch can suppress the other route.
@@ -848,7 +893,8 @@ class _Round:
         except (OSError, *_MALFORMED):
             self.stats["hint_unavailable"] = True
 
-    def run(self, inbox=None, *, fetch=None, events=(), inactive=(), hint=None, sweep=None):
+    def run(self, inbox=None, *, fetch=None, events=(), inactive=(), hint=None, sweep=None, auction=None):
+        self.auction = auction
         if self.resume.originals is None:
             self.resume.originals = {_original(p) for p in self.snapshot["observations"]
                                      if p["payload"] and p["quality"] == "available"}
@@ -887,6 +933,8 @@ class _Round:
             # the authority and reserves each batch before network I/O.
             self.data["market_sweep"] = sweep
         timed = bool(self.basic and "fallback" in self.routes and "fallback" not in inactive)
+        self.planned_at, self.planned_failures = now, failures
+        self.planned_moves = self.data.get("move_checks", {}).copy()
         plan = _refresh(self.view["rows"], schedule, now, basic=self.data.get("basic_rows"),
                         timed=timed, progress=self.data)
         if timed:
@@ -902,29 +950,36 @@ class _Round:
         # on the next tick, after rechecking new events and the focus lane.
         deadline = None
         if fetch is not None and schedule["limits"]["focus"]:
-            interval = timedelta(seconds=schedule["focus_seconds"])
             for row in self.view["rows"]:
-                if row["status"] == "暂停" or not _priority(row, now):
+                if row["status"] == "暂停":
                     continue
                 checked = self.data.get("level_checks", {}).get(row["entity_id"])
-                if row.get("level_watch") and checked and parse_timestamp(checked) >= parse_timestamp(row["source_time"]):
+                seconds = _focus_seconds(row, schedule, now, checked)
+                if seconds is None:
                     continue
+                interval = timedelta(seconds=seconds)
                 due = now + interval
-                if row.get("price") and row["entity_id"] not in selected:
-                    upcoming = max(parse_timestamp(row["source_time"]) + interval,
-                                   parse_timestamp(row["received_time"]) + timedelta(seconds=5))
-                    if upcoming > now:
-                        due = min(due, upcoming)
+                if row["entity_id"] not in selected:
+                    if "priority_seconds" in schedule:
+                        upcoming = _focus_due(row, now, seconds, failures.get(row["entity_id"]),
+                                              self.planned_moves.get(row["entity_id"]))
+                        if upcoming > now:
+                            due = upcoming
+                    elif row.get("price"):
+                        upcoming = max(parse_timestamp(row["source_time"]) + interval,
+                                       parse_timestamp(row["received_time"]) + timedelta(seconds=5))
+                        if upcoming > now:
+                            due = min(due, upcoming)
                 deadline = min(deadline, due) if deadline else due
         swept = False
         try:
             for batch in plan["batches"]:
                 if batch["lane"] == "market":
-                    if swept and deadline and self.now() >= deadline:
+                    if deadline and (swept or "priority_seconds" in schedule) and self.now() >= deadline:
                         break
                     swept = True
                 entities = [e for e in batch["entities"] if e not in plan["cancelled"]]
-                limited = False
+                limited = auction is not None or "primary" in inactive
                 # If the main format has no source clock, a priority quote
                 # is always a gap. Do not wait for a whole table to fill it.
                 routes = ("fallback", "primary") if timed and batch["lane"] != "market" else self.routes
@@ -934,23 +989,35 @@ class _Round:
                     try:
                         self._batch(batch["lane"], route, entities, arrivals, fetch, limited=limited)
                     except RequestPending as wait:
-                        # An explicit provider hold follows its upstream only.
-                        # Keep ordinary scheduling waits, and never record an
-                        # extra failure or spend quota for a skipped request.
-                        if not wait.limited or not (self.routes.keys() - {route} - set(inactive)):
+                        # A wait for archive-only evidence cannot block an
+                        # independent timed quote. An ordinary price wait
+                        # still never authorizes a second request.
+                        archive_wait = route == "primary" and auction is not None
+                        if (not wait.limited and not archive_wait) or not (self.routes.keys() - {route} - set(inactive)):
                             raise
                         self.stats[route + "_retry_at"] = _utc(wait.due)
                         limited = route == "primary"
+                # A sweep can discover its first qualifying print after the plan
+                # was built. Hand back at its deadline, never fetch it inline.
+                if fetch is not None and "priority_seconds" in schedule and self.permit.get("signal_policy"):
+                    fresh = set(entities)
+                    for row in self.view["rows"]:
+                        if (row["entity_id"] in fresh and row.get("level_watch")
+                                and parse_timestamp(row["received_time"]) >= self.planned_at):
+                            due = parse_timestamp(row["received_time"]) + timedelta(seconds=schedule["priority_seconds"])
+                            deadline = min(deadline, due) if deadline else due
             else:
                 self.data["after"] = plan["after"]
         except RequestPending as wait:
             deferred = wait
-        covered = {entity for batch in self.stats["batches"] for entity in batch["entities"]}
+        covered = {entity for batch in self.stats["batches"] if batch["status"] != "archive" for entity in batch["entities"]}
         unfilled = selected - covered
         if unfilled:
             focus = {e for b in plan["batches"] if b["lane"] == "focus" for e in b["entities"]}
+            events = {e for b in plan["batches"] if b["lane"] == "event" for e in b["entities"]}
             unfilled -= {r["entity_id"] for r in self.view["rows"]
-                         if r["entity_id"] in focus and not _priority(r, self.last)}
+                         if (r["entity_id"] in focus and not self._focus_ready(r, self.last))
+                         or (r["entity_id"] in events and not _active_move(r, self.last))}
         outstanding = set(plan["waiting"]) | unfilled
         if self.full_table and self.data["basic_rows"]:
             priority = {r["entity_id"] for r in self.view["rows"] if timed and _priority(r, self.last)}
@@ -973,7 +1040,8 @@ def _original(packet):
             _fingerprint(p["trade_detail"]) if "trade_detail" in p else None)
 
 
-def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=(), _resume=None, _hint=None, _sweep=None):
+def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=(), _resume=None, _hint=None, _sweep=None,
+                   _auction=None):
     """Run once under the caller's writer lock. The adapter owns I/O and hard timeouts.
 
     fetch(route, entities) returns actual v0 receipts. A primary event subscription
@@ -988,7 +1056,7 @@ def refresh_source(db, policy, fetch, *, clock=None, events=(), inactive=(), _re
         _check(not any(_source_id(v) in independent for pair in origins for v in pair.values()),
                "行情来源不得复用独立校时或核对名册的上游")
         try:
-            return cycle.run(fetch=fetch, events=events, inactive=inactive, hint=_hint, sweep=_sweep)
+            return cycle.run(fetch=fetch, events=events, inactive=inactive, hint=_hint, sweep=_sweep, auction=_auction)
         finally:
             cycle.resume.discard_trials()
     except RequestPending:

@@ -111,6 +111,57 @@ def _incomplete_preseal(data, grant, *, veto):
 
 
 class SessionTests(unittest.TestCase):
+    def test_priority_interval_is_per_stock_per_print_not_a_signal_or_new_focus_slot(self):
+        from tianshu.session_store import _apply_priorities
+        for origin in ("spare", "focus", "personal", "sector"):
+            with self.subTest(origin=origin):
+                data, permit, now = level_watch_fixture()
+                data["focus"] = [A, B] if origin == "focus" else [B]
+                policy = data["refresh"]
+                policy.update(focus_seconds=30, priority_seconds=10)
+                policy.pop("market_at")
+                data["as_of"] = ts("10:00:00.200")
+                data["observations"][0]["received_time"] = data["as_of"]
+                tracked = {A} if origin == "personal" else set()
+                sectors = {A} if origin == "sector" else set()
+                for ms, due in ((10000, False), (10200, True), (12000, True), (13000, False)):
+                    at = now + timedelta(milliseconds=ms)
+                    view = analyze_session(data, permit, at)
+                    rows = view["rows"]
+                    _apply_priorities(rows, (tracked, sectors, {}, {}, now + timedelta(minutes=1)), at)
+                    plan = _refresh(rows, policy, at)
+                    self.assertEqual(plan["batches"], [dict(lane="focus", entities=[A])] if due else [])
+                    self.assertFalse(view["formal"] or any(r["formal"] for r in rows))
+                    spent = dict(level_checks={A: rows[0]["source_time"]})
+                    self.assertFalse(_refresh(rows, policy, at, progress=spent)["batches"])
+                    if due:
+                        _apply_priorities(rows, (tracked, sectors, {A: ["risk"]}, {}, None), at)
+                        self.assertFalse(_refresh(rows, policy, at)["batches"])
+
+    def test_priority_auction_move_and_normal_focus_share_the_same_budget(self):
+        for phase, kind in (("09:17", "indicative"), ("09:21", "indicative"), ("14:58", "indicative"),
+                            ("09:25", "matched"), ("10:00", "trade")):
+            with self.subTest(phase=phase):
+                data, permit, now = live_batch(BATCH, phase+":02", *(
+                    packet(key, phase+":00", kind, 101, receipt=phase+":02") for key in (A, B, C)))
+                data["focus"] = [A, B]
+                data["refresh"].update(focus_seconds=30, priority_seconds=10, batch_size=3,
+                                       limits=dict(event=1, focus=2, market=0))
+                if kind == "trade":
+                    move = packet(A, phase+":00", "move", "合成异动", end=phase+":14")
+                    move["source"], move["payload"]["upstream"] = "unit-quote", "unit-origin"
+                    data["observations"].append(move)
+                def batches(seconds):
+                    view = analyze_session(data, permit, now + timedelta(seconds=seconds))
+                    self.assertFalse(view["formal"] or any(r["formal"] for r in view["rows"]))
+                    return view["refresh"]["batches"]
+                self.assertFalse(batches(9))
+                eligible = [A, B] if kind == "indicative" else [A] if kind == "trade" else []
+                self.assertEqual(batches(10), [dict(lane="focus", entities=eligible)] if eligible else [])
+                if kind == "trade":
+                    self.assertFalse(batches(12))
+                self.assertEqual(batches(30), [dict(lane="focus", entities=[A, B])])
+
     def test_observed_levels_are_one_expiring_request_for_evidence_only(self):
         data, permit, now = level_watch_fixture()
         levels = permit["signal_policy"]["levels"]

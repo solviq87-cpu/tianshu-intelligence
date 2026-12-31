@@ -52,6 +52,163 @@ class ActiveRefreshTests(TestCase):
             return fetch(route, entities)
         return refresh_source(self.db, self.policy, source, clock=self.clock, events=events)
 
+    def test_fast_move_replay_fills_only_its_own_gap_from_independent_source(self):
+        data, permit, now = seed()
+        original = self.quote(A, stamp="09:59:58")
+        moved = self.quote(A, "合成异动", kind="move", stamp="09:59:57")
+        normal = self.quote(B, stamp="09:59:58")
+        for tick in (moved, original, normal):
+            tick["received_time"] = ts("10:00:00")
+        data.update(observations=[moved, original, normal], focus=[B])
+        data["refresh"].update(focus_seconds=30, priority_seconds=10, limits=dict(event=1, focus=2, market=0))
+        ingest_session(self.db, data, permit, now)
+        self.clock = Clock("10:00:10")
+
+        def fetch(route, entities):
+            if route == "primary":
+                return [original | dict(received_time=self.clock().isoformat())]
+            return [self.quote(A, 104, route=route, stamp="10:00:09")]
+
+        result = self.process(fetch)
+        self.assertEqual(self.calls, [("primary", [A]), ("fallback", [A])])
+        self.assertEqual([b["status"] for b in result["batches"]], ["conflict", "ok"])
+        self.assertEqual((result["accepted"], result["formal"]), (1, False))
+        view = public_session(self.db, self.clock(), False)
+        self.assertEqual([r["price"] for r in view["rows"]], ["104", "101", None])
+        self.clock = Clock("10:00:19.9")
+        self.process(lambda *_: self.fail("不能提前复取"))
+
+    def test_first_level_found_mid_sweep_yields_before_last_group_and_resumes_without_refetching(self):
+        from tests.test_session import level_watch_fixture
+        data, permit, now = level_watch_fixture()
+        first = data["observations"][0]
+        data["observations"] = []
+        data["refresh"].update(batch_size=1, focus_seconds=30, priority_seconds=10)
+        ingest_session(self.db, data, permit, now)
+        self.clock = Clock("10:00:00")
+        self.policy.update(timeout_ms=20000)
+        self.policy.pop("fallback")
+
+        def fetch(route, entities):
+            entity, = entities
+            if entity == A and len(self.calls) == 1:
+                return [first | dict(received_time=self.clock().isoformat())]
+            if entity == B:
+                self.clock.time += timedelta(seconds=10.5)
+            return [self.quote(entity, 102, stamp="10:00:10")]
+
+        self.assertEqual(self.process(fetch)["waiting"], [C])
+        self.assertEqual(self.process(fetch)["waiting"], [])
+        self.assertEqual(self.calls, [("primary", [e]) for e in (A, B, A, C)])
+        self.assertFalse(public_session(self.db, self.clock(), False)["formal"])
+
+    def test_fast_slot_expiring_behind_another_group_returns_to_normal_for_a_tracked_stock(self):
+        from tests.test_session import level_watch_fixture
+        data, permit, now = level_watch_fixture()
+        data.update(observations=data["observations"][:1], focus=[A, B])
+        data["refresh"].update(batch_size=1, after={"focus": A}, focus_seconds=30,
+                               priority_seconds=10, limits=dict(event=0, focus=2, market=0))
+        ingest_session(self.db, data, permit, now)
+        self.clock = Clock("10:00:10")
+
+        def slow(route, entities):
+            self.clock.time += timedelta(seconds=3)
+            return [self.quote(entities[0], stamp="10:00:12")]
+
+        self.assertEqual(self.process(slow)["waiting"], [])
+        self.assertEqual(self.calls, [("primary", [B])])
+        self.clock = Clock("10:00:30")
+        self.process(lambda route, ids: [self.quote(A, stamp="10:00:29")])
+        self.assertEqual(self.calls, [("primary", [B]), ("primary", [A])])
+
+    def test_imported_move_spends_its_own_attempt_only_once_even_if_the_price_is_replayed(self):
+        data, permit, now = seed()
+        original = self.quote(A, stamp="09:59:58")
+        moved = self.quote(A, "合成异动", kind="move", stamp="09:59:59")
+        original["received_time"] = moved["received_time"] = ts("10:00:00")
+        data.update(observations=[original, moved], focus=[])
+        data["refresh"].update(market_at=["10:20", "13:15"], focus_seconds=30, priority_seconds=10)
+        ingest_session(self.db, data, permit, now)
+        for time, expected in (("10:00:01", 1), ("10:00:02", 1), ("10:00:10.5", 1), ("10:00:11.2", 2)):
+            with self.subTest(time=time):
+                self.clock = Clock(time)
+                def fetch(route, ids):
+                    if time == "10:00:11.2":
+                        return [self.quote(A, 104, stamp="10:00:11")]
+                    return [original | dict(received_time=self.clock().isoformat())]
+                self.process(fetch)
+                self.assertEqual(self.calls, [("primary", [A])] * expected)
+
+    def test_failed_priority_with_no_price_preempts_hint_and_first_market_batch(self):
+        data, permit, now = seed()
+        moved = self.quote(A, "合成异动", kind="move", stamp="09:59:57")
+        moved["received_time"] = ts("10:00:00")
+        data.update(observations=[moved], focus=[B])
+        data["refresh"].update(focus_seconds=30, priority_seconds=10, batch_size=1,
+                               failures={A: dict(at=ts("10:00:00"), base_seconds=2, consecutive=1, reason="timeout")})
+        ingest_session(self.db, data, permit, now)
+        self.clock = Clock("10:00:09")
+        def slow(route, entities):
+            self.clock.time += timedelta(seconds=2)
+            self.calls.append((route, entities))
+            return [self.quote(entities[0], stamp="10:00:11")]
+        refresh_source(self.db, self.policy, slow, clock=self.clock, _hint=lambda *_a, **_kw: self.fail("低频应让行"))
+        self.assertEqual(self.calls, [("primary", [B])])
+
+    def test_expired_move_no_longer_spends_event_budget_at_dispatch(self):
+        data, permit, now = seed()
+        moves = [self.quote(e, "合成异动", kind="move", stamp="09:59:59") for e in (A, B)]
+        for move in moves:
+            move["received_time"] = ts("10:00:00")
+        moves[1]["payload"]["valid_until"] = ts("10:00:03")
+        data.update(observations=moves, focus=[])
+        data["refresh"].update(market_at=["10:20", "13:15"], focus_seconds=30, priority_seconds=10,
+                               limits=dict(event=2, focus=2, market=0))
+        ingest_session(self.db, data, permit, now)
+
+        def slow(route, entities):
+            self.clock.time += timedelta(seconds=2)
+            return [self.quote(entities[0], stamp="10:00:04")]
+
+        self.assertEqual(self.process(slow)["waiting"], [])
+        self.assertEqual(self.calls, [("primary", [A])])
+
+    def test_queued_move_expiry_restores_the_normal_interval_from_the_previous_failure(self):
+        data, permit, now = seed()
+        moved = self.quote(A, "合成异动", kind="move", stamp="09:59:57")
+        moved["received_time"] = ts("10:00:00")
+        moved["payload"]["valid_until"] = ts("10:00:11")
+        failure = dict(at=ts("10:00:00"), base_seconds=2, consecutive=1, reason="timeout")
+        data.update(observations=[moved], focus=[A, B])
+        data["refresh"].update(after={"focus": A}, failures={A: failure}, market_at=["10:20", "13:15"],
+                               focus_seconds=30, priority_seconds=10,
+                               limits=dict(event=1, focus=2, market=0))
+        ingest_session(self.db, data, permit, now)
+        self.clock = Clock("10:00:10")
+
+        def slow(route, entities):
+            self.clock.time += timedelta(seconds=2)
+            return [self.quote(entities[0], stamp="10:00:12")]
+
+        self.assertEqual(self.process(slow)["waiting"], [])
+        self.assertEqual(self.calls, [("primary", [B])])
+
+    def test_active_move_waits_for_both_its_own_interval_and_the_source_backoff(self):
+        data, permit, now = seed()
+        moved = self.quote(A, "合成异动", kind="move", stamp="09:59:57")
+        moved["received_time"] = ts("10:00:00")
+        data.update(observations=[moved], focus=[])
+        data["refresh"].update(focus_seconds=30, priority_seconds=10, limits=dict(event=1, focus=1, market=0))
+        ingest_session(self.db, data, permit, now)
+        self.policy.pop("fallback")
+        self.policy.update(base_seconds=6)
+        for time, expected in (("10:00:01", 1), ("10:00:08", 1), ("10:00:11.1", 2),
+                               ("10:00:21.2", 2), ("10:00:23.2", 3)):
+            with self.subTest(time=time):
+                self.clock = Clock(time)
+                self.process(lambda *_: [])
+                self.assertEqual(len(self.calls), expected)
+
     def test_subscription_priority_merging_and_no_repeat_before_due(self):
         data, permit, now = seed()
         data.update(observations=[], focus=[B, C])
