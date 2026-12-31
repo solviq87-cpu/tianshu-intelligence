@@ -65,6 +65,8 @@ def confirm_tracking(db, data):
 
 def owner_command(db, operation):
     _terminal()
+    if operation == "init":
+        owner.prepare_initialization(db)
     if operation in ("init", "recover"):
         recovery = read_secret("原恢复码　") if operation == "recover" else None
         password = _new_password()
