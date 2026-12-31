@@ -63,10 +63,15 @@ function scheduleSummary(schedule){
     events:["公告",{events:"已核对本批回包，覆盖待核",partial:"缺少关联依据"}],
     study:["学习日报",{new:"已留档",complete:"已核对原报告"}]
   };
+  const closeStages={context:"交易日历和证券名册",archive:"收盘许可与已有记录",
+    daily:"日线行情原件",daily_inputs:"日线补充资料与发布凭据",reference:"独立核价",
+    decision:"收盘核验、选股与留档"};
   const jobs=Object.entries(labels).map(([key,[name,states]])=>{
     const job=schedule.jobs?.[key];
     if(!job)return "";
-    return `<p>${name} · ${stateLabel({...common,...states},job.state)}<br><small class="muted">${time(job.at)}</small></p>`;
+    const stage=key==="close"&&typeof job.stage==="string"&&Object.hasOwn(closeStages,job.stage)
+      ?" · "+closeStages[job.stage]:"";
+    return `<p>${name}${stage} · ${stateLabel({...common,...states},job.state)}<br><small class="muted">${time(job.at)}</small></p>`;
   }).join("");
   const running=schedule.state==="running";
   const condition=running&&schedule.condition?stateLabel({

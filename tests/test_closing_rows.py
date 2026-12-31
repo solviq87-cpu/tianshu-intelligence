@@ -517,6 +517,7 @@ class CloseWireTests(TestCase):
             with patch.dict(row, change):
                 result = self.cycle()
                 self.assertEqual(result["state"], "rejected")
+                self.assertEqual(result["stage"], "daily_inputs")
                 self.at = parse_timestamp(result["next"])
         self.assertNotIn("reference", [name for name, _ in self.calls])
         self.assertEqual(self.cycle()["state"], "new")

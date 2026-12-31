@@ -43,6 +43,7 @@ def _context(reader, data, received):
 
 
 def collect_close(reader, db, required_bytes):
+    reader.close_stage = "context"
     plan = reader.plan
     routes = plan["routes"]
 
@@ -149,6 +150,7 @@ def collect_close(reader, db, required_bytes):
         return dict(data, **quote, batch_id=permit["batch_id"])
 
     def fetch(kind):
+        reader.close_stage = kind
         load = None
         if any("format" in routes.get(k, {}) for k in (kind, kind + "_fallback")):
             from .closing_rows import closing_leg
@@ -164,8 +166,10 @@ def collect_close(reader, db, required_bytes):
         return result
 
     def received():
+        reader.close_stage = "decision"
         return max(parse_timestamp(reader.state["receipts"][k]["at"]) for k in ("context", "daily", "reference"))
 
+    reader.close_stage = "archive"
     return auto_close(db, permit, fetch, clock=reader.checked_time, required_bytes=required_bytes,
                       decision_time=received, closing=closing)
 
@@ -190,16 +194,23 @@ def _execute(reader, key, action):
         return job
     if "next" in job and now < parse_timestamp(job["next"]):
         return job
+
+    def interrupted(state, *, delay=None, **fields):
+        at = reader.clock()
+        if delay is not None:
+            fields["next"] = _utc(at + timedelta(seconds=delay))
+        if key == "close":
+            fields["stage"] = reader.close_stage
+        jobs[key] = dict(state=state, at=_utc(at), **fields)
+        reader.save()
+        return jobs[key]
+
     try:
         result = action()
     except RequestPending as pending:
-        jobs[key] = dict(state="waiting", at=_utc(reader.clock()), next=_utc(pending.due))
-        reader.save()
-        return jobs[key]
+        return interrupted("waiting", next=_utc(pending.due))
     except EvidenceConflict:
-        jobs[key] = dict(state="conflict", at=_utc(reader.clock()))
-        reader.save()
-        return jobs[key]
+        return interrupted("conflict")
     except TimeoutError:
         reason = "timeout"
     except ConnectionRefusedError:
@@ -214,10 +225,7 @@ def _execute(reader, key, action):
         return jobs[key]
     count = job.get("failures", 0) + 1
     delay = min(86400, reader.plan["retry_seconds"] * 2**min(count-1, 17))
-    at = reader.clock()
-    jobs[key] = dict(state=reason, at=_utc(at), failures=count, next=_utc(at + timedelta(seconds=delay)))
-    reader.save()
-    return jobs[key]
+    return interrupted(reason, failures=count, delay=delay)
 
 
 def _cycle(db, plan, clock, required_bytes, current, finished, worker):
