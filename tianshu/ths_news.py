@@ -294,12 +294,14 @@ def event_from_evidence(item, review, permit, now):
     return event
 
 
-def reconcile(kind, result, snapshot):
+def reconcile(kind, result, snapshot, *, excluded=()):
     """Match the stock scope. No date-only statement, metadata maximum or
     article interpretation certifies a dated research value or risk review.
     """
     _check(kind == result["kind"], "数据类型冲突")
     entities = {e["entity_id"] for e in snapshot["evidence"]}
+    if kind == "notice-list":
+        entities.update(excluded)
     for item in result["items"]:
         _check("entity_id" not in item or item["entity_id"] in entities, "公告或财务证券不在同批日线")
 
@@ -321,7 +323,7 @@ def verify_disclosure(indicator, statement, packet):
     return packet
 
 
-def _check_notices(listings, snapshot, upstream):
+def _check_notices(listings, snapshot, upstream, excluded):
     """A same-feed list can contradict full coverage, never establish it."""
     stocks = {r["entity_id"]: r for r in snapshot["evidence"]}
     day = snapshot["market"]["trade_date"]
@@ -334,6 +336,11 @@ def _check_notices(listings, snapshot, upstream):
             value = item.get(field)
             if value:
                 _check(prior.setdefault(field, value) == value, "同股同序号的公告清单互相冲突")
+        # Disclosures may still be published during a suspension. Keep
+        # checking page/detail conflicts, but there is no priced row to clear.
+        if key in excluded:
+            _check(key not in stocks, "未交易公告证券与本批日线冲突")
+            continue
         if item.get("published_date") != day:
             continue
         if key not in covered:
@@ -347,7 +354,7 @@ def _check_notices(listings, snapshot, upstream):
                "同源公告覆盖声明缺少清单内当日同股公告，须核对原件")
 
 
-def reconcile_batch(results, snapshot, upstream):
+def reconcile_batch(results, snapshot, upstream, *, excluded=()):
     """Compare overlapping receipts only. Never fill in a risk label or release time."""
     listings, details, statements, indicators = [], {}, {}, {}
     for result in results:
@@ -366,7 +373,7 @@ def reconcile_batch(results, snapshot, upstream):
         if item["seq"] in details:
             link_notice(item, details[item["seq"]])
     if listings:
-        _check_notices(listings, snapshot, upstream)
+        _check_notices(listings, snapshot, upstream, excluded)
     if not statements or not indicators:
         return
     fields = {field for _, field in _INDICATORS.values()}
