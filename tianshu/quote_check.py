@@ -152,7 +152,7 @@ def _day_bar(reader, scope):
         stamp = row["ready_time"]
         clock = parse_timestamp(stamp).astimezone(CHINA).time() if stamp else None
         _check(row["entity_id"] == entity and row["trade_date"] == reader.day and
-               (clock in (None, time.min) or clock >= time(15, 30)) and
+               not ths_schedule._unfinished_bar(stamp, reader.day) and
                row["volume_shares"] and row["amount_cny"] and
                all(row[k] is not None for k in ("open_cny", "high_cny", "low_cny", "close_cny_unadjusted")),
                "日 K 未到齐")
