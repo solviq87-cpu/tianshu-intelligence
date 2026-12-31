@@ -90,9 +90,9 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "demo":
-            # The exact arithmetic changes some frozen example explanations.
-            # Preserve any previous demo snapshot for rollback.
-            db = ROOT / "runtime" / "synthetic-v1-exact.sqlite"
+            # The momentum explanation differs from pre-#107 frozen examples.
+            # Keep the previous demo untouched for a same-directory rollback.
+            db = ROOT / "runtime" / "synthetic-v2-momentum.sqlite"
             examples = ROOT / "examples"
             ingest(db, examples / "synthetic.json", examples / "reference.json", demo=True)
             serve(db, args.host, args.port, demo=True)
