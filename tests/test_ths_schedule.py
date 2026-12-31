@@ -123,6 +123,63 @@ class NativeSchedule(TestCase):
             if p.is_file() and p != self.key:
                 self.assertNotIn(self.placeholder.encode(), p.read_bytes())
 
+    def test_raw_identity_from_the_same_roster_preserves_unknown_risk_and_independent_hits(self):
+        from tianshu.pool_archive import public_pools
+        self._add_stock(B, "ST合成乙", st=True)
+        data = self.bodies["daily_inputs"]
+        snapshot = data["snapshot"]
+        for key in ("risk", "scores", "next_session"):
+            del snapshot["market"][key]
+        for row in snapshot["evidence"]:
+            for field in ("name", "sector", "is_st", "tradable", "announcements", "sector_risk",
+                          "factors", "turnover_pct"):
+                del row[field]
+        snapshot["evidence"].reverse()
+        for _ in range(2):
+            self.assertEqual(self.cycle(), "waiting")
+            self.at += timedelta(milliseconds=500)
+        for row in snapshot["evidence"]:
+            row["known_at"] = self.at.isoformat()
+        self.failures["reference"] = TimeoutError()
+        self.assertEqual(self.cycle(), "timeout")
+        reader = Reader(self.db, self.plan, lambda: self.at)
+        raw = reader.path.with_name(reader.path.name + "." + reader.day + ".daily_inputs")
+        self.assertEqual(json.loads(raw.read_bytes()), data)
+        del self.failures["reference"]
+        self.at += timedelta(seconds=4)
+        self.assertEqual(self.cycle(), "new")
+        self.assertEqual(self.cycle(), "complete")
+        self.assertEqual(self.calls.count("context"), 1)
+        self.assertEqual(self.calls.count("daily_inputs"), 1)
+        decision, = list_runs(self.db, self.at)
+        rows = {row["entity_id"]: row for row in decision["rows"]}
+        self.assertEqual((rows[A]["status"], rows[B]["status"]), ("observe", "blocked"))
+        self.assertTrue(all(r[1] == "unknown" for r in rows[A]["risk"]))
+        self.assertTrue(any("动量独立命中" in r for r in rows[A]["reasons"]))
+        pools = public_pools(self.db, self.at, False, rows[A]["signal_id"], rows[A]["snapshot_id"])
+        self.assertEqual(len(pools["pools"]), 22)
+        self.assertEqual(len(public_reviews(self.db, self.at, False)), 1)
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_incomplete_supplement_is_not_pinned_or_repaired_with_a_local_clock(self):
+        self.assertEqual(self.cycle(), "waiting")
+        self.at += timedelta(milliseconds=500)
+        snapshot = self.bodies["daily_inputs"]["snapshot"]
+        row, = snapshot["evidence"]
+        self.assertEqual(self.cycle(), "rejected")  # earlier than the actual snapshot
+        row["known_at"] = self.at.isoformat()
+        for record, key in ((snapshot["market"], "trade_date"), (row, "known_at")):
+            self.at += timedelta(seconds=10)
+            with patch.dict(record):
+                del record[key]
+                self.assertEqual(self.cycle(), "rejected")
+        self.assertNotIn("daily_inputs", Reader(self.db, self.plan, lambda: self.at).state["receipts"])
+        self.assertNotIn("reference", self.calls)
+        self.at += timedelta(seconds=15)
+        self.assertEqual(self.cycle(), "new")
+        self.assertEqual(self.calls, ["context", "historical-batch", "snapshot"] + ["daily_inputs"] * 4
+                         + ["reference"])
+
     def test_prior_price_window_stays_distinct_from_final_day_totals(self):
         self.at = self.at.replace(minute=8)
         self.assertEqual(self.cycle(), "waiting")

@@ -506,6 +506,34 @@ class CloseWireTests(TestCase):
         self.assertEqual([k for k, _ in self.calls], ["context", "daily", "reference", "reference_fallback"])
         self.assertFalse(self.db.exists())
 
+    def test_tq_raw_omissions_use_only_the_same_master_never_replace_explicit_unknowns(self):
+        from tests.test_basic_quotes import loopback_tq
+        body, _ = self.native_day(True)
+        received = loopback_tq(self, lambda req: body)
+        row, = self.snapshot["evidence"]
+        for key in ("name", "sector", "is_st", "tradable"):
+            del row[key]
+        for change in (dict(source="tdx-tq"), dict(is_st=None), dict(tradable=1), dict(sector="")):
+            with patch.dict(row, change):
+                result = self.cycle()
+                self.assertEqual(result["state"], "rejected")
+                self.at = parse_timestamp(result["next"])
+        self.assertNotIn("reference", [name for name, _ in self.calls])
+        self.assertEqual(self.cycle()["state"], "new")
+        self.assertEqual(len(received), 1)
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+
+    def test_partial_identity_never_overwrites_a_roster_conflict(self):
+        self.profile()
+        row, = self.snapshot["evidence"]
+        del row["name"]
+        with patch.dict(row, is_st=True):
+            self.assertEqual(self.cycle()["state"], "conflict")
+        self.at += timedelta(seconds=5)
+        self.assertEqual(self.cycle()["state"], "conflict")
+        self.assertFalse(self.db.exists())
+        self.assertEqual([name for name, _ in self.calls], ["context", "daily", "daily_inputs"])
+
     def test_akshare_day_without_exact_shares_prior_or_source_clock_never_passes(self):
         body, proof = self.native_day(False)
         pub = self.replies["daily_inputs"]["publications"][self.entity]
@@ -627,6 +655,9 @@ class CloseWireTests(TestCase):
         self.assertEqual([k for k, _ in self.calls], ["context", "daily_fallback"])
         self.assertEqual(self.calls[-1][1]["entity_id"], [key])
         self.at += timedelta(seconds=2)
+        # The Shanghai receipt arrived after the venue wait. Its supplemental
+        # record cannot be complete before that actual receipt.
+        next(r for r in self.snapshot["evidence"] if r["entity_id"] == self.entity)["known_at"] = self.at.isoformat()
         self.replies["reference"] = 503
         self.assertEqual(self.cycle()["state"], "unavailable")
         self.assertEqual([k for k, _ in self.calls], ["context", "daily_fallback", "daily",
