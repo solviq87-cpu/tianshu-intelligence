@@ -17,7 +17,7 @@ from tests.test_market import market_fixture
 from tests.test_workbench import AS_OF, breadth_fixture, fixture
 
 
-def with_next(mode="daily"):
+def with_next(mode="daily", *, sealed=False):
     data, ref, permit = fixture(mode, day="2026-09-30")
     scope = permit["trade_date"]
     now = datetime.fromisoformat(ref["as_of"])
@@ -31,6 +31,13 @@ def with_next(mode="daily"):
             entity_id="CN:market:A", trade_date=scope, batch_id=ref["batch_id"], upstream="unit-roster",
             evidence_ref="private-next-marker", known_at=ref["as_of"], calendar=days,
             securities={stock["entity_id"]: item}))
+    if sealed:
+        quote, = data["observations"]
+        quote["payload"]["close_cny_unadjusted"] = ref["closes"][stock["entity_id"]] = 110
+        stock["bar"] = dict(quote, payload=dict(entity_id=stock["entity_id"], trade_date=scope,
+            batch_id=ref["batch_id"], known_at=ref["as_of"], upstream="unit-primary", evidence_ref="unit-limit",
+            currency="CNY", volume_unit="share", price_basis="unadjusted",
+            open=100, low=99, high=110, close=110, volume=50_000, upper_limit=110, lower_limit=90, limit_pct=10))
     return data, ref, permit, now
 
 
@@ -176,7 +183,7 @@ class ReviewTests(unittest.TestCase):
         from tests.test_events import event_fixture, revision
         from tianshu.events import ingest_events
 
-        data, ref, permit, now = with_next()
+        data, ref, permit, now = with_next(sealed=True)
         d, r, p = fixture("daily", day="2026-09-29")
         previous = datetime.fromisoformat(r["as_of"])
         prior = analyze(d, r, previous, p)
@@ -195,13 +202,18 @@ class ReviewTests(unittest.TestCase):
                          ("eligible", False, 0))
         self.assertIn("关联事件", row["plan"])
         self.assertNotIn("event_hold", row)
+        self.assertEqual(row["comparison"], "关联事件风险拦截")
+        self.assertEqual(review["coverage"]["comparisons"], {"关联事件风险拦截": 1})
+        self.assertEqual(row["reasons"], run["rows"][0]["reasons"])
+        held = _snapshot(run, now.isoformat(), None, {row["signal_id"]: "review"})
+        self.assertEqual(held["coverage"]["comparisons"], {"关联事件待复核": 1})
         self.assertEqual(public_reviews(self.db, now, False)[0]["rows"][0]["event_hold"], "block")
 
     def test_later_import_cannot_rewrite_the_plan_even_if_published_yesterday(self):
         from tests.test_events import event_fixture
         from tianshu.events import ingest_events
 
-        data, ref, permit, now = with_next()
+        data, ref, permit, now = with_next(sealed=True)
         d, r, p = fixture("daily", day="2026-09-29")
         previous = datetime.fromisoformat(r["as_of"])
         prior = analyze(d, r, previous, p)
@@ -215,6 +227,8 @@ class ReviewTests(unittest.TestCase):
         row, = review["rows"]
         self.assertEqual((row["candidate"], review["coverage"]["candidates"], row["event_hold"]),
                          (True, 1, "block"))
+        self.assertEqual(row["comparison"], "日线入选")
+        self.assertEqual(review["coverage"]["comparisons"], {"日线入选": 1})
 
     def test_never_upgrade_hard_risk_or_missing_qualification(self):
         for reason in ("is_st", "tradable", "missing", "blocked"):

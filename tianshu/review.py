@@ -205,6 +205,10 @@ def _closing_facts(row, facts, decision):
                                "observe": "原证据待核", "no_match": "原规则未选，供漏选复核"}[row["status"]]
         if facts.get("risk_stop"):
             facts["comparison"] = "盘中硬风险拦截"
+        elif row["status"] == "eligible" and row.get("event_hold"):
+            # _linkage carries only what was known at the original decision.
+            # Preserve the independent daily verdict and any non-selection reason.
+            facts["comparison"] = "关联事件风险拦截" if row["event_hold"] == "block" else "关联事件待复核"
     for item in (*facts.get("screens", ()), *facts.get("intraday_signals", ())):
         if item.get("state") == "收盘更正" or "first_source_time" not in item:
             continue

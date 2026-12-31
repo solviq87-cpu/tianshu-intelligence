@@ -208,11 +208,17 @@ class ClosingRelay(TestCase):
 
     def test_previous_event_chain_is_checked_at_close_not_at_import_or_display(self):
         from tests.test_events import event_fixture, revision
+        from tests.test_pool_input import score_packet
+        from tests.test_study import study_fixture
         from tianshu.events import ingest_events
+        from tianshu.review import public_reviews
+        from tianshu.study import public_studies, save_study
         from tianshu.operations import verify_archive
 
         db = Path(self.enterContext(TemporaryDirectory())) / "prior.sqlite"
-        (data, ref, grant), closing = prepare(db, automatic=True)
+        (data, ref, grant), closing = prepare(db, automatic=True, history=26)
+        stock, = data["evidence"]
+        stock["research"] = [score_packet(stock, key, 65) for key in ("auctionQualityScore", "sectorHeatScore")]
         now = datetime.fromisoformat(ref["as_of"])
         run = analyze(data, ref, now, grant)
         row, = run["rows"]
@@ -238,9 +244,27 @@ class ClosingRelay(TestCase):
                 item, = pool["members"] + pool["inactive"]
                 self.assertEqual((item["active"], bool(pool["members"]), pool["screen"][0]["hit"]), (delta < 0,) * 3)
                 self.assertEqual((item["rank"], item["ranking_score"]), (1, 87))
+                patterns = view["rows"][0]["patterns"]
+                play = next(p for p in patterns if p["name"] == "一进二承接")
+                self.assertIs(play["hit"], True if delta < 0 else None)
+                self.assertTrue(next(p for p in patterns if p["name"] == "首板")["hit"])
+                review = public_reviews(copy, end, False)[0]["rows"][0]
+                self.assertEqual("战法 · 一进二承接" in review["research"], delta < 0)
+                self.assertIn("首板", review["research"])
                 if delta > 0:
+                    self.assertTrue(play["risk_blocked"] and play["observed_hit"])
+                    self.assertIn("关联事件风险未解除", play["reasons"][0])
                     self.assertIn("关联事件风险未解除", item["reasons"])
                     self.assertEqual(item["status"], "blocked")
+
+                _, spec, permission = study_fixture()
+                spec.update(mode="daily", start_date=DAY, end_date=DAY, horizons=[1], conditions=[])
+                spec["calendar"].update(known_at=ref["as_of"], days={DAY: True})
+                permission.update(mode="daily", start_date=DAY, through_date=DAY, valid_until=grant["valid_until"])
+                key, _, _ = save_study(copy, spec, permission, end)
+                report = public_studies(copy, end, False, key)
+                factor, = [r for r in report["evaluation"]["factors"] if r["name"] == "一进二承接"]
+                self.assertEqual((factor["total"], factor["hits"], factor["executable"]), (1, int(delta < 0), 0))
                 verify_archive(copy)
 
     def test_published_second_board_cannot_contradict_an_existing_prior_close(self):

@@ -552,6 +552,16 @@ def public_observations(bars):
     return dict(first_date=bars[0]["trade_date"], last_date=bars[-1]["trade_date"], values=values)
 
 
+def block_playbooks(patterns, reason):
+    """Keep observed conditions, but exclude vetoed playbooks from candidate hits."""
+    for item in patterns:
+        if item["group"] != "研究战法" or item.get("risk_blocked"):
+            continue
+        item.update(hit=None, observed_hit=item["hit"], risk_blocked=True)
+        observed = "原条件满足，" if item["observed_hit"] else ""
+        item["reasons"].insert(0, f"{observed}{reason}，不能列作研究候选")
+
+
 def _playbooks(row, bars, technical, proofs, day, streak):
     """Ten original research hypotheses, separate from the 36 rules and five families."""
     ready = (len(bars) >= 27 and all(b["volume"] for b in bars[-27:])
@@ -567,9 +577,6 @@ def _playbooks(row, bars, technical, proofs, day, streak):
         item = dict(group="研究战法", name=name, hit=hit, reasons=list(reasons))
         if hit:
             item["reasons"].append(_PLAYBOOK_RISKS[name])
-        if row.get("status") == "blocked" or (bars and bars[-1]["volume"] == 0):
-            item.update(hit=None, observed_hit=hit, risk_blocked=True)
-            item["reasons"].insert(0, "原判风险拦截或无成交，不能列作研究候选")
         results.append(item)
 
     if ready:
@@ -618,6 +625,8 @@ def _playbooks(row, bars, technical, proofs, day, streak):
             reasons.append(f"{_POINT_SCORES[field]} ≥ {minimum} 分，" + (
                 "缺收盘前可知的当日分项" if value is None else f"实报 {value} 分"))
         add(name, tests, *reasons, needs_bars=level is not None or name == "低波动与质量共振")
+    if row.get("status") == "blocked" or (bars and bars[-1]["volume"] == 0):
+        block_playbooks(results, "原判风险拦截或无成交")
     return results
 
 
