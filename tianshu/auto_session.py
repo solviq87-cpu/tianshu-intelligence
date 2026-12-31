@@ -126,7 +126,9 @@ def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
     choices = []
     if "breadth_hint" in routes:
         choices.append((1, after.get("changedist", ""), "breadth_hint", None))
-    if "quote_hint" in routes:
+    for name in ("quote_hint", "tickflow_hint"):
+        if name not in routes:
+            continue
         for row in rows:
             key = row["entity_id"]
             if (row["status"] != "缺失" or row.get("previous_quote") or not _priority(row)
@@ -136,9 +138,25 @@ def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
                 symbol = hint_code([key])
             except ValueError:
                 continue  # Unsupported by this endpoint, not by the whole roster.
+            if name == "tickflow_hint":
+                from .tickflow import query_for
+                symbol = "tickflow:" + query_for([key])["symbols"]
             move = any(e["kind"] == "move" and e["active"] for e in row.get("events", ()))
-            choices.append((0 if move else 1, after.get(symbol, ""), "quote_hint", key))
-    choices = [c for c in choices if not c[1] or now >= parse_timestamp(c[1])]
+            choices.append((0 if move else 1, after.get(symbol, ""), name, key))
+    def eligible(choice):
+        _, due, name, _ = choice
+        if due and now < parse_timestamp(due):
+            return False
+        if "tickflow_hint" in routes:
+            provider = "tickflow" if name == "tickflow_hint" else "ashareapi"
+            usage = reader.state.get("budgets", {}).get(provider, {})
+            route = routes[name]
+            return (not usage.get("paused") and usage.get("count", 0) < route["daily_limit"]
+                    and (not usage.get("retry_at") or now >= parse_timestamp(usage["retry_at"]))
+                    and (not usage.get("last") or now >= parse_timestamp(usage["last"]) +
+                         timedelta(milliseconds=route["min_interval_ms"])))
+        return True
+    choices = [c for c in choices if eligible(c)]
     if not choices:
         return None
     _, _, name, entity = min(choices)
@@ -155,7 +173,8 @@ def _hint(reader, rows, basic, *, deadline=None, tick_deadline=None):
             return None
         query["_hint_deadline"] = cutoff
     body, at, raw = reader.request(name, "intraday", phase=phase, **query)
-    return (HINTS[name].split("-")[1], body, raw, at, entity)
+    endpoint = "tickflow-quotes" if name == "tickflow_hint" else HINTS[name].split("-")[1]
+    return endpoint, body, raw, at, entity
 
 
 def collect_session(reader, db, rights, validate_context, required_bytes, *, resume=None):

@@ -403,9 +403,16 @@ def execute(args):
     request = getattr(args, "request_preview_10d", False)
 
     def key_digest():
-        if not offline and isinstance(plan, dict) and "financial_api" in plan:
+        if offline or not isinstance(plan, dict):
+            return ()
+        hashes = []
+        if "financial_api" in plan:
             from .ths_schedule import credential
-            return sha256(credential(plan).encode("ascii")).digest()
+            hashes.append(sha256(credential(plan).encode("ascii")).digest())
+        if "tickflow_api" in plan:
+            from .tickflow import credential
+            hashes.append(sha256(credential(plan).encode("ascii")).digest())
+        return tuple(hashes)
 
     try:
         validate(plan)

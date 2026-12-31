@@ -73,7 +73,12 @@ def _endpoint(route, sources):
     _check(not provider or provider == _source_id(route["upstream"]),
            "已识别的直连提供方与申报上游不符")
     upstream = _source_id(route["upstream"])
-    if hint:
+    if route.get("format") == "tickflow-quotes":
+        from .tickflow import URL
+        _check(url == URL and declared == upstream == "tickflow"
+               and route["daily_limit"] <= 2400 and route["min_interval_ms"] >= 6000,
+               "TickFlow 仅接受获准的官方免费报价接口及原上游预算")
+    elif hint:
         # Same private permission as other routes; only the documented free
         # endpoints or an explicitly configured local replay are allowed.
         path = "/v1/" + route["format"].split("-")[1]
@@ -97,7 +102,7 @@ def validate(plan):
     if "closing_at" in plan:
         _check("daily" in plan["routes"], "收盘封板须有日线来源及单独许可")
         keys.add("closing_at")
-    _check(plan.keys() - {"intraday", "study", "events", "financial_api"} == keys and all(plan[k] is True for k in flags)
+    _check(plan.keys() - {"intraday", "study", "events", "financial_api", "tickflow_api"} == keys and all(plan[k] is True for k in flags)
            and _text(plan["evidence_ref"]) and _text(plan["batch_id"])
            and all(type(plan[k]) is int and 0 < plan[k] < 2**31
                    for k in ("timeout_ms", "max_bytes", "retry_seconds"))
@@ -127,6 +132,10 @@ def validate(plan):
             else:
                 _check(wire in ("sse-close", "szse-close") and name in ("reference", "reference_fallback"),
                        "核价须有同股源端时刻")
+    _check(("tickflow_api" in plan) == ("tickflow_hint" in routes), "TickFlow 路由与本人许可须同时配置")
+    if "tickflow_api" in plan:
+        from .tickflow import validate_settings
+        validate_settings(plan)
     if "financial_api" in plan:
         from .ths_schedule import validate_routes
         if validate_routes(plan):
@@ -283,10 +292,11 @@ def _connect_before(client, remaining):
 def _download(url, query, timeout, limit, *, api_key=None, content_type="application/json", tq=None, hint=False):
     if api_key is not None:
         from .ths_schedule import ENDPOINTS
-        _check(url.geturl() in ENDPOINTS.values(), "同花顺请求地址未核准")
+        from .tickflow import URL
+        _check(url.geturl() == URL if hint else url.geturl() in ENDPOINTS.values(), "带凭据的请求地址未核准")
     start = monotonic()
     connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
-    public = hint and url.scheme == "https"
+    public = hint and url.scheme == "https" and api_key is None
     if public:
         _check(api_key is None and tq is None, "外部观察只允许匿名读取")
         client = _public_connection(url, timeout)
@@ -296,7 +306,7 @@ def _download(url, query, timeout, limit, *, api_key=None, content_type="applica
     limited = False
     try:
         try:
-            if public:
+            if hint and url.scheme == "https":
                 _connect_before(client, timeout - (monotonic() - start))
             else:
                 client.connect()
@@ -410,8 +420,10 @@ class Reader:
             if saved["day"] == self.day:
                 _check(saved["config"] == self.state["config"], "同日配置或许可已变更，暂停自动采集")
                 self.state = dict(saved, budgets=_shared_budgets(saved["budgets"]))
-                usage = self.state["budgets"].get("ashareapi", {})
-                if usage.pop("reserved", False):
+                for provider in ("ashareapi", "tickflow"):
+                    usage = self.state["budgets"].get(provider, {})
+                    if not usage.pop("reserved", False):
+                        continue
                     # A stop between reservation and receipt leaves both the
                     # actual send time and any upstream response uncertain.
                     usage["last"] = _utc(now)
@@ -485,6 +497,8 @@ class Reader:
         if native is not None:
             url, query = native
         hint = kind in HINTS
+        tickflow = kind == "tickflow_hint"
+        cooldown = timedelta(seconds=30) if tickflow else timedelta(minutes=5)
         if hint_deadline is not None:
             _check(hint and url.scheme == "https" and hint_deadline.utcoffset() is not None
                    and now < hint_deadline,
@@ -498,7 +512,11 @@ class Reader:
                    "附加观察限连续竞价期间的获准请求")
             query = {}
             symbol = "changedist"
-            if kind == "quote_hint":
+            if tickflow:
+                from .tickflow import query_for
+                query = query_for(filters.get("entity_id"))
+                symbol = "tickflow:" + query["symbols"]
+            elif kind == "quote_hint":
                 from .quote_rows import hint_code
                 symbol = hint_code(filters.get("entity_id"))
                 query["code"] = symbol
@@ -529,6 +547,9 @@ class Reader:
         if native is not None:
             from .ths_schedule import credential
             secret = credential(plan)
+        elif tickflow:
+            from .tickflow import credential
+            secret = credential(plan)
         if hint or sweep_at is not None:
             previous_usage = used.copy()
         if sweep_at is not None:
@@ -552,7 +573,7 @@ class Reader:
         if route["min_interval_ms"]:
             used["reserved"] = True
         if hint:
-            after[symbol] = _utc(now + timedelta(minutes=5))
+            after[symbol] = _utc(now + cooldown)
         self.save()
         if native is None and not hint:
             query = dict(trade_date=self.day, batch_id=plan["batch_id"], mode=mode, **filters)
@@ -604,6 +625,15 @@ class Reader:
                 if status == 429:
                     delay = _Limited(delays[0] if delays else None)
                 _check(secret.encode("ascii") not in raw, "原件包含受保护信息")
+            elif tickflow:
+                status, raw, *unused = _download(url, query, timeout, plan["max_bytes"], api_key=secret, hint=True)
+                if status in (401, 403):
+                    used["paused"] = "denied"
+                    self.save()
+                    raise ConnectionRefusedError()
+                _check(status == 200 and secret.encode("ascii") not in raw, "TickFlow 回包状态或凭据回显不符")
+                value = decode(raw)
+                _check(secret not in _canonical(value), "拒绝保存回显凭据的响应")
             elif hint:
                 raw = _download(url, query, timeout, plan["max_bytes"], hint=True)
                 value = decode(raw)
@@ -628,7 +658,7 @@ class Reader:
                 used["last"] = _utc(received)
             if hint:
                 self.state.pop("hint_pending", None)
-                after[symbol] = _utc(received + timedelta(minutes=5))
+                after[symbol] = _utc(received + cooldown)
             if delay:
                 used["retry_at"] = _utc(delay.until(received, plan["retry_seconds"]))
                 if delay.retry is None:

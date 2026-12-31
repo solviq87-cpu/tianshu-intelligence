@@ -883,8 +883,13 @@ class _Round:
             if reply:
                 endpoint, body, raw, received, entity = reply
                 _check(now <= received <= self.now(), "低频观察实收时点不符")
-                item = read_hint(endpoint, body, raw, received, self.scope[0],
-                                 entity=entity, stock=stocks.get(entity))
+                if endpoint == "tickflow-quotes":
+                    from .tickflow import read_quote
+                    item = read_quote(body, raw, received, self.scope[0],
+                                      entity=entity, stock=stocks.get(entity))
+                else:
+                    item = read_hint(endpoint, body, raw, received, self.scope[0],
+                                     entity=entity, stock=stocks.get(entity))
                 hints[entity or "changedist"] = item
                 self.stats["hint_received"] = 1
         except RequestPending as wait:
