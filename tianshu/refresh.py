@@ -1025,6 +1025,12 @@ class _Round:
                          if (r["entity_id"] in focus and not self._focus_ready(r, self.last))
                          or (r["entity_id"] in events and not _active_move(r, self.last))}
         outstanding = set(plan["waiting"]) | unfilled
+        if timed and outstanding:
+            # A gap in the base table may have used the independent timed route.
+            # Its attempt already counts, even if the response requires backoff.
+            outstanding.difference_update(e for batch in self.stats["batches"]
+                                          if batch["lane"] == "market" and batch["route"] == "fallback"
+                                          for e in batch["entities"])
         if self.full_table and self.data["basic_rows"]:
             priority = {r["entity_id"] for r in self.view["rows"] if timed and _priority(r, self.last)}
             outstanding -= {e for e, v in self.data["basic_rows"].items()
