@@ -123,16 +123,23 @@ async function workspacePage(url,display,refresh=false,saved=null){
     if(!res.ok)throw Error();
     const data=await res.json();
     if(request.signal.aborted)return;
+    const due=started+data?.refresh_after_ms;
+    if(url==="/api/tracking"&&due<=Date.now()){
+      // The reply already missed its local expiry. Never paint the older risk or valuation.
+      area.replaceChildren();
+      workspaceTimer=setTimeout(()=>workspacePage(url,display),1);
+      return;
+    }
     const interval=await (sessionStart?display(area,data,sessionStart):display(area,data));
     if(request.signal.aborted)return;
     restoreScroll(saved);
     workspaceTimer=null;
     // Do not stretch a server deadline in data saver mode. The daily timer
     // already reloads this view if it is due first.
-    const due=started+data?.refresh_after_ms;
-    if((url==="/api/outbox"||url==="/api/session") && Number.isFinite(due) && due<nextRead){
-      const delay=Math.min(interval>0?interval:2147483647,Math.max(1,due-Date.now()));
-      workspaceTimer=setTimeout(()=>workspacePage(url,display,true),delay);
+    if((url==="/api/outbox"||url==="/api/session"||url==="/api/tracking") && Number.isFinite(due) && due<nextRead){
+      const slow=conserve()&&(url==="/api/tracking"||url==="/api/session"&&!data.formal);
+      const delay=Math.min(interval>0?interval*(slow?3:1):2147483647,Math.max(1,due-Date.now()));
+      workspaceTimer=setTimeout(()=>workspacePage(url,display,url!=="/api/tracking"||Date.now()<due),delay);
     }else if(interval>0)workspaceTimer=setTimeout(()=>workspacePage(url,display,true),conserve()?interval*3:interval);
   }catch{
     if(request.signal.aborted)return;

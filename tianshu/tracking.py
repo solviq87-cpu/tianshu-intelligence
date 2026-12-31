@@ -1,5 +1,7 @@
 """Owner-declared holdings and local watch history. No account or execution adapter."""
 
+from math import ceil
+
 from contracts.observation import parse_timestamp
 from .journal import _transaction, _utc, daily_deadline
 from .facts import _canonical, _check, _fingerprint
@@ -255,15 +257,27 @@ def public_tracking(db, now, demo):
                                         hold=daily.get(signal) if mode == "daily" else holds.get(key),
                                         market_value=None, pnl=None, pnl_pct=None, weight_pct=None))
         _values(result["items"])
-        if not demo and any(item["mode"] == "daily" and item["position"]
-                            and item["position"]["status"] != "closed" for item in result["items"]):
-            from .holding_session import holding_view
+        if not demo and any(item["mode"] == "daily" for item in result["items"]):
+            from .holding_session import holding_view, watch_warnings
             from .session_store import session_at
             session = session_at(con, now, False)
             view = holding_view(result["items"], session, now)
-            if session and session.get("unavailable"):
-                view["unavailable"] = session["unavailable"]
-            view["live"] = (session or {}).get("mode") == "intraday"
-            result["intraday"] = view
+            if view["total"]:
+                if session and session.get("unavailable"):
+                    view["unavailable"] = session["unavailable"]
+                view["live"] = (session or {}).get("mode") == "intraday"
+                result["intraday"] = view
+            for item, risks in watch_warnings(result["items"], session, view["rows"], now):
+                item["watch_risks"] = risks
+                item["watch_checked_at"] = session["checked_at"]
+            if session and "refresh_after_ms" in session and (
+                    view["total"] or any("watch_risks" in item for item in result["items"])):
+                # A held quote or a paused signal can expire before the grant.
+                tracked = {item["entity_id"] for item in result["items"] if item["mode"] == "daily"}
+                ends = [parse_timestamp(row["valid_until"]) for row in view["rows"] if row["valid_until"]]
+                ends.extend(parse_timestamp(s["expires_at"]) for row in session["rows"] if row["entity_id"] in tracked
+                            for s in row.get("intraday_signals", ()) if s["phase"] == session["phase"])
+                result["refresh_after_ms"] = min([session["refresh_after_ms"]] +
+                    [ceil((end - now).total_seconds() * 1000) for end in ends if end > now])
         alerts.sort(key=lambda a: parse_timestamp(a["known_at"]), reverse=True)
         return result

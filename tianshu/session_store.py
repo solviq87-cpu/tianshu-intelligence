@@ -4,13 +4,14 @@ from contextlib import nullcontext
 from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
+from math import ceil
 from threading import Lock
 from typing import NamedTuple
 import json
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _exchange_close, _independent_exchange
-from .journal import _transaction, _utc
+from .journal import _transaction, _utc, daily_deadline
 from .facts import _canonical, _check, _fingerprint, traded_scope
 from .movement import focus_timeline
 from .session import _EVENTS, _reading, analyze_session, _already_tracked, _analyze, _priority, _refresh
@@ -545,10 +546,15 @@ def session_at(con, now, demo, *, cache=None):
             return {"unavailable": "上一交易日盘中观测已过期，请导入当日原件。"}
     basic, schedule, hints, progress = {}, {}, {}, {}
     last = last_refresh(con, record, rights, now, basic=basic, schedule=schedule, hints=hints, progress=progress)
-    if now >= parse_timestamp(rights["valid_until"]):
+    until = parse_timestamp(rights["valid_until"])
+    if now >= until:
         return {"unavailable": "该批本地分析授权已到期，请核实续期后再用。"}
     result = _analyze(data, rights, now, history=_other_quotes(con, data, rights, now), cache=cache)
     result["checked_at"] = now.isoformat() if data["mode"] == "intraday" else result["as_of"]
+    if data["mode"] == "intraday":
+        # Even a view with no active signal can contain licensed observations.
+        until = daily_deadline(data["trade_date"], until)
+        result["refresh_after_ms"] = ceil((until - now).total_seconds() * 1000)
     result["last_refresh"] = last
     from .session_selection import apply_screens
     apply_screens(con, result, now if data["mode"] == "intraday" else parse_timestamp(result["as_of"]))
