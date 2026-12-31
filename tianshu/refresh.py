@@ -181,7 +181,7 @@ class _Round:
                 from .session_selection import _current, signal_anchors
                 self.anchors = signal_anchors(_current(con, self.scope[0]), self.scope[1], market_phase(start))
             self.priorities = _priorities(con, start, self.permit)
-            if self.priorities.sectors or self.permit.get("signal_policy"):
+            if self.priorities.watch_until or self.permit.get("signal_policy"):
                 self.watch_revision = self._watch_revision(con, start)
         self.routes = _routes(policy, self.permit)
         self.phase = self.permit["calendar"]["phase"]
@@ -222,12 +222,12 @@ class _Round:
         events = con.execute("""SELECT max(rowid) FROM news_events WHERE mode='daily' AND imported_at<=?""",
                              (_utc(now),)).fetchone()[0] if _has_events(con) else None
         daily = con.execute("""SELECT max(id) FROM runs WHERE mode='daily' AND trade_date=?""",
-                            (_previous(self.scope[0]),)).fetchone()[0] if self.priorities.sectors else None
+                            (_previous(self.scope[0]),)).fetchone()[0] if self.priorities.watch_until else None
         return events, daily
 
     def _check_watches(self, rows, now):
         from .batch import _read
-        pending = [r for r in rows if r.get("sector_watch") or r.get("level_watch")]
+        pending = [r for r in rows if r.get("sector_watch") or r.get("trend_watch") or r.get("level_watch")]
         if not pending:
             return now
         with _read(self.db) as con:

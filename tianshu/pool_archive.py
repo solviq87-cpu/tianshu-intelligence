@@ -618,6 +618,7 @@ def capture_pools(con, run_id, run, session, instant):
         industries = _industry_counts(run)
         frontier = prepare_frontier(source.get("frontier"), run)
         histories, samples, sources, movements = {}, {}, {}, {}
+        watch_until = {}
         raw_scan = "raw_scan" in source.get("system_picks", {}).get("payload", {})
         candidates = source.get("momentum", {}).get("payload", {}).get("candidates")
         raw_tie = isinstance(candidates, dict) and "raw_scan" in candidates
@@ -662,6 +663,11 @@ def capture_pools(con, run_id, run, session, instant):
                 lot_dates.add(run["trade_date"])
             window = prior_bars(con, run, row, sources=sources, samples=comparisons, bases=bases,
                                 lot_dates=lot_dates, access_at=instant) + [current] if current else []
+            if run["mode"] == "daily" and run.get("authorization_until") and window:
+                # A next-session observation must not outlive the daily
+                # evidence that produced the pool membership.
+                watch_until[entity] = min([_utc(run["authorization_until"])] +
+                                          [b["authorization_until"] for b in window[:-1]])
             if "derived" in row:
                 _, proof = _volume(run, row, window)
                 _check(proof is not None and row["derived"] == {"volume_ratio": proof},
@@ -758,6 +764,17 @@ def capture_pools(con, run_id, run, session, instant):
             document["wash_journal"] = journal
         frozen = _canonical(document)
         con.execute("INSERT INTO pool_batches VALUES(?,?,?)", (run_id, frozen, _proof(run, frozen, bars)))
+        # Pass actual memberships to the review in this transaction only.
+        # A stand-alone research hit or an incomplete roster cannot add a stock.
+        for pool in pools:
+            if pool["name"] not in ("趋势轨道", "蓄势池") or pool["state"] not in ("ready", "partial"):
+                continue
+            for member in pool["members"]:
+                entity = member["entity_id"]
+                if entity in watch_until:
+                    entry = scored.setdefault("trend_members", {}).setdefault(
+                        entity, dict(until=watch_until[entity], pools=[]))
+                    entry["pools"].append(pool["name"])
         return scored
     except (ArithmeticError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         raise ValueError("选股原件或时序字段不符，批次未写入") from exc

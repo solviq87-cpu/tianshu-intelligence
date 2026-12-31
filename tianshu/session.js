@@ -54,6 +54,7 @@ function sessionEvidence(row){
     esc(clock(earlier.source_time))+" · 接收 "+esc(clock(earlier.received_time))+" · 仅供对照"]);
   if(row.price!=null)fields.push(["证据时效",row.timely?"核对时已校时且在 15 秒内":"仅供基础观察"]);
   if(row.sector_watch)fields.push(["板块重点","上一交易日强势板块前排，已核今日名册。仅用现有重点余量复核行情。"]);
+  if(row.trend_watch)fields.push(["趋势观察","上一交易日进入"+esc(row.trend_watch.join("、"))+"，已核今日名册。只用重点余量复查，启动仍需当日量价确认。"]);
   if(row.level_watch){
     const watch=row.level_watch;
     for(const level of watch.levels){
@@ -136,7 +137,7 @@ function sessionRows(rows,open,daily,lazy=false){
       <summary class="session-row"><span><b>${esc(r.name)}</b><small>${esc(code(r))}</small></span>
       <span>${r.basic?`基础观察 ${price(r.basic.value)} · ${esc(r.basic.pct)}%`:r.price===null?"—":price(r.price)}${r.pct==null?"":` <b class="${changeClass(r)}">${esc(r.pct)}%</b>`}
         <small>前收 ${price(r.prior)}${r.basic?" · 源时刻缺失":r.price===null?"":r.kind==="indicative"?" · 指示价":r.timely?" · 已核时":" · 仅观察"}</small></span>
-      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":r.sector_watch?"板块重点 · ":r.priority?"优先刷新 · ":r.level_watch?"量价待核 · ":""}${r.risk_stop?"风险拦截":r.formal?"信号有效":r.basic?"仅供核对":esc(r.status)}<small>${r.age_ms==null?"无源时间":"核对时距源 "+(r.age_ms/1000)+" 秒"}</small></span>
+      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":r.trend_watch?"趋势观察 · ":r.sector_watch?"板块重点 · ":r.priority?"优先刷新 · ":r.level_watch?"量价待核 · ":""}${r.risk_stop?"风险拦截":r.formal?"信号有效":r.basic?"仅供核对":esc(r.status)}<small>${r.age_ms==null?"无源时间":"核对时距源 "+(r.age_ms/1000)+" 秒"}</small></span>
       ${icon("down")}</summary><dl>${!lazy||open.has(r.entity_id)?sessionEvidence(r):""}</dl>
       ${daily.has(r.entity_id)?`<button class="text-link" data-session-daily="${esc(r.entity_id)}">查看同批日线判定 →</button>`:""}</details>`).join("");
 }

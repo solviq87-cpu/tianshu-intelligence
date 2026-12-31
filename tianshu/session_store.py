@@ -480,26 +480,29 @@ class _Priorities(NamedTuple):
     sectors: set
     risks: dict
     holds: dict
-    sector_until: datetime | None
+    watch_until: datetime | None
+    trends: dict
 
 
 def _priorities(con, now, permit, *, viewer=False):
     """Only the current licensed roster can receive an existing focus slot."""
-    from .review import market_watch
+    from .review import session_watches
     from .session_selection import _holds, _risk_history
     stocks = permit["master"]["securities"]
     risks, _ = _risk_history(con, permit, _utc(now))
     holds = {} if viewer else _holds(con, permit, now)
-    sectors, until = market_watch(con, now, stocks, with_deadline=True)
-    return _Priorities(_tracked(con, now, stocks), sectors, risks, holds, until)
+    sectors, until, trends = session_watches(con, now, stocks)
+    return _Priorities(_tracked(con, now, stocks), sectors, risks, holds, until, trends)
 
 
 def _apply_priorities(rows, priorities, now):
-    tracked, sectors, risks, holds, until = priorities
+    tracked, sectors, risks, holds, until = priorities[:5]
+    trends = getattr(priorities, "trends", {})
     changed = False
     for row in rows:
         entity = row["entity_id"]
-        if row.pop("sector_watch", False):
+        inferred = row.pop("sector_watch", False)
+        if row.pop("trend_watch", None) or inferred:
             # Recheck only an inferred priority. Manual focus, positions and
             # active moves keep their own right to refresh a risky security.
             row.pop("priority", None)
@@ -509,8 +512,12 @@ def _apply_priorities(rows, priorities, now):
                   or any(e["kind"] == "focus_out" and e["active"] for e in row["events"]))
         if entity in tracked:
             row["priority"] = True
-        elif not paused and entity in sectors and until and now < until and not _already_tracked(row):
-            row["sector_watch"] = row["priority"] = True
+        elif not paused and until and now < until and not _already_tracked(row):
+            if entity in sectors:
+                row["sector_watch"] = row["priority"] = True
+            if entity in trends and now < parse_timestamp(trends[entity]["until"]):
+                row["trend_watch"] = trends[entity]["pools"]
+                row["priority"] = True
         # The screen may already have stripped a deferred check. Rebuild the
         # displayed plan too, including after a manual capture with no log.
         if row.get("priority") or paused and (row.get("level_watch") or row.get("risk_stop")):
