@@ -211,6 +211,7 @@ class QuoteRowsTests(TestCase):
             with self.subTest(change=change):
                 db = folder / f"trial-{i}.sqlite"
                 copyfile(baseline, db)
+                db.chmod(0o600)
                 calls.clear()
                 quotes = {A: first | change, B: second}
                 replies["primary"] = lambda q: clist(*(quotes[k] for k in q["entity_id"]))

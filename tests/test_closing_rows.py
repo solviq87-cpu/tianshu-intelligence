@@ -721,6 +721,21 @@ class CloseWireTests(TestCase):
         self.assertEqual(self.cycle()["state"], "new")
         self.assertEqual(len(received), 1)
 
+    def test_tq_multi_stock_page_metadata(self):
+        from tianshu.closing_rows import _dated_rows
+        body, _ = self.native_day(True)
+        result = body["result"]
+        result["Value"]["600001.SH"] = result["Value"]["609999.SH"].copy()
+        result["KlineTotal"]["600001.SH"] = 1
+        result.update(stock_total=2, stock_page_count=2, next_stock_page_index=2, stock_page_size=100)
+        pending = [self.entity, "SH:stock:600001"]
+        parse = lambda: _dated_rows(json.dumps(body).encode(), "tdx-tq-day", DAY, pending)
+        self.assertEqual(set(parse()), set(pending))
+        for change in (dict(has_more=True), dict(stock_total=3), dict(stock_page_count=1),
+                       dict(next_stock_page_index=1), dict(stock_page_index=1), dict(stock_page_size=1)):
+            with patch.dict(result, change), self.assertRaises(ValueError):
+                parse()
+
     def test_day_wrong_entity_date_page_or_conflicting_duplicate_stops(self):
         from tianshu.closing_rows import _dated_rows
         body, _ = self.native_day(True)

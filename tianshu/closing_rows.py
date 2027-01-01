@@ -52,8 +52,8 @@ def _dated_rows(data, wire, day, pending):
         _check(result["ErrorId"] == "0" and result["has_more"] is False and result["KlinePaged"] is True
                and type(result["stock_total"]) is int and result["stock_total"] == len(values)
                and counts.keys() == values.keys(), "通达信日线不完整或分页不明")
-        for field, expected in (("stock_page_index", 0), ("stock_page_count", 1),
-                                ("next_stock_page_index", 1)):
+        for field, expected in (("stock_page_index", 0), ("stock_page_count", len(values)),
+                                ("next_stock_page_index", len(values))):
             if field in result:
                 _check(type(result[field]) is int and result[field] == expected, "通达信原件页码冲突")
         if "stock_page_size" in result:

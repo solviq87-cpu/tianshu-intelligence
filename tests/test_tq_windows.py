@@ -81,8 +81,10 @@ class TqWindowsTests(TestCase):
             if fast:
                 args = [part.replace("Start-Sleep -Seconds 7", "Start-Sleep -Milliseconds 20") for part in args]
             self.assertNotIn(LOCAL, " ".join(args))
+            # Use UTF-8 for this test process, independent of the host console code page.
+            args.insert(0, "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;")
             process = subprocess.run([SHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", *args],
-                capture_output=True, timeout=35, env=dict(os.environ,
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=35, env=dict(os.environ,
                     POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off"))
         text = process.stdout.decode("utf-8", "replace")
         self.assertFalse(process.stderr, process.stderr[:400])

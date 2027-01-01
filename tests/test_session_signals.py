@@ -24,6 +24,11 @@ from tianshu.review import public_reviews
 from tianshu.session_store import ingest_session, public_session
 
 
+def copy_test_db(source, target):
+    shutil.copyfile(source, target)
+    Path(target).chmod(0o600)
+
+
 def observed(when, kind="trade", value=10):
     tick = packet(A, when, kind, value)
     tick["source"], tick["payload"]["upstream"] = "unit-quote", "unit-origin"
@@ -192,7 +197,12 @@ class SessionSignalTests(TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.db = Path(tmp.name) / "trial.db"
-        shutil.copyfile(self.base, self.db)
+        copy_test_db(self.base, self.db)
+
+    def test_copy_private(self):
+        self.db.chmod(0o644)
+        copy_test_db(self.base, self.db)
+        self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
 
     def test_scan_needs_a_traded_share_at_every_distinct_price_before_any_signal(self):
         # Low = open = 10, high = 10.5, latest = 10.4, exactly 20 million shares.
@@ -200,7 +210,7 @@ class SessionSignalTests(TestCase):
             for bound, step in (("200000000.90", "-0.01"), ("209999999.40", "0.01")):
                 with self.subTest(frame=frame.__name__, bound=bound):
                     db = self.db.with_name(frame.__name__ + bound + ".db")
-                    shutil.copyfile(self.base, db)
+                    copy_test_db(self.base, db)
                     data, grant, now = frame()
                     item = data["screen"]["payload"]["quotes"]["items"][0]
                     item["amount_cny"] = Decimal(bound) + Decimal(step)
@@ -216,7 +226,7 @@ class SessionSignalTests(TestCase):
         for case in ("same_time", "two_details", "reversal", "price_limit", "screen_limit", "consistent"):
             with self.subTest(case=case):
                 db = self.db.with_name(case+".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed()
                 item = data["screen"]["payload"]["quotes"]["items"][0]
                 first = data["observations"][0]
@@ -259,7 +269,7 @@ class SessionSignalTests(TestCase):
         for case in ("newer", "same", "cross", "confirmed", "one_share"):
             with self.subTest(case=case):
                 db = self.db.with_name(case+".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed()
                 data["focus"] = []
                 correction = deepcopy(data["observations"][0])
@@ -334,7 +344,7 @@ class SessionSignalTests(TestCase):
     def test_observation_provider_in_a_consistent_scan_cannot_open_a_signal_or_queue(self):
         for index, alias in enumerate(("TickFlow", "api.tickflow.org", "tickflow.org", "tickflow-quotes")):
             db = self.db.with_name(f"source-{index}.db")
-            shutil.copyfile(self.base, db)
+            copy_test_db(self.base, db)
             data, grant, now = confirmed()
             grant["sources"].append(alias)
             screen = data["screen"]["payload"]
@@ -410,7 +420,7 @@ class SessionSignalTests(TestCase):
                                 ("wrong_stock", "reject"), ("future", "reject"), ("external", "reject")):
             with self.subTest(field=field):
                 db = self.db.with_name(field + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed()
                 level = grant["signal_policy"]["levels"]["momentum"][A]
                 risk = data["screen"]["payload"]["confirmation"]
@@ -540,7 +550,7 @@ class SessionSignalTests(TestCase):
                 ("no_policy", "10:00:05", 10, "10:00:04", False)):
             with self.subTest(case=label):
                 db = self.db.with_name(label + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed(reentry=measured)
                 data["observations"].append(observed("09:59:59", "move", "原回撤前的另一异动"))
                 ingest_session(db, data, grant, now)
@@ -606,7 +616,7 @@ class SessionSignalTests(TestCase):
                              ("late_bar", "成交额待核")):
             with self.subTest(case=case):
                 db = self.db.with_name(case + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed()
                 ingest_session(db, data, grant, now)
                 data.pop("screen")
@@ -667,7 +677,7 @@ class SessionSignalTests(TestCase):
         for choice, status in (("withdraw", "收盘撤回"), ("keep", "收盘确认"), ("conflict", "收盘更正")):
             with self.subTest(choice=choice):
                 db = self.db.with_name(choice + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed()
                 if choice == "keep":
                     grant["signal_policy"]["levels"]["momentum"][A].update(
@@ -709,7 +719,7 @@ class SessionSignalTests(TestCase):
                 ("10:00:04.998501", "9.8", "10:00:08", False)):
             with self.subTest(stamp=stamp, price=price, receipt=receipt):
                 db = self.db.with_name((stamp + receipt).replace(":", "") + price + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed(reentry=True)
                 grant["signal_policy"]["levels"]["momentum"][A].update(
                     price_cny=10, invalid_below_cny=Decimal("9.9"))
@@ -735,7 +745,7 @@ class SessionSignalTests(TestCase):
         for case in ("candidate", "peer", "same", "later"):
             with self.subTest(case=case):
                 db = self.db.with_name(case + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed()
                 grant["signal_policy"]["levels"]["momentum"][A].update(
                     price_cny=10, invalid_below_cny=Decimal("9.9"))
@@ -783,7 +793,7 @@ class SessionSignalTests(TestCase):
         for cause in ("market", "right", "absent", "clock", "quote", "risk", "new_size", "late_conflict"):
             with self.subTest(cause=cause):
                 db = self.db.with_name(cause + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed()
                 ingest_session(db, data, grant, now)
                 next_data, later = repeat(data, "10:00:01")
@@ -922,7 +932,7 @@ class SessionSignalTests(TestCase):
                      "limits", "different-match", "cold-reset", "late-trade"):
             with self.subTest(case=case):
                 db = self.db.with_name(case + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 (opening, rights, at), (data, grant, now) = opening_to_preseal()
                 if case == "bare-match":
                     opening.pop("screen")
@@ -957,7 +967,7 @@ class SessionSignalTests(TestCase):
         for case in ("amount", "shares", "same-price", "blocked", "no-risk", "below"):
             with self.subTest(case=case):
                 db = self.db.with_name(case + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 (opening, rights, at), (data, grant, now) = opening_to_preseal()
                 p = data["screen"]["payload"]
                 quote = p["quotes"]["items"][0]
@@ -1044,7 +1054,7 @@ class SessionSignalTests(TestCase):
         for delay, earlier, expected in ((1, False, 1), (2, False, 0), (3, False, 0), (1, True, 0)):
             with self.subTest(delay=delay, earlier=earlier):
                 db = self.db.with_name(f"timing-{delay}-{earlier}.db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 first, grant, at = preseal_frame()
                 checked = at + timedelta(seconds=delay)
                 ingest_session(db, first, grant, checked)
@@ -1177,7 +1187,7 @@ class SessionSignalTests(TestCase):
         for case in ("dependency", "gap", "stale", "wrong_time", "clock", "legacy"):
             with self.subTest(case=case):
                 db = self.db.with_name(case + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = preseal_frame() if case != "legacy" else confirmed()
                 p = data["screen"]["payload"]
                 if case == "clock":
@@ -1221,7 +1231,7 @@ class SessionSignalTests(TestCase):
         for case in ("sector", "stock", "market", "score", "missing"):
             with self.subTest(case=case):
                 db = self.db.with_name(case + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed(True)
                 p = data["screen"]["payload"]
                 for field in ("volume_shares", "amount_cny", "main_net_cny"):
@@ -1247,7 +1257,7 @@ class SessionSignalTests(TestCase):
         for cause in ("market", "sector", "scope"):
             with self.subTest(cause=cause):
                 db = self.db.with_name(cause + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed(True)
                 q = data["screen"]["payload"]["opening"]["items"][0]
                 for field in ("volume_shares", "amount_cny", "main_net_cny"):
@@ -1303,7 +1313,7 @@ class SessionSignalTests(TestCase):
         for condition in ("veto", "price", "gap", "confirmed"):
             with self.subTest(condition=condition):
                 db = self.db.with_name(condition + ".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed()
                 packet = data["screen"]
                 p = packet["payload"]
@@ -1353,7 +1363,7 @@ class SessionSignalTests(TestCase):
         for stamp, status in (("10:00:00", "已撤回"), ("09:59:50", "暂停待核")):
             with self.subTest(stamp=stamp):
                 db = self.db.with_name(status+".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed()
                 data["focus"] = []
                 ingest_session(db, data, grant, now)
@@ -1384,7 +1394,7 @@ class SessionSignalTests(TestCase):
             with self.subTest(stamp=stamp, amount=amount):
                 db = self.db.with_name(str(amount)+str(valid)+".db")
                 copy = db.with_suffix(".copy")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed()
                 data["refresh"]["limits"].update(focus=0, market=0)
                 ingest_session(db, data, grant, now)
@@ -1423,7 +1433,7 @@ class SessionSignalTests(TestCase):
             for case in ("price", "identity", "turnover", "amount", "same", "new"):
                 with self.subTest(strategy=original.__name__, case=case):
                     db = self.db.with_name(original.__name__+case+".db")
-                    shutil.copyfile(self.base, db)
+                    copy_test_db(self.base, db)
                     data, grant, now = original()
                     ingest_session(db, data, grant, now)
                     other = deepcopy(data["observations"][1])
@@ -1458,7 +1468,7 @@ class SessionSignalTests(TestCase):
         for case in ("market", "sector", "stock", "other_stock", "wrong_id", "clear"):
             with self.subTest(case=case):
                 db = self.db.with_name(case+".db")
-                shutil.copyfile(self.base, db)
+                copy_test_db(self.base, db)
                 data, grant, now = confirmed()
                 data["refresh"]["limits"].update(event=0, market=0, focus=0)
                 ingest_session(db, data, grant, now)
