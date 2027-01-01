@@ -131,3 +131,22 @@
 来源和上游使用可核实的统一标识。双方来源或上游重复、互为转发，或复用同一批次、同一证据，均不能用于独立核价。程序可识别已声明的重叠，不能识别隐瞒的转发或证明凭据真伪。先核对原件及许可再导入。只有日期的日线没有源端时刻，不接受拿同股其他文件的时钟补齐。
 
 核价源时刻须在交易日收盘及以后，实际接收不得早于源时刻，也不能晚于核验。known_at 为基准原本可知的时刻，须在源时刻与当时判定之间。当日判断还要求先接收后判断。已有原始判定记录的历史回放可单列 decision_at 和后续实际下载时间，参见[私有入口](../README.md#使用获准的私有快照)。两侧证据索引与许可材料只保存在本地，页面仅展示来源和时刻。
+
+## 盘前辅助观察（可选，默认关闭）
+
+只在已获准的本地分析与留档范围内使用。工作台 → 盘中观察 → 盘前预案按北京时间 09:10 冻结。当日必须有前一大陆交易日冻结的明确次日计划。当前盘中批次与原件不符、授权过期或未提供时显示缺证。数据只供对照，不能证明 A 股市场宽度、成交能力或正式风险状态。
+
+- 离线导入沿用 `python3 -B -m tianshu session 快照.json 使用依据.json --db private/tianshu.sqlite`。仅在当日首份 `intraday` 快照及使用依据上同时增加 `overseas`，后续不重复发送。相同原件重试不重复入库。截止后不得用早时标补录或更正。
+- 已获准的自动流程可在原 `intraday.overseas` 放置同一份本地使用依据。仅首份盘前 `context` 响应可带 `overseas` 数组，来源和上游必须与原路由相符。准备时刻须早于截止并留足收包时间。回包省略 `received_time` 和 `payload.known_at`，两者均由本机按首次完整接收时刻填写。不会新增请求或发送许可字段。未获准时完全省略此项。
+- 使用依据绑定大陆 `trade_date`、`batch_id`、`source`、`upstream`、`valid_from`、`valid_until`、`evidence_ref`。独立日历须有 `calendar_source`、`calendar_ref`、`calendar_known_at`。按品种键在 `instruments` 登记实际交易日 `market_date`、开市及常规时段确认 `is_open`、`ordinary_session`，另附已核准的基准源时 `reference_time` 和开市确认 `reference_open`。期货须给出月份 `contract`（YYYY-MM）和 `last_trade_date`，其他品种的 `contract` 为 null。来源与日历均须已在本地许可范围内。许可索引和日历原件不得公开。
+- 每个提供的品种需两份 `available` v0 原件，`payload.role` 分别为 `value` 与 `reference`。两者各自保留正数 `value`、市场当地偏移的源时、实际到件、首知、依据和同批身份。仅显示两点之间的变化，不推定为日涨幅。现值须晚于上次大陆收盘及同口径基准。详见[成对原件及调度合成用例](../tests/test_morning_market.py)。
+
+| 品种键 | 交易时区 | 支持的阶段与单位 |
+|---|---|---|
+| `US:index:SPX` | America/New_York | 常规收盘 16:00，close，point |
+| `HK:index:HSI` | Asia/Hong_Kong | 常规正式收盘 16:08–16:10，close，point，不接竞价指示 |
+| `SGX:future:A50` | Asia/Singapore | 当日日盘 09:00 起同合约成交，trade，point |
+| `FX:spot:USDCNH` | UTC | 当日即期报价，spot，CNH/USD |
+| `COMEX:future:GC` | America/Chicago | 前一自然日 17:00 起同合约晚段，按下一交易日标识，trade，USD/troy_oz |
+
+仅支持表内常规时间子集。指数只对照此前收盘，期货与即期只对照同一交易日。周末、元旦和圣诞节的保守排除不能替代正式市场日历。其他节假日、提前收市、临时休市、到期和时区证据未核清时应省略对应品种。程序不代办授权，也不能证明供方原件真实。

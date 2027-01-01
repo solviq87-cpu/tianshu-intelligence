@@ -19,7 +19,12 @@ def validate_settings(plan):
     start = time.fromisoformat(opts["prepare_at"])
     budget = opts["refresh"]
     _check_pacing(budget)
-    _check(opts.keys() - {"clock_policy", "signal_policy"} == {"prepare_at", "refresh", "focus", "tick_seconds",
+    if "overseas" in opts:
+        from .morning_market import check_grant
+        from .session import _source
+        check_grant(opts["overseas"], plan, _source, route=plan["routes"]["context"])
+        _check(start.tzinfo is None and start < time(9, 10), "外围原件须随 09:10 截止前的首份名册到件")
+    _check(opts.keys() - {"clock_policy", "signal_policy", "overseas"} == {"prepare_at", "refresh", "focus", "tick_seconds",
            "context_seconds", "base_seconds", "trip_after", "probe_size"}
            and start.tzinfo is None and start <= _PHASES[0][0]
            and all(type(opts[k]) is int and 0 < opts[k] <= 86400
@@ -77,7 +82,7 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes, resume
     _check(market_phase(received) == phase, "交易阶段已变化")
     if not data["calendar"]["is_open"]:
         return False
-    _check(data.keys() - {"market_roster", "clock_samples"} == {"calendar", "master"}
+    _check(data.keys() - {"market_roster", "clock_samples", "overseas"} == {"calendar", "master"}
            and data["calendar"]["phase"] == phase, "盘中名册或阶段不符")
     permit = dict(rights, calendar=data["calendar"], master=data["master"])
     if "clock_policy" in opts:
@@ -89,6 +94,20 @@ def _prepare(reader, db, rights, phase, validate_context, required_bytes, resume
     snapshot = dict(previous) if previous else dict(mode="intraday", trade_date=reader.day,
         batch_id=rights["batch_id"], observations=[], focus=opts["focus"], refresh=opts["refresh"])
     snapshot.pop("screen", None)
+    # One optional delivery on the existing context request. A later context
+    # neither republishes the originals nor re-dates their first receipt.
+    snapshot.pop("overseas", None)
+    if "overseas" in data:
+        _check("overseas" in opts and not previous and phase == "盘前" and isinstance(data["overseas"], list),
+               "外围观测仅限获准的首份盘前名册")
+        permit["overseas"] = opts["overseas"]
+        snapshot["overseas"] = []
+        for item in data["overseas"]:
+            _check(isinstance(item, dict) and "received_time" not in item
+                   and isinstance(item.get("payload"), dict) and "known_at" not in item["payload"],
+                   "外部回包不能声称本机首知或到件时刻")
+            snapshot["overseas"].append(dict(item, received_time=_utc(received),
+                                             payload=dict(item["payload"], known_at=_utc(received))))
     history = list(snapshot.get("clock_samples", []))
     for sample in data.get("clock_samples", []):
         _check(parse_timestamp(sample["known_at"]) <= received, "校时证据尚未收到")

@@ -39,3 +39,21 @@ test("indication, match, narrow denominator, withdrawal and conflicting identity
   data.trade_date="2026-10-09";
   assert.match(view(),/尚无当日对应观测/);
 });
+test("authorized pairs remain facts, escape provenance and disappear on a delayed response",()=>{
+  const q={value:"101",market_date:"2026-10-07",source_time:"2026-10-07T16:00:00-04:00",
+    received_time:at("09:04:58"),known_at:at("09:04:59")};
+  const row={name:"标普500",entity_id:"US:index:SPX",phase:"close",unit:"point",timezone:"America/New_York",
+    value:q,reference:{...q,value:"100"},change_pct:"+1.00",source:"<img>",upstream:"unit-origin"};
+  const overseas={rows:[row],missing:["黄金期货"],display_until:at("09:11:00")};
+  const data={morning:{...morning,overseas},mode:"intraday",trade_date:day,rows:[],checked_at:at("09:10:00")};
+  const shown=ctx.morningPanel(data,true);
+  assert.match(shown,/标普500.*正式收盘/);
+  assert.match(shown,/101 点.*100 变化 \+1.00%/);
+  assert.match(shown,/缺证 · 黄金期货/);
+  assert.match(shown,/data-overseas open/);
+  assert.match(shown,/来源 &lt;img&gt;/);
+  assert.doesNotMatch(shown,/<img>|涨停概率|买入|卖出/);
+  ctx.watchSessionExpiry(data,()=>60000,()=>{});
+  assert.doesNotMatch(ctx.morningPanel(data),/标普500/);
+  assert.match(ctx.morningPanel(data),/缺授权时点原件/);
+});
