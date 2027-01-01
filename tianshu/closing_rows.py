@@ -333,7 +333,8 @@ def raw_daily_snapshot(reader, snapshot, at, quotes):
            and parse_timestamp(calendar["session_close"]) <= _proof(market, day, batch, at)
            and len(rows) == len(quotes) and {r["entity_id"] for r in rows} == quotes.keys() == stocks.keys(),
            "日线补充证据与收盘批次、时点或名册不符")
-    _evidence_sources(snapshot)
+    _check(_evidence_sources(snapshot) <= set(reader.plan["sources"]),
+           "日线证据来源或上游未获本批留档授权")
     for row in rows:
         key = row["entity_id"]
         stock = stocks[key]

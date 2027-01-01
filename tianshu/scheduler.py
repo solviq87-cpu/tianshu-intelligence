@@ -127,7 +127,8 @@ def collect_close(reader, db, required_bytes):
                and all(p["source"] == origin.get("origins", {}).get(p["entity_id"], route)["source"]
                    and parse_timestamp(p["received_time"]) <= at for p in snapshot["observations"]),
                "日线原件与本次请求不符")
-        _evidence_sources(snapshot)
+        _check(_evidence_sources(snapshot) <= set(plan["sources"]),
+               "日线证据来源或上游未获本批留档授权")
         quote.update(source=route["source"], quote_origin=origin)
         return snapshot
 
