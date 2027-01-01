@@ -1,7 +1,7 @@
 """Local intraday snapshots. Only the inspected projection can leave this module."""
 
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, time
 from decimal import Decimal
 from hashlib import sha256
 from math import ceil
@@ -432,10 +432,122 @@ def _current(con, now, demo):
                          (demo, instant, now.astimezone(CHINA).date().isoformat())).fetchone()
 
 
+def _morning(con, now, memo):
+    """Reconstruct the 09:10 information set from frozen, dated mainland receipts only."""
+    from .events import events_for_connection, _has_events
+    from .facts import _previous, _scheduled_closure
+    from .journal import _checked_runs
+    from .review import _records, _exists as has_reviews
+
+    local = now.astimezone(CHINA)
+    day = local.date().isoformat()
+    cutoff = datetime.combine(local.date(), time(9, 10), CHINA)
+    if (local.time() >= time(15) or _scheduled_closure(local.date())
+            or not has_reviews(con)):
+        return None
+    prior = _previous(day)
+    ids = con.execute("""SELECT r.id,c.digest FROM runs r LEFT JOIN close_reviews c ON c.run_id=r.id
+                         WHERE r.mode='daily' AND r.trade_date=? LIMIT 2""", (prior,)).fetchall()
+    if len(ids) != 1 or not ids[0][1]:
+        return None
+    if local < cutoff:
+        return None, cutoff
+    # A read of the current tape must not reparse a full daily universe on
+    # every tick. Only cache the prior inputs, never today's terminal risk.
+    revision = con.execute("""SELECT rowid,digest FROM news_events WHERE mode='daily' AND imported_at<=?
+                              ORDER BY rowid DESC LIMIT 1""", (_utc(cutoff),)).fetchone() if _has_events(con) else None
+    key = day, ids[0], revision
+    if key in memo:
+        report, until = memo[key]
+        return (report, until) if local < until else None
+    memo.clear()
+    record = next(_records(con, ids[0][0]), None)
+    if not record:
+        return None
+    _, review = record
+    if (not review.get("linkage") or review["state"] != "已冻结" or review.get("next_date") != day or not review.get("captured_at")
+            or review["captured_at"] > _utc(cutoff)):
+        memo[key] = None, cutoff
+        return None
+    run, = _checked_runs(con, ids[0][0])
+    if not run.get("authorization_until"):
+        return None
+    link = review["linkage"]
+    until = min(parse_timestamp(run["authorization_until"]),
+                parse_timestamp(link.get("focus_until", run["authorization_until"])),
+                datetime.combine(local.date(), time(15), CHINA))
+    if local >= until:
+        return None
+    start = parse_timestamp(prior+"T15:00:00+08:00")
+    events, holds = [], {}
+    for item in events_for_connection(con, cutoff, False):
+        if item["mode"] != "daily" or not item["current"] or item["trade_date"] > prior:
+            continue
+        entity = item["entity_id"]
+        if item["hold"] and holds.get(entity) != "block":
+            holds[entity] = item["hold"]
+        known = max(parse_timestamp(item[k]) for k in ("known_at", "imported_at"))
+        if (start < known <= cutoff and item["kind"] == "official" and
+                (item["importance"] == "major" or item["action"] != "publish" or item["hold"])):
+            events.append({k: item[k] for k in ("entity_id", "title", "category", "action", "published_at",
+                                               "known_at", "imported_at", "hold")})
+    watch = []
+    for row in review["rows"]:
+        entity = row["entity_id"]
+        trend = row.get("trend_watch")
+        if not (row["candidate"] or entity in link["focus"] or trend and trend["until"] > _utc(cutoff)):
+            continue
+        blocked = (row.get("risk_stop") or row.get("sector_warnings") or row["status"] == "blocked"
+                   or any(state != "clear" for _, state, _ in row["risk"]))
+        watch.append(dict(entity_id=entity, name=row["name"], sector=row["sector"], price=row["price"],
+                          plan=row["plan"], candidate=row["candidate"], hold=holds.get(entity),
+                          risk=bool(blocked), signal_id=row["signal_id"]))
+    market = link["market"]
+    report = dict(day=day, previous=prior, cutoff=cutoff.isoformat(), events=events, watch=watch,
+                  regime=(review.get("regime") or {}).get("regime"),
+                  market={k: market.get(k) for k in ("trend_name", "trend_pct", "up_pct", "profit_pct")},
+                  sectors=[{k: s[k] for k in ("name", "leadership", "leadership_basis", "mainline_conflict",
+                                              "net_cny", "relative_pct")} for s in link["sectors"]])
+    memo[key] = report, until
+    return report, until
+
+
+def _attach_morning(con, now, view, plan):
+    from .events import event_holds
+    if not plan or (view and view.get("mode") in ("historical", "synthetic")):
+        return view
+    report, until = plan
+    if report is None:
+        result = view or {"unavailable": "北京时间 09:10 再核对盘前依据。"}
+        delay = max(1, ceil((until-now).total_seconds()*1000))
+        result["refresh_after_ms"] = min(delay, result.get("refresh_after_ms", delay))
+        return result
+    if (now >= until or now.astimezone(CHINA).date().isoformat() != report["day"] or
+            view and view.get("trade_date", report["day"]) != report["day"]):
+        return view
+    if not _clock_progress(con, _utc(now)):
+        return {"unavailable": "本机时间发生回拨，请校准时钟再读取盘前预案。"}
+    holds = event_holds(con, now) if report["watch"] else {}
+    live = {r["entity_id"]: r for r in (view or {}).get("rows", [])}
+    watch = [{k: v for k, v in item.items() if k != "signal_id"} |
+             {"current_hold": holds.get(item["signal_id"])} for item in report["watch"]]
+    for item in watch:
+        row = live.get(item["entity_id"])
+        if row:
+            item["aligned"] = (row["name"] == item["name"] and row["sector"] == item["sector"]
+                               and Decimal(row["prior"]) == Decimal(item["price"]))
+    result = view or {"unavailable": "尚无今日盘中观测，先核对盘前预案。"}
+    remaining = ceil((until-now).total_seconds()*1000)
+    result["morning"] = dict(report, watch=watch, checked_at=now.isoformat())
+    result["refresh_after_ms"] = min(remaining, result.get("refresh_after_ms", remaining))
+    return result
+
+
 def session_reader(db, demo, clock):
     """Create one short-lived cache for the local service. Never cache a verdict."""
     from .batch import _read
     lock, cache = Lock(), _Resume()
+    morning = {}
 
     def read():
         with lock:
@@ -457,9 +569,11 @@ def session_reader(db, demo, clock):
             checked = clock()
             _check(checked >= now, "盘中回读时钟回拨")
             with _transaction(db, checked) as (con, _):
+                plan = None if demo else _morning(con, checked, morning)
                 locked = clock()
                 _check(locked >= checked, "盘中回读时钟回拨")
-                return session_at(con, locked, demo, cache=cache)
+                view = session_at(con, locked, demo, cache=cache)
+                return _attach_morning(con, locked, view, plan)
     return read
 
 
