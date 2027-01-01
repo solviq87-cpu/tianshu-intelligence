@@ -103,6 +103,37 @@ function candidateDiagnostics(report,day){
       ${s.market.map(m=>`<p>${esc(m.name)} · 扣费后 ${rankIC(m.net)}，压力成本下 ${rankIC(m.stress)}</p>`).join("")}`:""}
     </details>`;
 }
+function studySummary(factors,candidates,day){
+  const groups=["本期可观察","增益不稳定或未超过基线","被重复证据阻断","缺证或未成熟"].map(title=>({title,items:[]}));
+  for(const f of factors){
+    const reasons=f.failures;
+    let group,why;
+    if(reasons.length||f.state!=="可比较"||!f.valid_folds||f.gain_pct==null||f.stress_gain_pct==null){
+      group=reasons.includes("训练窗相关性去重")?2:3;
+      why=esc(reasons.join(" · ")||"缺完整可比窗口或压力净增益");
+    }else{
+      group=f.positive_folds<f.valid_folds||Number(f.gain_pct)<=0||Number(f.stress_gain_pct)<=0?1:0;
+      why=`正增益窗口 ${f.positive_folds} / ${f.valid_folds} · 净增益 ${studyPoints(f.gain_pct)} · 压力净增益 ${studyPoints(f.stress_gain_pct)}`;
+    }
+    groups[group].items.push(`<p>${esc(f.group)} · ${esc(f.name)}<br><small>${why}</small></p>`);
+  }
+  const s=candidates?.find(v=>v.version===day.version&&v.horizon===day.horizon);
+  const coverage=s?.daily.find(d=>d.trade_date===day.trade_date)?.coverage;
+  let note="本期未留存收盘候选证据";
+  if(s){
+    const stocks=coverage?.length?`当日个股有观测值 ${coverage.filter(c=>c.measured>0).length} / ${coverage.length} 项`:"当日个股缺证";
+    const market=s.market.length?`市场跨日可核对 ${s.market.filter(m=>m.net!=null&&m.stress!=null).length} / ${s.market.length} 项`:"市场跨日证据不足";
+    const issues=[...s.failures,s.market_missing].filter(Boolean);
+    note=[stocks,market,...issues].map(esc).join(" · ");
+  }
+  return `<h2>本期学习摘要</h2>
+    <p>${esc(day.version)} · 持有 ${day.horizon} 日 · 整期对照，随下方原判选择切换</p>
+    <small>相对原入选等权基线，按冻结窗口逐项列出。多项比较可能偶然为正，不据此调权或晋级。</small>
+    ${factors.length?groups.map(g=>g.items.length?
+      `<details class="check"><summary>${g.title} · ${g.items.length} 项</summary>${g.items.join("")}</details>`:"").join(""):
+      "<p>缺证或未成熟 · 暂无可评价的因子记录</p>"}
+    <p>收盘候选仅供研究 · ${esc(day.trade_date)} · ${note}</p><small>有值不代表样本完整，秩相关不能证明收益。</small>`;
+}
 function showResearch(area,report){
   if(report.calendar_conflict){
     area.innerHTML='<p class="empty panel">研究日历将已留档的交易日标为休市，持有期和收益无法核实。原报告已保留，请核对日历后重新生成。</p>';
@@ -116,6 +147,7 @@ function showResearch(area,report){
     ${measure("成熟标签",c.mature+" / "+c.total,"待成熟 "+c.pending+" · 缺证 "+c.unknown)}
     ${measure("原入选可模拟",c.simulated+" / "+c.eligible,"不可执行 "+c.blocked+" 条")}
     ${measure("失效标签",c.invalidated,"含退市 "+c.delisted+" 条")}</div>
+    <section class="panel data-panel study" id="study-summary"></section>
     <section class="panel data-panel study"><h2>本期样本变化</h2>${studyChanges(report.changes)}</section>
     <section class="panel data-panel study">
       <div class="section-head"><h2>原判与后验</h2><label class="calendar"><select id="cohort" aria-label="原判日及持有期"></select></label></div>
@@ -171,6 +203,7 @@ function showResearch(area,report){
     };
     draw();
     const factors=e.factors.filter(f=>f.version===day.version&&f.horizon===day.horizon);
+    $("study-summary").innerHTML=studySummary(factors,report.candidates,day);
     $("strategy-comparison").innerHTML=strategyComparison(factors);
     const key=f=>f.group+" · "+f.name;
     factor.replaceChildren(...factors.map((f,i)=>new Option(key(f),i)));
