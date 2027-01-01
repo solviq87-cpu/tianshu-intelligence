@@ -36,3 +36,28 @@ class ClockHTTPTests(unittest.TestCase):
             fixture.request(port, expected=401)
             fixture.test_session = valid_session
             fixture.request(port)
+
+class ArchiveClockTests(unittest.TestCase):
+    def test_rollback_during_ingest_is_rejected(self):
+        import json
+        from unittest.mock import patch
+        from tests.test_rotation import combined_fixture
+        import tianshu.__main__ as app
+
+        data, ref, permit = combined_fixture()
+        base = datetime.now(timezone.utc)
+        permit["valid_until"] = (base + timedelta(hours=1)).isoformat()
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            paths = []
+            for name, obj in zip(("snapshot", "reference", "permit"), (data, ref, permit)):
+                path = folder / (name + ".json")
+                path.write_text(json.dumps(obj), encoding="utf-8")
+                paths.append(path)
+            with patch.object(app, "datetime") as clock:
+                clock.now.return_value = base
+                app.ingest(folder / "stable.sqlite", *paths)
+            with patch.object(app, "datetime") as clock:
+                clock.now.side_effect = [base, base + timedelta(seconds=2), base]
+                with self.assertRaisesRegex(ValueError, "时钟回拨"):
+                    app.ingest(folder / "rollback.sqlite", *paths)
