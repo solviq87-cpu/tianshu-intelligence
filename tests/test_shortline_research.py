@@ -9,7 +9,7 @@ from unittest.mock import patch
 from tests import test_workbench as workbench
 from tests.test_pool_input import record, stock_packet, NOW, DAY
 from tests.test_study import study_fixture
-from tianshu.archive import save
+from tianshu.archive import list_runs, save
 from tianshu.operations import verify_archive
 from tianshu.pipeline import analyze
 from tianshu.pool_archive import public_pools, _previous
@@ -68,6 +68,35 @@ class Research(TestCase):
         self.assertTrue(values(_daily(bars))["rsv"])
         bars[-1] = candle(111, 130)
         self.assertTrue(all(values(_daily(bars))[k] for k in ("28:1", "28:2", "28:3")))
+
+    def test_fixed_windows_and_recursive_seed_sensitivity(self):
+        # Same evaluation date throughout. Only the amount of earlier history changes.
+        history = [candle(80 if i < 10 else 100+i%3, 100+i*i) for i in range(55)]
+        def facts(n):
+            return {f["key"]: f for f in _daily(history[-n:])}
+
+        full = facts(55)
+        for n, keys in ((21, ("28:1", "28:2", "28:3")), (31, ("break10", "break20")),
+                        (40, ("aroon", "compress", "pullback", "reclaim")),
+                        (45, ("linear", "signed", "corr", "rsv"))):
+            before, ready = facts(n-1), facts(n)
+            for key in keys:
+                self.assertNotIn(key, before)
+                self.assertEqual(ready[key], full[key])
+        # Recursive evidence retains its own start. Compare the actual displayed
+        # recurrence, not a universal convergence tolerance or a trading cutoff.
+        for n, key in ((31, "band"), (31, "recovery"), (40, "macd30")):
+            self.assertNotIn(key, facts(n-1))
+            self.assertNotEqual(facts(n)[key]["note"], full[key]["note"])
+        for n in (40, 55):
+            prices = [bar["close"] for bar in history[-n:]]
+            fast = slow = prices[0]
+            signal = F(0)
+            for price in prices[1:]:
+                fast += 2*(price-fast)/13
+                slow += 2*(price-slow)/27
+                signal += (fast-slow-signal)/5
+            self.assertIn(f"→ {float(fast-slow-signal):.6g}，", facts(n)["macd30"]["note"])
 
     def test_personal_is_separate(self):
         row = dict(entity_id="SH:stock:600001")
@@ -163,6 +192,25 @@ class Research(TestCase):
                 reference_close_cny=10, action="none")
             run = analyze(data, ref, NOW, grant, db=self.db)
             save(self.db, run, NOW)
+            if day == days[1]:
+                origin = run
+                frozen = list_runs(self.db, NOW)[0]
+                prior, = origin["rows"]
+                query = NOW, False, prior["signal_id"], prior["snapshot_id"]
+                prefix = public_pools(self.db, *query)
+                self.assertNotIn("linear", values(prefix["rows"][0]["short_research"]["facts"]))
+        from tests.test_events import event_fixture, revision
+        from tianshu.events import ingest_events
+        packet, permit = event_fixture(origin)
+        notice, = packet["events"]
+        update = revision(notice, "updated", "correct", "catalyst", "合成后续更正")
+        for event in (None, notice, update):
+            if event:
+                self.assertEqual(ingest_events(self.db, dict(packet, events=[event]), permit, NOW), 1)
+            # Later receipts may change current holds, never the original verdict,
+            # its universe, strategy reasons, frozen risks or research observations.
+            self.assertEqual(list_runs(self.db, NOW)[1], frozen)
+            self.assertEqual(public_pools(self.db, *query), prefix)
         row, = run["rows"]
         view = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
         detail, = view["rows"]
