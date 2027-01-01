@@ -39,3 +39,17 @@ test("study entry switches versions and keeps candidate diagnostics separate",()
   assert.match(box.innerHTML,/暂无可评价/);
   assert.doesNotMatch(box.innerHTML,/本期可观察|有观测值/);
 });
+test("market groups follow the selected version and factor, suppress failed windows",()=>{
+  const {ctx,get}=view();
+  const rule={...factor,gain:"1",stress_gain:"-0.2",positive:1,valid:2,worst:"-1",best:"3",net:"2",control:"0"};
+  const other={...factor,name:"研究乙",gain:null,failures:["<训练窗相关性去重>"]};
+  const report={outcomes:{rows:[],counts:{}},evaluation:{daily:[day],factors:[factor,other]},
+    settings:{},costs:{},regimes:[{...day,groups:[{name:"防守",total:4,factors:[rule,other]}]}]};
+  ctx.showResearch({},report);
+  assert.match(get("regime-view").innerHTML,/压力下未超过基线/);
+  get("factor").selectedIndex=1;
+  get("factor").onchange();
+  assert.match(get("regime-view").innerHTML,/&lt;训练窗相关性去重&gt;/);
+  assert.doesNotMatch(get("regime-view").innerHTML,/压力下未超过基线/);
+  assert.match(ctx.regimeComparison(report.regimes,{...factor,version:"old"}),/不.*回填/);
+});
