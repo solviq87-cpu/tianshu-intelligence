@@ -47,6 +47,115 @@ function shortResearch(m){
     ${m.facts.map(f=>`<div class="check"><b>${esc(f.name)}</b><span>${esc(display(f.result))}</span>
       <p>${esc(f.note)}</p></div>`).join("")}</details>`;
 }
+// Membership is frozen separately from eligibility and later holds.
+function poolStateFor(row,m){
+  if(row.status==="blocked"||m.status==="blocked"||row.risk_stop||row.event_hold==="block")return "风险拦截";
+  if(m.revoked_at||("valid_until" in m&&!(Date.parse(m.valid_until)>Date.now()))||
+     ("valid_from" in m&&!(Date.parse(m.valid_from)<=Date.now())))return "未生效或已失效";
+  if(row.status==="no_match"||m.status==="no_match")return "原判未入选";
+  if(row.status!=="eligible"||m.status!=="eligible"||row.event_hold||row.session_warning||
+     row.sector_warnings?.length)return "观察或暂停";
+  return m.active===true?"有效成员":"研究记录";
+}
+function samePoolStock(m,row){
+  return row&&m.signal_id===row.signal_id&&m.entity_id===row.entity_id;
+}
+function poolOverview(pools,row,batch){
+  const groups=new Set(), gaps=[], notes=[];
+  if(new Set(pools.map(p=>p.name)).size!==22)gaps.push("本批池目录不完整");
+  for(const pool of pools){
+    if(pool.state!=="ready")gaps.push(esc(pool.name)+" · "+(poolStates[pool.state]||"待核"));
+    const members=pool.members.filter(m=>samePoolStock(m,row));
+    const inactive=(pool.inactive||[]).filter(m=>samePoolStock(m,row));
+    if(!members.length&&!inactive.length)continue;
+    const reasons=[...new Set([...members,...inactive].flatMap(m=>m.reasons))];
+    const labels=new Set(members.map(m=>poolStateFor(row,m)));
+    const state=inactive.length?"未生效或已失效":labels.size===1?[...labels][0]:"状态待核";
+    const counted=pool.state==="ready"&&state==="有效成员";
+    if(counted)groups.add(pool.name);
+    notes.push(`<p><b>${esc(pool.name)}</b> · ${state}${pool.state==="ready"?"":" · "+(poolStates[pool.state]||"待核")}
+      <br><small>${esc(reasons.join(" · "))}</small></p>`);
+  }
+  const total=groups.size?("完整池内有效记录 "+groups.size+" 池"):
+    gaps.length?"缺证或未运行，无法确认完整命中数":"完整池内无有效成员记录";
+  const label=batch.mode==="historical"?"历史回放 · ":batch.expired?"已过期 · ":"";
+  return `<details class="proof-group" open><summary>跨池核对 · ${label}${total}</summary>
+    <small>日线正式资格见原判，按本批池名去重。研究、观察、失效及部分名单单列。多池可共享依据，数量不代表独立信号或推荐。</small>
+    ${notes.join("")}
+    ${gaps.length?`<details><summary>部分或未核齐的池（${gaps.length}）</summary>${gaps.map(g=>`<p>${g}</p>`).join("")}</details>`:""}
+    </details>`;
+}
+function poolCodes(pool,members,records){
+  // The focus list may include personal entries. Never copy from it.
+  if(pool.state!=="ready"||pool.name==="重点跟踪")return [];
+  const inactive=new Set((pool.inactive||[]).map(m=>m.entity_id));
+  const codes=new Set();
+  for(const m of members){
+    const r=records.get(m.signal_id);
+    if(!samePoolStock(m,r)||poolStateFor(r,m)!=="有效成员")inactive.add(m.entity_id);
+  }
+  for(const m of members){
+    if(inactive.has(m.entity_id)||typeof m.entity_id!=="string")continue;
+    const match=/^(?:SH|SZ):stock:([0-9]{6})$/.exec(m.entity_id);
+    if(match)codes.add(match[1]);
+  }
+  return [...codes];
+}
+function poolCopyControl(host,batch,pool,members,records){
+  host.replaceChildren();
+  const paired=info=>info?.state==="paired"&&Date.parse(info.expires_at)>Date.now();
+  if(!paired(accessState))return;
+  const heads=accessState.heads;
+  const current=()=>batch===run&&batch.mode==="daily"&&batch.expired===false&&
+    !!batch.batch_ref&&batch.batch_ref===accessState?.heads?.close&&
+    Number.isFinite(nextRead)&&Date.now()<nextRead&&!exiting&&!document.hidden;
+  const codes=current()?poolCodes(pool,members,records):[];
+  const scope=batch.trade_date+" · "+pool.name+" · 当前筛选";
+  const button=document.createElement("button"), note=document.createElement("small");
+  button.type="button";
+  button.className="text-link";
+  button.textContent="复制证券代码";
+  button.disabled=!codes.length;
+  note.setAttribute("role","status");
+  note.textContent=scope+" · "+(codes.length?("仅有效成员 "+codes.length+" 只，六位代码，每行一个"):
+    !current()?"仅当日最新有效批次可复制":pool.name==="重点跟踪"?"跟踪记录不复制":
+    pool.state!=="ready"?"名单未核齐，暂停复制":"无可复制的有效成员");
+  host.append(button,note);
+  if(!codes.length)return;
+  button.onclick=async()=>{
+    const valid=()=>button.isConnected&&paired(accessState)&&current()&&section==="pools"&&
+      poolCodes(pool,members,records).join()===codes.join();
+    if(!valid()){button.disabled=true;note.textContent="状态已变化，请刷新核对";return;}
+    button.disabled=true;
+    try{
+      const res=await apiFetch("/api/access",{cache:"no-store"});
+      const info=res.ok&&await res.json();
+      if(!valid()||!paired(info)||info.expires_at!==accessState.expires_at||
+         ["close","event","tape","notice"].some(k=>!info.heads||info.heads[k]!==heads[k]))throw Error();
+    }catch{
+      note.textContent=scope+" · 未复制，请刷新核对权限及最新批次";
+      return;
+    }
+    const text=codes.join("\n");
+    try{
+      await navigator.clipboard.writeText(text);
+      if(valid())note.textContent=scope+" · 已复制 "+codes.length+" 个证券代码";
+    }catch{
+      if(!valid())return;
+      const field=document.createElement("textarea");
+      field.readOnly=true;
+      field.rows=Math.min(6,codes.length);
+      field.setAttribute("aria-label","手动选择证券代码");
+      field.value=text;
+      note.textContent=scope+" · 未自动复制，请手动选择以下 "+codes.length+" 个代码";
+      host.append(field);
+      field.focus();
+      field.select();
+      return;
+    }
+    button.disabled=!valid();
+  };
+}
 function renderPools(area,data){
   const batch=run;
   if(!data){
@@ -70,7 +179,7 @@ function renderPools(area,data){
     <div class="pool-main"><section class="data-panel panel">
     <div class="section-head"><h2 id="pool-title"></h2>
     <label class="search"><input id="filter-pool" type="search" placeholder="搜索本批证券" aria-label="搜索本批证券"></label></div>
-    <div id="pool-status"></div><div id="pool-members"></div></section>
+    <div id="pool-status"></div><div id="pool-copy"></div><div id="pool-members"></div></section>
     <section class="data-panel panel"><div class="section-head"><h2>逐股核对</h2>
     <label class="calendar"><select id="pool-stock" aria-label="本批证券"></select></label></div><div id="pool-facts"></div></section>
     </div></div>`;
@@ -90,6 +199,7 @@ function renderPools(area,data){
       ${row.event_hold?`<p class="warning">${row.event_hold==="block"?"后续情报触发风险拦截":"后续情报待复核，机会已暂停"}</p>`:""}
       ${row.session_warning?`<p class="warning">${esc(row.session_warning)}</p>`:""}
       ${row.sector_warnings?.length?`<p class="warning">板块风险待复核 · ${esc(row.sector_warnings.join(" · "))}</p>`:""}
+      ${accessState?.state==="paired"&&Date.parse(accessState.expires_at)>Date.now()?poolOverview(data.pools,row,batch):""}
       <p class="muted">${proof.history_count?"本次连续窗口 "+proof.history_count+" 根，始于 "+esc(proof.first_date):"缺当日完整价格区间，未接续历史窗口"}
       ${data.session_at?" · 盘中批次 "+esc(clock(data.session_at)):" · 无同批盘中留档"}</p>
       ${(proof.intraday_signals||[]).map(s=>`<p>盘中信号 ${esc(s.signal_id.slice(0,10))} · 第 ${s.version} 版 · ${esc(s.state)}
@@ -127,6 +237,7 @@ function renderPools(area,data){
     const visible=r=>localSearch(r,search);
     const rows=batch.rows.filter(visible);
     const members=pool.members.filter(m=>visible(records.get(m.signal_id)));
+    poolCopyControl($("pool-copy"),batch,pool,members,records);
     const inactive=(pool.inactive||[]).filter(m=>visible(records.get(m.signal_id)));
     const personal=(pool.session_focus||[]).filter(m=>visible(records.get(m.signal_id)));
     const entry=m=>{
