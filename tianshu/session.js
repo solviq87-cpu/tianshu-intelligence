@@ -230,11 +230,56 @@ function distributionHint(d){
     '</p><p class="muted">AShareAPI · '+(d.trade_date?esc(d.trade_date)+' 缺源时刻':'源日期和时刻未核')+
     ' · 本机接收 '+esc(clock(d.received_time))+'。含风险警示股，触及收盘限价不代表封板。仅供核对，不计入覆盖或风控。</p>';
 }
+function morningPanel(data){
+  const p=data?.morning;
+  if(!p)return "";
+  const rows=data.mode==="intraday"&&data.trade_date===p.day?data.rows:[];
+  const stocks=new Map(rows.map(r=>[r.entity_id,r])), m=data.coverage?.market;
+  const timed=r=>data.time_proof?.valid&&!data.awaitingRefresh&&(r.quote_timely||r.timely)&&r.kind==="trade"&&r.pct!=null;
+  const complete=m?.valid&&!m.absent&&!m.outside&&rows.length&&rows.length===m.total&&rows.every(timed);
+  const count=sign=>rows.filter(r=>Math.sign(Number(r.pct))===sign).length;
+  const breadth=complete?esc(m.scope)+" · 涨 "+count(1)+" / 平 "+count(0)+" / 跌 "+count(-1):"缺完整同钟名册与成交，宽度待核";
+  const pct=n=>n==null?"待核":esc(n)+"%";
+  const risk=h=>h==="block"?"风险拦截":h?"风险待核":"未见事件拦截";
+  const actions={publish:"发布",correct:"更正",withdraw:"撤回",resolve:"解除"};
+  function check(item){
+    const r=stocks.get(item.entity_id);
+    if(!r)return "尚无当日对应观测";
+    if(!item.aligned)return "名称、板块或前收不符，停止关联";
+    const a=r.auction, match=a.matched;
+    const quote=match?"实际撮合 "+price(match.price)+" 元 · "+esc(clock(match.source_time)):
+      a.indicative?"仅有指示价，未核实撮合":"缺实际撮合";
+    const stop=item.risk||item.hold||item.current_hold||r.risk_stop||r.event_hold||
+      ["暂停","冲突","风险拦截"].includes(r.status);
+    const trade=timed(r)?"成交 "+price(r.price)+" 元 · "+pct(r.pct)+" · "+esc(clock(r.source_time)):"成交时点待核";
+    const volume=timed(r)&&r.level_watch?"累计 "+esc(r.level_watch.volume_shares)+" 股":"累计量待核";
+    const signals=(r.intraday_signals||[]).map(s=>esc(s.name)+" · "+esc(s.state)).join("，");
+    return quote+"<br>"+trade+" · "+volume+" · "+esc(r.status)+
+      (stop?" · <strong>风险或冲突，停止确认</strong>":"")+"<br>原量价信号："+(signals||"未确认");
+  }
+  return `<section class="panel data-panel"><h2>盘前预案 · 仅研究</h2>
+    <p>${esc(p.day)} 北京时间 09:10 截止 · 本机核至 ${esc(clock(p.checked_at))}</p>
+    <p>${esc(p.previous)} 冻结环境 ${esc(p.regime||"待核")} · ${esc(p.market.trend_name||"指数")} ${pct(p.market.trend_pct)}
+      · 上涨占比 ${pct(p.market.up_pct)} · 等权涨跌 ${pct(p.market.profit_pct)}</p>
+    <p>观察原主线能否延续。09:25 核对实际撮合，09:30 后结合市场宽度与原量价信号复核。缺证待核，风险拦截、冲突或信号撤回时停止确认。</p>
+    <p>当日宽度 · ${breadth}</p>
+    ${p.sectors.map(s=>`<p>${esc(s.name)} · ${s.mainline_conflict?"主线冲突":s.leadership==="active"?"强势":s.leadership==="fading"?"退潮":"待核"}
+      · 披露净流 ${s.net_cny==null?"待核":esc(moneyShort(s.net_cny))} · ${esc(s.leadership_basis||"依据待核")}</p>`).join("")||"<p>主线与资金待核</p>"}
+    <p>上次收盘后已知的官方重大事件及修订 · ${p.events.length} 条</p>
+    ${p.events.map(e=>`<p>${esc(e.entity_id)} · ${esc(e.category)} · ${esc(actions[e.action])} · ${esc(e.title)} · ${risk(e.hold)}
+      <br>发布 ${esc(stamp(e.published_at))} · 首知 ${esc(stamp(e.known_at))} · 入库 ${esc(stamp(e.imported_at))}</p>`).join("")}
+    <small>仅含已关联原件，未收录的政策或公告仍待核。</small>
+    <p class="muted">美港股、A50、汇率和商品缺授权时点原件。港股竞价指示不作开盘价，A50 不代表创业板宽度。预案不计分，不触发交易。</p>
+    ${p.watch.map(w=>`<div class="check"><strong>${esc(w.name)} · ${esc(w.entity_id)} · ${w.candidate?"原次日复核":"仅观察"}</strong>
+      <p>${esc(w.plan)}${w.risk?" · 原风险待核":""} · 盘前 ${risk(w.hold)} · 当前 ${risk(w.current_hold)}</p>
+      <p>${check(w)}</p></div>`).join("")||"<p>没有可核对的次日跟踪名单。</p>"}</section>`;
+}
 function renderSession(area,data,elapsed){
   if(!data||data.unavailable){
     $("caption").textContent=data?.unavailable||"尚无盘中留档。等待获授权的盘中观测。";
     $("mode").textContent="";
-    area.replaceChildren();
+    area.innerHTML=morningPanel(data);
+    if(data?.morning)return 5000;
     return;
   }
   let marker;
@@ -266,6 +311,7 @@ function renderSession(area,data,elapsed){
       <p class="muted">${marketWindow(c.market)}</p>
       ${c.untimed?`<p>另有 ${c.untimed} 只基础观察缺少源时刻，未计入有效报价或即时信号。</p>`:""}
       ${distributionHint(data.distribution_hint)}</div>
+    ${morningPanel(data)}
     ${screenPanel(data)}
     <div class="panel data-panel" data-session-rows><div class="section-head"><h2>竞价、封板与异动</h2>
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>
