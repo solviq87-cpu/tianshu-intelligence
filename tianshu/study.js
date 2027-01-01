@@ -7,14 +7,76 @@ const studyNumber=new Intl.NumberFormat("zh-CN",{maximumSignificantDigits:4,sign
 const studyPoints=value=>value==null?"—":studyNumber.format(value)+" 个百分点";
 const rankIC=value=>value==null?"—":studyNumber.format(value);
 const studyQuote=value=>value==null?"缺证":price(value)+" 元";
-function studyLabel(row,i){
+const originalGroups=[
+  ["eligible","原入选"],["no_match","规则未达"],["blocked","风险拦截"],["observe","缺证或观察"]
+];
+function originalSample(item,batch,row){
+  return !!(row&&batch&&item.mode===batch.mode&&item.trade_date===batch.trade_date&&
+    item.version===batch.version&&item.as_of===batch.as_of&&item.signal_id===row.signal_id&&
+    item.snapshot_id&&item.snapshot_id===row.snapshot_id&&item.entity_id===row.entity_id&&
+    item.status===(row.original_status||row.status));
+}
+function recordedPct(value){
+  return (typeof value==="number"||typeof value==="string"&&value.trim()!=="")&&Number.isFinite(Number(value));
+}
+function matureChange(item){
+  return item.state==="mature"&&!item.delisted&&recordedPct(item.gross_pct)?Number(item.gross_pct):null;
+}
+function originalReasons(labels,day,mode){
+  const index=new Map();
+  for(const batch of runs){
+    if(batch.mode!==mode||batch.trade_date!==day.trade_date||batch.version!==day.version)continue;
+    for(const row of batch.rows||[]){
+      index.set(row.signal_id,index.has(row.signal_id)?null:[batch,row]);
+    }
+  }
+  return labels.map(item=>{
+    const pair=index.get(item.signal_id);
+    if(!pair||!originalSample(item,...pair))return null;
+    return [...new Set(pair[1].reasons||[])];
+  });
+}
+function outcomeAttribution(labels,reasons){
+  const groups=originalGroups.map(([status,name])=>({status,name,total:0,counts:new Map(),reasons:new Map()}));
+  const increment=(counts,key)=>counts.set(key,(counts.get(key)||0)+1);
+  const summary=counts=>["上涨","持平","回落","待成熟","缺证"].map(k=>k+" "+(counts.get(k)||0)).join(" · ");
+  let observed=0,invalid=0,delisted=0;
+  labels.forEach((item,i)=>{
+    const group=groups.find(g=>g.status===item.status);
+    if(!group)return;
+    const change=matureChange(item);
+    const key=change==null?(item.state==="pending"?"待成熟":"缺证"):change>0?"上涨":change<0?"回落":"持平";
+    if(change==null&&recordedPct(item.observed_pct))observed++;
+    if(item.invalidated)invalid++;
+    if(item.delisted)delisted++;
+    group.total++;
+    increment(group.counts,key);
+    for(const reason of reasons[i]?.length?reasons[i]:["原判依据待核"]){
+      if(!group.reasons.has(reason))group.reasons.set(reason,new Map());
+      increment(group.reasons.get(reason),key);
+    }
+  });
+  return `<h3>原判与后续涨跌 · 共 ${labels.length} 条</h3>
+    <small>按原判收盘至到期收盘的已核涨跌统计，不代表可成交收益。风险拦截和缺证股后来上涨也不说明误判。多条原因分别计数，不能相加。</small>
+    ${groups.map(g=>g.total?`<details class="check"><summary>${g.name} · ${g.total} 条 · ${summary(g.counts)}</summary>
+      ${[...g.reasons].map(([why,counts])=>`<p>${esc(why)}<br><small>${summary(counts)}</small></p>`).join("")}</details>`:
+      `<p class="muted">${g.name} · 本组无记录</p>`).join("")}
+    <p>仅可观察的涨跌 ${observed} 条，不计入成熟涨平跌。失效 ${invalid} 条，退市 ${delisted} 条，可能重叠。逐条原因见下方。</p>
+    <label>查看原判 <select id="outcome-status"><option value="">全部</option>
+      ${groups.map(g=>`<option value="${g.status}">${g.name}（${g.total}）</option>`).join("")}</select></label>
+    <label>后验顺序 <select id="outcome-order"><option value="">原顺序</option>
+      <option value="desc">成熟涨跌从高到低</option><option value="asc">成熟涨跌从低到高</option></select></label>`;
+}
+function studyLabel(row,i,original){
   const reasons=row.reason?`<p>${esc(row.reason)}</p>`:"";
   const lapse=row.invalidated?esc(row.invalidation_date)+" · "+esc(row.invalidation_reason):
     row.invalidated===false?"已核后续判定，未触发失效":"后续风险未核全";
   return `<article class="check">
-    <div class="section-head"><button class="text-link" data-sample="${i}">${esc(row.name||"证券名称待核")} · ${esc(code(row))} →</button>
+    <div class="section-head"><button class="text-link" data-sample="${i}" ${original?"":"disabled"}>${esc(row.name||"证券名称待核")} · ${esc(code(row))} →</button>
       <span>${badge(row.status)}　${maturity[row.state]} · ${executionLabel[row.execution]}</span></div>
-    <p>原判 ${studyQuote(row.price)} · ${esc(stamp(row.as_of))}　后验涨跌 ${researchPct(row.gross_pct)}
+    <p>原判依据 · ${original?.length?esc(original.join(" · ")):original?"未留存原因":"原批次或快照待核，暂不可跳转"}</p>
+    <p>原判 ${studyQuote(row.price)} · ${esc(stamp(row.as_of))}　后验涨跌 ${matureChange(row)==null?"待核":esc(row.gross_pct)+"%"}
+      ${matureChange(row)==null&&recordedPct(row.observed_pct)?`（仅观察 ${esc(row.observed_pct)}%，未计入成熟统计）`:""}
       　模拟净收益 ${researchPct(row.net_pct)}　压力成本 ${researchPct(row.stress_pct)}</p>
     <p>${lapse}</p>${reasons}
     <details><summary>价格、风险与时点</summary>
@@ -178,7 +240,7 @@ function showResearch(area,report){
     <section class="panel data-panel study"><h2>本期样本变化</h2>${studyChanges(report.changes)}</section>
     <section class="panel data-panel study">
       <div class="section-head"><h2>原判与后验</h2><label class="calendar"><select id="cohort" aria-label="原判日及持有期"></select></label></div>
-      <div id="study-daily"></div><div id="study-labels"></div>
+      <div id="study-daily"></div><div id="outcome-attribution"></div><div id="study-labels"></div>
     </section>
     <section class="panel data-panel study">
       <div class="section-head"><h2>因子评价</h2><label class="calendar"><select id="factor" aria-label="评价因子"></select></label></div>
@@ -215,21 +277,36 @@ function showResearch(area,report){
           · 成熟 ${c.mature} · 可模拟 ${c.executable}
           ${day.measurement_version?`<br><small>扣费后秩相关 ${rankIC(c.rank_ic)}　压力成本下 ${rankIC(c.stress_rank_ic)}</small>`:""}</p>`).join("")}</details>`:""}
       ${measurementStability(stability)}${candidateDiagnostics(report,day)}`;
-    const labels=o.rows.filter(r=>dayKey(r)===selected);
-    const box=$("study-labels");
-    let limit=60;
-    const draw=()=>{box.innerHTML=labels.slice(0,limit).map(studyLabel).join("")+
-      (limit<labels.length?'<button class="expand-results" id="more-labels">显示更多原判 ↓</button>':"");};
+    const labels=o.rows.filter(r=>r.mode===report.mode&&dayKey(r)===selected);
+    const reasons=labels.length?originalReasons(labels,day,report.mode):[];
+    $("outcome-attribution").innerHTML=outcomeAttribution(labels,reasons);
+    const box=$("study-labels"), status=$("outcome-status"), order=$("outcome-order");
+    let limit,indices;
+    const draw=()=>{box.innerHTML=(indices.slice(0,limit).map(i=>studyLabel(labels[i],i,reasons[i])).join("")||
+      '<p class="muted">当前分组无记录</p>')+
+      (limit<indices.length?'<button class="expand-results" id="more-labels">显示更多原判 ↓</button>':"");};
+    const filter=()=>{
+      limit=60;
+      indices=labels.map((_,i)=>i).filter(i=>!status.value||labels[i].status===status.value);
+      if(order.value)indices.sort((i,j)=>{
+        const a=matureChange(labels[i]),b=matureChange(labels[j]);
+        if(a==null||b==null)return Number(a==null)-Number(b==null);
+        return order.value==="desc"?b-a:a-b;
+      });
+      draw();
+    };
+    status.onchange=order.onchange=filter;
     box.onclick=event=>{
       if(event.target.id==="more-labels"){limit+=60;draw();return;}
       const target=event.target.closest("[data-sample]");
       if(!target)return;
-      const item=labels[Number(target.dataset.sample)];
+      const i=Number(target.dataset.sample),item=labels[i];
+      if(!item||!reasons[i])return;
       const [batch,row]=locateSignal(item.mode,item.signal_id);
-      if(row&&row.snapshot_id===item.snapshot_id&&batch.trade_date===item.trade_date)openStock(batch,row);
+      if(originalSample(item,batch,row))openStock(batch,row);
       else $("caption").textContent="原批次未在本次读取范围内，请重新读取留档。";
     };
-    draw();
+    filter();
     const factors=e.factors.filter(f=>f.version===day.version&&f.horizon===day.horizon);
     $("study-summary").innerHTML=studySummary(factors,report.candidates,day);
     $("strategy-comparison").innerHTML=strategyComparison(factors);
