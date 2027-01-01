@@ -1,0 +1,234 @@
+"""Isolated inputs only. Assert frozen behavior, never trading performance."""
+from fractions import Fraction as F
+import json
+from math import log1p
+from statistics import correlation
+from unittest import TestCase
+from unittest.mock import patch
+
+from tests import test_workbench as workbench
+from tests.test_pool_input import record, stock_packet, NOW, DAY
+from tests.test_study import study_fixture
+from tianshu.archive import save
+from tianshu.operations import verify_archive
+from tianshu.pipeline import analyze
+from tianshu.pool_archive import public_pools, _previous
+from tianshu.review import public_reviews
+from tianshu.shortline_research import _daily, _preferences, _morning, _context
+from tianshu.study import public_studies, save_study
+
+
+def values(facts):
+    return {f["key"]: f["result"] for f in facts}
+
+
+def candle(price, volume=100):
+    return dict(close=F(price), high=F(price), low=F(price), open=F(price), volume=F(volume))
+
+
+def morning():
+    tape = []
+    for i in range(1, 31):
+        v = 10 if i <= 15 else 20
+        price = 9 if i == 1 else 11 if i == 30 else 10
+        tape.append(dict(end=DAY+"T"+("10:00" if i == 30 else f"09:{30+i}")+":00+08:00",
+                         open=price, high=11, low=9, close=price, amount=10*v, volume=v))
+    return tape
+
+
+class Research(TestCase):
+    setUp = workbench.WorkbenchTests.setUp
+    request = workbench.WorkbenchTests.request
+    serve = workbench.WorkbenchTests.serve
+
+    def test_boundaries(self):
+        bars = [candle(100) for _ in range(45)]
+        flat = values(_daily(bars))
+        for key in ("rsv", "linear", "corr"):
+            self.assertIsNone(flat[key])
+        bars[-1] = candle(102, 140)
+        hit = values(_daily(bars))
+        for key in ("break10", "break20", "aroon", "macd30"):
+            self.assertTrue(hit[key])
+        bars[-1]["volume"] = F(139)
+        self.assertFalse(values(_daily(bars))["break20"])
+        self.assertNotIn("linear", values(_daily(bars[-44:])))
+        self.assertNotIn("macd30", values(_daily(bars[-39:])))
+        self.assertNotIn("break20", values(_daily(bars[-30:])))
+        bars = [candle(300+i, 100+i*i) for i in range(45)]
+        out = values(_daily(bars))
+        self.assertTrue(out["signed"] and out["linear"])
+        expected = correlation([1/(299+i) for i in range(25, 45)], [log1p(100+i*i) for i in range(25, 45)])
+        self.assertAlmostEqual(float(out["corr"]), expected, places=6)
+        bars = [candle(102) | dict(high=F(110), low=F(100)) for _ in range(44)]
+        bars[-2]["close"] = F(103)
+        bars.append(candle("104.5", 110))
+        self.assertTrue(values(_daily(bars))["rsv"])
+        bars[-1] = candle(111, 130)
+        self.assertTrue(all(values(_daily(bars))[k] for k in ("28:1", "28:2", "28:3")))
+
+    def test_personal_is_separate(self):
+        row = dict(entity_id="SH:stock:600001")
+        bars = [candle(100)] + [candle(p) | dict(open=F(p-1)) for p in (105, 106, 108, 110)]
+        def read(n):
+            return values(_preferences(row, dict(total_cap_cny=n*10**8), bars))
+        self.assertTrue(read(50)["candles"])
+        bars[-1]["close"] = F(111)
+        self.assertFalse(read(50)["candles"])
+        self.assertEqual(read(50)["size"], read(150)["size"])
+        self.assertIn("待核", read(30)["size"])
+        self.assertEqual(read(29)["size"], read(151)["size"])
+        self.assertEqual(read(49)["size"], read(30)["size"])
+        bars.pop(0)
+        self.assertIsNone(read(100)["candles"])
+        row["entity_id"] = "SH:stock:688001"
+        self.assertEqual(read(100), {})
+
+    def test_evidence_scope(self):
+        row = dict(price=102, prior=100)
+        bars = [dict(amount=9_999_999, turnover=F(".49"), volume=100-i) for i in range(10)]
+        features = dict(sector_pct=2, closing_board=dict(streak=3))
+        actual = values(_context(row, features, (1, 10), bars))
+        self.assertEqual(actual, dict.fromkeys(("75:0", "68:0+1", "57:3", "40:0", "20:2"), True))
+        bars[0]["turnover"] = F(".5")
+        self.assertFalse(values(_context(row, {}, None, bars))["57:3"])
+        bars[0]["amount"] = None
+        self.assertEqual(values(_context(row, {}, (1, 9), bars)), {})
+        tape = morning()
+        self.assertTrue(values(_morning(tape))["LX-01"])
+        tape[0]["open"] = 11
+        self.assertTrue(values(_morning(tape))["JP-03"])
+        tape[20]["amount"] = 1
+        self.assertIsNone(values(_morning(tape))["LX-01"])
+        del tape[20]
+        self.assertIsNone(values(_morning(tape))["LX-02"])
+        del tape[5]
+        self.assertIsNone(values(_morning(tape))["JP-03"])
+
+    def test_workbench_restart_isolation_and_rollback(self):
+        data, ref, grant = record()
+        stock, = data["evidence"]
+        tape = morning()
+        stock["minutes"] = stock_packet(stock, currency="CNY", volume_unit="share",
+            price_basis="unadjusted", trade_status="traded", bars=list(reversed(tape)))
+        with self.assertRaises(ValueError):
+            analyze(data, ref, NOW, grant)
+        stock["minutes"]["payload"]["bars"] = tape
+        run = analyze(data, ref, NOW, grant)
+        row, = run["rows"]
+        args = NOW, False, row["signal_id"], row["snapshot_id"]
+        with patch("tianshu.pool_archive.short_observations", side_effect=ValueError("interrupted")):
+            with self.assertRaisesRegex(ValueError, "interrupted"):
+                save(self.db, run, NOW)
+        self.assertIsNone(public_pools(self.db, *args))
+        save(self.db, run, NOW)
+        save(self.db, run, NOW)
+        self.assertEqual(verify_archive(self.db)["runs"], 1)
+        with self.serve(self.db) as port:
+            path = "/api/pools?signal="+args[2]+"&snapshot="+args[3]
+            text = self.request(port, path)
+            self.assertNotIn("private-input", text)
+            actual = json.loads(text)
+            self.assertEqual(actual, public_pools(self.db, *args))
+            self.assertIsNone(json.loads(self.request(port, path+"x")))
+        extra = actual["rows"][0].pop("short_research")
+        self.assertTrue(values(extra["facts"])["LX-02"])
+        self.assertNotIn("LX-03", values(extra["facts"]))
+        self.assertEqual(len(actual["pools"]), 22)
+        base = self.directory/"control.sqlite"
+        with patch("tianshu.pool_archive.short_observations", return_value=None):
+            save(base, run, NOW)
+        self.assertEqual(actual, public_pools(base, *args))
+        self.assertEqual(public_reviews(base, NOW, False), public_reviews(self.db, NOW, False))
+        _, spec, rights = study_fixture()
+        spec.update(start_date=DAY, end_date=DAY, horizons=[1], conditions=[])
+        spec["calendar"].update(known_at=ref["as_of"], days={DAY: True})
+        rights.update(start_date=DAY, through_date=DAY, valid_until=grant["valid_until"])
+        def evaluation(db):
+            key, _, _ = save_study(db, spec, rights, NOW)
+            return public_studies(db, NOW, False, key)["evaluation"]
+        self.assertEqual(evaluation(base), evaluation(self.db))
+
+    def test_full_daily_chain(self):
+        days = [DAY]
+        while len(days) < 45:
+            days.append(_previous(days[-1]))
+        for day in reversed(days):
+            data, ref, grant = record(day)
+            stock, = data["evidence"]
+            stock["adjustment"] = stock_packet(stock, method="cumulative_ratio", factor=1,
+                base_date=days[-1], previous_trade_date=_previous(day), covered_through=day,
+                reference_close_cny=10, action="none")
+            run = analyze(data, ref, NOW, grant, db=self.db)
+            save(self.db, run, NOW)
+        row, = run["rows"]
+        view = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
+        detail, = view["rows"]
+        self.assertEqual(len(detail["research_values"]["values"]), 5)
+        study = detail["short_research"]
+        self.assertEqual(study["days"], 45)
+        self.assertFalse(values(study["facts"])["signed"])
+        self.assertIsNone(values(study["facts"])["linear"])
+
+    def test_frozen_cohorts_include_failures(self):
+        from tests.test_rotation import linkage_fixture
+        from tianshu.rotation import rotation
+
+        today, yesterday = linkage_fixture(True)
+        _, first = linkage_fixture()
+        def notes():
+            return " ".join(rotation(today, [yesterday, first])["cohort_research"])
+        self.assertIn("昨日最高 3 板队列共 1 只，今日等权涨跌 -4.13%", notes())
+        self.assertIn("同题材其余 3 只", notes())
+        self.assertNotIn("溢价修复", notes())
+        first["rotation_evidence"]["previous_streaks"][first["rows"][1]["entity_id"]] = 1
+        yesterday["rotation_evidence"]["previous_streaks"][yesterday["rows"][1]["entity_id"]] = 2
+        today["rotation_evidence"]["previous_streaks"][today["rows"][1]["entity_id"]] = 3
+        self.assertNotIn("唯一最高板", notes())
+        self.assertIn("队列共 2 只", notes())
+        del yesterday["rows"][0]["bar"]["upper_limit"]
+        self.assertNotIn("昨日最高", notes())
+        self.assertNotIn("唯一最高板", notes())
+
+    def test_prior_setup_is_not_a_trade_or_retroactive_breakout(self):
+        bars = [candle(100+i % 2) | dict(high=F(102), low=F(99)) for i in range(44)]
+        bars[-1]["close"] = F(99)
+        bars.append(candle(110, 140) | dict(low=F(104)))
+        result = values(_daily(bars))
+        self.assertTrue(result["recovery"] and result["band"] and result["reclaim"])
+        self.assertFalse(result["compress"])
+        for bar in bars[-6:-1]:
+            bar.update(high=F(101), volume=F(80))
+        self.assertTrue(values(_daily(bars))["compress"])
+        bars[-1]["volume"] = F(20)
+        self.assertFalse(values(_daily(bars))["reclaim"])
+        self.assertTrue(values(_daily(bars))["compress"])
+
+    def test_block_and_same_source_cash(self):
+        for blocked in (False, True):
+            data, ref, grant = record()
+            stock, = data["evidence"]
+            stock["bar"]["source"] = stock["source"]
+            stock["bar"]["payload"]["upstream"] = ref["quote_origin"]["upstream"]
+            if blocked:
+                stock["factors"]["riskScore"] = 90
+            db = self.directory/f"{blocked}.sqlite"
+            run = analyze(data, ref, NOW, grant)
+            save(db, run, NOW)
+            row, = run["rows"]
+            view = public_pools(db, NOW, False, row["signal_id"], row["snapshot_id"])
+            research = view["rows"][0]["short_research"]
+            if blocked:
+                self.assertEqual(row["status"], "blocked")
+                self.assertTrue(research["paused"])
+                self.assertFalse(research["facts"])
+            else:
+                self.assertEqual(F(values(research["facts"])["LX-03"][:-1]), F("0.2"))
+
+    def test_recovery_uses_unrounded_premiums(self):
+        from tianshu.rotation import _cohorts
+        day = dict(timed=True, sealed_ids=set(), streaks={}, premium=F("-0.01001"))
+        prior = dict(premium=F("-0.01002"), sealed_ids={"x"}, streaks={})
+        self.assertIn("溢价修复", _cohorts(day, prior)[0])
+        self.assertFalse(_cohorts(day, prior | dict(premium=None)))
+        self.assertFalse(_cohorts(day, prior | dict(premium=F("-0.009"))))

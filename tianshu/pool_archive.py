@@ -24,6 +24,7 @@ from .pools import _member, analyze_patterns, project_pools
 from .frontier import FRONTIER_FIELDS, frontier_pools, frontier_row, prepare_frontier
 from .pool_receipt import MARKET_FIELDS, sequence, identities
 from .shortline import SHORTLINE_FIELDS
+from .shortline_research import observations as short_observations
 from .relay import RELAY_SCAN_FIELDS, prepare_relay
 from .preseal import PRESEAL_FIELDS
 from .catchup import CATCHUP_FIELDS
@@ -543,7 +544,7 @@ def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at
             break
         if run_id not in sources:
             sources[run_id] = _bar_source(con, run_id, research=samples is not None and len(result) < 60,
-                                          measurements=bases is not None and len(bases) < 21,
+                                          measurements=bases is not None and len(bases) < 45,
                                           price_history=lot_dates is not None,
                                           funds=funds if len(result) < 2 else None)
         mode, date_key, stamp, verified_at, stocks, study, until, prior_bases, lot_trades = sources[run_id]
@@ -560,7 +561,7 @@ def prior_bars(con, run, row, *, limit=-1, sources=None, samples=None, access_at
             break
         if samples is not None and len(samples) < 61:
             samples.append(study or (None, {}))
-        if bases is not None and len(bases) < 21:
+        if bases is not None and len(bases) < 45:
             bases.append(prior_bases.get(entity))
         if lot_dates is not None and entity in lot_trades:
             lot_dates.add(previous)
@@ -847,12 +848,14 @@ def capture_pools(con, run_id, run, session, instant):
                                 history_count=len(window), first_date=window[0]["trade_date"] if window else None,
                                 history_digest=_fingerprint([v["snapshot_id"] for v in window]),
                                 patterns=patterns, scan=scan_prefilter(row, window, features, **time)))
+            if study_record := short_observations(row, window, bases, features, width, run, cutoff, ev, ref):
+                details[-1]["short_research"] = study_record
             if extended := extended_observations(features["research"], run["trade_date"], cutoff):
                 details[-1]["extended"] = extended
             if len(window) >= 21 or "adjustment" in row:
                 if len(window) < 21:
                     observed = dict(reason="同股同口径连续日线不足 21 个交易日。")
-                elif None in bases or len(set(bases)) != 1:
+                elif None in bases[:21] or len(set(bases[:21])) != 1:
                     observed = dict(reason="量价来源或复权依据不齐、口径变化或存在权益事件，暂停比较。")
                 else:
                     observed = public_observations(_bars(window[-21:], row, run["trade_date"], cutoff))
@@ -898,6 +901,8 @@ def capture_pools(con, run_id, run, session, instant):
         if guarded:
             for detail in details:
                 verdict = guarded.get(detail["signal_id"])
+                if verdict and "short_research" in detail:
+                    detail["short_research"] = dict(days=0, facts=[], paused=True)
                 if verdict and verdict[0] == "blocked":
                     block_playbooks(detail["patterns"], "、".join(verdict[1]))
         if unavailable:

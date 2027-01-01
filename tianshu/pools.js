@@ -28,6 +28,18 @@ function dailyMeasurements(m){
       <span>${i.value===null?esc(i.reason):esc(i.value)+" · "+esc(i.unit)}</span></div>`).join("")}
     <p class="muted">成交量增减不代表资金净流向。非流动性按实际人民币成交额计算。</p></details>`;
 }
+function shortResearch(m){
+  if(!m)return "";
+  if(m.paused)return '<p class="muted">同批风控暂停短线研究展示</p>';
+  const display=x=>x===null?"待补":x===true?"符合":x===false?"不符合":x;
+  return `<details class="proof-group"><summary class="section-head"><b>短线研究与偏好核对</b>
+    <span>连续同口径 ${esc(m.days)} 根 ${icon("down")}</span></summary>
+    <p>仅列可核对的单项，未列项未知。单项符合不代表整套战法成立，不计分、不入池、不解除风险。</p>
+    <p>最多使用最近45根已核日线，递推指标从该窗口起算。缺原件或口径中断时截断。</p>
+    ${m.days<45?"<p>箱体、放量突破、趋势交叉和趋势质量分别需 21、31、40、45 根连续同源日线及权益依据。</p>":""}
+    ${m.facts.map(f=>`<div class="check"><b>${esc(f.name)}</b><span>${esc(display(f.result))}</span>
+      <p>${esc(f.note)}</p></div>`).join("")}</details>`;
+}
 function renderPools(area,data){
   const batch=run;
   if(!data){
@@ -84,6 +96,7 @@ function renderPools(area,data){
         <p class="muted">逐股估计不授予入选资格，名单须另核同批全量结果。</p></details>`).join("")}
       ${extendedEvidence(proof.extended)}
       ${dailyMeasurements(proof.research_values)}
+      ${shortResearch(proof.short_research)}
       ${groups.map(group=>{
         const tests=facts.filter(t=>t.group===group),known=tests.filter(t=>t.hit!==null).length;
         const n=tests.filter(t=>t.hit).length;
