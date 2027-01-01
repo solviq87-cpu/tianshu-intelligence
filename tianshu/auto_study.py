@@ -8,6 +8,7 @@ from .evaluation import _settings
 from .operations import _read, writer
 from .outcomes import _calendar, _conditions, _date, _fees, calendar_conflict
 from .facts import _check, _simulated_source
+from .pool_archive import require_close_pools
 from .review import _records
 from .study import _authorize, save_study
 
@@ -46,6 +47,7 @@ def _closed_at(reader, db, now):
         match = con.execute("SELECT id FROM runs WHERE mode=? AND trade_date=? AND batch_id=?", scope).fetchone()
         _check(match, "本批尚未冻结日线")
         run, = _checked_runs(con, match[0])
+        require_close_pools(con, match[0], run)
         review = dict(_records(con, match[0])).get(scope)
         _check(run["authorization_ref"] == plan["evidence_ref"] and parse_timestamp(run["as_of"]) == decision
                and review and review["state"] == "已冻结", "未匹配当日自动收盘原判与复盘")

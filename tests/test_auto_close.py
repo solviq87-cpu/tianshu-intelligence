@@ -207,6 +207,20 @@ class AutomaticCloseTests(TestCase):
         self.assertEqual(self.requests, ["daily", "reference"])
         self.assertEqual(verify_archive(self.db)["runs"], 1)
 
+    def test_restart_requires_the_frozen_pool_batch_even_without_candidates(self):
+        del self.sources["daily"]["evidence"][0]["turnover_pct"]
+        self.assertEqual(self.collect()["eligible"], 0)
+        self.assertEqual(self.collect()["state"], "complete")
+        before = public_reviews(self.db, self.now, False)
+        for statement in ("DELETE FROM pool_batches", "DROP TABLE pool_batches"):
+            with self.subTest(statement=statement):
+                with closing(sqlite3.connect(self.db)) as con, con:
+                    con.execute(statement)
+                with self.assertRaisesRegex(ValueError, "选股池"):
+                    self.collect()
+                self.assertEqual(self.requests, ["daily", "reference"])
+                self.assertEqual(public_reviews(self.db, self.now, False), before)
+
     def test_missing_factor_does_not_create_a_candidate(self):
         del self.sources["daily"]["evidence"][0]["turnover_pct"]
         self.assertEqual(self.collect(), dict(state="new", rows=1, eligible=0))

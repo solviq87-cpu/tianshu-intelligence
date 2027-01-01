@@ -12,7 +12,7 @@ from .evidence import project_evidence
 from .operations import _read, batch_guard, record_timings
 from .facts import _canonical, _check, _decision_sources, _scheduled_closure, _simulated_source, traded_scope
 from .pipeline import _authorize, analyze
-from .pool_archive import check_pools
+from .pool_archive import require_close_pools
 from .review import _records
 
 
@@ -76,7 +76,7 @@ def _completed(db, permit, now):
         ref, data = json.loads(run["frozen_inputs"], parse_float=Decimal)
         _authorize(data, ref, permit, day, now, cutoff)
         project_evidence(run)
-        check_pools(con, found[0])
+        require_close_pools(con, found[0], run)
         _check(("daily", day, batch) in dict(_records(con, found[0])), "缺少本批收盘复盘")
         return _result("complete", run)
 

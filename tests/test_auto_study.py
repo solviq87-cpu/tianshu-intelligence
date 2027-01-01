@@ -1,7 +1,9 @@
 """Post-close integration using only fictional decisions and a disposable reader."""
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -88,6 +90,17 @@ class ScheduledStudyTests(TestCase):
             self.assertFalse(public_studies(self.db, reader.now, False))
         self.assertEqual(collect_study(reader, self.db, None)["simulated"], 1)
         self.assertEqual(before, list_runs(self.db, reader.now))
+
+    def test_earlier_pools_cannot_substitute_for_the_current_close(self):
+        r = self.reader
+        with closing(sqlite3.connect(self.db)) as con, con:
+            con.execute("DELETE FROM pool_batches WHERE run_id IN "
+                        "(SELECT id FROM runs WHERE trade_date=? AND batch_id=?)", (r.day, r.plan["batch_id"]))
+            self.assertEqual(con.execute("SELECT count(*) FROM pool_batches").fetchone(), (2,))
+        with self.assertRaisesRegex(ValueError, "选股池"):
+            collect_study(r, self.db, None)
+        self.assertEqual(r.requests, 0)
+        self.assertEqual(public_studies(self.db, r.now, False), [])
 
     def test_invalid_grant_or_mismatched_close_stops_before_collection(self):
         r = self.reader
