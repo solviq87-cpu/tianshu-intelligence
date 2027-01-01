@@ -108,6 +108,8 @@ def collect_close(reader, db, required_bytes):
         normalized_id(snapshot["master_source"])
         normalized_id(snapshot["market"]["source"])
         for row in snapshot["observations"]:
+            # A stale quote can carry both prices but is not a final receipt.
+            _check(row["quality"] == "available", "日线行情尚不可用或已过期")
             if "raw_close" not in row:
                 # The exchange original has a separate, native time/price contract.
                 parse_timestamp(row["source_time"])

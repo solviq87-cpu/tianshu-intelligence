@@ -243,6 +243,20 @@ class CollectionTests(TestCase):
         review, = public_reviews(self.db, self.at, False)
         self.assertEqual(saved["rows"][0]["signal_id"], review["rows"][0]["signal_id"])
 
+    def test_stale_prices_are_not_final_receipts_even_when_both_prices_are_present(self):
+        self.enable_backup("daily")
+        row, = self.values["daily"]["snapshot"]["observations"]
+        with patch.dict(row, quality="stale"):
+            job = self.cycle()["close"]
+        self.assertEqual((job["state"], job["stage"]), ("rejected", "daily"))
+        self.assertEqual(set(Reader(self.db, self.plan, lambda: self.at).state["receipts"]), {"context"})
+        self.assertFalse(self.db.exists())
+        self.at = datetime.fromisoformat(job["next"])
+        self.assertEqual(self.cycle()["close"]["eligible"], 1)
+        self.assertEqual(self.cycle()["close"]["state"], "complete")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily", "daily", "reference"])
+        self.assertEqual(len(public_reviews(self.db, self.at, False)), 1)
+
     def test_null_prices_are_not_receipts_or_a_reason_to_switch_sources(self):
         self.enable_backup("daily")
         self.enable_backup("reference")
