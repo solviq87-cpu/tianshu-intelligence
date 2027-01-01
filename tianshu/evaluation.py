@@ -111,6 +111,7 @@ def _join(runs, outcomes, spec):
                     stress = _value(result["stress_pct"])
                     _check(stress <= net, "压力成本反而增加收益")
         groups[version, horizon][day].append(dict(features=features, as_of=as_of, known=known,
+            candidate=row.get("_candidate"),
             measurements=row.get("research_values", []), basis=row.get("measurement_basis"),
             eligible=row["status"] == "eligible", net=net, stress=stress, state=state))
     _check(len(seen) == len(originals) * len(horizons), "后验遗漏原信号或持有期")
@@ -396,7 +397,42 @@ def _stability(version, horizon, days, series, windows, opts, closed):
     return result
 
 
-def evaluate_factors(runs, outcomes, spec, *, legacy_windows=False):
+def _candidate_summary(version, horizon, days, samples, windows, opts, closed):
+    """Reuse the original eligibility, costs, date grid and maturity checks."""
+    series, market, daily = {}, {}, []
+    for day, rows in sorted(samples.items()):
+        packs = [r["candidate"] for r in rows]
+        aligned = all(packs) and len({(p["batch"], r["as_of"]) for p, r in zip(packs, rows)}) == 1
+        projected = [dict(r, measurements=p["values"] if p else [],
+                          basis=p["basis"] if aligned else None) for p, r in zip(packs, rows)]
+        report, series[day] = _daily(version, horizon, day, projected, opts["min_samples"])
+        daily.append(dict(trade_date=day, coverage=report.get("measurement_coverage", [])))
+        if (aligned and report["stress_pct"] is not None
+                and all(p["market"] == packs[0]["market"] for p in packs)):
+            market[day] = ({m["key"]: m for m in packs[0]["market"]}, report)
+    result = _stability(version, horizon, days, series, windows, opts, closed)
+    result.update(daily=daily, market=[])
+    if result["failures"]:
+        return result
+    dates = [d for d in days if d >= result["test_start"]][:result["test_days"]]
+    anchors = dates[::horizon]
+    if not market.keys() >= set(dates) or len(anchors) < opts["min_samples"]:
+        result["market_missing"] = "缺可比批次、成本或独立取样日不足"
+        return result
+    # The market is one observation per session, never one per security.
+    for key in sorted(market[dates[0]][0]):
+        items = [market[d][0].get(key) for d in dates]
+        item = dict(name=items[0]["name"], net=None, stress=None)
+        result["market"].append(item)
+        if (all(m and m["value"] is not None for m in items)
+                and len({(m["version"], m["name"], m["unit"]) for m in items}) == 1):
+            ranks = _ranks([_value(m["value"]) for m in items[::horizon]])
+            for field in ("net", "stress"):
+                item[field] = _rank_ic(ranks, _ranks([_value(market[d][1][field+"_pct"]) for d in anchors]))
+    return result
+
+
+def evaluate_factors(runs, outcomes, spec, candidate_report=None, *, legacy_windows=False):
     """Compare frozen predicates with equal-weight executable original selections only."""
     try:
         opts = _settings(spec)
@@ -404,17 +440,22 @@ def evaluate_factors(runs, outcomes, spec, *, legacy_windows=False):
         # A closing report includes today's decisions, so its final holding
         # periods cannot have expired. Fix the diagnostic boundary solely
         # from the calendar, before looking at any returns or failed labels.
-        rolling = (not legacy_windows and spec["mode"] == "daily" and days
+        closing = (spec["mode"] == "daily" and days
                    and days[-1] == spec["end_date"] == max(spec["calendar"]["days"]))
         daily, factors, summaries = [], [], []
         for (version, horizon), samples in sorted(groups.items()):
             series, windows = {}, []
             # One holding period purges training, another matures the test.
-            closed = max(0, len(days)-opts["train_days"]-2*horizon) // opts["test_days"] if rolling else 0
+            closed = max(0, len(days)-opts["train_days"]-2*horizon) // opts["test_days"] if closing else 0
+            candidate_closed = closed
+            if legacy_windows:
+                closed = 0
             for day, rows in sorted(samples.items()):
                 report, series[day] = _daily(version, horizon, day, rows, opts["min_samples"])
                 daily.append(report)
             factors.extend(_profiles(version, horizon, samples, days, opts, windows, closed))
+            if candidate_report is not None and any(r["candidate"] for rows in samples.values() for r in rows):
+                candidate_report.append(_candidate_summary(version, horizon, days, samples, windows, opts, candidate_closed))
             if any(series.values()):
                 summaries.append(_stability(version, horizon, days, series, windows, opts, closed))
         result = dict(version=VERSION, baseline=opts["baseline"], digest=digest, weights_changed=False,

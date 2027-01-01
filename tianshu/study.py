@@ -131,6 +131,9 @@ def _samples(con, spec, through, instant, *, continuous=True):
                 _check(all(row[k] == detail[k] for k in ("signal_id", "snapshot_id")),
                        "选股分项与原信号不匹配")
                 row["patterns"] = detail["patterns"]
+                if "candidate_values" in detail:
+                    row["_candidate"] = dict(batch=key, basis=details["version"],
+                                             values=detail["candidate_values"], market=details["candidate_market"])
                 values = list(detail.get("research_values", {}).get("values") or ())
                 if continuous and (pack := detail.get("extended")):
                     # Consume the frozen, time-checked individual scores. Never
@@ -185,8 +188,11 @@ def save_study(db, spec, grant, now, *, before_commit=None):
         # Training windows and stress comparisons do not hold the business writer lock.
         outcomes = evaluate_outcomes(runs, spec, now)
         _check(outcomes["signal_count"], "该用途和日期区间尚无可用原判信号")
-        evaluation = evaluate_factors(runs, outcomes, spec)
+        candidates = []
+        evaluation = evaluate_factors(runs, outcomes, spec, candidates)
         report = dict(spec=spec, authorization=grant, inputs=inputs, outcomes=outcomes, evaluation=evaluation)
+        if candidates:
+            report["candidates"] = candidates
         frozen, key = _canonical(report), _fingerprint(report)
         with _transaction(db, now) as (con, instant):
             _validate_inputs(con, inputs)
@@ -237,8 +243,10 @@ def reproduce_study(con, report, recorded):
     _check(inputs == report["inputs"], "复核时的原件范围与冻结样本不一致")
     outcomes = evaluate_outcomes(runs, spec, now)
     legacy = "window_basis" not in report["evaluation"]
+    candidates = []
     _check(outcomes == report["outcomes"]
-           and evaluate_factors(runs, outcomes, spec, legacy_windows=legacy) == report["evaluation"],
+           and evaluate_factors(runs, outcomes, spec, candidates, legacy_windows=legacy) == report["evaluation"]
+           and candidates == report.get("candidates", []),
            "后验或因子窗口无法按当时输入复现，禁止提交审批")
 
 
@@ -331,6 +339,7 @@ def public_studies(db, now, demo, report_id=None):
                         end_date=spec["end_date"])
         if conflicting_report(report):
             return dict(identity, calendar_conflict=True)
-        return dict(identity, settings=spec["evaluation"], changes=_changes(con, row, report),
+        return dict(identity, **({"candidates": report["candidates"]} if "candidates" in report else {}),
+                    settings=spec["evaluation"], changes=_changes(con, row, report),
                     costs={k: str(v) if v is not None else None for k, v in spec["costs"].items()},
                     outcomes=report["outcomes"], evaluation=report["evaluation"])

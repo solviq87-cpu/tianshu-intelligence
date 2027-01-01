@@ -28,6 +28,13 @@ function dailyMeasurements(m){
       <span>${i.value===null?esc(i.reason):esc(i.value)+" · "+esc(i.unit)}</span></div>`).join("")}
     <p class="muted">成交量增减不代表资金净流向。非流动性按实际人民币成交额计算。</p></details>`;
 }
+function candidateEvidence(stock,market){
+  if(!stock)return "";
+  const lines=items=>items.map(m=>`<p>${esc(m.name)}${m.key==="flow"&&m.value!=null?(m.version.endsWith("-tdx")?"（收盘原件）":"（分单估算）"):""}　${m.value==null?esc(m.reason):esc(m.value)+esc(m.unit)}</p>`).join("");
+  return `<details class="proof-group"><summary>收盘候选量值 · 仅研究</summary>
+    <small>${esc(stock[0].version)} · 原始单位，未转分，不参与选股或风控。回撤越大风险越高。</small>
+    <h4>个股</h4>${lines(stock)}<h4>同批市场</h4>${lines(market)}</details>`;
+}
 function shortResearch(m){
   if(!m)return "";
   if(m.paused)return '<p class="muted">同批风控暂停短线研究展示</p>';
@@ -97,6 +104,7 @@ function renderPools(area,data){
       ${extendedEvidence(proof.extended)}
       ${dailyMeasurements(proof.research_values)}
       ${shortResearch(proof.short_research)}
+      ${candidateEvidence(proof.candidate_values,data.candidate_market)}
       ${groups.map(group=>{
         const tests=facts.filter(t=>t.group===group),known=tests.filter(t=>t.hit!==null).length;
         const n=tests.filter(t=>t.hit).length;

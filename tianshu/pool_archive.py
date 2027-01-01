@@ -16,6 +16,7 @@ from .chart_evidence import _visible
 from .facts import CLOSING_AMOUNTS, _bound_payload, _canonical, _check, _fingerprint, _previous, snapshotter
 from .journal import _checked_runs, _transaction, _utc
 from .pool_filters import RELAY_FIELDS, _board, _relay_conflict, scan_prefilter
+from . import candidate_measures
 from .daily_patterns import QuantRanks, _bars
 from .market import SHANGHAI_COMPOSITE, _change, basis_changed, limit_result
 from .strategy import observed_volume_ratio
@@ -759,6 +760,7 @@ def capture_pools(con, run_id, run, session, instant):
                 verified = reconcile_screen(con, session, source["momentum"], "momentum", run["as_of"])
                 if verified:
                     session = dict(session, frozen_momentum=verified)
+        indexes = set()
         rows, receipts, details, bars = [], [], [], []
         cutoff = parse_timestamp(run["as_of"])
         ranks = QuantRanks()
@@ -858,14 +860,18 @@ def capture_pools(con, run_id, run, session, instant):
                 details[-1]["short_research"] = study_record
             if extended := extended_observations(features["research"], run["trade_date"], cutoff):
                 details[-1]["extended"] = extended
+            sample = []
             if len(window) >= 21 or "adjustment" in row:
                 if len(window) < 21:
                     observed = dict(reason="同股同口径连续日线不足 21 个交易日。")
                 elif None in bases[:21] or len(set(bases[:21])) != 1:
                     observed = dict(reason="量价来源或复权依据不齐、口径变化或存在权益事件，暂停比较。")
                 else:
-                    observed = public_observations(_bars(window[-21:], row, run["trade_date"], cutoff))
+                    sample = _bars(window[-21:], row, run["trade_date"], cutoff)
+                    observed = public_observations(sample)
                 details[-1]["research_values"] = observed
+            details[-1]["candidate_values"] = candidate_measures.stock(
+                sample, comparison, row, indexes, funds.get(row["snapshot_id"]))
             if reading and reading.get("intraday_signals"):
                 details[-1]["intraday_signals"] = reading["intraday_signals"]
             if "wash_fact" in features:
@@ -918,6 +924,7 @@ def capture_pools(con, run_id, run, session, instant):
         pools = frontier_pools(frontier, run, details, pools)
         document = dict(version=_POOL_VERSION, as_of=run["as_of"], rows=details, pools=pools,
                         session_at=session["as_of"] if session else None)
+        document["candidate_market"] = candidate_measures.finish(run, details, indexes)
         if journal is not None:
             document["wash_journal"] = journal
         frozen = _canonical(document)

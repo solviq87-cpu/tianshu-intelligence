@@ -89,6 +89,20 @@ function measurementStability(summary){
     ${summary.measures.map(m=>`<p>${esc(m.name)}<br><small>${m.reason?esc(m.reason):
       `扣费后 · ${describe(m.net)}<br>压力成本下 · ${describe(m.stress)}`}</small></p>`).join("")}</details>`;
 }
+function candidateDiagnostics(report,day){
+  const s=report.candidates?.find(v=>v.version===day.version&&v.horizon===day.horizon);
+  const record=s?.daily.find(d=>d.trade_date===day.trade_date);
+  if(!record)return "";
+  return `<details class="check"><summary>收盘候选量值 · 研究观察</summary>
+    <small>仅原入选可执行样本。多项比较有选择偏差，缺证显示 —。不排名择优，不转分或自动晋级。</small>
+    ${record.coverage.map(c=>`<p>${esc(c.name)} · 有值 ${c.measured} / ${day.total}，可模拟 ${c.executable}
+       · 扣费后秩相关 ${rankIC(c.rank_ic)}，压力成本下 ${rankIC(c.stress_rank_ic)}</p>`).join("")}
+    ${day.trade_date===s.last_date?`${measurementStability(s)}
+      <p>市场按不重叠日期与原入选等权收益比较，每日只计一次。仅报告跨日秩相关。</p>
+      ${s.failures.length||s.market_missing?`<p>${esc(s.market_missing||"测试窗证据不足")}</p>`:""}
+      ${s.market.map(m=>`<p>${esc(m.name)} · 扣费后 ${rankIC(m.net)}，压力成本下 ${rankIC(m.stress)}</p>`).join("")}`:""}
+    </details>`;
+}
 function showResearch(area,report){
   if(report.calendar_conflict){
     area.innerHTML='<p class="empty panel">研究日历将已留档的交易日标为休市，持有期和收益无法核实。原报告已保留，请核对日历后重新生成。</p>';
@@ -140,7 +154,7 @@ function showResearch(area,report){
         ${day.measurement_coverage.map(c=>`<p>${esc(c.name)} · 有值 ${c.measured} / ${day.total}
           · 成熟 ${c.mature} · 可模拟 ${c.executable}
           ${day.measurement_version?`<br><small>扣费后秩相关 ${rankIC(c.rank_ic)}　压力成本下 ${rankIC(c.stress_rank_ic)}</small>`:""}</p>`).join("")}</details>`:""}
-      ${measurementStability(stability)}`;
+      ${measurementStability(stability)}${candidateDiagnostics(report,day)}`;
     const labels=o.rows.filter(r=>dayKey(r)===selected);
     const box=$("study-labels");
     let limit=60;
