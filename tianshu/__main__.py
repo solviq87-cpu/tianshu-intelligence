@@ -24,12 +24,18 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = Path("private/tianshu.sqlite")
 
 
-def ingest(db, snapshot, reference, authorization=None, *, demo=False, required_bytes=None):
+def ingest(db, snapshot, reference, authorization=None, *, demo=False, required_bytes=None, day_file=None):
     start = perf_counter_ns()
-    data = _load(snapshot)
-    if not isinstance(data, dict) or (data.get("mode") == "synthetic") != demo:
-        raise ValueError("样例和私有行情必须使用各自入口")
-    ref, permit = _load(reference), _load(authorization) if authorization else None
+    if day_file is None:
+        data = _load(snapshot)
+        if not isinstance(data, dict) or (data.get("mode") == "synthetic") != demo:
+            raise ValueError("样例和私有行情必须使用各自入口")
+        ref, permit = _load(reference), _load(authorization) if authorization else None
+    else:
+        if demo:
+            raise ValueError("原件不能用于样例入口")
+        from .closing_rows import offline_day
+        data, ref, permit = offline_day(snapshot, reference, authorization, day_file)
     loaded = perf_counter_ns()
     now = datetime.now(timezone.utc)
     run = analyze(data, ref, now, permit, db=db)
@@ -52,6 +58,12 @@ def ingest(db, snapshot, reference, authorization=None, *, demo=False, required_
     maintenance.timings(db, {"load": [(loaded-start)/1e6], "analyze": [(analyzed-loaded)/1e6],
                              "archive": [(finished-analyzed)/1e6]}, demo=demo)
     result = {"complete": "复核既有留档", "resume": "续批完成", "new": "已核对并留档"}[state]
+    if day_file is not None:
+        from collections import Counter
+        counts = Counter(row["status"] for row in run["rows"])
+        mode = "当日日线" if run["mode"] == "daily" else "历史回放"
+        print(f"{mode}，仅限本批名册。原判符合 {counts['eligible']}，拦截 {counts['blocked']}，"
+              f"观察 {counts['observe']}，未达 {counts['no_match']}，停牌或无成交 {len(run.get('excluded', []))}。")
     print(f"{run['trade_date']} {result} {len(run['rows'])} 只证券。未发送通知。", flush=True)
 
 
@@ -67,6 +79,7 @@ def main():
     process = commands.add_parser("run", help="核对授权快照、运行规则并冻结收盘记录")
     for field in ("snapshot", "reference", "authorization"):
         process.add_argument(field, type=Path)
+    process.add_argument("--day-file", type=Path, help="离线核验一份通达信日线 JSON 或 BaoStock 日线 CSV，首参改用日线补证包")
     session = commands.add_parser("session", help="核对并留存授权盘中快照，不连接行情源")
     session.add_argument("snapshot", type=Path)
     session.add_argument("authorization", type=Path)
@@ -112,7 +125,8 @@ def main():
         elif args.command == "schedule":
             scheduler.execute(args)
         elif args.command == "run":
-            ingest(args.db, args.snapshot, args.reference, args.authorization, required_bytes=args.required_bytes)
+            ingest(args.db, args.snapshot, args.reference, args.authorization,
+                   required_bytes=args.required_bytes, day_file=args.day_file)
         elif args.command == "serve":
             serve(args.db, "127.0.0.1", args.port, demo=False, required_bytes=args.required_bytes)
         elif args.command == "mobile":

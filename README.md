@@ -222,6 +222,21 @@ python3 -m tianshu serve --port 3001
 
 换手率或量比来自另一份获准的盘后记录时，按[分源补数说明](contracts/observation.md#从其他来源补齐日线换手率和量比)在对应证券的 evidence 中填 measurements。工作台「行情证据」可核对每项的数值、来源和收发时刻。仍须提供独立核价，禁止用另一来源的时间补全只有日期的日线。
 
+### 已有一份日线原件时直接运行
+
+在仓库根目录运行。四份输入均留在本人私有目录，使用本人拥有的普通文件（权限 0600）。原件按原字节读取，不改名册、不联网、不另存中间快照。
+
+```sh
+python3 -B -m tianshu run private/daily_inputs.json private/reference.json private/authorization.json --day-file private/day-batch.json --db private/tianshu.sqlite
+```
+
+- `authorization.json` 和 `reference.json` 沿用上文合同。先独立确定本批点时名册，保留停牌、无成交。可成交范围须与个股证据、逐股发布、独立核价的收盘及适用前收逐股一致。不能从回包倒推名册或声称覆盖全市场。
+- `daily_inputs.json` 由 `snapshot`（上文快照去掉 `observations`）、`publications`（按证券标识索引的[逐股发布证据](#使用已获准的原格式交付)）和 `receipt` 组成。发布证据须绑定原文件 SHA-256，源时、原件实收及发布证据实收均须有据，不能拿文件修改时间补齐。
+- 通达信的 `receipt` 含 `format=tdx-tq-day`、`received_time`、实际模块 `version` 和留存的 `request`（原 `get_market_data` 请求对象，含 id、method、params）。先核完整单页，再按独立名册取本批。必须有未复权依据、全日股数、盘后股数、竞价金额精度和个股 `amount_parts` 三项。竞价量额不能代替全日。没有原请求或原件整页异常时停止，不剪裁重写。
+- BaoStock 改用 `--day-file private/day.csv`，`receipt` 仅含 `format=baostock-day` 和 `received_time`。须为同一可成交范围的未复权日线 CSV。两种格式的字段示例见[隔离用例](tests/test_offline_day.py)，虚构值不得用于私有行情。
+
+当日有效批用 `daily`，跨日仅按原判定和已获准的 `historical` 回放。缺原评分或风险依据不补分、不解除拦截。成功后用上文同库工作台查看「选股池」和「复盘与计划」，重复导入相同批次不会新增记录。
+
 ## 市场、板块和图表
 
 个股详情展开「查看后续报价」或「查看后续变化」，从本机查询同股同用途的后续收盘及当日盘中实际成交或撮合。已配对页面展开日线对照后，会随设备核验更新本机已接收的数据并按服务端核对时刻撤下失效报价，不直接请求行情源。正式日线、历史回放和演示分别显示，收盘与盘中各标明来源和时点。重新展开可重读。仅在原判入选、证券身份一致、逐日参考前收连续且未见权益变动时显示入选后不复权价格变化。它不代表可成交收益，不回填原判或历史图表。
