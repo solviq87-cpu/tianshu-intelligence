@@ -40,6 +40,9 @@ function showRotation(area,batch,d){
     <p class="market-risk ${d.risk.state==="block"?"warning":""}">${risk[d.risk.state]} · ${esc(d.risk.reasons.join("、"))}</p>
     <p>${esc(m.facts.join(" · "))}</p>
     <div class="holding-fields">${facts.map(([label,v])=>`<div><small>${label}</small><strong>${v}</strong></div>`).join("")}</div>
+    ${d.cohort_research?.length?`<details class="proof-group"><summary>梯队与溢价研究 · 不计分</summary>
+      ${d.cohort_research.map(note=>`<p>${esc(note)}</p>`).join("")}
+      <small>仅列有据的观察，未列不代表零风险。按当时封板名单计算，包含次日掉队股。</small></details>`:""}
     <small>按收盘和当日参考前收等权计算，未计交易成本和可成交性。</small>
     ${m.ladder.map(l=>`<p>前日 ${l.level} 板　晋级 ${l.promoted} / ${l.total} · ${pct(l.pct)}</p>`).join("")}
     ${d.attribution.source?`<small>${attribution(d.attribution)} · 原始时点 ${esc(stamp(d.attribution.source_time))}</small>`:""}

@@ -253,14 +253,15 @@ def _market(run, view, rows, evidence, prior):
              and all(_at_close(r, close, cutoff, verified) for r in rows.values()))
     # A mean return of today's named stocks is neither a backtest nor a fill.
     market["profit_pct"] = _percent(mean) if timed and complete else None
+    premium = None
     previous_seals = prior.get("sealed_ids")
     market.update(previous_sealed_return_pct=None, previous_sealed_count=None)
     if timed and prior.get("timed") and complete and comparable and previous_seals is not None:
         market["previous_sealed_count"] = len(previous_seals)
         if previous_seals:
-            market["previous_sealed_return_pct"] = _percent(
-                sum(changes[e] for e in previous_seals) / len(previous_seals))
-    day = dict(market=market, width=width, mean=mean, sealed_ids=sealed_ids,
+            premium = sum(changes[e] for e in previous_seals) / len(previous_seals)
+            market["previous_sealed_return_pct"] = _percent(premium)
+    day = dict(market=market, premium=premium, width=width, mean=mean, sealed_ids=sealed_ids,
                timed=timed, changes=changes, rows=rows, unlinked=(shared - linked) | gaps, verified=verified,
                basis_gaps=gaps,
                names=names, linked=linked, comparable=comparable, trend=trend, trend_name=roles.get("trend"))
@@ -568,6 +569,50 @@ def _focus(sectors, rows):
     return sorted(candidates - excluded)
 
 
+def _cohorts(day, prior):
+    """Research comparisons only. Use prior members even when they lost their seal."""
+    notes = []
+    if not day["timed"] or day["sealed_ids"] is None:
+        return notes
+    levels = set(day["streaks"].values()) - {0}
+    if levels and max(levels) <= 100 and day["market"]["height"] is not None:
+        gaps = max(levels)-len(levels)
+        notes.append(f"当日封板梯队从首板到最高板缺 {gaps} 个层级")
+    premium = day["premium"]
+    if premium is None:
+        return notes
+    previous = prior.get("premium")
+    if previous is not None and previous < 0 and premium > previous:
+        notes.append(f"连续两日各自昨涨停队列的等权溢价修复 {_percent(premium-previous)} 个百分点")
+    sealed, heights = prior["sealed_ids"], prior["streaks"]
+    if (not sealed <= heights.keys() or not day["streaks"]
+            or not all(1 <= heights[e] <= 100 for e in sealed)):
+        return notes
+    top = max(heights[e] for e in sealed)
+    changes = day["changes"]
+    highest = [changes[e] for e in sealed if heights[e] == top]
+    avg = sum(highest)/len(highest)
+    if top >= 2 and avg < 0:
+        notes.append(f"昨日最高 {top} 板队列共 {len(highest)} 只，今日等权涨跌 {_percent(avg)}%")
+    # A concept label on only a subset of yesterday's sealed names cannot
+    # establish a unique leader. Never break ties using today's outcome.
+    themes = [(name, group["ids"] & sealed) for (kind, name), group in prior["groups"].items()
+              if kind == "concept" and group["ready"] and not group["sector"]["conflicts"]]
+    if set().union(*(ids for _, ids in themes)) != sealed:
+        return notes
+    for name, ids in themes:
+        if len(ids) < 2:
+            continue
+        level = max(heights[e] for e in ids)
+        leaders = [e for e in ids if heights[e] == level]
+        if level >= 2 and len(leaders) == 1:
+            leader, = leaders
+            rest = ids - {leader}
+            gap = changes[leader]-sum(changes[e] for e in rest)/len(rest)
+            notes.append(f"{name} 昨日唯一最高板相对同题材其余 {len(rest)} 只昨封板股，今日溢价差 {_percent(gap)} 个百分点")
+    return notes
+
+
 def rotation(run, runs=()):
     """Read only previously verified daily views, from oldest to this decision."""
     previous, series = {}, []
@@ -579,11 +624,13 @@ def rotation(run, runs=()):
         day = _market(item, view, rows, evidence, previous)
         day["groups"] = _sectors(item, view, rows, evidence, day, previous)
         _changes(day, previous)
+        if item is run:
+            research = _cohorts(day, previous)
         series.append(day["market"])
         previous = day
     sectors = [g["sector"] | {"track": g["track"]} for g in day["groups"].values()]
     source = {k: evidence[k] for k in ("source", "source_time", "received_time", "known_at") if k in evidence}
     risk = _risk(run["rows"])
-    return dict(market=day["market"], series=series, sectors=sectors, attribution=source,
+    return dict(cohort_research=research, market=day["market"], series=series, sectors=sectors, attribution=source,
                 focus=_focus(sectors, rows) if risk["state"] == "clear" else [],
                 flows=_flow_view(day, evidence.get("flows", [])), etfs=evidence.get("etfs", []), risk=risk)
