@@ -20,3 +20,19 @@ class ClockCounterexampleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 owner.authenticate(db, session, issued - timedelta(seconds=2))
             self.assertTrue(owner.authenticate(db, session, issued))
+
+class ClockHTTPTests(unittest.TestCase):
+    def test_future_session_is_rejected_by_http(self):
+        import test_workbench as wb
+        fixture = wb.WorkbenchTests("runTest")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        with fixture.serve(fixture.db) as port:
+            valid_session = fixture.test_session
+            fixture.request(port)
+            future = datetime.now(timezone.utc) + timedelta(minutes=5)
+            code = owner.pairing_code(fixture.db, fixture.test_password, "clock test", future)
+            fixture.test_session = owner.pair(fixture.db, code, future)
+            fixture.request(port, expected=401)
+            fixture.test_session = valid_session
+            fixture.request(port)
