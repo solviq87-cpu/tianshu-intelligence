@@ -24,7 +24,7 @@ from .pools import _member, analyze_patterns, project_pools
 from .frontier import FRONTIER_FIELDS, frontier_pools, frontier_row, prepare_frontier
 from .pool_receipt import MARKET_FIELDS, sequence, identities
 from .shortline import SHORTLINE_FIELDS
-from .shortline_research import observations as short_observations
+from .shortline_research import auction_evidence, observations as short_observations
 from .relay import RELAY_SCAN_FIELDS, prepare_relay
 from .preseal import PRESEAL_FIELDS
 from .catchup import CATCHUP_FIELDS
@@ -669,6 +669,7 @@ def _daily_trend_funds(features, window, funds, scan):
     with localcontext(Context(prec=544)):
         total = sum(Decimal(net) for net in amounts)
     _check(features.setdefault("main_inflow_3d_cny", total) == total, "逐日主力净额与三日净入汇总冲突")
+    return amounts
 
 
 def _wash_trend_funds(features, window, scan):
@@ -730,6 +731,7 @@ def capture_pools(con, run_id, run, session, instant):
                        "主力净额与本批原判快照不符")
                 funds[row["snapshot_id"]] = fund
         industries = _industry_counts(run)
+        auction = auction_evidence(run["rows"], evidence, readings, industries)
         frontier = prepare_frontier(source.get("frontier"), run)
         histories, samples, sources, movements = {}, {}, {}, {}
         watch_until = {}
@@ -838,8 +840,11 @@ def capture_pools(con, run_id, run, session, instant):
             if "wash" in features:
                 features["wash_fact"] = wash_evidence(row, window, features, **time)
                 _wash_trend_funds(features, window, scan_inputs.get(entity))
+            flow_days = None
             if funds and current and current["snapshot_id"] in funds:
-                _daily_trend_funds(features, window, funds, scan_inputs.get(entity))
+                flow_days = _daily_trend_funds(features, window, funds, scan_inputs.get(entity))
+            scan_flows = (scan_inputs[entity]["funds"] if raw_scan and not features["scan_funds_missing"]
+                          else None)
             comparison = _research_window(window, comparisons, entity) if comparisons else {}
             patterns = analyze_patterns(row, window, features, session_row=reading, ranks=ranks, lot_dates=lot_dates,
                                         industry_counts=width, **comparison, **time)
@@ -848,7 +853,8 @@ def capture_pools(con, run_id, run, session, instant):
                                 history_count=len(window), first_date=window[0]["trade_date"] if window else None,
                                 history_digest=_fingerprint([v["snapshot_id"] for v in window]),
                                 patterns=patterns, scan=scan_prefilter(row, window, features, **time)))
-            if study_record := short_observations(row, window, bases, features, width, run, cutoff, ev, ref):
+            if study_record := short_observations(row, window, bases, features, width, run, cutoff, ev, ref,
+                                                  auction=auction, flow_days=flow_days, scan_flows=scan_flows):
                 details[-1]["short_research"] = study_record
             if extended := extended_observations(features["research"], run["trade_date"], cutoff):
                 details[-1]["extended"] = extended

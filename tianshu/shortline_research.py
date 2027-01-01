@@ -204,6 +204,114 @@ def _daily(bars):
         yield from _quality(bars, prices, volumes)
 
 
+def auction_evidence(rows, evidence, readings, industries):
+    """Use only a verified match, never a daily open or indicative quote alone."""
+    matches, groups = {}, {}
+    for row in rows:
+        key, sector = row["entity_id"], row["sector"]
+        daily = row.get("bar", {})
+        packet = evidence[key].get("pattern_inputs", {})
+        payload = packet.get("payload", {})
+        price = payload.get("values", {}).get("auction_price")
+        live = readings.get(key, {})
+        frame = live.get("_research_frames", {}).get("matched")
+        if live and (live.get("status") == "冲突" or live.get("name") != row["name"]
+                     or live.get("sector") != sector or not live.get("prior")
+                     or F(live["prior"]) != F(row["prior"])):
+            continue
+        if price is not None:
+            source = ("close", packet["source"], payload["upstream"])
+        elif frame:
+            price = frame["price"]
+            source = ("session", frame["at"], live["auction"]["matched"]["source"])
+        else:
+            continue
+        if (not daily.get("open") or F(daily["open"]) != F(price)
+                or frame and F(frame["price"]) != F(price)):
+            continue
+        matches[key] = F(price)
+        groups.setdefault(sector, []).append((source, F(price) > F(row["prior"])))
+    breadth = {}
+    for sector, entries in groups.items():
+        if sector not in industries:
+            continue
+        size = industries[sector][0][1]
+        if size >= 2 and len(entries) == size and len({e[0] for e in entries}) == 1:
+            breadth[sector] = sum(e[1] for e in entries), size
+    return matches, breadth
+
+
+def _opening(row, matches, breadth):
+    # recognize.mjs 77,116. Neither measure is order-book dispersion.
+    if row["sector"] in breadth:
+        up, count = breadth[row["sector"]]
+        yield _fact("36:4", "同行业竞价上涨占比", 5*up >= 3*count,
+                    f"完整名册实报撮合高于前收 {up}/{count}，核对下限60%。仅供盘后复核")
+    match = matches.get(row["entity_id"])
+    if not match:
+        return
+    prior = F(row["prior"])
+    gap = 100*(match/prior-1)
+    yield _fact("36:0", "竞价小幅高开", 0 < gap <= 3, f"实报撮合涨幅 {_fmt(gap)}%，高于0且不超过3%")
+    tape = row.get("minutes", {}).get("bars", [])
+    if len(tape) < 15 or any(b["end"][11:16] != f"09:{31+i}" for i, b in enumerate(tape[:15])):
+        yield _fact("36:3+29:2", "开盘15分钟承接", None, "缺09:31至09:45完整成交分钟线")
+        return
+    move = 100*(F(tape[14]["close"])/prior-1)
+    yield _fact("36:3+29:2", "开盘15分钟承接", move > max(0, gap),
+                f"09:45较前收 {_fmt(move)}%，须为正且高于撮合涨幅 {_fmt(gap)}%")
+
+
+def _money(row, window, features, flow_days, scan_flows):
+    """Keep order-size buckets separate. No turnover proxy or competing source fallback."""
+    if features.get("scan_funds_missing") or not row.get("amount") or F(row["amount"]) <= 0:
+        return
+    wash = features.get("wash", {})
+    orders = [item["big_net_cny"] for item in (wash, scan_flows[-1] if scan_flows else None) if item]
+    if orders:
+        change = 100*(F(row["price"])/F(row["prior"])-1)
+        net = F(orders[0])
+        if len(set(orders)) != 1:
+            yield _fact("ZJ-03", "大单与涨跌方向", None, "同日大单分项冲突")
+        else:
+            result = None if not net or not change else net*change < 0
+            yield _fact("ZJ-03", "大单净额与日涨跌反向", result,
+                        f"大单净额 {_fmt(net)} 元，日涨跌 {_fmt(change)}%。零值无方向，不混入超大单")
+    # Only the validated three-session total (analysis.js 535–544).
+    chain = scan_flows or wash.get("flow_history")
+    if not flow_days and chain and "main_inflow_3d_cny" in features and len(window) >= 3:
+        flow_days = [f["main_net_cny"] for f in chain[-3:]]
+    if flow_days and len(flow_days) == 3:
+        total = F(features["main_inflow_3d_cny"])
+        sequence = "、".join(f"{b['trade_date']} {_fmt(F(v))}" for b, v in zip(window[-3:], flow_days))
+        yield _fact("ZJ-04", "三日主力净额合计为正", total > 0,
+                    f"{sequence}，合计 {_fmt(total)} 元。按原件口径，不代表实际持仓或留存率")
+
+
+def _closing(row):
+    # Daily turnover is a separate observation, not a chip or money score.
+    turn = row.get("turnover")
+    if turn is not None:
+        yield _fact("66:0+1", "日换手极值", F(turn) < F(1, 2) or F(turn) > 30,
+                    f"实际换手 {_fmt(F(turn))}%，核对低于0.5%或高于30%")
+    tape = row.get("minutes", {}).get("bars", [])
+    if not tape:
+        return
+    bar = row.get("bar", {})
+    # The closing auction starts at 14:57. Never require or synthesize
+    # continuous trades at 14:58/59. Use the last continuous bar and match.
+    tail = {b["end"][11:16]: b for b in tape[-31:]}
+    if (not bar or "15:00" not in tail or any(f"14:{i}" not in tail for i in range(30, 58))
+            or F(bar["high"]) <= F(bar["low"])):
+        yield _fact("9:2+3:2", "尾盘价格承接", None, "缺14:30至14:57连续成交、收盘撮合或当日振幅")
+        return
+    close = F(row["price"])
+    position = (close-F(bar["low"]))/(F(bar["high"])-F(bar["low"]))
+    gain = 100*(close/F(tail["14:30"]["close"])-1)
+    yield _fact("9:2+3:2", "尾盘价格承接", gain >= 0 and position >= F(65, 100),
+                f"尾盘30分钟涨跌 {_fmt(gain)}% 须非负，收盘区间位置 {_fmt(100*position)}% 须至少65%。不推断买卖方向")
+
+
 def _morning(tape):
     # charts.validate_minutes has already bound day, time zone, OHLC and units.
     bars = []
@@ -286,7 +394,7 @@ def _preferences(row, features, bars):
             yield _fact("candles", "个人偏好 · 连阳", False, f"连续{n}根收阳，不足3根")
 
 
-def observations(row, window, bases, features, width, run, cutoff, evidence, ref):
+def observations(row, window, bases, features, width, run, cutoff, evidence, ref, *, auction, flow_days, scan_flows):
     """Newest-first bases and oldest-first bars from the same transaction."""
     if not (window or row.get("minutes") or features.get("sector_pct") is not None or width):
         return None
@@ -319,10 +427,13 @@ def observations(row, window, bases, features, width, run, cutoff, evidence, ref
                            _fmt(100*F(row["amount"])/F(daily["float_cap_cny"]))+"%", "同源收盘金额，非换手率"))
     if row.get("minutes"):
         facts.extend(_morning(row["minutes"]["bars"]))
+    facts.extend(_money(row, window, features, flow_days, scan_flows))
+    facts.extend(_opening(row, *auction))
+    facts.extend(_closing(row))
     facts.extend(_preferences(row, features, bars))
     limited = daily.get("limit_pct") or (daily.get("upper_limit") and daily.get("lower_limit"))
     if row["status"] in ("eligible", "no_match") and limited:
         facts.extend(_daily(bars))
     else:
         facts.append(_fact("gate", "日线组合待核", None, "原判受限、证据不完整或适用限价待核"))
-    return dict(version="9afcee50.1", days=len(bars), facts=facts)
+    return dict(version="9afcee50.2", days=len(bars), facts=facts)

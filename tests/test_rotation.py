@@ -540,7 +540,7 @@ class RotationTests(TestCase):
             self.assertIsNone(result["market"]["previous_sealed_return_pct"])
             self.assertIsNone(concept(result)["flow_change_cny"])
 
-    def test_rotation_requires_both_sides_of_a_comparable_reversal(self):
+    def _switch_inputs(self):
         # Two disjoint synthetic sectors in one market. The original group
         # cools while the second moves from below to above the same benchmark.
         pair = []
@@ -563,13 +563,46 @@ class RotationTests(TestCase):
             up = sum(Decimal(r["price"]) > Decimal(r["prior"]) for r in rows)
             old_group["breadth"].update(universe_size=12, qualified_observed=12, qualified_up=up,
                                          qualified_down=12-up)
-            pair.append(analyzed_linkage(old_group))
-        current, previous = pair
+            pair.append(old_group)
+        return pair
+
+    def test_rotation_requires_both_sides_of_a_comparable_reversal(self):
+        current, previous = map(analyzed_linkage, self._switch_inputs())
         market = rotation(current, [previous])["market"]
         self.assertEqual(market["leadership_changes"],
                          [dict(kind="concept", fading=["合成题材"], rising=["合成新题材"])])
         previous["rotation_evidence"]["flows"][1]["estimated"] = True
         self.assertEqual(rotation(current, [previous])["market"]["leadership_changes"], [])
+
+    def test_same_close_flows_need_no_previous_net_or_formal_rotation(self):
+        from datetime import timezone
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from tianshu.archive import save
+        from tianshu.chart_reader import read_chart
+
+        now = datetime.now(timezone.utc)
+        today, prior = self._switch_inputs()
+        for item, idx in ((prior, 0), (today, 1)):
+            item["rotation_evidence"]["memberships"][idx]["mainline"] = dict(state="active", basis="当日标注")
+        prior["rotation_evidence"]["flows"].pop()
+        current, previous = map(analyzed_linkage, (today, prior))
+        db = Path(self.enterContext(TemporaryDirectory())) / "rotation.sqlite"
+        save(db, previous, now)
+        save(db, current, now)
+        row = current["rows"][0]
+        view = read_chart(db, now, True, row["signal_id"], row["snapshot_id"], sectors=True)
+        self.assertEqual(view["market"]["leadership_changes"], [])
+        self.assertIn("新老题材净额分流符合", " ".join(view["cohort_research"]))
+        self.assertNotIn("private-", json.dumps(view))
+        for change in (dict(estimated=True), dict(basis="另一个口径"), dict(net_cny="999999999999")):
+            copy = deepcopy(current)
+            copy["rotation_evidence"]["flows"][0].update(change)
+            self.assertNotIn("净额分流", " ".join(rotation(copy, [previous])["cohort_research"]))
+        current["rotation_evidence"]["flows"][0]["net_cny"] = "0"
+        self.assertIn("分流未满足", " ".join(rotation(current, [previous])["cohort_research"]))
+        current["rotation_evidence"]["memberships"][0]["mainline"] = dict(state="active", basis="另一主线")
+        self.assertNotIn("净额分流", " ".join(rotation(current, [previous])["cohort_research"]))
 
     def test_bound_http_views_keep_identifiers_private(self):
         from tests import test_workbench as workbench

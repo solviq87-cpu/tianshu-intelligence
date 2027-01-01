@@ -569,6 +569,40 @@ def _focus(sectors, rows):
     return sorted(candidates - excluded)
 
 
+def _theme_flows(day, prior):
+    """9afcee50 pattern-evidence.mjs 124–126. One fact for 35:1 and 31:2.
+
+    Compare the two disclosed flows *today*. This is independent of the
+    stronger, two-day reversal required for formal leadership_changes.
+    """
+    if not day["comparable"] or not day["market"]["complete"] or not prior["market"]["complete"]:
+        return []
+
+    def main(frame):
+        picks = frame["reported_main"]
+        if len(picks) == 1:
+            key, = picks
+            group = frame["groups"][key]
+            if group["ready"] and not group["sector"]["mainline_conflict"]:
+                return key
+        return None
+
+    old, new = main(prior), main(day)
+    if not old or not new or old == new or old not in day["groups"]:
+        return []
+    before, after = day["groups"][old], day["groups"][new]
+    if (not before["ready"] or before["sector"]["mainline_conflict"]
+            or prior["groups"][old]["ids"] != before["ids"]
+            or not before["flow_basis"] or before["flow_basis"] != after["flow_basis"]):
+        return []
+    left, right = before["sector"]["net_cny"], after["sector"]["net_cny"]
+    if left is None or right is None:
+        return []
+    result = "符合" if Decimal(left) < 0 < Decimal(right) else "未满足"
+    return [f"新老题材净额分流{result}。同日同口径，昨日主线 {old[1]} 净额 {left} 元，"
+            f"今日主线 {new[1]} 净额 {right} 元。仅核旧负新正，不能据此认定资金转移"]
+
+
 def _cohorts(day, prior):
     """Research comparisons only. Use prior members even when they lost their seal."""
     notes = []
@@ -623,9 +657,12 @@ def rotation(run, runs=()):
         view = item.get("market_view") or overview(item)
         day = _market(item, view, rows, evidence, previous)
         day["groups"] = _sectors(item, view, rows, evidence, day, previous)
+        # Count even an incomplete competing claim before deciding uniqueness.
+        day["reported_main"] = [(g["kind"], g["name"]) for g in evidence.get("memberships", ())
+                                if g["kind"] == "concept" and (g["mainline"] or {}).get("state") == "active"]
         _changes(day, previous)
         if item is run:
-            research = _cohorts(day, previous)
+            research = _cohorts(day, previous) + _theme_flows(day, previous)
         series.append(day["market"])
         previous = day
     sectors = [g["sector"] | {"track": g["track"]} for g in day["groups"].values()]
