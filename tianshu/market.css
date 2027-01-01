@@ -136,3 +136,7 @@ nav{min-width:0;overflow-x:auto;scrollbar-width:thin}
 .holding-summary{margin:0 0 16px}
 .live-values{background:#edf7f4}
 .holding-fields strong{overflow-wrap:anywhere}
+
+#pool-copy{display:flex;flex-wrap:wrap;align-items:center;gap:8px;overflow-wrap:anywhere}
+#pool-copy textarea{width:100%;max-width:100%;box-sizing:border-box;font-size:16px;user-select:text}
+#pool-copy button:disabled{color:inherit;opacity:.65;cursor:default}
