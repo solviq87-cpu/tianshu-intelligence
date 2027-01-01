@@ -223,6 +223,40 @@ class CollectionTests(TestCase):
         self.assertEqual(self.cycle()["close"]["eligible"], 1)
         self.assertEqual([k for k, _ in self.calls], ["context", "context", "daily", "daily", "reference"])
 
+    def test_unlicensed_daily_evidence_never_freezes_or_spends_reference_budget(self):
+        self.enable_backup("daily")
+        snapshot = self.values["daily"]["snapshot"]
+        packet = snapshot["market"]["next_session"]
+        stock, = snapshot["evidence"]
+        for record, field in ((packet["payload"], "upstream"), (packet, "source"),
+                              (stock, "source"), (stock["announcements"], "source")):
+            with self.subTest(field=field), patch.dict(record, {field: "unit-unapproved"}):
+                result = self.cycle()["close"]
+                self.assertEqual(result["state"], "rejected")
+                self.assertEqual(set(Reader(self.db, self.plan, lambda: self.at).state["receipts"]), {"context"})
+                self.assertFalse(self.db.exists())
+                self.at = datetime.fromisoformat(result["next"])
+        self.assertEqual(self.cycle()["close"]["eligible"], 1)
+        self.assertEqual(self.cycle()["close"]["state"], "complete")
+        self.assertEqual([k for k, _ in self.calls], ["context"] + ["daily"] * 5 + ["reference"])
+        saved, = list_runs(self.db, self.at)
+        review, = public_reviews(self.db, self.at, False)
+        self.assertEqual(saved["rows"][0]["signal_id"], review["rows"][0]["signal_id"])
+
+    def test_stale_prices_are_not_final_receipts_even_when_both_prices_are_present(self):
+        self.enable_backup("daily")
+        row, = self.values["daily"]["snapshot"]["observations"]
+        with patch.dict(row, quality="stale"):
+            job = self.cycle()["close"]
+        self.assertEqual((job["state"], job["stage"]), ("rejected", "daily"))
+        self.assertEqual(set(Reader(self.db, self.plan, lambda: self.at).state["receipts"]), {"context"})
+        self.assertFalse(self.db.exists())
+        self.at = datetime.fromisoformat(job["next"])
+        self.assertEqual(self.cycle()["close"]["eligible"], 1)
+        self.assertEqual(self.cycle()["close"]["state"], "complete")
+        self.assertEqual([k for k, _ in self.calls], ["context", "daily", "daily", "reference"])
+        self.assertEqual(len(public_reviews(self.db, self.at, False)), 1)
+
     def test_null_prices_are_not_receipts_or_a_reason_to_switch_sources(self):
         self.enable_backup("daily")
         self.enable_backup("reference")
