@@ -162,7 +162,7 @@ function sessionRequestClock(){
   const wall=Date.now(), start=performance.now();
   return ()=>Math.max(performance.now()-start,Date.now()-wall);
 }
-function watchSessionExpiry(data,elapsed,repaint){
+function watchSessionExpiry(data,elapsed,repaint,area){
   if(!elapsed||data?.mode!=="intraday")return;
   const checked=Date.parse(data.checked_at);
   const pending=[];
@@ -170,6 +170,7 @@ function watchSessionExpiry(data,elapsed,repaint){
     const left=Date.parse(end)-checked;
     return Number.isFinite(left)?Math.max(0,left-1):0;
   }
+  if(data.morning?.overseas)pending.push({overseas:true,due:deadline(data.morning.overseas.display_until)});
   if(data.distribution_hint)pending.push({distribution:true,due:deadline(data.distribution_hint.display_until)});
   for(const row of data.rows){
     if(row.basic)pending.push({row,due:deadline(row.basic.display_until)});
@@ -185,9 +186,10 @@ function watchSessionExpiry(data,elapsed,repaint){
     const expiredWatch=new Set();
     let changed=false;
     while(pending.length&&pending.at(-1).due<=age){
-      const {row,signal,distribution,watch}=pending.pop();
+      const {row,signal,distribution,watch,overseas}=pending.pop();
       if(!signal){
-        if(distribution)delete data.distribution_hint;
+        if(overseas)delete data.morning.overseas;
+        else if(distribution)delete data.distribution_hint;
         else if(watch){
           delete row.level_watch;
           if(!row.focus&&!row.priority)expiredWatch.add(row.entity_id);
@@ -219,7 +221,10 @@ function watchSessionExpiry(data,elapsed,repaint){
       data.formal=data.rows.some(r=>r.formal);
       if(later)repaint();
     }
-    if(pending.length)setTimeout(()=>check(true),Math.max(1,pending.at(-1).due-age));
+    if(pending.length){
+      const timer=setTimeout(()=>check(true),Math.max(1,pending.at(-1).due-age));
+      if(area)area.sessionExpiry=timer;
+    }
   }
   check(false);
 }
@@ -230,7 +235,23 @@ function distributionHint(d){
     '</p><p class="muted">AShareAPI · '+(d.trade_date?esc(d.trade_date)+' 缺源时刻':'源日期和时刻未核')+
     ' · 本机接收 '+esc(clock(d.received_time))+'。含风险警示股，触及收盘限价不代表封板。仅供核对，不计入覆盖或风控。</p>';
 }
-function morningPanel(data){
+function morningOverseas(info,expanded){
+  const limit="港股竞价指示不作开盘价，A50 不代表创业板宽度。外围仅供对照，不计分、不触发交易。";
+  if(!info)return '<p class="muted">美港股、A50、汇率和商品缺授权时点原件。'+limit+'</p>';
+  const unit={point:"点","CNH/USD":"离岸人民币 / 美元","USD/troy_oz":"美元 / 金衡盎司"};
+  const phase={close:"正式收盘",trade:"成交",spot:"即期报价"};
+  const times=q=>"交易日 "+esc(q.market_date)+" · 源时 "+esc(q.source_time)+
+    " · 北京时间到件 "+esc(stamp(q.received_time))+" · 首知 "+esc(stamp(q.known_at));
+  return `<p><strong>外围观察 · 盘前原件</strong></p>
+    ${info.rows.map(r=>`<p>${esc(r.name)} ${esc(r.contract||"")} · ${esc(phase[r.phase])}
+      ${esc(r.value.value)} ${esc(unit[r.unit])} · 相对同口径基准 ${esc(r.reference.value)} 变化 ${esc(r.change_pct)}%</p>`).join("")}
+    ${info.missing.length?"<p>缺证 · "+info.missing.map(esc).join("、")+"</p>":""}
+    <details data-overseas${expanded?" open":""}><summary>核对来源、时区与基准时点</summary>
+      ${info.rows.map(r=>`<p>${esc(r.entity_id)} · ${esc(r.timezone)} · 来源 ${esc(r.source)} · 上游 ${esc(r.upstream)}
+        <br>现值 · ${times(r.value)}<br>基准 · ${times(r.reference)}</p>`).join("")}</details>
+    <small>${limit}</small>`;
+}
+function morningPanel(data,expanded=false){
   const p=data?.morning;
   if(!p)return "";
   const rows=data.mode==="intraday"&&data.trade_date===p.day?data.rows:[];
@@ -269,12 +290,17 @@ function morningPanel(data){
     ${p.events.map(e=>`<p>${esc(e.entity_id)} · ${esc(e.category)} · ${esc(actions[e.action])} · ${esc(e.title)} · ${risk(e.hold)}
       <br>发布 ${esc(stamp(e.published_at))} · 首知 ${esc(stamp(e.known_at))} · 入库 ${esc(stamp(e.imported_at))}</p>`).join("")}
     <small>仅含已关联原件，未收录的政策或公告仍待核。</small>
-    <p class="muted">美港股、A50、汇率和商品缺授权时点原件。港股竞价指示不作开盘价，A50 不代表创业板宽度。预案不计分，不触发交易。</p>
+    ${morningOverseas(p.overseas,expanded)}
     ${p.watch.map(w=>`<div class="check"><strong>${esc(w.name)} · ${esc(w.entity_id)} · ${w.candidate?"原次日复核":"仅观察"}</strong>
       <p>${esc(w.plan)}${w.risk?" · 原风险待核":""} · 盘前 ${risk(w.hold)} · 当前 ${risk(w.current_hold)}</p>
       <p>${check(w)}</p></div>`).join("")||"<p>没有可核对的次日跟踪名单。</p>"}</section>`;
 }
 function renderSession(area,data,elapsed){
+  // A long evidence grant must not retain every previous full-market response.
+  if(elapsed&&area.sessionExpiry!=null){
+    clearTimeout(area.sessionExpiry);
+    delete area.sessionExpiry;
+  }
   if(!data||data.unavailable){
     $("caption").textContent=data?.unavailable||"尚无盘中留档。等待获授权的盘中观测。";
     $("mode").textContent="";
@@ -288,7 +314,7 @@ function renderSession(area,data,elapsed){
       renderSession(area,data);
       marker=area.firstElementChild;
     }
-  });
+  },area);
   const c=data.coverage, plan=data.refresh, live=data.mode==="intraday";
   $("mode").textContent=sessionMode(data);
   $("caption").textContent=data.phase+" · 批次 "+stamp(data.as_of)+" · "+(live?"核对于 ":"按原时点核对 ")+clock(data.checked_at)+(data.formal?" · 有效信号已入本机待审":data.awaitingRefresh?" · 已到复核时限，等待新结果":" · 暂无有效信号");
@@ -296,6 +322,7 @@ function renderSession(area,data,elapsed){
   const delays=c.delays_ms;
   const daily=sessionDaily(data);
   const watch=data.rows.filter(r=>r.level_watch);
+  const expanded=area.dataset.scopeRef===data.session_scope&&area.querySelector("details[data-overseas][open]");
   const open=new Set(area.dataset.scopeRef===data.session_scope?
     [...area.querySelectorAll("details[open]")].map(e=>e.dataset.entity):[]);
   area.dataset.scopeRef=data.session_scope;
@@ -311,7 +338,7 @@ function renderSession(area,data,elapsed){
       <p class="muted">${marketWindow(c.market)}</p>
       ${c.untimed?`<p>另有 ${c.untimed} 只基础观察缺少源时刻，未计入有效报价或即时信号。</p>`:""}
       ${distributionHint(data.distribution_hint)}</div>
-    ${morningPanel(data)}
+    ${morningPanel(data,expanded)}
     ${screenPanel(data)}
     <div class="panel data-panel" data-session-rows><div class="section-head"><h2>竞价、封板与异动</h2>
     <small>${exceptions.join(" · ")||"仅统计本次名册"}</small></div>

@@ -14,7 +14,8 @@ from tools.verify_daily import CHINA, _exchange_close, _independent_exchange
 from .journal import _transaction, _utc, daily_deadline
 from .facts import _canonical, _check, _fingerprint, traded_scope
 from .movement import focus_timeline
-from .session import (_EVENTS, _reading, analyze_session, _already_tracked, _analyze, _focus_exited,
+from .morning_market import morning_cutoff, overseas_pairs
+from .session import (_EVENTS, _reading, analyze_session, _already_tracked, _analyze, _focus_exited, _source,
                       _priority, _refresh)
 from .session_receipt import _decode, _freeze, _Resume, _risk_history, last_refresh
 
@@ -156,6 +157,9 @@ def _persist(db, snapshot, permit, view, now, on_commit, *, connection=None, app
         if view["mode"] == "intraday":
             last = con.execute("SELECT max(as_of) FROM captures WHERE mode='intraday' AND trade_date=?",
                                (scope[1],)).fetchone()[0]
+            if "overseas" in snapshot:
+                _check(not last and now <= morning_cutoff(scope[1]),
+                       "外围原件仅限当日首批且须在北京时间 09:10 前实际入库，不能跨批补录或修订")
             _check(not last or cutoff >= last, "拒绝用较早盘中批次覆盖新记录")
             history = _other_quotes(con, snapshot, permit, now)
             if history:
@@ -261,6 +265,7 @@ def capture_closing(con, db, run, now, *, packet, received, upstream, permit):
                 if key in old:
                     rights[key] = old[key]
             data.pop("screen", None)
+            data.pop("overseas", None)
     data["as_of"] = _utc(received)
     evidence = _board_evidence(run, {item["entity_id"] for item in items if "board" in item["payload"]})
     for key, row in rows.items():
@@ -433,7 +438,7 @@ def _current(con, now, demo):
 
 
 def _morning(con, now, memo):
-    """Reconstruct the 09:10 information set from frozen, dated mainland receipts only."""
+    """Reconstruct the 09:10 information set for an explicit mainland session."""
     from .events import events_for_connection, _has_events
     from .facts import _previous, _scheduled_closure
     from .journal import _checked_runs
@@ -441,7 +446,7 @@ def _morning(con, now, memo):
 
     local = now.astimezone(CHINA)
     day = local.date().isoformat()
-    cutoff = datetime.combine(local.date(), time(9, 10), CHINA)
+    cutoff = morning_cutoff(day)
     if (local.time() >= time(15) or _scheduled_closure(local.date())
             or not has_reviews(con)):
         return None
@@ -456,7 +461,10 @@ def _morning(con, now, memo):
     # every tick. Only cache the prior inputs, never today's terminal risk.
     revision = con.execute("""SELECT rowid,digest FROM news_events WHERE mode='daily' AND imported_at<=?
                               ORDER BY rowid DESC LIMIT 1""", (_utc(cutoff),)).fetchone() if _has_events(con) else None
-    key = day, ids[0], revision
+    opening = con.execute("""SELECT rowid,digest FROM captures WHERE mode='intraday'
+                             AND trade_date=? AND as_of<=? ORDER BY rowid LIMIT 1""",
+                          (day, _utc(cutoff))).fetchone() if _exists(con) else None
+    key = day, ids[0], revision, opening
     if key in memo:
         report, until = memo[key]
         return (report, until) if local < until else None
@@ -508,11 +516,18 @@ def _morning(con, now, memo):
                   market={k: market.get(k) for k in ("trend_name", "trend_pct", "up_pct", "profit_pct")},
                   sectors=[{k: s[k] for k in ("name", "leadership", "leadership_basis", "mainline_conflict",
                                               "net_cny", "relative_pct")} for s in link["sectors"]])
+    if opening:
+        original, rights = _decode(con.execute("SELECT * FROM captures WHERE rowid=?", (opening[0],)).fetchone())
+        if "overseas" in original:
+            grant = rights["overseas"]
+            report["_overseas"] = dict(scope=session_scope(original), until=parse_timestamp(grant["valid_until"]),
+                                       sources={grant[k] for k in ("source", "upstream", "calendar_source")},
+                                       facts=overseas_pairs(original, rights, _source))
     memo[key] = report, until
     return report, until
 
 
-def _attach_morning(con, now, view, plan):
+def _attach_morning(con, now, view, plan, active):
     from .events import event_holds
     if not plan or (view and view.get("mode") in ("historical", "synthetic")):
         return view
@@ -537,8 +552,13 @@ def _attach_morning(con, now, view, plan):
             item["aligned"] = (row["name"] == item["name"] and row["sector"] == item["sector"]
                                and Decimal(row["prior"]) == Decimal(item["price"]))
     result = view or {"unavailable": "尚无今日盘中观测，先核对盘前预案。"}
-    remaining = ceil((until-now).total_seconds()*1000)
     result["morning"] = dict(report, watch=watch, checked_at=now.isoformat())
+    foreign = result["morning"].pop("_overseas", None)
+    if (foreign and active and result.get("session_scope") == foreign["scope"] and now < foreign["until"]
+            and foreign["sources"] <= set(active["sources"])):
+        until = min(until, foreign["until"], parse_timestamp(active["valid_until"]))
+        result["morning"]["overseas"] = dict(foreign["facts"], display_until=_utc(until))
+    remaining = ceil((until-now).total_seconds()*1000)
     result["refresh_after_ms"] = min(remaining, result.get("refresh_after_ms", remaining))
     return result
 
@@ -573,7 +593,8 @@ def session_reader(db, demo, clock):
                 locked = clock()
                 _check(locked >= checked, "盘中回读时钟回拨")
                 view = session_at(con, locked, demo, cache=cache)
-                return _attach_morning(con, locked, view, plan)
+                active = cache.permit if view and view.get("mode") == "intraday" else None
+                return _attach_morning(con, locked, view, plan, active)
     return read
 
 

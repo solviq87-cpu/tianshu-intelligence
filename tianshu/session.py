@@ -113,7 +113,7 @@ def _scope(snapshot, permit, now, cache=None):
            "用途、交易日或批次时刻不符")
     if mode == "intraday":
         _check(local.date() == now.astimezone(CHINA).date(), "跨日仅允许获准历史回放")
-    _check(set(permit) - {"clock_policy", "market_roster", "signal_policy"} == {"mode", "trade_date", "batch_id", "sources", "evidence_ref",
+    _check(set(permit) - {"clock_policy", "market_roster", "signal_policy", "overseas"} == {"mode", "trade_date", "batch_id", "sources", "evidence_ref",
                            "local_analysis_and_archive", "valid_until", "calendar", "master"}
            and (permit["mode"], permit["trade_date"], permit["batch_id"]) == (mode, day, batch)
            and (mode == "synthetic" or permit["local_analysis_and_archive"] is True)
@@ -881,8 +881,11 @@ def _analyze(snapshot, permit, now, *, decision_time=None, history=None, cache=N
     """
     try:
         _check(set(snapshot) <= {"mode", "trade_date", "batch_id", "as_of", "observations",
-                                 "focus", "suspected", "refresh", "clock_samples", "screen"}, "盘中批次含未核验字段")
+                                 "focus", "suspected", "refresh", "clock_samples", "screen", "overseas"}, "盘中批次含未核验字段")
         mode, day, batch, cutoff, sources, stocks = _scope(snapshot, permit, now, cache)
+        if "overseas" in snapshot or "overseas" in permit:
+            from .morning_market import overseas_pairs
+            overseas_pairs(snapshot, permit, _source)
         if "screen" in snapshot:
             validate_screen(snapshot, sources, cutoff)
         current = now if mode == "intraday" else cutoff
