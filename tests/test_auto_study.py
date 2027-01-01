@@ -72,6 +72,11 @@ class ScheduledStudyTests(TestCase):
         item, = public_studies(self.db, r.now, False)
         view = public_studies(self.db, r.now, False, item["id"])
         self.assertEqual(view["outcomes"]["counts"]["pending"], 6)
+        self.assertEqual(len(view["regimes"]), 3)
+        groups = [group for period in view["regimes"] for group in period["groups"]]
+        self.assertEqual(sum(g["pending"] for g in groups), 6)
+        self.assertEqual(sum(g["total"] for g in groups), 9)
+        self.assertTrue(all(f["gain"] is None for g in groups for f in g["factors"]))
         self.assertEqual(view["end_date"], r.day)
         self.assertFalse(view["evaluation"]["promoted"] or view["evaluation"]["weights_changed"])
         self.assertEqual(list_runs(self.db, r.now), before)

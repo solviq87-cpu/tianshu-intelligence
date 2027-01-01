@@ -134,6 +134,33 @@ function studySummary(factors,candidates,day){
       "<p>缺证或未成熟 · 暂无可评价的因子记录</p>"}
     <p>收盘候选仅供研究 · ${esc(day.trade_date)} · ${note}</p><small>有值不代表样本完整，秩相关不能证明收益。</small>`;
 }
+function regimeComparison(reports,f){
+  const period=reports?.find(p=>p.version===f.version&&p.horizon===f.horizon);
+  if(!period)return '<p class="muted">此报告未留存大盘分层，不用今天的环境回填。</p>';
+  const lines=period.groups.map(g=>{
+    if(!g.total)return `<p>${esc(g.name)} · 本期无样本</p>`;
+    const metric=g.factors.find(m=>m.group===f.group&&m.name===f.name);
+    let detail="环境或同批证据不足，无法比较";
+    if(metric){
+      const result=metric.gain==null?esc(metric.failures.join(" · ")):
+        `扣费后命中组 ${researchPct(metric.net)}，未命中组 ${researchPct(metric.control)}
+          <br>相对基线净增益 ${studyPoints(metric.gain)}，压力净增益 ${studyPoints(metric.stress_gain)}
+          <br>正增益窗口 ${metric.positive} / ${metric.valid}，最低 ${studyPoints(metric.worst)}，最高 ${studyPoints(metric.best)}
+          ${Number(metric.stress_gain)<=0?" · 压力下未超过基线":metric.positive<metric.valid?" · 部分窗口未超过基线":""}`;
+      detail=`测试取样 ${g.sampled_days} 日，命中 ${metric.hits}，对照 ${metric.controls}，缺证 ${metric.missing}。
+        可比窗口 ${metric.valid} / ${g.folds}<br>${result}`;
+    }else if(g.name!=="缺证"&&g.name!=="同日多批")detail="本环境缺该因子记录";
+    return `<div class="check"><b>${esc(g.name)} · ${g.days} 个交易日 · ${g.total} 条原判</b>
+      <p>原入选可模拟 ${g.executable} / ${g.eligible}，不可执行 ${g.blocked}，待成熟 ${g.pending}，缺证 ${g.unknown}，失效 ${g.invalidated}，退市 ${g.delisted}</p>
+      <p>${detail}</p></div>`;
+  });
+  return `<details class="check"><summary>不同大盘下的表现 · ${esc(f.name)} · 持有 ${f.horizon} 日</summary>
+    <p>只用当时冻结的市场环境。全期样本保留未入选与失败记录，各状态可能重叠。
+    ${period.test_end?"测试窗截至 "+esc(period.test_end):"尚无可核对测试窗"}。</p>
+    <small>先划分训练与测试，再按持有期固定间隔取样，不重启日期序列。按同环境原入选等权基线比较，各窗等权。
+    原窗口失败或同环境样本不足则不报整组增益。取样不保证统计独立，多组比较不能作为自动调权依据。</small>
+    ${lines.join("")}</details>`;
+}
 function showResearch(area,report){
   if(report.calendar_conflict){
     area.innerHTML='<p class="empty panel">研究日历将已留档的交易日标为休市，持有期和收益无法核实。原报告已保留，请核对日历后重新生成。</p>';
@@ -157,6 +184,7 @@ function showResearch(area,report){
       <div class="section-head"><h2>因子评价</h2><label class="calendar"><select id="factor" aria-label="评价因子"></select></label></div>
       <p class="muted">原判区间 ${esc(report.start_date)} 至 ${esc(report.end_date)} · 仅比较同版、同持有期的原入选等权样本</p>
       <div id="strategy-comparison"></div>
+      <div id="regime-view"></div>
       <div id="factor-view"></div>
       <details class="check"><summary>冻结的研究假设</summary>
         <p>收盘判定，下一交易日收盘模拟买入，买入当日不卖出。到期按收盘价模拟卖出。每个原信号和持有期单独统计，非组合实绩。</p>
@@ -212,6 +240,7 @@ function showResearch(area,report){
       const f=factors[factor.selectedIndex];
       if(event){studyChoice=report.id;labelChoice=selected;}
       if(studyChoice===report.id)factorChoice=f?key(f):null;
+      $("regime-view").innerHTML=f?regimeComparison(report.regimes,f):"";
       $("factor-view").innerHTML=f?factorReport(f):'<p class="muted">未留存可评价的因子证据。</p>';
     };
     factor.onchange();

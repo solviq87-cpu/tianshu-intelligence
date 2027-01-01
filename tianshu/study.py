@@ -188,9 +188,10 @@ def save_study(db, spec, grant, now, *, before_commit=None):
         # Training windows and stress comparisons do not hold the business writer lock.
         outcomes = evaluate_outcomes(runs, spec, now)
         _check(outcomes["signal_count"], "该用途和日期区间尚无可用原判信号")
-        candidates = []
-        evaluation = evaluate_factors(runs, outcomes, spec, candidates)
-        report = dict(spec=spec, authorization=grant, inputs=inputs, outcomes=outcomes, evaluation=evaluation)
+        candidates, regimes = [], []
+        evaluation = evaluate_factors(runs, outcomes, spec, candidates, regimes)
+        report = dict(spec=spec, authorization=grant, inputs=inputs, outcomes=outcomes, evaluation=evaluation,
+                      regimes=regimes)
         if candidates:
             report["candidates"] = candidates
         frozen, key = _canonical(report), _fingerprint(report)
@@ -244,9 +245,10 @@ def reproduce_study(con, report, recorded):
     outcomes = evaluate_outcomes(runs, spec, now)
     legacy = "window_basis" not in report["evaluation"]
     candidates = []
+    regimes = [] if "regimes" in report else None
     _check(outcomes == report["outcomes"]
-           and evaluate_factors(runs, outcomes, spec, candidates, legacy_windows=legacy) == report["evaluation"]
-           and candidates == report.get("candidates", []),
+           and evaluate_factors(runs, outcomes, spec, candidates, regimes, legacy_windows=legacy) == report["evaluation"]
+           and candidates == report.get("candidates", []) and regimes == report.get("regimes"),
            "后验或因子窗口无法按当时输入复现，禁止提交审批")
 
 
@@ -339,7 +341,7 @@ def public_studies(db, now, demo, report_id=None):
                         end_date=spec["end_date"])
         if conflicting_report(report):
             return dict(identity, calendar_conflict=True)
-        return dict(identity, **({"candidates": report["candidates"]} if "candidates" in report else {}),
+        return dict(identity, **{k: report[k] for k in ("candidates", "regimes") if k in report},
                     settings=spec["evaluation"], changes=_changes(con, row, report),
                     costs={k: str(v) if v is not None else None for k, v in spec["costs"].items()},
                     outcomes=report["outcomes"], evaluation=report["evaluation"])

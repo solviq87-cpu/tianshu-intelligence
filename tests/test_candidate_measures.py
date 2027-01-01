@@ -46,6 +46,12 @@ class CandidateTests(TestCase):
             frozen, at = con.execute("SELECT frozen,recorded_at FROM study_reports").fetchone()
             report = json.loads(frozen)
             reproduce_study(con, report, at)
+            regimes = report.pop("regimes")
+            reproduce_study(con, report, at)  # Legacy reports remain readable.
+            report["regimes"] = []
+            with self.assertRaises(ValueError):
+                reproduce_study(con, report, at)
+            report["regimes"] = regimes
             report["candidates"].clear()
             with self.assertRaises(ValueError):
                 reproduce_study(con, report, at)
@@ -53,6 +59,9 @@ class CandidateTests(TestCase):
             pool = json.loads(self.request(port, "/api/pools?signal={signal_id}&snapshot={snapshot_id}".format(**row)))
             report = json.loads(self.request(port, "/api/studies?report="+key))
         self.assertEqual(len(pool["pools"]), 22)
+        group, = [g for g in report["regimes"][0]["groups"] if g["total"]]
+        self.assertEqual(group["name"], run["regime"]["regime"] or "缺证")
+        self.assertEqual(group["total"], 1)
         values = pool["rows"][0]["candidate_values"]
         self.assertEqual((len(values), len(pool["candidate_market"])), (8, 5))
         all_items = values + pool["candidate_market"]
