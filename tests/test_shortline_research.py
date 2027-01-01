@@ -38,6 +38,8 @@ def morning():
 
 class Research(TestCase):
     setUp = workbench.WorkbenchTests.setUp
+    cli = workbench.WorkbenchTests.cli
+    ingest = workbench.WorkbenchTests.ingest
     request = workbench.WorkbenchTests.request
     serve = workbench.WorkbenchTests.serve
 
@@ -232,3 +234,125 @@ class Research(TestCase):
         self.assertIn("溢价修复", _cohorts(day, prior)[0])
         self.assertFalse(_cohorts(day, prior | dict(premium=None)))
         self.assertFalse(_cohorts(day, prior | dict(premium=F("-0.009"))))
+
+    def test_match_and_fifteen_minute_confirmation_at_api(self):
+        data, ref, grant = record()
+        stock, = data["evidence"]
+        stock["bar"]["payload"]["open"] = 9
+        stock["pattern_inputs"] = stock_packet(stock, sector=stock["sector"], values=dict(auction_price=9))
+        tape = morning()
+        tape[14]["close"] = 11
+        stock["minutes"] = stock_packet(stock, currency="CNY", volume_unit="share",
+            price_basis="unadjusted", trade_status="traded", bars=tape)
+        for i in [*range(28), 30]:
+            end = "15:00" if i == 30 else f"14:{30+i}"
+            tape.append(dict(end=DAY+"T"+end+":00+08:00", open=10, high=10, low=9, close=10, amount=100, volume=10))
+        self.ingest(data, ref, grant)
+        with self.serve(self.db) as port:
+            batch, = json.loads(self.request(port))
+            row, = batch["rows"]
+            path = "/api/pools?signal="+row["signal_id"]+"&snapshot="+row["snapshot_id"]
+            pool = json.loads(self.request(port, path))
+            facts = values(pool["rows"][0]["short_research"]["facts"])
+            self.assertTrue(facts["36:3+29:2"])
+            self.assertFalse(facts["36:0"])
+            self.assertFalse(facts["9:2+3:2"])
+            self.assertFalse(facts["66:0+1"])
+            self.assertEqual(len(pool["pools"]), 22)
+
+    def test_full_sector_matched_openings_only(self):
+        from tianshu.shortline_research import auction_evidence, _opening
+        rows, proof = [], {}
+        for i in range(5):
+            price = 103 if i < 3 else 100
+            rows.append(dict(entity_id=i, sector="甲", bar=dict(open=price), prior=100))
+            proof[i] = dict(pattern_inputs=dict(source="合成", payload=dict(
+                upstream="甲源", values=dict(auction_price=price))))
+        industries = {"甲": ((0, 5), None)}
+        def result():
+            return values(_opening(rows[0], *auction_evidence(rows, proof, {}, industries)))
+        self.assertTrue(result()["36:4"])
+        self.assertTrue(result()["36:0"])
+        self.assertIsNone(result()["36:3+29:2"])
+        proof[4]["pattern_inputs"]["payload"]["upstream"] = "乙源"
+        self.assertNotIn("36:4", result())
+        del proof[0]["pattern_inputs"]
+        self.assertEqual(result(), {})
+
+    def test_tail_requires_closed_minute_chain(self):
+        from tianshu.shortline_research import _closing
+        tape = [dict(end=DAY+f"T14:{i}:00+08:00", close=99) for i in range(30, 60)]
+        tape.append(dict(end=DAY+"T15:00:00+08:00", close=103))
+        row = dict(price=103, turnover="0.5", bar=dict(high=110, low=90), minutes=dict(bars=tape))
+        actual = values(_closing(row))
+        self.assertTrue(actual["9:2+3:2"])
+        self.assertFalse(actual["66:0+1"])
+        del tape[-3:-1]
+        self.assertTrue(values(_closing(row))["9:2+3:2"])
+        del tape[10]
+        self.assertIsNone(values(_closing(row))["9:2+3:2"])
+
+    def test_three_dated_funds_never_replace_a_score(self):
+        days = [_previous(_previous(DAY)), _previous(DAY), DAY]
+        for name, sequence in (("negative", [-7, 0, 5]), ("positive", [-3, 0, 5]),
+                               ("missing", [None, 0, 5]), ("switched", [-3, 0, 5])):
+            db = self.directory/(name+".sqlite")
+            for day, amount in zip(days, sequence):
+                data, ref, grant = record(day)
+                stock, = data["evidence"]
+                del stock["factors"]["fundFlowScore"]
+                if amount is not None:
+                    packet = stock_packet(stock, sector=stock["sector"], values=dict(main_inflow_cny=amount))
+                    if day == days[0] and name == "switched":
+                        packet["payload"]["upstream"] = "unit-primary"
+                    stock["pattern_inputs"] = packet
+                run = analyze(data, ref, NOW, grant, db=db)
+                save(db, run, NOW)
+            row, = run["rows"]
+            result = public_pools(db, NOW, False, row["signal_id"], row["snapshot_id"])
+            facts = values(result["rows"][0]["short_research"]["facts"])
+            self.assertIs(facts.get("ZJ-04"), {"positive": True, "negative": False}.get(name))
+            self.assertEqual(row["status"], "observe")
+            self.assertIn("资金强度缺证", str(row["partial_rules"]))
+
+    def test_missing_independent_scores_remain_unknown(self):
+        fields = ("trendScore relativeStrengthScore maAlignmentScore positionScore fundFlowScore "
+                  "riskScore oversoldScore reversalScore").split()
+        for scope, names in (("stock", fields), ("market", (
+                "indexTrendScore", "marketVolumeScore", "riskScore", "volatilityScore", "sentimentScore"))):
+            for field in names:
+                with self.subTest(scope=scope, field=field):
+                    data, ref, grant = record()
+                    packet = data["market"]["scores"] if scope == "market" else data["evidence"][0]["factors"]
+                    del packet[field]
+                    run = analyze(data, ref, NOW, grant)
+                    row, = run["rows"]
+                    self.assertEqual(row["status"], "observe")
+                    if scope == "market":
+                        self.assertEqual(len(run["regime"]["missing"]), 1)
+                    else:
+                        self.assertIn("缺证", str(row["partial_rules"]))
+
+    def test_large_orders_use_their_own_bucket(self):
+        from tianshu.shortline_research import _money
+        data, ref, grant = record()
+        stock, = data["evidence"]
+        key = stock["entity_id"]
+        data["observations"][0]["payload"]["reference_close_cny"] = ref["reference_closes"][key] = 9
+        data["market"]["breadth"]["payload"].update(qualified_flat=0, qualified_up=1)
+        bar = stock["bar"]["payload"]
+        bar.update(upper_limit=11, lower_limit=8)
+        del bar["limit_pct"]
+        stock["wash"] = stock_packet(stock, sector=stock["sector"], sector_hot=False, negative_news=False,
+            market_mean_pct=3, main_pct=1, main_net_cny=100_000, big_net_cny=-100_000, super_net_cny=200_000,
+            flow_history=[])
+        run = analyze(data, ref, NOW, grant)
+        save(self.db, run, NOW)
+        row, = run["rows"]
+        result = public_pools(self.db, NOW, False, row["signal_id"], row["snapshot_id"])
+        facts = values(result["rows"][0]["short_research"]["facts"])
+        self.assertTrue(facts["ZJ-03"])
+        self.assertNotIn("ZJ-04", facts)
+        conflicting = dict(wash=stock["wash"]["payload"])
+        self.assertIsNone(values(_money(row, [], conflicting, None, [dict(big_net_cny=20)]))["ZJ-03"])
+        self.assertIsNone(values(_money(row, [], {}, None, [dict(big_net_cny=0)]))["ZJ-03"])
