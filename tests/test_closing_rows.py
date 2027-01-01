@@ -602,6 +602,11 @@ class CloseWireTests(TestCase):
         row, = view["rows"]
         self.assertEqual((row["turnover"], row["status"]), ("2.00", "observe"))
         self.assertEqual(row["measurements"]["main_inflow_cny"]["value"], "-100000.00")
+        from tianshu.pool_archive import public_pools
+        pool = public_pools(self.db, self.at, False, row["signal_id"], row["snapshot_id"])
+        flow, = [v for v in pool["rows"][0]["candidate_values"] if v["key"] == "flow"]
+        self.assertTrue(flow["version"].endswith("-tdx"))
+        self.assertAlmostEqual(float(flow["value"]), -10000000/float(run["rows"][0]["amount"]))
         self.assertIn("资金强度", "".join(row["reasons"]))
         self.assertNotIn(pub["payload"]["row_sha256"], json.dumps(view))
         self.assertEqual(verify_archive(self.db)["runs"], 1)
