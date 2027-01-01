@@ -1,6 +1,7 @@
 """Synthetic raw bars for the daily pool projections. No archived ranks or alerts."""
 
 from decimal import Decimal as D
+import json
 from unittest import TestCase
 
 from tianshu.daily_patterns import QuantRanks
@@ -63,6 +64,126 @@ def calculate():
 
 
 class DailyOrderTests(TestCase):
+    def test_trend_missing_volume_does_not_become_a_neutral_score(self):
+        row, bars, features = next(market())
+
+        def rules():
+            return {p["name"]: p for p in analyze_patterns(
+                row, bars, features, as_of=CUT, trade_date=DAY)}
+
+        complete = rules()
+        self.assertTrue(complete["趋势轨道"]["hit"])
+        for value in (None, "absent"):
+            with self.subTest(value=value):
+                original = bars[-10].pop("volume", None)
+                if value is None:
+                    bars[-10]["volume"] = None
+                missing = rules()
+                trend = missing["趋势轨道"]
+                self.assertIsNone(trend["hit"])
+                self.assertIn("缺近 20 日成交量", "、".join(trend["reasons"]))
+                self.assertNotIn("trend_score", trend)
+                self.assertNotIn("volume_points", trend)
+                self.assertEqual(missing["稳态上行"], complete["稳态上行"])
+                self.assertEqual(row["status"], "eligible")
+                bars[-10]["volume"] = original
+        self.assertEqual(rules(), complete)
+
+    def test_trend_volume_window_and_numeric_semantics(self):
+        for offset in (-1, -20, -21):
+            for value in (None, 0, "0"):
+                row, bars, features = next(market())
+                bars[offset]["volume"] = value
+                patterns = analyze_patterns(row, bars, features, as_of=CUT, trade_date=DAY)
+                # Exercise the same JSON null/number representation as the archive.
+                restored = json.loads(json.dumps(patterns, allow_nan=False))
+                trend = next(p for p in restored if p["name"] == "趋势轨道")
+                with self.subTest(offset=offset, value=value):
+                    if value is None and offset >= -20:
+                        self.assertIsNone(trend["hit"])
+                        self.assertNotIn("trend_score", trend)
+                    else:
+                        self.assertTrue(trend["hit"])
+                        self.assertIsInstance(trend["volume_points"], int)
+                    run = dict(mode="synthetic", trade_date=DAY, batch_id="audit", as_of=CUT,
+                               rows=[row | {"patterns": restored}])
+                    pool = next(p for p in project_pools(run) if p["name"] == "趋势轨道")
+                    self.assertEqual(bool(pool["members"]), trend["hit"] is True)
+        for value in ("bad", "NaN", "Infinity", "-Infinity", D("NaN"), D("Infinity"), True, 1.5):
+            row, bars, features = next(market())
+            bars[-10]["volume"] = value
+            with self.subTest(invalid=repr(value)), self.assertRaises(ValueError):
+                analyze_patterns(row, bars, features, as_of=CUT, trade_date=DAY)
+
+    def test_trend_zero_volume_ratio_requires_a_positive_mean(self):
+        row, bars, features = next(market())
+
+        def rules():
+            return {p["name"]: p for p in analyze_patterns(
+                row, bars, features, as_of=CUT, trade_date=DAY)}
+
+        complete = rules()
+        bars[-1]["volume"] = 0
+        current_zero = rules()["趋势轨道"]
+        self.assertTrue(current_zero["hit"])
+        # A measured zero divided by a positive mean is zero. The existing
+        # rising-MA, ratio < 0.9 predicate awards four points.
+        self.assertEqual(current_zero["volume_points"], 4)
+        for bar in bars[-20:]:
+            bar["volume"] = 0
+        all_zero = rules()
+        trend = all_zero["趋势轨道"]
+        self.assertIsNone(trend["hit"])
+        self.assertIn("量比未定义", "、".join(trend["reasons"]))
+        self.assertNotIn("volume_points", trend)
+        self.assertNotIn("trend_score", trend)
+        self.assertEqual(all_zero["稳态上行"], complete["稳态上行"])
+        # This mean includes today: nineteen zeroes plus a positive current
+        # observation still has a defined ratio and must remain calculable.
+        bars[-1]["volume"] = 1
+        positive_mean = rules()["趋势轨道"]
+        self.assertTrue(positive_mean["hit"])
+        self.assertEqual(positive_mean["volume_points"], 6)
+
+    def test_negative_volume_is_rejected_even_with_incomplete_prices(self):
+        for offsets in ((-1,), (-10,), tuple(range(-20, 0))):
+            for missing in (None, "open", "high", "low", "close"):
+                row, bars, features = next(market())
+                for offset in offsets:
+                    bars[offset]["volume"] = -100_000_000
+                    if missing:
+                        bars[offset].pop(missing)
+                for lots in ((), (bars[offsets[0]]["trade_date"],)):
+                    with self.subTest(offsets=offsets, missing=missing, lots=lots):
+                        with self.assertRaisesRegex(ValueError, "规则窗口价量不符"):
+                            analyze_patterns(row, bars, features, as_of=CUT, trade_date=DAY, lot_dates=lots)
+        # Incomplete, nonnegative observations remain an ordinary evidence gap.
+        for value in (0, None):
+            row, bars, features = next(market())
+            bars[-10].update(close=None, volume=value)
+            trend = next(p for p in analyze_patterns(row, bars, features, as_of=CUT, trade_date=DAY)
+                         if p["name"] == "趋势轨道")
+            self.assertIsNone(trend["hit"])
+
+    def test_daily_pipeline_and_exchange_inputs_reject_negative_volume(self):
+        from tests.test_market import market_fixture
+        from tests.test_workbench import AS_OF, exchange_fixture
+        from tianshu.pipeline import analyze
+        data, ref, permit = market_fixture()
+        data["evidence"][0]["bar"]["payload"]["volume"] = -1
+        with self.assertRaises(ValueError):
+            analyze(data, ref, AS_OF, permit)
+        for source in ("SSE", "SZSE"):
+            data, ref, permit = exchange_fixture(source)
+            raw = data["observations"][0]["raw_close"]
+            if source == "SSE":
+                raw["snap"][5] = -1
+            else:
+                raw["data"]["volume"] = -1
+            from datetime import datetime
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                analyze(data, ref, datetime.fromisoformat(ref["as_of"]), permit)
+
     def test_raw_inputs_only_original_membership_ranking_and_adjustments(self):
         rows, pools = calculate()
 

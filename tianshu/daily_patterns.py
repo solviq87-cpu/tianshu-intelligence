@@ -73,12 +73,13 @@ def _bars(history, row, day, cutoff, *, lot_dates=()):
         item.update({k: _number(record.get(k)) for k in ("amount", "turnover", "volume")})
         if stamp in lot_dates and item["volume"] is None:
             item["_verified_lots"] = True
+        if any(item[k] is not None and item[k] < 0 for k in ("amount", "turnover", "volume")):
+            raise ValueError("规则窗口价量不符")
         if any(item[k] is None for k in ("open", "high", "low", "close")):
             # A missing bar invalidates preceding windows. Never skip the hole.
             bars.clear()
             continue
-        if (not item["low"] <= min(item["open"], item["close"]) <= max(item["open"], item["close"]) <= item["high"]
-                or any(item[k] is not None and item[k] < 0 for k in ("amount", "turnover", "volume"))):
+        if not item["low"] <= min(item["open"], item["close"]) <= max(item["open"], item["close"]) <= item["high"]:
             raise ValueError("规则窗口价量不符")
         item["trade_date"] = stamp
         item["action"] = record.get("action", "none")
@@ -407,7 +408,7 @@ def _trend_score(bars, channel, m5, m20, drawdown, small, steady):
                 break
         kd = change - 8 * (_one_decimal(k) >= 85)
     volume = 0
-    if _all(bars, 20, "volume") and bars[-1]["volume"]:
+    if _all(bars, 20, "volume") and _mean(bars[-20:], "volume") > 0:
         bar = bars[-1]
         ratio = bar["volume"] / _mean(bars[-20:], "volume")
         upper = 1 - max(price, bar["open"]) / bar["high"]
@@ -507,6 +508,10 @@ def _trends(row, bars, f, strong):
         trend = result("趋势轨道", None, "缺两日换手、主力净额或 60 根日线")
     elif pending:
         trend = result("趋势轨道", None, "缺强势通道证据或 V 反所需成交额")
+    elif not _all(bars, 20, "volume"):
+        trend = result("趋势轨道", None, "缺近 20 日成交量，无法核实量价评分")
+    elif _mean(bars[-20:], "volume") == 0:
+        trend = result("趋势轨道", None, "近 20 日均量为零，量比未定义，无法核实量价评分")
     else:
         medium = channel == "V反" or price > m20 and rising and drawdown <= 25
         trend = result("趋势轨道", bool(channel and enough and stable and medium and flow > 0),
