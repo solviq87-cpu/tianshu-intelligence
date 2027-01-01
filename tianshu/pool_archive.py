@@ -938,6 +938,14 @@ def _read(con, run_id, run, frozen, digest):
     return json.loads(frozen)
 
 
+def require_close_pools(con, run_id, run):
+    """A scheduled close always writes a pool batch, even with zero members."""
+    batch = _exists(con) and con.execute(
+        "SELECT frozen,digest FROM pool_batches WHERE run_id=?", (run_id,)).fetchone()
+    _check(batch, "缺少本批收盘选股池留档")
+    _read(con, run_id, run, *batch)
+
+
 def check_pools(con, only=None):
     if _exists(con):
         for key, run, frozen, digest in con.execute(
