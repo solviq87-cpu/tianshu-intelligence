@@ -278,6 +278,9 @@ def _snapshot(run, instant, session, holds=None, *, con=None):
                          hits=[rule["name"] for rule in row["rules"] if rule["hit"] is True],
                          research=[("战法 · " if rule["group"] == "研究战法" else "") + rule["name"]
                                    for rule in row.get("patterns", []) if rule["hit"] is True],
+                         research_pending=[dict(name=rule["name"], group=rule["group"], reasons=list(rule["reasons"]),
+                                                **{k: rule[k] for k in ("risk_blocked", "observed_hit") if k in rule})
+                                           for rule in row.get("patterns", []) if rule["hit"] is None],
                          candidate=candidate, plan=plan, **facts))
     linkage["focus"] = sorted(_frozen_focus(dict(linkage=linkage, rows=rows)))
     sentiment = market.get("scores", {}).get("sentimentScore")

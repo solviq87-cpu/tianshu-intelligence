@@ -47,6 +47,50 @@ class ReviewTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.db = Path(folder.name) / "review.sqlite"
 
+    def test_missing_research_and_risk_survive_archive_and_public_views(self):
+        from tianshu.web import public_runs
+        data, ref, permit = fixture()
+        data["evidence"][0].pop("sector_risk")
+        run = analyze(data, ref, AS_OF, permit)
+        save(self.db, run, AS_OF)
+        review, = public_reviews(self.db, AS_OF, False)
+        row, = review["rows"]
+        pending = next(p for p in row["research_pending"] if p["name"] == "趋势轨道")
+        self.assertTrue(pending["reasons"])
+        self.assertNotIn("趋势轨道", row["research"])
+        self.assertFalse(row["candidate"])
+        self.assertEqual(review["coverage"]["risks_missing"], 1)
+        public, = public_runs(self.db, AS_OF, False)
+        self.assertEqual(row["risk"], public["rows"][0]["risk"])
+        self.assertNotEqual(next(s for k, s, _ in row["risk"] if k == "板块"), "clear")
+        self.assertEqual(public_reviews(self.db, AS_OF, False), [review])
+
+    def test_research_veto_metadata_survives_freeze_without_becoming_a_hit(self):
+        from tianshu.pool_archive import public_pools
+        from tianshu.web import public_runs
+        data, ref, permit = fixture()
+        data["market"]["risk"].update(blocked=True, reason="合成硬风险")
+        run = analyze(data, ref, AS_OF, permit)
+        save(self.db, run, AS_OF)
+        report, = public_reviews(self.db, AS_OF, False)
+        row, = report["rows"]
+        original, = run["rows"]
+        pools = public_pools(self.db, AS_OF, False, original["signal_id"], original["snapshot_id"])
+        detail, = pools["rows"]
+        vetoes = [p for p in detail["patterns"] if p.get("risk_blocked")]
+        self.assertTrue(vetoes)
+        for fact in vetoes:
+            frozen = next(p for p in row["research_pending"]
+                          if (p["group"], p["name"]) == (fact["group"], fact["name"]))
+            self.assertTrue(frozen["risk_blocked"])
+            self.assertIs(frozen["observed_hit"], fact["observed_hit"])
+            self.assertEqual(frozen["reasons"], fact["reasons"])
+            self.assertNotIn("战法 · " + fact["name"], row["research"])
+        public, = public_runs(self.db, AS_OF, False)
+        self.assertEqual(public["rows"][0]["status"], "blocked")
+        self.assertFalse(row["candidate"])
+        self.assertTrue(row["research_pending"])
+
     def test_next_open_uses_its_own_official_reference_and_never_changes_the_plan(self):
         from tests.test_pool_input import record
         from tianshu.journal import _utc

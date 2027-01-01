@@ -1,5 +1,13 @@
 "use strict";
 let reviewSelection;
+function reviewRiskEvidence(risk){
+  return risk.map(([name,state,reason])=>`<p>${esc(name)} · ${
+    state==="block"?"拦截":state==="clear"?"通过":"资料不足"} · ${esc(reason)}</p>`).join("");
+}
+function reviewPendingResearch(row){
+  if(!Object.hasOwn(row,"research_pending"))return '<p class="muted">原留档未记录研究缺证明细。</p>';
+  return row.research_pending.map(p=>`<p class="${p.risk_blocked?"warning":"muted"}">${p.risk_blocked?"研究风险拦截":"研究缺证"} · ${esc(p.group)} · ${esc(p.name)} · ${esc(p.reasons.join(" · "))}</p>`).join("");
+}
 function followPrice(hit){
   const p=hit.after;
   if(!p)return '<small>首次时点或同口径量价待核，未作后验。</small>';
@@ -134,7 +142,8 @@ function renderReview(area,reviews){
           ${t.hits.length?"<p>原日线命中 · "+esc(t.hits.join("、"))+"</p>":""}
           ${t.trend_watch?"<p>次日趋势观察 · "+esc(t.trend_watch.pools.join("、"))+"，待核次日名册及风险，仅用重点余量。</p>":""}
           ${t.research.length?"<p>独立研究 · "+esc([...new Set(t.research)].join("、"))+"</p>":""}
-          ${t.risk.map(([k,,why])=>`<p>${esc(k)} · ${esc(why)}</p>`).join("")}
+          ${reviewPendingResearch(t)}
+          ${reviewRiskEvidence(t.risk)}
         </details></article>`).join("")}</section>`;
     $("review-content").onclick=e=>{
       const b=e.target.closest("[data-review-stock]");
