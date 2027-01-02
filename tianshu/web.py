@@ -419,6 +419,12 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
                 attach(historical_market, research, config["market_receipts"]["scan"], windows)
             except errors + (StopIteration,):
                 historical_market["scan_error"] = True
+        if historical_market and (windows or research):
+            try:
+                from .history_scan import attach_legacy_conditions
+                attach_legacy_conditions(historical_market, research or {}, windows)
+            except errors:
+                historical_market["legacy_error"] = True
         if historical_market and historical_market.get("mood"):
             try:
                 from .market_mood import recap

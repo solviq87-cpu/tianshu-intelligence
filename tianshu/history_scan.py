@@ -104,3 +104,50 @@ def build(path, target):
     with _private_file(Path(target), raw):
         pass
     return sha256(raw).hexdigest()
+
+
+def attach_legacy_conditions(market, research, windows):
+    """Index the very same historical clauses shown on the detail page, never pool hits."""
+    from .history_local import _RECORD
+    from .history_technical import archived_components
+    index = {}
+    for entry in research.get("rows", []):
+        code = entry["entity"][-6:]+"."+entry["entity"][:2]
+        if code in index or code in windows:
+            raise ValueError("历史分项重复证券")
+        index[code] = entry
+    stats, links = {}, []
+    for row in market["rows"]:
+        code = row["code"]
+        if code in windows:
+            raw, original, *_ = windows[code]
+            data = list(_RECORD.iter_unpack(raw[-21*_RECORD.size:]))
+            if not data or original["code"] != code or str(data[-1][0]) != market["day"].replace("-", ""):
+                continue
+            points = [dict(open=o, high=h, low=low, close=c, volume=vol)
+                      for _, o, h, low, c, _, vol, _ in data]
+            # All indexed clauses are invariant to common price scaling (fen vs yuan).
+            # Fraction inputs avoid intermediate float rounding. Detail notes use yuan.
+            extra = original.get("extra")
+        elif code in index:
+            points = index[code]["points"][-21:]
+            if not points or points[-1]["time"] != market["day"]:
+                continue
+            extra = index[code].get("extra")
+        else:
+            continue
+        matched = []
+        for fact in archived_components(points, (extra or {}).get("turnover_pct")):
+            key = fact["key"]
+            if ":" not in key or type(fact["result"]) is not bool:
+                continue
+            name = ("箱体震荡 · " if key.startswith("28:") else "")+fact["name"]
+            item = stats.setdefault(key, dict(name=name, known=0, hits=0))
+            item["known"] += 1
+            if fact["result"]:
+                item["hits"] += 1
+                matched.append(key)
+        links.append((row, matched))
+    for row, matched in links:
+        row["legacy_checks"] = matched
+    market["legacy_conditions"] = stats
