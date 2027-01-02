@@ -344,24 +344,34 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
         raise ValueError("请先在本机终端为此私有库执行 owner init，新建本人身份")
     if required_bytes is not None:
         capacity(db, required_bytes)
-    research = None
+    research = historical_market = None
     if research_spec is not None and not demo:
         from .history_research import projection
-        try:
-            research = projection(research_spec)
-        except (ValueError, OSError, KeyError, IndexError, TypeError, ArithmeticError, AttributeError):
-            research = {"error": True}
-            print("历史研究清单或原件未通过核对，其他工作台功能仍可用。", flush=True)
-    historical_market = None
-    if research_spec is not None and not demo:
         from .collection_state import decode, private_read
         from .history_market import market_config, snapshot
+        errors = (ValueError, OSError, KeyError, IndexError, TypeError, ArithmeticError, AttributeError)
+        config = None
         try:
-            config = market_config(decode(private_read(research_spec)), research)
-            if config:
-                historical_market = json.loads(json.dumps(snapshot(config), default=str, allow_nan=False))
-        except (ValueError, OSError, KeyError, IndexError, TypeError, ArithmeticError, AttributeError):
+            config = decode(private_read(research_spec))
+            if config.get("market_receipts"):
+                historical_market = snapshot(config["market_receipts"])
+        except errors:
             historical_market = {"error": True}
+        try:
+            research = projection(research_spec, market=historical_market)
+        except errors:
+            research = {"error": True}
+            print("历史研究清单或原件未通过核对，其他工作台功能仍可用。", flush=True)
+        try:
+            if historical_market is None and config and config.get("market_pages"):
+                legacy = market_config(config, research)
+                if legacy:
+                    historical_market = snapshot(legacy)
+            if historical_market:
+                historical_market = json.loads(json.dumps(historical_market, default=str, allow_nan=False))
+        except errors:
+            historical_market = {"error": True}
+        if historical_market and historical_market.get("error"):
             print("历史市场回执未通过核对，其余研究和正式记录仍可用。", flush=True)
     view = handler(db, demo, required_bytes, research=research, historical_market=historical_market)
     with service(db), ThreadingHTTPServer((host, port), view) as server:

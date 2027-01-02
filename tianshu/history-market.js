@@ -4,6 +4,16 @@ let receiptData;
 const researchWatch=new Set();
 const receiptMoney=n=>n==null?"缺证":Number(n).toLocaleString("zh-CN",{maximumFractionDigits:2});
 const receiptPrice=n=>n==null?"缺证":price(n);
+function indexTrace(series){
+  if(!series?.length)return "";
+  const values=series.map(v=>v[1]==null?NaN:Number(v[1]));
+  if(values.length<2||!values.every(n=>Number.isFinite(n)&&n>0))return "<p>收盘序列不足</p>";
+  const lo=Math.min(...values),hi=Math.max(...values);
+  const points=values.map((n,i)=>[200*i/(values.length-1),hi===lo?20:37-34*(n-lo)/(hi-lo)].join(",")).join(" ");
+  return `<svg class="index-trace" viewBox="0 0 200 40" role="img" aria-label="历史收盘走势">
+    <polyline fill="none" stroke="currentColor" stroke-width="1.5" points="${points}"/></svg>
+    <small>${esc(series[0][0])} 起 · ${series.length} 个收盘点 · 独立纵轴</small>`;
+}
 async function receiptPanel(page){
   const host=$("receipt-panel");
   host.replaceChildren();
@@ -70,8 +80,8 @@ function renderReceipts(box,page,m,studies,batch){
     industries.get(r.industry).push(r);
   }
   const index=m.indexes.map(i=>`<article><strong>${esc(i.name)}</strong> · ${esc(i.code)}
-    <h2>${receiptPrice(i.close)} 点</h2><b>${i.pct==null?"缺前次收盘":esc(i.change)+" 点（"+esc(i.pct)+"%）"}</b>
-    <p>量 ${receiptMoney(i.volume_shares)} 股 · 额 ${receiptMoney(i.amount_cny==null?null:Number(i.amount_cny)/1e8)} 亿元</p>
+    <h2>${esc(i.close)} 点</h2><b>${i.pct==null?"缺前次收盘":esc(i.change)+" 点（"+esc(i.pct)+"%）"}</b>
+    ${indexTrace(i.series)}<p>量 ${receiptMoney(i.volume_shares)} 股 · 额 ${receiptMoney(i.amount_cny==null?null:Number(i.amount_cny)/1e8)} 亿元</p>
     <small>前次 ${esc(i.prior_day||"待核")} · 源时 ${i.source_time?esc(stamp(i.source_time)):"缺证"} · 实收 ${esc(stamp(i.received))}（北京）</small></article>`).join("");
   const summary=`<div class="section-head"><h2>市场数据 · ${esc(m.day)}</h2><b>历史观察 · 非实时</b></div>
     ${index?`<p>同花顺扶摇 · 指数日线，涨跌对比前次收盘</p><div class="index-grid">${index}</div>`:

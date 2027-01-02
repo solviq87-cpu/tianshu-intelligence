@@ -96,7 +96,7 @@ def analyze(items, day, peer=None):
                 metrics=metrics, review=review, closes=[str(x["close_cny_unadjusted"]) for x in items])
 
 
-def build(spec, now, *, charts=False):
+def build(spec, now, *, charts=False, market=None):
     groups = defaultdict(dict)
     sources = []
     for info, path in spec["receipts"]:
@@ -110,6 +110,26 @@ def build(spec, now, *, charts=False):
             group[x["trade_date"]] = x
     day = max(d for g in groups.values() for d in g)
     peers = {}
+    shanghai = None
+    if market and market.get("day") == day:
+        from decimal import Decimal
+        for index in market["indexes"]:
+            if index["code"] == "000001.SH":
+                shanghai = index["series"]
+                sources.append(dict(source="扶摇上证指数", received=index["received"], sha256=index["digest"]))
+        if not spec.get("tdx"):
+            used = set()
+            for r in market["rows"]:
+                code = r["code"]
+                key = code[-2:]+":stock:"+code[:6]
+                if key not in groups or r["state"] != "有成交记录":
+                    continue
+                peers[key] = dict(open_cny=Decimal(r["opening"]), high_cny=Decimal(r["high"]),
+                                  low_cny=Decimal(r["low"]), close_cny_unadjusted=Decimal(r["close"]),
+                                  auction_shares=r["shares"], auction_wan=Decimal(r["wan"]))
+                used.add(r["page"])
+            for page in sorted(used):
+                sources.append(dict(source=f"通达信行情页 {page}", received=None, sha256=market["pages"][page-1]))
     for path in spec.get("tdx", []):
         raw = private_read(path)
         source = dict(source="通达信 TQ", received=None, sha256=sha256(raw).hexdigest())
@@ -140,10 +160,10 @@ def build(spec, now, *, charts=False):
             group = groups[row["entity"]]
             items = [group[d] for d in sorted(group)]
             row["points"] = chart_points(items)
-            row["study"] = study_fields(items)
+            row["study"] = study_fields(items, shanghai)
             row["pool_checks"] = components(items)
             for i, review in enumerate(row["review"], len(items)-len(row["review"])-1):
-                review["study"] = study_fields(items[:i+1])
+                review["study"] = study_fields(items[:i+1], shanghai)
         from .pools import research_pool_requirements
         from .research_rules import missing_extensions
         result["pool_requirements"] = research_pool_requirements()
@@ -152,7 +172,7 @@ def build(spec, now, *, charts=False):
     return result
 
 
-def study_fields(items):
+def study_fields(items, shanghai=None):
     from .research_rules import current_observations
     from .strategy import research_components
     bars = []
@@ -162,9 +182,9 @@ def study_fields(items):
         if None in bar.values():
             bars.clear()
             continue
-        bar.update(volume=x["volume_shares"], amount=x["amount_cny"])
+        bar.update(volume=x["volume_shares"], amount=x["amount_cny"], trade_date=x["trade_date"])
         bars.append(bar)
-    rules, plays = current_observations(bars, items[-1]["trade_date"])
+    rules, plays = current_observations(bars, items[-1]["trade_date"], shanghai=shanghai)
     return dict(rules=rules, plays=plays, families=research_components(bars))
 
 
@@ -196,8 +216,8 @@ def chart_points(items):
     return points
 
 
-def projection(spec):
-    result = build(decode(private_read(spec)), datetime.now(CHINA), charts=True)
+def projection(spec, *, market=None):
+    result = build(decode(private_read(spec)), datetime.now(CHINA), charts=True, market=market)
     for source in result["sources"]:
         source.pop("query", None)
     for row in result["rows"]:

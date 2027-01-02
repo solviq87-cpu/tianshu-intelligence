@@ -126,6 +126,8 @@ def index_rows(spec, day):
         prior = rows[-2]["close"] if len(rows)>1 else None
         if last["trade_date"] == day and last["close"] is not None:
             result.append(dict(name=_INDEXES[code], code=code, received=packet["received_time"],
+                               series=[[v["trade_date"], v["close"]] for v in rows],
+                               digest=content[1],
                                prior_day=rows[-2]["trade_date"] if prior else None,
                                change=str(last["close"]-prior) if prior else None,
                                pct=str(round((last["close"]/prior-1)*100, 2)) if prior else None,
