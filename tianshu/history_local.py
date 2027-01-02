@@ -129,7 +129,7 @@ def detail(window, market, research):
                   extra=extra, study=study_fields(items, series, extra), pool_checks=components(items, extra))
     from .history_features import diagnostics, followup
     from .research_validation import coverage, evidence
-    result["diagnostics"] = diagnostics(result["points"])
+    result["diagnostics"] = diagnostics(result["points"], (extra or {}).get("turnover_pct"))
     for point in result["points"]:
         point["source"] = "通达信本机日线"
     for i, review in enumerate(result["review"], len(items)-len(result["review"])-1):

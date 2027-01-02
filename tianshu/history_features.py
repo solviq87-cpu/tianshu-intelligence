@@ -102,7 +102,7 @@ def _bars(points):
     return bars
 
 
-def diagnostics(points):
+def diagnostics(points, turnover=None):
     bars = _bars(points)
     values = {}
     if bars:
@@ -116,7 +116,7 @@ def diagnostics(points):
             values.update({key+str(n): x for key, x in _rolling(bars, n).items()})
     from .history_technical import archived_components, extra, patterns
     return dict(version=VERSION, length=len(bars), comparisons=_comparisons(bars) | extra(bars) | patterns(bars),
-                components=archived_components(points),
+                components=archived_components(points, turnover),
                 values={k: v for k, v in values.items() if v is not None and isfinite(v)})
 
 

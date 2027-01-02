@@ -152,7 +152,7 @@ def patterns(bars):
         out["TA_CDLMORNINGSTAR"] = 100*int(long and gap and recovery)
     return out
 
-def archived_components(points):
+def archived_components(points, turnover=None):
     """Use existing predicates on observed prices only, outside signal decisions."""
     from fractions import Fraction
     from .shortline_research import _daily
@@ -168,4 +168,63 @@ def archived_components(points):
             bars.clear()
         else:
             bars.append(bar)
-    return list(_daily(bars))
+    return list(_daily(bars)) + list(legacy_daily(bars, turnover))
+
+
+def legacy_daily(bars, turnover=None):
+    """Observed clauses, v6 9afcee50 recognize.mjs lines 8–10,25,34–47,67–123.
+
+    Default thresholds only. Repeated conditions are one observation, even
+    where several templates cite them. Never synthesise a missing event.
+    """
+    from fractions import Fraction as F
+    from .shortline_research import _fact
+    from .daily_patterns import _fmt
+    from .strategy import observed_volume_ratio
+    if not bars:
+        return
+    current = bars[-1]
+    close = current["close"]
+    if turnover is not None:
+        rate = F(str(turnover))
+        yield _fact("1:2 6:2 13:3 17:2 23:4 42:2", "龙头、接力、次新、补涨及空间板 · 换手",
+                    2 <= rate <= 20, f"原默认区间 2% 至 20%，同日换手 {_fmt(rate)}%")
+    if len(bars)>=6:
+        ratio = observed_volume_ratio(bars)
+        if ratio is not None:
+            prev = bars[-2]["close"]
+            note = f"相对前五根均量 {_fmt(ratio)} 倍，较前一收盘 {_fmt(100*(close/prev-1))}%"
+            yield _fact("29:3", "超预期弱转强 · 放量", ratio >= F(13,10), note+"，门槛 1.3 倍")
+            yield _fact("2:2", "断板反包 · 量能修复",
+                        current["volume"]>bars[-2]["volume"] and ratio>=1, note+"，需超过昨日且不低于前五日均量，断板另核")
+            yield _fact("3:1", "龙头首阴 · 五日后放量收阴",
+                        all(b["close"]>=b["open"] for b in bars[-6:-1]) and close<current["open"] and ratio>=F(13,10),
+                        note+"，前五日均不收阴且当日放量至少 1.3 倍收阴")
+            yield _fact("5:4 33:2", "分歧低吸、赛道趋势低吸 · 缩量企稳",
+                        ratio<=F(3,4) and close>=current["open"] and close>=prev*F(99,100),
+                        note+"，量比不高于 0.75，收盘不低于开盘和前收的 99%")
+            yield _fact("22:1", "龙回头 · 回调缩量", ratio<=F(3,4) and close<prev,
+                        note+"，量比不高于 0.75 且收跌")
+            yield _fact("10:2", "弱转强 · 跌破后放量收红",
+                        current["low"]<prev<close and ratio>=F(13,10), note+"，最低低于前收、收高且量比至少 1.3")
+            yield _fact("48:3", "远端超跌反弹 · 放量启动",
+                        ratio>=F(3,2) and close>=prev*F(103,100), note+"，量比至少 1.5 且收涨至少 3%")
+    if len(bars)>=20:
+        avg = sum(b["close"] for b in bars[-20:])/20
+        yield _fact("33:1", "赛道趋势低吸 · 回踩均线",
+                    current["low"]<=avg*F(101,100) and close>=avg,
+                    f"20 日均价 {_fmt(avg)}，最低不高于均价的 101%，收盘不低于均价")
+    if len(bars)>=21:
+        past = bars[-21:-1]
+        width = 100*(max(b["high"] for b in past)/min(b["low"] for b in past)-1)
+        shrink = 4*sum(b["volume"] for b in past[-5:])/sum(b["volume"] for b in past)
+        draw = max(100*(1-b["low"]/max(x["high"] for x in past[:i+1])) for i,b in enumerate(past))
+        gain = 100*(close/past[0]["close"]-1)
+        yield _fact("25:4 41:2", "消息催化、公告套利 · 前期涨幅",
+                    gain<=15, f"较 20 根前变化 {_fmt(gain)}%，不高于 15%，消息另核")
+        yield _fact("15:1 28:0", "趋势突破、箱体震荡 · 平台范围",
+                    width<=12, f"前 20 日高低跨度 {_fmt(width)}%，不高于 12%")
+        yield _fact("15:4", "趋势突破 · 回撤", draw<=10,
+                    f"前 20 日逐日最高至当日低点最大回撤 {_fmt(draw)}%，不高于 10%")
+        yield _fact("4:0", "二波启动 · 平台缩量横盘", width<=12 and shrink<=F(4,5),
+                    f"前 20 日高低跨度 {_fmt(width)}%，前五日均量相对前 20 日 {_fmt(shrink)} 倍，上限 12% 和 0.8 倍")
