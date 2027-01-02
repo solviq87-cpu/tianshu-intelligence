@@ -64,3 +64,13 @@ class HistoricalResearchTests(TestCase):
         bars[-2]["volume_shares"] = None
         changed = study_fields(bars)
         self.assertIsNone(next(r["hit"] for r in changed["rules"] if r["name"] == "平台突破"))
+
+    def test_return_display_rounds_once_from_closes(self):
+        bars = history()[:3]
+        for bar, price in zip(bars, (107, 108, 107)):
+            bar.update(close_cny_unadjusted=price, source_time=None, received_time=None)
+        first, up, down = chart_points(bars)
+        self.assertIsNone(first["pct_display"])
+        self.assertEqual(up["pct_display"], "0.93")
+        self.assertEqual(down["pct"], -0.926)
+        self.assertEqual(down["pct_display"], "-0.93")

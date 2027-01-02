@@ -171,7 +171,7 @@ function laterOpening(open){
 function researchChange(p){
   if(p.change==null||p.pct==null)return "缺相邻收盘";
   const sign=Number(p.change)>0?"+":"";
-  return sign+Number(p.change).toFixed(2)+" 元（"+sign+Number(p.pct).toFixed(2)+"%）";
+  return sign+Number(p.change).toFixed(2)+" 元（"+sign+esc(p.pct_display)+"%）";
 }
 let studyPosition={};
 function renderHistoryResearch(area,data){
