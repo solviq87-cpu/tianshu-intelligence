@@ -113,7 +113,7 @@ function restoreBriefPage(){
   try{
     const saved=JSON.parse(sessionStorage.getItem(key));
     sessionStorage.removeItem(key);
-    if(saved?.until&&saved.until===accessState.expires_at&&performance.getEntriesByType("navigation")[0]?.type==="reload"&&
+    if(saved?.until&&saved.until===sessionView()&&performance.getEntriesByType("navigation")[0]?.type==="reload"&&
        Date.now()>=saved.at&&Date.now()-saved.at<60000&&Number.isSafeInteger(saved.start)&&saved.start>=0&&saved.start%15===0&&
        [saved.date,saved.category,saved.text].every(s=>typeof s==="string"&&s.length<=128)){
       section="events";briefQuery=saved;
@@ -123,7 +123,7 @@ function restoreBriefPage(){
     try{
       sessionStorage.removeItem(key);
       if(!exiting&&section==="events"&&accessState?.state==="paired"&&$("brief-day"))
-        sessionStorage.setItem(key,JSON.stringify({...briefQuery,at:Date.now(),until:accessState.expires_at}));
+        sessionStorage.setItem(key,JSON.stringify({...briefQuery,at:Date.now(),until:sessionView()}));
     }catch{}
   });
 }

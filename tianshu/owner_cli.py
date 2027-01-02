@@ -87,7 +87,7 @@ def owner_command(db, operation):
             return
         for i, d in enumerate(devices, 1):
             state = "已失效" if d["revoked"] else "待配对" if d["pending"] else "已配对"
-            print(i, d["device"], state, "截止", d["expires_at"])
+            print(i, d["device"], d.get("trust") or "普通设备", state, "凭证截至", d["expires_at"])
         if operation == "revoke":
             choice = input("输入要撤销的设备序号，留空取消　")
             if not choice:
@@ -100,6 +100,6 @@ def owner_command(db, operation):
         names = {"initialize": "新建身份", "verify_owner": "本人核验", "pairing_code": "生成配对码",
                  "pair": "配对", "revoke": "撤销", "devices": "查看设备", "recover": "恢复",
                  "authenticate": "访问", "challenge": "敏感操作核验", "consume_confirmation": "使用确认",
-                 "audit": "查看记录", "logout": "退出"}
+                 "audit": "查看记录", "logout": "退出", "renew_device": "可信设备续期"}
         for entry in owner.audit(db, password, now()):
             print(entry["at"], names.get(entry["operation"], "身份操作"), "成功" if entry["success"] else "失败")

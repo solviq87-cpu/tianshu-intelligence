@@ -221,7 +221,7 @@ function cycleBoard(root,source,historical){
   if(historical)try{
     const p=JSON.parse(sessionStorage.getItem(storeKey));
     const i=all.findIndex(x=>x.day===p?.day);
-    if(p&&i>=0&&p.generation===source.generation&&p.until===accessState.expires_at&&orders.includes(p.order)&&filters.includes(p.where)&&
+    if(p&&i>=0&&p.generation===source.generation&&p.until===sessionView()&&orders.includes(p.order)&&filters.includes(p.where)&&
        Number.isInteger(p.start)&&p.start>=0&&p.start<=100000&&p.start%15===0&&typeof p.query==="string"&&p.query.length<=32&&typeof p.group==="string"&&
        (["up","down","flat","risk"].includes(p.group)||/^(board|topic)\//.test(p.group))){
       cursor=i;span=i<all.length-20?all.length:20;({order,where,query,group,start}=p);
@@ -303,7 +303,7 @@ function cycleBoard(root,source,historical){
       if(historical){
         const q=new URLSearchParams({day:d.day,group,query,start});
         if(group.startsWith("topic/")){q.set("order",order);q.set("where",where)}
-        try{sessionStorage.setItem(storeKey,JSON.stringify({day:d.day,order,where,query,group,start,generation:source.generation,until:accessState.expires_at}))}catch{}
+        try{sessionStorage.setItem(storeKey,JSON.stringify({day:d.day,order,where,query,group,start,generation:source.generation,until:sessionView()}))}catch{}
         const res=await apiFetch("/api/history-cycle?"+q,{cache:"no-store",signal:r.signal});
         if(!res.ok)throw Error();
         const data=await res.json();

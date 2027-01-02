@@ -210,7 +210,7 @@ function poolCopyControl(host,batch,pool,members,records){
     try{
       const res=await apiFetch("/api/access",{cache:"no-store"});
       const info=res.ok&&await res.json();
-      if(!valid()||!paired(info)||info.expires_at!==accessState.expires_at||
+      if(!valid()||!paired(info)||sessionView(info)!==sessionView()||
          ["close","event","tape","notice"].some(k=>!info.heads||info.heads[k]!==heads[k]))throw Error();
     }catch{
       note.textContent=scope+" · 未复制，请刷新核对权限及最新批次";
