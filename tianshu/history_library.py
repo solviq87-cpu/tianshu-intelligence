@@ -1,0 +1,69 @@
+"""Publish consistent, pinned local history generations without changing source files."""
+from hashlib import sha256
+from threading import Lock
+
+from .collection_state import private_read
+from .history_local import _RECORD
+from .facts import _check
+
+
+def validate(old, new):
+    research, market, windows = new
+    before, prior, saved = old
+    if before and not before.get("error"):
+        _check(research and not research.get("error") and research["day"] >= before["day"], "研究回退")
+    if not prior or prior.get("error"):
+        return
+    _check(market and not market.get("error") and market["day"] >= prior["day"], "交易日回退")
+    stats = market["stats"]
+    _check(not any(v for source in (stats, market) for k, v in source.items() if k.endswith("_error"))
+           and not stats.get("failed") and not stats.get("failed_info")
+           and not market.get("local_history", {}).get("rejected"), "新批次未完整核对")
+    for key in ("indexes", "sectors", "scan", "mood", "local_history"):
+        _check(not prior.get(key) or market.get(key), "缺少既有数据分项")
+    _check(saved.keys() <= windows.keys(), "历史切片缺失")
+    if prior["day"] == market["day"]:
+        rows = {r["code"]: r for r in market["rows"]}
+        for r in prior["rows"]:
+            _check(r["code"] in rows and all(rows[r["code"]].get(k) == r[k]
+                   for k in ("opening", "high", "low", "close", "shares", "wan") if k in r), "同日原报冲突")
+    for code, (raw, *_) in saved.items():
+        current = windows[code][0]
+        if current == raw:
+            continue
+        bars = {bar[0]: bar for bar in _RECORD.iter_unpack(current)}
+        earlier = list(_RECORD.iter_unpack(raw))
+        _check(earlier[-1][0] in bars and all(bars[b[0]] == b for b in earlier if b[0] in bars),
+               "历史相邻窗口断档或原件冲突")
+
+
+class Library:
+    def __init__(self, path, build):
+        self.path, self.build = path, build
+        self.lock = Lock()
+        self.live = (None, None, {})
+        self.version = self.failed = None
+
+    def read(self):
+        with self.lock:
+            version = None
+            try:
+                version = sha256(private_read(self.path)).hexdigest()
+                if version == self.version:
+                    self.failed = None
+                    return self.live
+                _check(version != self.failed, "待重新发布")
+                result = self.build(self.path, self.live[2])
+                _check(sha256(private_read(self.path)).hexdigest() == version, "读取期间版本变化")
+                validate(self.live, result)
+                for data in result[:2]:
+                    if data is not None:
+                        data["generation"] = version
+                self.live, self.version, self.failed = result, version, None
+                return self.live
+            except (ValueError, OSError, TypeError, KeyError, ArithmeticError, IndexError, AttributeError, RecursionError):
+                self.failed = version
+                research, market, windows = self.live
+                def stale(value):
+                    return dict(value, stale=True) if value else {"error": True}
+                return stale(research), stale(market), windows

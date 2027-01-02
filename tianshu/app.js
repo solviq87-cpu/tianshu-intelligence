@@ -143,6 +143,9 @@ async function workspacePage(url,display,refresh=false,saved=null){
       if(!res.ok)throw Error();
       data=await res.json();
       if(request.signal.aborted)return;
+      if(receiptData&&data.generation&&data.generation!==(await receiptData)?.generation){
+        area.textContent="日线版本已更新，请刷新页面后重新打开。";return;
+      }
       studyPosition={...studyPosition,batch:data.batch,entity:data.rows[0].entity,window:0,query:""};
     }else if(url==="/api/history-research")data=await readHistorySample();
     else{

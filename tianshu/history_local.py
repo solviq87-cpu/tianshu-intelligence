@@ -65,7 +65,7 @@ def attach_status(market, entry):
     market["status_evidence"] = dict(counts=counts, received=at.isoformat(), sha256=entry[1])
 
 
-def attach_windows(market, entry, windows):
+def attach_windows(market, entry, windows, reuse=None):
     meta = pinned(entry)
     root = Path(entry[0]).parent / "bars"
     days = meta["days"]
@@ -80,7 +80,8 @@ def attach_windows(market, entry, windows):
             continue
         try:
             original, digest = meta["records"][code]
-            raw = private_read(root/(code+".day"))
+            old = (reuse or {}).get(code)
+            raw = old[0] if old and old[3] == digest else private_read(root/(code+".day"))
             _check(sha256(raw).hexdigest() == digest and re.fullmatch("[0-9a-f]{64}", original),
                    "历史切片摘要不符")
             summary = checked_window(raw, days, row)
@@ -93,9 +94,9 @@ def attach_windows(market, entry, windows):
                                    digest=entry[1], start=index["series"][0][0])
 
 
-def enrich(market, spec, windows):
-    for key, fn, args in (("daily_fields", attach_fields, ()), ("dated_status", attach_status, ()), ("local_days", attach_windows, (windows,)),
-                          ("short_days", attach_tails, (windows,)), ("prior_pages", attach_prior, ())):
+def enrich(market, spec, windows, reuse=None):
+    for key, fn, args in (("daily_fields", attach_fields, ()), ("dated_status", attach_status, ()), ("local_days", attach_windows, (windows, reuse)),
+                          ("short_days", attach_tails, (windows, reuse)), ("prior_pages", attach_prior, ())):
         if spec.get(key):
             try:
                 fn(market, spec[key], *args)
@@ -195,7 +196,7 @@ def attach_fields(market, entries):
     market["field_evidence"] = dict(counts=counts, pages=pages)
 
 
-def attach_tails(market, entry, windows):
+def attach_tails(market, entry, windows, reuse=None):
     records = pinned(entry)
     root = Path(entry[0]).parent/"tails"
     index = next((i for i in market["indexes"] if i["code"] == "000001.SH"), None)
@@ -210,7 +211,8 @@ def attach_tails(market, entry, windows):
             original, digest, n = records[code]
             _check(type(n) is int and 2 <= n < 103 and re.fullmatch("[0-9a-f]{64}", original),
                    "非连续末段")
-            raw = private_read(root/(code+".day"))
+            old = (reuse or {}).get(code)
+            raw = old[0] if old and old[3] == digest else private_read(root/(code+".day"))
             _check(sha256(raw).hexdigest() == digest, "末段摘要不符")
             summary = checked_window(raw, days[-n:], row, partial=True)
         except _ERRORS:
