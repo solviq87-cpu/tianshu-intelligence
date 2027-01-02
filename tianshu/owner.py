@@ -253,10 +253,16 @@ def pairing_code(db, password, device, now):
         return _issue(con, "pair", now, timedelta(minutes=5), context, device)
 
 
-def pair(db, code, now):
+def session_lifetime(trusted=False):
+    _require(type(trusted) is bool)
+    return timedelta(days=14) if trusted else timedelta(hours=12)
+
+
+def pair(db, code, now, *, trusted=False):
+    lifetime = session_lifetime(trusted)
     with _access(db, now, "pair") as (con, _, context):
         _, device, _, _ = _token(con, "pair", code, now, context)
-        return _issue(con, "session", now, timedelta(hours=12), context, device)
+        return _issue(con, "session", now, lifetime, context, device)
 
 
 def authenticate(db, session, now):

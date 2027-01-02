@@ -33,6 +33,8 @@
   <p>先在本人电脑终端为此资料库生成配对码。手机请核对电脑显示的 HTTPS 地址，证书出现警告请停止。配对码 5 分钟内有效，使用一次即失效。</p>
   <form id="pair-form" autocomplete="off">
     <label>一次性配对码<input required type="password" id="pair-code" minlength="43" maxlength="43" autocomplete="off" spellcheck="false"></label>
+    <label><input type="checkbox" id="pair-trusted"> 信任本人浏览器，保持登录 14 天</label>
+    <small>共用设备请勿勾选，默认 12 小时。退出、撤权或清除浏览器数据后需重新配对。请固定使用同一地址和浏览器。</small>
     <button id="pair-submit" class="access-action" type="submit">配对并进入</button>
   </form>
   <p class="muted">不要在这里输入本人口令或恢复码。</p>
