@@ -176,11 +176,21 @@ async function summarizeSession(batch){
   };
   if(!visible())return;
   try{
+    const elapsed=sessionRequestClock();
     const res=await apiFetch("/api/session",{signal:request.signal,cache:"no-store"});
     if(!res.ok)throw Error();
     const data=await res.json();
     if(!visible())return;
+    node.deskTape=data;
+    if(batch)deskClock($("receipt-clock"),data);
+    if($("receipt-clock"))paintDeskTape($("receipt-clock"),data);
     if(!data||data.unavailable){node.textContent=data?.unavailable||"等待盘中观测，尚无法核对异动。";return;}
+    if(node.sessionExpiry!=null)clearTimeout(node.sessionExpiry);
+    watchSessionExpiry(data,elapsed,()=>{
+      if(!visible()||node.deskTape!==data)return;
+      if($("receipt-clock"))paintDeskTape($("receipt-clock"),data);
+      node.textContent="已到复核时限，请查看盘中发现。";
+    },node);
     const separate=batch&&!sameSession(batch,data);
     const c=data.coverage;
     const moves=data.rows.filter(r=>r.events.some(e=>e.kind==="move"&&e.active));
@@ -201,7 +211,7 @@ async function summarizeSession(batch){
 function renderOverview(area,batch){
   const link=(key,text)=>`<button class="text-link" data-jump="${key}">${text} →</button>`;
   const heading=(name,key,more)=>`<div class="section-head"><h2>${name}</h2>${link(key,more)}</div>`;
-  const pulse=`<section class="panel desk">${heading("盘中观察","session","查看轨迹")}<div id="pulse" class="muted">读取本机观测…</div></section>`;
+  const pulse=`<section class="panel desk">${heading("盘中发现","session","查看轨迹")}${batch?'<div id="receipt-clock"></div>':""}<div id="pulse" class="muted">读取本机观测…</div></section>`;
   if(!batch){
     area.innerHTML=pulse;
     area.querySelector("[data-jump]").onclick=()=>navigate("session");

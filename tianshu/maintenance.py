@@ -20,6 +20,14 @@ def timings(db, samples, *, demo=False):
         print("原批次已保存，本次本机耗时未能另行记录。", file=sys.stderr)
 
 
+def refresh_status(db, now, demo):
+    """Clock display must not re-analyse the current session or scan archives."""
+    from .facts import _scheduled_closure
+    from tools.verify_daily import CHINA
+    return dict(closed_day=_scheduled_closure(now.astimezone(CHINA).date()),
+                schedule=None if demo else schedule_status(Path(db)))
+
+
 def status(db, now, demo, required_bytes=None):
     session = public_session(db, now, demo)
     report = operations_status(db, demo=demo, session=session, required_bytes=required_bytes)

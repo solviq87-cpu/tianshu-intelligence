@@ -1,5 +1,5 @@
 "use strict";
-let receiptReturn,receiptData, savingWatch=Promise.resolve();
+let deskJump,receiptReturn,receiptData, savingWatch=Promise.resolve();
 async function readResearchWatch(){
   await savingWatch;
   const res=await apiFetch("/api/research-watch",{cache:"no-store"});
@@ -42,7 +42,7 @@ async function receiptPanel(page){
     if(page==="learning"){
       if(!studies.length)return;
       renderHistoryOutcomes(box,studies,sample.day,m?.scan);
-    }else renderReceipts(box,page,m,studies,sample?.batch,prefs);
+    }else renderReceipts(box,page,m,studies,sample?.batch,prefs,sample);
     host.hidden=false;
   }catch{
     receiptData=null;
@@ -92,7 +92,7 @@ function renderHistoryOutcomes(box,rows,day,scan){
     <p>选股池只核对单项条件，重叠条件分别列示，不能据此认定正式入池。</p>
     ${table("conditions","选股池分项回看")}`;
 }
-function renderReceipts(box,page,m,studies,batch,prefs){
+function renderReceipts(box,page,m,studies,batch,prefs,sample){
   const researchWatch=new Set(prefs?.codes||[]);
   const s=m.stats, usable=r=>r.state==="有成交记录";
   const universe=m.rows, valid=universe.filter(usable);
@@ -166,12 +166,66 @@ function renderReceipts(box,page,m,studies,batch,prefs){
     return "同行其余 "+(g.n-1)+" 只等权开收变化 "+others.toFixed(2)+"%，本股相差 "+(pct(r)-others).toFixed(2)+" 个百分点";
   }
   const scan=m.scan;
+  const picked=r=>r.observed?.some(k=>/^(规则|战法) · /.test(k));
+  const picks=scan?universe.filter(picked):[];
+  const pools=Object.entries(sample?.pool_requirements||{});
+  const known=Object.entries(scan?.stats||{}).filter(([,t])=>t.known);
+  const predicate=name=>known.filter(([k])=>k.startsWith(name+" · "));
+  const chooser=["home","pools"].includes(page);
+  const menu=chooser?`<div class="brief">
+    <div><b>系统精选池</b><br>缺正式批次、独立核价与风险结论，暂不判定</div>
+    <div><b>策略选中池</b><br><button data-browse="hits" ${scan?"":"disabled"}>${scan?"研究规则或战法满足 "+picks.length+" 只 · 去重":"缺可核对的统计"}</button></div></div>
+    <h3>原选股池 · 仅查研究分项</h3><div class="pool-map">
+    ${pools.map(([name],i)=>`<button data-browse="${i}">${esc(name)}<small>${predicate(name).length||"缺证"}${predicate(name).length?" 项可查":""}</small></button>`).join("")||"池目录暂不可读"}</div>
+    <p id="pool-help" role="status">点击池名查看依据。满足任一分项不代表正式入池。</p>`:"";
+  const up=changes.filter(n=>n>0).length;
+  const down=changes.filter(n=>n<0).length;
+  const strong=sectors.filter(i=>i.returns["5"]>0).slice(0,3);
+  const times=m.indexes.map(i=>Date.parse(i.received)).filter(Number.isFinite);
+  const leaders=!["market","review"].includes(page)?[]:valid.flatMap(r=>{
+    const h=history.get(r.code),prev=h?h.points.at(-1)?.previous:r.window?.previous;
+    return prev>0&&r.close>prev?[{r,change:(r.close/prev-1)*100}]:[];
+  }).sort((a,b)=>b.change-a.change).slice(0,3);
+  const glance=`<div class="brief">
+    <div><b>大盘情绪 · 样本宽度</b><br>${changes.length?"涨 "+up+"　平 "+(changes.length-up-down)+"　跌 "+down:"缺相邻收盘"}</div>
+    <div><b>赚钱效应 · 收涨占比</b><br>${changes.length?(100*up/changes.length).toFixed(2)+"% · "+changes.length+" 只":"缺可比样本"}</div>
+    <div><b>资金动向</b><br>净流量缺证，成交额不替代</div>
+    <div><b>强势行业 · 近 5 日</b><br>${strong.map(i=>`<button class="text-link" data-peer="${esc(i.name)}">${esc(i.name)} +${Number(i.returns["5"]).toFixed(2)}% →</button>`).join(" ")||(sectors.length?"未见收高":"指数缺证")}</div>
+    <div><b>新发现股票 · 历史</b><br>${picks.slice(0,3).map(r=>`<button class="text-link" data-stock="${esc(r.code)}">${esc(r.name)} →</button>`).join(" ")||(scan?"可判分项未见命中":"缺扫描结果")}<br>按名册展示 · 实时见盘中发现</div>
+    <div><b>风险预警</b><br>名册风险标记 ${universe.filter(r=>r.st).length} 只 · 时点未核<br>独立核价、公告与失效位待核</div></div>
+    <small>相邻未复权收盘，仅限样本。非全市场情绪、实际收益或实时推荐。</small>`;
+  const dashboard=page==="overview"?`<div class="section-head"><b>历史观察 · ${esc(m.day)}</b><button data-goto="session">盘中发现 →</button></div>
+    <small>扶摇指数最近实收 · ${times.length?esc(stamp(new Date(Math.max(...times)).toISOString()))+" 北京时间":"待核"}　通达信实收待核</small>
+    <div id="desk-live"></div><div id="receipt-clock">正在核对刷新状态…</div>
+    <div class="tape-six">${m.indexes.map(i=>`<div>${esc(i.name)}<strong>${esc(i.close)}</strong><span class="${i.pct>0?"rising":i.pct<0?"falling":""}">${i.pct==null?"前收缺证":(i.pct>0?"+":"")+esc(i.pct)+"%"}</span></div>`).join("")||"指数缺证"}</div>
+    ${glance}<details class="check"><summary>指数走势、来源与覆盖核对</summary>${summary}</details>`:"";
+  const recap=["market","review"].includes(page)?`${glance}
+    <p>样本收涨前列 · ${leaders.map(({r,change})=>`<button class="text-link" data-stock="${esc(r.code)}">${esc(r.name)} +${change.toFixed(2)}%</button>`).join(" ")||"无可展示样本"}。未复权，非龙头认定。</p>
+    <p>概念、龙头／中军／补涨关系缺点时依据。行业可核多期变化，不能据此推断资金流向。</p>
+    ${page==="review"?"<p>漏选归因、信号失效与次日预案缺正式原判及后续事件，当前仅回看历史样本。</p>":""}`:"";
+  const families=studies[0]?.study?.families||[];
+  const components=families.map((f,i)=>({
+    label:f.name+" · "+(f.observed.map(v=>v.split(" ")[0]).join("、")||"缺原始分项"),
+    codes:new Set([...history].filter(([,h])=>h.study.families[i]?.observed.length).map(([code])=>code))
+  }));
+  const factorMenu=chooser?`<select aria-label="因子证据筛选" id="factor-choice">
+    <option value="">不限因子证据</option>
+    <optgroup label="全样本 · 原始字段">
+      <option value="turnover">有换手率</option><option value="amount">有原报成交额</option>
+      <option value="cap">有流通市值</option>
+    </optgroup>
+    <optgroup label="扶摇 ${history.size} 只 · 已计算策略分项">
+      ${components.map((f,i)=>`<option value="${i}" ${f.codes.size?"":"disabled"}>${esc(f.label)} · ${f.codes.size?f.codes.size+" 只有依据":"未判定"}</option>`).join("")}
+    </optgroup>
+    <optgroup label="扩展因子 · 缺同日原始评分">
+      ${(sample?.missing_extensions||[]).map(n=>`<option disabled>${esc(n)} · 缺证</option>`).join("")}
+    </optgroup></select>`:"";
   const conditionOptions=scan?Object.entries(scan.stats).filter(([,t])=>t.known).map(([k,t])=>
     `<option value="${esc(k)}">${esc(k)} · 满足 ${t.hits||0} / 可判 ${t.known}</option>`).join(""):"";
   box.innerHTML=(m.scan_error?'<p class="warning">扩围统计核对失败，仍可逐股查看日线。</p>':"")+
-    (["overview","market"].includes(page)?summary:
+    (dashboard|| (page==="market"?summary:
     `<h2>${page==="tracking"?"我的研究自选":page==="lookup"?"候选名册搜索":page==="review"?"行业与个股日内回看":page==="pools"?"选股池分项筛选":"日线候选核对"} · ${esc(m.day)}</h2>
-    <p>通达信 · ${universe.length} 只候选 · 仅日线原件，发布与实收时间待核。历史研究，不作正式推荐。</p>`)+
+    <p>通达信 · ${universe.length} 只候选 · 仅日线原件，发布与实收时间待核。历史研究，不作正式推荐。</p>`))+menu+recap+
     coverage(scan)+
     (lists?`${sectorPanel}${sector?`<h3>行业样本 · 等权日内开收变化</h3>
       <p>按组内个股从开盘到收盘的变化均值排列。行业归属时间未核，不能判定跨日强弱、持续性、资金方向或龙头。</p>
@@ -184,12 +238,19 @@ function renderReceipts(box,page,m,studies,batch,prefs){
       <option value="all">全部候选</option><option value="price">股价分项满足</option><option value="study">有多日研究</option><option value="watch">研究自选</option>
       <option value="risk">资料标记风险</option><option value="except">异常及缺失</option></select>
       ${scan?`<select id="receipt-condition" aria-label="历史分项筛选"><option value="">不限研究分项</option>${conditionOptions}</select>`:""}
-      <select id="receipt-sort" aria-label="候选排序"><option value="code">代码顺序</option><option value="amount">原报成交额从高到低</option><option value="move">日内开收变化从高到低</option></select></div>
+      ${factorMenu}<select id="receipt-sort" aria-label="候选排序"><option value="code">代码顺序</option><option value="amount">原报成交额从高到低</option><option value="move">日内开收变化从高到低</option></select></div>
       <small>开收变化不等于日涨跌幅。量为股，额为万元，均不含盘后分项。</small>
       <p id="watch-status" role="status">${!prefs?"自选读取失败，请刷新重试。":prefs.editable?"研究自选保存在本机，跨重启保留，不触发交易或提醒。":"研究自选仅可在本机电脑修改。"}</p>
       <p id="receipt-total" role="status"></p><div id="receipt-list"></div><div class="receipt-tools">
       <button id="receipt-prev">上一页</button><button id="receipt-next">下一页</button></div>`:
       '<div class="receipt-tools"><button data-goto="market">行业与候选行情 →</button><button data-goto="lookup">搜索全部候选 →</button><button data-goto="learning">研究命中回看 →</button></div>');
+  if(dashboard)deskClock($("receipt-clock"));
+  box.querySelectorAll("[data-peer],[data-stock]").forEach(b=>b.onclick=()=>{
+    const target=b.dataset.peer?"market":"lookup";
+    const jump={page:target,industry:b.dataset.peer||null,query:b.dataset.peer||b.dataset.stock};
+    if(target===page)applyJump(jump);
+    else{deskJump=jump;navigate(target)}
+  });
   if(!lists){
     box.querySelectorAll("[data-goto]").forEach(b=>b.onclick=()=>navigate(b.dataset.goto));
     return;
@@ -208,16 +269,43 @@ function renderReceipts(box,page,m,studies,batch,prefs){
   }
   const field=$(page==="lookup"?"query":"receipt-find"),scope=$("receipt-scope"),sort=$("receipt-sort");
   if(page==="tracking"&&prefs)scope.value="watch";
+  const factor=$("factor-choice");
   const condition=$("receipt-condition");
+  function factorMatch(r){
+    switch(factor?.value){
+      case undefined:case "":return true;
+      case "turnover":return r.extra?.turnover_pct!=null;
+      case "amount":return usable(r)&&r.wan!=null;
+      case "cap":return r.extra?.float_cap_cny!=null;
+      default:return components[Number(factor.value)]?.codes.has(r.code);
+    }
+  }
+  if(factor)factor.onchange=()=>resetList();
   if(page==="pools")scope.value=scan?"study":"price";
   if(scan&&["home","review"].includes(page))scope.value="study";
   if(page==="review")sort.value="move";
   let start=0,industry=null;
   const size=page==="pools"?5:30, list=$("receipt-list");
   const normalize=v=>v.normalize("NFKC").toUpperCase().replace(/\s/g,"");
+  let selectedPool="";
+  const poolFilter=r=>selectedPool==="hits"?picked(r):!selectedPool||
+    r.observed?.some(k=>k.startsWith(pools[Number(selectedPool)][0]+" · "));
+  function explain(){
+    if(!chooser)return true;
+    box.querySelectorAll("[data-browse]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.browse===selectedPool)));
+    if(!selectedPool||selectedPool==="hits"){
+      $("pool-help").textContent=selectedPool?"规则或战法任一命中 · 再次点击取消，仅供研究":"点击池名查看依据。分项满足不代表正式入池。";
+      return true;
+    }
+    const [name,need]=pools[Number(selectedPool)],items=predicate(name);
+    $("pool-help").textContent=name+" · "+need+"。"+(items.length?"任一分项满足，点击同一池取消":"缺可判证据，无法列出入池结果");
+    return !!items.length;
+  }
   function show(){
+    const ready=explain();
     const q=normalize(field.value);
     const rows=universe.filter(r=>{
+      if(!ready||!poolFilter(r)||!factorMatch(r))return false;
       if(condition?.value&&!r.observed?.includes(condition.value))return false;
       if(scope.value==="price"&&r.price_check!==true)return false;
       if(industry&&(!usable(r)||r.industry!==industry))return false;
@@ -230,7 +318,7 @@ function renderReceipts(box,page,m,studies,batch,prefs){
       rows.sort((a,b)=>usable(a)&&usable(b)?metric(b)-metric(a):Number(usable(b))-Number(usable(a)));
     }else rows.sort((a,b)=>a.code.localeCompare(b.code));
     if(start>=rows.length)start=0;
-    $("receipt-total").textContent=rows.length?`匹配 ${rows.length} 只 · 第 ${start+1}–${Math.min(rows.length,start+size)} 只`:
+    $("receipt-total").textContent=!ready?"证据不足，未判定":rows.length?`匹配 ${rows.length} 只 · 第 ${start+1}–${Math.min(rows.length,start+size)} 只`:
       scope.value==="watch"?"暂无匹配自选，可从全部候选展开个股添加。":"没有匹配候选";
     $("receipt-prev").disabled=!start;
     $("receipt-next").disabled=start+size>=rows.length;
@@ -240,7 +328,7 @@ function renderReceipts(box,page,m,studies,batch,prefs){
       const adjacent=h?Number(h.points.at(-1).pct_display):r.window?100*(Number(r.close)/Number(r.window.previous)-1):NaN;
       const daily=Number.isFinite(adjacent)&&(!h||h.points.at(-1).pct_display!=null)?" · 较前次收盘 "+adjacent.toFixed(2)+"%":"";
       const flags=r.st?" · 通达信风险标记，时点待核":"";
-      return `<details class="check"><summary><strong>${esc(r.name)} · ${esc(r.code)}</strong>　${esc(r.industry||"行业待核")}　收 ${receiptPrice(r.close)}　${move}${esc(daily)}${flags}</summary>
+      return `<details class="check"><summary><strong>${esc(r.name)} · ${esc(r.code)}</strong>　${esc(r.industry||"行业待核")}　收 ${receiptPrice(r.close)}　${move}${esc(daily)}${flags}${selectedPool?" · "+esc(r.observed.filter(k=>selectedPool==="hits"?/^(规则|战法) · /.test(k):k.startsWith(pools[Number(selectedPool)][0]+" · ")).slice(0,2).join("、")):""}</summary>
         ${r.observed?`<p>末日满足 · ${esc(r.observed.join("、")||"无已知满足项")}。仅研究分项。</p>`:""}
         ${candle(r)}${usable(r)?`<p>最高价至收盘回落 ${esc(r.drawdown_pct)}% · 股价分项${r.price_check?"满足":"未达"} · 原报折合 ${receiptMoney(r.amount_display_cny)} 元，精度以万元显示值为限。</p>`:""}<p>开 ${receiptPrice(r.opening)}　高 ${receiptPrice(r.high)}　低 ${receiptPrice(r.low)}　收 ${receiptPrice(r.close)} 元 · ${receiptMoney(r.shares)} 股 · ${receiptMoney(r.wan)} 万元</p>
         <p>${sectorLink(r)}</p><p>行业联动 · ${peerMove(r)}。行业归属时点待核，仅对比同日开收。</p><p>原页 ${r.page??"待核"} · ${esc(r.state)} · ${h?"扶摇相邻收盘变化 "+researchChange(h.points.at(-1)):r.window?"通达信 "+r.window.count+" 日 · 前次收盘 "+esc(r.window.previous)+" 元 · MA20 "+(r.window.ma20==null?"缺证":esc(r.window.ma20)+" 元")+" · 20 日高点回撤 "+(r.window.drawdown==null?"缺证":esc(r.window.drawdown)+"%"):"缺适用前收和多日走势，无法判定趋势或涨跌幅"}。同日名册状态 ${esc(r.roster_status||"待核")} · 独立核价、新闻及公告风险待核。</p>
@@ -273,11 +361,25 @@ function renderReceipts(box,page,m,studies,batch,prefs){
       const r=history.get(code);
       studyPosition=r?{batch,query:"",window:0,entity:r.entity,from:page}:{localCode:code,from:page};
       studyPosition.selection={page,code,start,industry,query:field.value,scope:scope.value,
-        sort:sort.value,condition:condition?.value};
+        sort:sort.value,factor:factor?.value,selectedPool,condition:condition?.value};
       navigate("research");
     });
   }
   const resetList=()=>{start=0;show()};
+  function applyJump(jump){
+    field.value=jump.query;industry=jump.industry;scope.value="all";
+    if(condition)condition.value="";
+    if(page==="lookup")field.dispatchEvent(new Event("input"));else resetList();
+    if(!industry)list.querySelector("details")?.setAttribute("open","");
+    $("receipt-total").scrollIntoView({block:"center"});
+  }
+  box.querySelectorAll("[data-browse]").forEach(b=>b.onclick=()=>{
+    selectedPool=b.dataset.browse===selectedPool?"":b.dataset.browse;
+    if(condition)condition.value="";
+    if(factor)factor.value="";
+    field.value="";scope.value="all";resetList();
+    $("pool-help").scrollIntoView({block:"center"});
+  });
   field.addEventListener("input",()=>{industry=null;resetList()});
   scope.onchange=sort.onchange=resetList;
   if(condition)condition.onchange=resetList;
@@ -296,13 +398,36 @@ function renderReceipts(box,page,m,studies,batch,prefs){
   const saved=receiptReturn;
   receiptReturn=null;
   if(saved?.page===page){
-    start=saved.start;industry=saved.industry;field.value=saved.query;
+    if(saved.selectedPool==="hits"||pools[saved.selectedPool])selectedPool=saved.selectedPool;
+    industry=saved.industry;field.value=saved.query;
     scope.value=saved.scope;sort.value=saved.sort;
+    if(factor)factor.value=saved.factor||"";
+    if(page==="lookup")field.dispatchEvent(new Event("input"));
+    start=saved.start;
     if(condition)condition.value=saved.condition||"";
   }
+  if(deskJump?.page===page){const jump=deskJump;deskJump=null;applyJump(jump);return}
   show();
   if(saved?.page===page){
     const item=[...list.querySelectorAll("details")].find(el=>el.querySelector("summary").textContent.includes(saved.code));
     if(item){item.open=true;item.scrollIntoView({block:"center"});}
   }
+}
+
+async function detailWatch(button,code){
+  function update(prefs){
+    const selected=prefs.codes.includes(code);
+    button.textContent=selected?"移出研究自选":"加入研究自选";
+    button.disabled=!prefs.editable;
+    button.onclick=()=>{
+      button.disabled=true;
+      savingWatch=savingWatch.then(async()=>{
+        const res=await sendAccess("research-watch",{code,selected:!selected});
+        if(res.status===401)return leaveWorkspace();
+        if(!res.ok)throw Error();
+        update(await res.json());
+      }).catch(()=>{button.textContent="保存未确认，请刷新核对"});
+    };
+  }
+  try{update(await readResearchWatch())}catch{button.textContent="研究自选读取失败"}
 }

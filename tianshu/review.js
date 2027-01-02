@@ -231,6 +231,9 @@ function renderHistoryResearch(area,data){
     studyPosition.entity=r.entity;
     area.innerHTML=`<section class="panel data-panel current-study"><button id="study-back">← 返回${studyPosition.from?pages[studyPosition.from][0]:"研究列表"}</button>
       <h2>${title(r)} · ${esc(r.state)}</h2><p>${esc(r.start)} 至 ${esc(r.last.trade_date)} · ${r.count} 根 · ${esc(data.batch)}</p>
+      <p><b>历史收盘 ${esc(r.last.close_cny_unadjusted??"缺证")} 元</b>　相邻未复权变化 ${researchChange(r.points.at(-1))}</p>
+      <button id="study-star" disabled>读取研究自选…</button>
+      <p>当前复算 · 缺当日原判、正式失效位及消息催化证据。</p>
       ${note}<label>日 K 范围 <select id="study-window"><option value="0">全部观测</option><option value="20">最近 20 根</option><option value="60">最近 60 根</option></select></label><div id="study-chart"></div>
       <h3>风险与数据核对</h3><p>通达信行业样本 · ${esc(r.industry?.name||"缺证")} · 归属时点未核</p><p>距近 20 根最高价回撤 ${r.metrics["近20根高点回撤%"]==null?"缺证":esc(r.metrics["近20根高点回撤%"])+"%"} · 通达信对照　${esc(r.comparison)}</p>
       <p>${r.extra?`通达信同日显示值 · 流通市值 ${receiptMoney(r.extra.float_cap_cny/1e8)} 亿元 · 总市值 ${receiptMoney(r.extra.total_cap_cny/1e8)} 亿元 · 换手率 ${esc(r.extra.turnover_pct)}%，只用于末日分项。`:"市值与换手缺证"}</p>
@@ -251,6 +254,7 @@ function renderHistoryResearch(area,data){
         ${v.study?`<details class="check"><summary>当日五大策略族分项</summary>${familyEvidence(v.study)}</details>`:""}
         ${v.study?group("当日研究规则",v.study.rules)+group("当日战法",v.study.plays):""}</details>`).join("")}
       ${evidence}<button id="study-return">← 返回研究列表</button></section>`;
+    detailWatch($("study-star"),r.entity.slice(-6)+"."+r.entity.slice(0,2));
     $("study-back").onclick=()=>{
       if(studyPosition.from){receiptReturn=studyPosition.selection;navigate(studyPosition.from);return;}
       $("study-return").click();

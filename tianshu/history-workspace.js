@@ -45,7 +45,7 @@ function renderSample(box,page,data){
     const p=r.points.at(-1);
     const detail=page==="review"?r.review.length+" 条逐日复盘 · "+r.review.filter(v=>v.hits.length).length+" 条有形态命中":
       page==="home"?"研究规则："+(names(r.study.rules)||"无已知命中")+"　战法："+(names(r.study.plays)||"无已知命中"):
-      r.state==="命中"?r.hits.join("、"):r.state;
+      r.state==="命中"?r.hits.join("、"):"五项形态 · "+r.state;
     return `<button class="study-stock" data-sample-index="${rows.indexOf(r)}">
       <span><strong>${label(r)}</strong><br>${esc(r.industry?.name||"行业待核")} · ${esc(p.time)}</span>
       <span>收盘 ${p.close==null?"缺失":price(p.close)+" 元"}<br>${researchChange(p)}</span>

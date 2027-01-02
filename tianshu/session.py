@@ -689,6 +689,16 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
         if current - at < _retry_delay(failure):
             waiting.add(entity)
             plan["backoff"].append(dict(entity_id=entity, reason=failure["reason"], at=failure["at"]))
+    # Expose eligibility, not a promise that a provider will accept a request.
+    earliest = {}
+
+    def consider(lane, at):
+        if policy["limits"][lane] and at > current and market_phase(at) == market_phase(current):
+            earliest[lane] = min(earliest.get(lane, at), at)
+
+    if fixed:
+        for label in policy["market_at"]:
+            consider("market", datetime.combine(current.astimezone(CHINA).date(), time.fromisoformat(label), CHINA))
     queues = {lane: [] for lane in _LANES}
     supplemental, leaders = set(), set()
     attempted_levels = (progress or {}).get("level_checks", {})
@@ -720,6 +730,10 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
         if priority and row.get("level_watch") and not _already_tracked(row, current):
             supplemental.add(entity)
         receipt = parse_timestamp(row["received_time"]) if (fixed or priority) and row["received_time"] else None
+        if priority:
+            next_focus = _focus_due(row, current, seconds, failure,
+                                    moves.get(entity) if "priority_seconds" in policy else None)
+            consider("focus", max(next_focus, received + normal) if cooling else next_focus)
         if (priority and (fixed or entity in supplemental or "priority_seconds" in policy or seconds > 10)
                 and current < _focus_due(row, current, seconds, failure,
                                          moves.get(entity) if "priority_seconds" in policy else None)):
@@ -753,6 +767,10 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
                 continue
             queues["market"].append(entity)
             continue
+        if not fixed:
+            source = parse_timestamp(row["source_time"]) if row.get("source_time") else None
+            if received or source:
+                consider("market", max(x for x in (received, source) if x) + window)
         if received and current - received < window:
             continue
         if (age is None or age >= minutes * 60_000 or
@@ -778,6 +796,8 @@ def _refresh(rows, policy, current, *, basic=None, timed=False, progress=None):
         if selected:
             plan["after"][lane] = selected[-1]
         chosen.update(selected)
+    if earliest:
+        plan["eligible_at"] = {lane: _utc(at) for lane, at in earliest.items() if not queues[lane]}
     plan["waiting"] = sorted(waiting | (set().union(*queues.values()) - chosen))
     return plan
 

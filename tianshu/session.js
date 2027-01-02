@@ -132,6 +132,7 @@ function sessionDaily(data){
   const batch=runs.find(r=>sameSession(r,data));
   if(!batch)return linked;
   const prior=v=>String(v).replace(/(\.\d*?)0+$/,"$1").replace(/\.$/,"");
+  deskClock($("session-clock"),data);
   const tape=new Map(data.rows.map(r=>[r.entity_id,r]));
   for(const row of batch.rows){
     const item=tape.get(row.entity_id);
@@ -295,6 +296,20 @@ function morningPanel(data,expanded=false){
       <p>${esc(w.plan)}${w.risk?" · 原风险待核":""} · 盘前 ${risk(w.hold)} · 当前 ${risk(w.current_hold)}</p>
       <p>${check(w)}</p></div>`).join("")||"<p>没有可核对的次日跟踪名单。</p>"}</section>`;
 }
+function discovery(data){
+  const groups=[
+    ["竞价",r=>r.auction?.matched||r.kind==="auction"],["异动",r=>r.events.some(e=>e.kind==="move"&&e.active)],
+    ["封板前哨",r=>r.screens?.some(s=>s.name.includes("封板"))],
+    ["趋势机会",r=>r.trend_watch],["风险拦截",r=>r.risk_stop||r.event_hold],
+    ["失效跟踪",r=>r.intraday_signals?.some(s=>s.state!=="有效"||s.changes?.some(c=>c.state!=="有效"))]
+  ];
+  return `<section class="panel data-panel"><h2>盘中发现 · 观测与信号分列</h2>
+    <div id="session-clock"></div><div class="brief">${groups.map(([label,test])=>{
+      const rows=data?.rows?.filter(test)||[];
+      return `<div><b>${label}</b><br>${rows.length?rows.slice(0,5).map(r=>
+        `<button class="text-link" data-screen-stock="${esc(r.entity_id)}">${esc(r.name)} →</button>`).join(" "):data?.rows?"本批无可展示记录":"待取得时序证据"}</div>`;
+    }).join("")}</div><small>仅列本批前五条线索。风险、有效期与正式状态以逐股依据为准。</small></section>`;
+}
 function renderSession(area,data,elapsed){
   // A long evidence grant must not retain every previous full-market response.
   if(elapsed&&area.sessionExpiry!=null){
@@ -304,7 +319,8 @@ function renderSession(area,data,elapsed){
   if(!data||data.unavailable){
     $("caption").textContent=data?.unavailable||"尚无盘中留档。等待获授权的盘中观测。";
     $("mode").textContent="";
-    area.innerHTML=morningPanel(data);
+    area.innerHTML=discovery(null)+morningPanel(data);
+    deskClock($("session-clock"),null);
     if(data?.morning)return 5000;
     return;
   }
@@ -332,7 +348,7 @@ function renderSession(area,data,elapsed){
   const exceptions=[["缺失",c.missing],["过期",c.stale],["阶段不符",c.phase_mismatch],["冲突",c.conflict],
     ["暂停",c.paused],["无有效载荷的回包",c.failed]].filter(([,n])=>n).map(([k,n])=>k+" "+n);
   const why={timeout:"超时",rate_limit:"限流",zero_fields:"字段为空",conflict:"冲突",archive:"竞价资料已归档，不计作报价"};
-  area.innerHTML=`<div class="panel figures">${statistics.map(([k,v])=>`<div><small>${k}</small><strong>${v}</strong></div>`).join("")}</div>
+  area.innerHTML=discovery(data)+`<div class="panel figures">${statistics.map(([k,v])=>`<div><small>${k}</small><strong>${v}</strong></div>`).join("")}</div>
     <div class="panel data-panel"><h2>时点与覆盖</h2>
       <p>${esc(data.time_proof.state)}${data.time_proof.measured_at?" · 测于 "+esc(clock(data.time_proof.measured_at))+"，偏差 "+data.time_proof.offsets_ms.at(-1)+" 毫秒":""}。${data.time_proof.valid?"核对时满足报价时效 "+c.timely+" 只。":"即时资格暂停。"}</p>
       <p class="muted">${marketWindow(c.market)}</p>
