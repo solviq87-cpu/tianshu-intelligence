@@ -51,7 +51,7 @@ function frozenMarket(link, names){
 }
 function renderReview(area,reviews){
   if(!reviews.length){
-    $("caption").textContent="没有可查的收盘留档。";
+    $("caption").textContent="尚无正式收盘复盘。历史复算与原判留档分开显示。";
     area.replaceChildren();
     return;
   }
@@ -223,10 +223,10 @@ function renderHistoryResearch(area,data){
   function detail(i){
     const r=rows[i];
     studyPosition.entity=r.entity;
-    area.innerHTML=`<section class="panel data-panel current-study"><button id="study-back">← 返回研究列表</button>
+    area.innerHTML=`<section class="panel data-panel current-study"><button id="study-back">← 返回${studyPosition.from?pages[studyPosition.from][0]:"研究列表"}</button>
       <h2>${title(r)} · ${esc(r.state)}</h2><p>${esc(r.start)} 至 ${esc(r.last.trade_date)} · ${r.count} 根 · ${esc(data.batch)}</p>
       ${note}<label>日 K 范围 <select id="study-window"><option value="0">全部观测</option><option value="20">最近 20 根</option><option value="60">最近 60 根</option></select></label><div id="study-chart"></div>
-      <h3>风险与数据核对</h3><p>距近 20 根最高价回撤 ${esc(r.metrics["近20根高点回撤%"]??"缺失")}% · 通达信对照　${esc(r.comparison)}</p>
+      <h3>风险与数据核对</h3><p>通达信行业样本 · ${esc(r.industry?.name||"缺证")} · 归属时点未核</p><p>距近 20 根最高价回撤 ${esc(r.metrics["近20根高点回撤%"]??"缺失")}% · 通达信对照　${esc(r.comparison)}</p>
       <p class="warning">${esc(r.risks.join(" · "))} 独立名册与核价、盘后分项、换手、市值、资金、市场及板块风险、公告覆盖待核。正式评分缺失，不能判为安全。</p>
       <h3>末日形态依据</h3>${rules(r.rules)}
       <h3>末日研究规则与战法</h3><p>以扶摇原报量价计算，仅限当前观察窗口。以下结果不改变上方五项形态判断。</p>
@@ -238,9 +238,15 @@ function renderHistoryResearch(area,data){
       <details class="check"><summary>22 池 · 未执行正式入池</summary><p>缺点时名册、正式原判或相应盘中依据。各池范围如下。</p>
       ${Object.entries(data.pool_requirements).map(([n,t])=>`<p>${esc(n)} · ${esc(t)}</p>`).join("")}</details>
       <h3>同批逐日复盘</h3><p>仅使用截至所列日期的观测。后一根涨跌仅作对照，末日后续缺失。</p>
-      ${r.review.map(v=>`<details class="check study-day"><summary>${esc(v.day)} · ${esc(v.hits.join("、")||(v.known===5?"未命中":"缺证"))} → ${esc(v.next_day)}　${v.change==null?"缺失":esc(v.change)+"%"}</summary>${rules(v.rules)}</details>`).join("")}
+      ${r.review.map(v=>`<details class="check study-day"><summary>${esc(v.day)} · ${esc(v.hits.join("、")||(v.known===5?"未命中":"缺证"))} → ${esc(v.next_day)}　${v.change==null?"缺失":esc(v.change)+"%"}</summary>${rules(v.rules)}
+        ${v.study?group("当日研究规则",v.study.rules)+group("当日战法",v.study.plays):""}</details>`).join("")}
       ${evidence}<button id="study-return">← 返回研究列表</button></section>`;
-    $("study-back").onclick=$("study-return").onclick=()=>{
+    $("study-back").onclick=()=>{
+      if(studyPosition.from){navigate(studyPosition.from);return;}
+      $("study-return").click();
+    };
+    $("study-return").onclick=()=>{
+      delete studyPosition.from;
       list();
       area.querySelectorAll("[data-stock]")[i].focus();
     };

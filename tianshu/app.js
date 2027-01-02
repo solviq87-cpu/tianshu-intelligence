@@ -137,9 +137,13 @@ async function workspacePage(url,display,refresh=false,saved=null){
   }
   try{
     const started=Date.now(), sessionStart=url==="/api/session"?sessionRequestClock():null;
-    const res=await apiFetch(url,{signal:request.signal,cache:"no-store"});
-    if(!res.ok)throw Error();
-    const data=await res.json();
+    let data;
+    if(url==="/api/history-research")data=await readHistorySample();
+    else{
+      const res=await apiFetch(url,{signal:request.signal,cache:"no-store"});
+      if(!res.ok)throw Error();
+      data=await res.json();
+    }
     if(request.signal.aborted)return;
     const due=started+data?.refresh_after_ms;
     if(url==="/api/tracking"&&due<=Date.now()){
@@ -190,12 +194,13 @@ function render(saved=null){
   area.hidden=!url&&section!=="overview"&&section!=="lookup";
   area.onclick=null;
   area.replaceChildren();
+  historyPanel(section);
   const bound=typeof url==="function";
   $("batch").parentElement.hidden=!!priorPage || (!bound && !!url) || archiving || !run;
   $("mode").textContent=run && !archiving && (!url || bound) ? mode(run) : "";
   if(url && !bound){workspacePage(url,display,false,saved);return;}
   if(!run){
-    $("caption").textContent="暂无日线留档，等待获授权的收盘批次。";
+    $("caption").textContent="尚无正式收盘判定批次。历史研究单列，不计入正式选股。";
     if(section==="overview")renderOverview(area,run);
     if(section==="lookup")renderLookup(area,saved);
     return;
@@ -309,6 +314,7 @@ function preparing(message){
   clearTimeout(workspaceTimer);workspaceTimer=null;
   syncNavigation();
   $("title").textContent=pages[section][0];
+  $("history-panel").hidden=true;
   $("screen").hidden=$("archives").hidden=$("market-view").hidden=$("workspace-view").hidden=true;
   $("caption").textContent=message;
 }
@@ -451,5 +457,5 @@ async function load(keepSelection=false,reference=null,expandHistory=false,heads
 document.addEventListener("visibilitychange",()=>{
   if(!document.hidden && Date.now()>=nextRead)load(true);
 });
-$("reload").onclick=()=>{pinned=false;load();};
+$("reload").onclick=()=>{pinned=false;historySample=null;load();};
 startAccess();

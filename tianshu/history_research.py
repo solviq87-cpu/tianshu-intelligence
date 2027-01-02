@@ -134,11 +134,16 @@ def build(spec, now, *, charts=False):
     result = dict(mode="current_research", day=day, sources=sources, rows=rows)
     result["batch"] = sha256(json.dumps(result,sort_keys=True,default=str).encode()).hexdigest()[:16]
     if charts:
+        from .history_workspace import components, industries
+        industries(rows, spec.get("industry_pages") or [], sources)
         for row in rows:
             group = groups[row["entity"]]
             items = [group[d] for d in sorted(group)]
             row["points"] = chart_points(items)
             row["study"] = study_fields(items)
+            row["pool_checks"] = components(items)
+            for i, review in enumerate(row["review"], len(items)-len(row["review"])-1):
+                review["study"] = study_fields(items[:i+1])
         from .pools import research_pool_requirements
         from .research_rules import missing_extensions
         result["pool_requirements"] = research_pool_requirements()
