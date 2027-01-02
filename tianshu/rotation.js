@@ -176,11 +176,32 @@ function boardInfo(l,button){
     <details><summary>上限收盘分行业 · 末日归属</summary>${Object.entries(l.industries).map(([k,n])=>`<button data-industry-filter="${esc(k)}">${esc(k)} ${n}</button>`).join(" ")}</details>
     <p>下一交易日观察 · 首板核一进二，二板核二进三。按来源原报分组，缺前一交易日完整限价与合法母榜，不判晋级率。盘前核风险，09:25 核撮合，09:30 后核承接。出现风险或依据失效即停止确认。非正式入选。</p></div>`;
 }
+function providerPanel(t,button){
+  if(!t)return "";
+  const entries=Object.entries(t.counts);
+  return `<div class="check"><b>扶摇历史专题 · 按当日名单回看</b>
+    <div class="periods">${Object.entries(t.groups).map(([k,n])=>button("topic/"+k,k,n)).join("")}</div>
+    <p>前日涨停专题 ${t.mother??"待核"} 只 · ${Object.entries(t.excluded||{}).map(([k,n])=>esc(k)+"排除 "+n+" 只").join("，")||"无已知排除"}
+    ${Object.entries(t.prior_rejected||{}).map(([k,n])=>" · 母榜"+esc(k)+" "+n+" 条").join("")}</p>
+    ${Object.entries(t.rates||{}).map(([n,x])=>`<p>昨 ${esc(n)} 板 → 延续 ${x.promoted} / ${x.total} · ${moodPct(x.pct)} · 未延续 ${x.total-x.promoted} 只</p>`).join("")}
+    <small>历史样本延续率要求前日原报名单、同名同股、同日名册与逐股限价、相邻价和快照前收一致。快照未注明日期，非正式晋级率。同源延续只核两天名单，不据消失推断失败。</small>
+    <details><summary>专题来源、时点及排除</summary>${entries.map(([k,x])=>`<p>同花顺扶摇 · ${esc(k)} · 采用 ${x.valid} / ${x.total} · 就绪 ${esc(stamp(x.ready))} · 实收 ${esc(stamp(x.received))}（北京）${Object.entries(x.rejected).map(([label,n])=>" · "+esc(label)+" "+n).join("")}</p>`).join("")}
+    <p>只用专题明细。汇总、天梯与通达信原报口径独立，分档和总数冲突不混算。专题分钟及开板次数不证明逐笔轨迹，缺记录不作零次。</p></details></div>`;
+}
+function providerDetail(x){
+  return x.provider.map(p=>`<p>扶摇 · ${esc(p.label)} · 涨跌 ${moodPct(p.change_pct)} · 实收 ${esc(stamp(p.received))}</p>
+    ${p.streak?`<p>原报 ${p.streak} 板 · 涨停时间 ${esc(p.limit_up_minute)} · 原报开板 ${p.reported_opens??"待核"} · 封单额 ${esc(p.seal_amount_cny)} 元 · 峰值 ${esc(p.max_seal_amount_cny)} 元</p>
+      <p>来源归因 · ${esc(p.vendor_reason||"待核")}。未按公开消息原文独立确认，不能倒填盘中原因。</p>`:
+      p.label==="跌停专题"?`<p>原报首次跌停 ${esc(p.first_limit_minute)} · 末次 ${esc(p.last_limit_minute)}</p>`:
+      `<p>原报开板次数 ${p.breaks??"待核"} · 首封 ${esc(p.first_seal_time||"待核")} · 末封 ${esc(p.last_seal_time||"待核")}</p>`}`).join("")+
+    `<p>${x.prior_streak?"此前一日原报 "+x.prior_streak+" 板 · ":""}${x.st||x.risk?"有风险标记，须复核":"风险未核清"} · 行业按末日名册。 ${esc(x.warnings.join("、"))}</p>
+    ${x.bars.length?"<small>同码同名同收盘 · 截至所选日 "+x.bars.length+" 根日 K</small>"+cycleCandles(x.bars):"<p>缺同口径 K 线，不拼接</p>"}`;
+}
 function cycleBoard(root,source,historical){
   const all=source?.series;
   if(!root||!all?.length)return;
 
-  let cursor=all.length-1, span=20, group=historical?"risk":"1", start=0, query="", request;
+  let cursor=all.length-1, span=20, group=historical?(all.at(-1).topics?"topic/涨停专题":"risk"):"1", start=0, query="", request;
   const fmt=x=>x??"待核", rate=(d,n)=>d.rates?.[n]?.rate;
   function chart(title,values,max){
     const width=values.length;
@@ -191,13 +212,14 @@ function cycleBoard(root,source,historical){
     }).join("")}</div></div>`;
   }
   function draw(){
-    const d=all[cursor], points=all.slice(-span), g=d.groups||{}, a=d.rates;
+    const d=all[cursor], points=all.slice(-span), g=d.groups||{}, a=historical?d.topics?.rates:d.rates;
     if(group.startsWith("board/")&&!d.limits)group="risk";
+    if(group.startsWith("topic/")&&d.topics?.groups[group.slice(6)]==null)group=d.topics?.groups["涨停专题"]?"topic/涨停专题":"risk";
     const grades=Object.keys(g).filter(k=>/^\d+$/.test(k)).map(Number);
-    const summary=historical?"历史复算 · 末日名册，存在幸存者偏差。每只须当日及此前连续 22 根日线，按未复权相邻收盘观察，不是全市场原判。":"同批收盘记录 · 逐股限价与连续可比母榜，非竞价入选";
+    const summary=historical?"历史复算 · 末日名册，存在幸存者偏差。宽度统计须当日及此前连续 22 根日线，专题名单独立，按未复权相邻收盘观察，不是全市场原判。":"同批收盘记录 · 逐股限价与连续可比母榜，非竞价入选";
     const button=(id,label,n)=>`<button data-cohort="${esc(id)}" aria-pressed="${group===id}" ${n==null?"disabled":""}>${esc(label)} ${fmt(n)}</button>`;
-    const promotions=n=>a?.[n]?`${n} 进 ${n+1} · ${a[n].promoted}/${a[n].total} · ${moodPct(a[n].rate)}`:`${n} 进 ${n+1} · 无可核分母`;
-    const high=d.rates?Object.entries(a).filter(([n])=>Number(n)>=3):[];
+    const promotions=n=>a?.[n]?`${n} 进 ${n+1} · ${a[n].promoted}/${a[n].total} · ${moodPct(a[n].rate??a[n].pct)}`:`${n} 进 ${n+1} · 无可核分母`;
+    const high=a?Object.entries(a).filter(([n])=>Number(n)>=3):[];
     root.innerHTML=`<div class="section-head"><h2>短线情绪周期 · ${esc(d.day)}</h2>
       <div class="periods">${[20,all.length].filter((n,i)=>!i||n>20).map(n=>`<button data-span="${n}" aria-pressed="${span===n}">近 ${Math.min(n,all.length)} 日</button>`).join("")}</div></div>
       <small>${summary}</small>
@@ -206,24 +228,25 @@ function cycleBoard(root,source,historical){
       <button data-point="${cursor+1}" ${cursor===all.length-1?"disabled":""}>后一日</button></div>
       <div class="cycle-grid">
         <section><h3>连板高度与梯队</h3>
-        ${historical?(d.limits?`<p>原报样本最高 ${fmt(d.limits.high)} 板 · 收盘达上限 ${d.limits.groups["收盘达上限"]??0} 只 · 下限 ${d.limits.groups["收盘达下限"]??0} 只</p>`:"<p>当日无逐股限价样本，不推算涨停和高度。</p>")+chart("原报样本最高板",points.map(x=>x.limits?.high),Math.max(1,...points.map(x=>x.limits?.high||0))):
+        ${historical?(d.limits?`<p>原报样本最高 ${fmt(d.limits.high)} 板 · 收盘达上限 ${d.limits.groups["收盘达上限"]??0} 只 · 下限 ${d.limits.groups["收盘达下限"]??0} 只</p>`:`<p>当日无通达信逐股限价。扶摇专题最高 ${fmt(d.topics?.high)} 板</p>`)+chart("扶摇专题最高板",points.map(x=>x.topics?.high),Math.max(1,...points.map(x=>x.topics?.high||0))):
         chart("最高板数",points.map(x=>x.height),Math.max(1,...points.map(x=>x.height||0)))+
         `<p>最高 ${fmt(d.height)} · 涨停 ${fmt(d.sealed)} · 跌停 ${fmt(d.down_limit)} · 触板未封 ${fmt(d.opened)}</p>`}
         ${historical?chart("独立观察 · 前高收跌家数",points.map(x=>x.risk_count),Math.max(1,...points.map(x=>x.risk_count||0))):""}
         <small>日线不能证明炸板或回封，另查逐股分时轨迹。</small></section>
         <section><h3>晋级率与接力风险</h3>
-        ${historical?chart("独立观察 · 收跌占比 %",points.map(x=>x.count?100*x.down/x.count:null),100):
+        ${historical?chart("同源首板次日连续上榜家数",points.map(x=>x.topics?.continued?(x.topics.continued[1]??0):null),Math.max(1,...points.map(x=>x.topics?.continued?.[1]||0)))+
+          chart("独立观察 · 收跌占比 %",points.map(x=>x.count?100*x.down/x.count:null),100):
           chart("一进二 %",points.map(x=>rate(x,1)),100)+chart("二进三 %",points.map(x=>rate(x,2)),100)}
-        <p>${promotions(1)}<br>${promotions(2)}</p>
-        ${high.length?"三板及以上断板 "+high.reduce((v,[,x])=>v+x.total-x.promoted,0)+" 只":"高位接力成败待核"}
-        <small> ${d.excluded?"前日封板 "+d.mother+" 只，母榜排除 "+esc(Object.entries(d.excluded).map(([k,n])=>k+" "+n).join("、")||"0 只"):d.conflict?"前日梯队记录冲突":"无可核前日梯队"}</small></section>
+        <p>${historical?"仅样本延续 · ":""}${promotions(1)}<br>${promotions(2)}</p>
+        ${high.length?"昨三板及以上未延续 "+high.reduce((v,[,x])=>v+x.total-x.promoted,0)+" 只":"高位接力成败待核"}
+        <small> ${historical?"不作正式晋级率，母榜见下方专题":d.excluded?"前日封板 "+d.mother+" 只，母榜排除 "+esc(Object.entries(d.excluded).map(([k,n])=>k+" "+n).join("、")||"0 只"):d.conflict?"前日梯队记录冲突":"无可核前日梯队"}</small></section>
         <section><h3>情绪与赚钱效应</h3>${chart("收涨占比 %",points.map(x=>x.breadth),100)}
         <p>${historical?"样本":"接力"}温度 · ${esc(d.level||"未确认")}　阶段 · ${esc(d.phase||"未确认")}</p>
         <p>中位 ${moodPct(d.middle)} · 下十分位 ${moodPct(d.tail)} · 量变 ${moodPct(d.volume)}</p>
         <small>${historical?"上涨面、中位数和下十分位对比此前 20 日，同档才定温。量能单列，接力情绪待核。":"接力按晋级、溢价、回撤和封板证据另判。"}</small></section>
       </div>
       <small>${esc(points[0].day)} 至 ${esc(points.at(-1).day)} · 点击柱形联动，圆点表示缺证。各图纵轴独立。</small>
-      ${historical?boardInfo(d.limits,button):""}
+      ${historical?providerPanel(d.topics,button)+boardInfo(d.limits,button):""}
       <div class="periods">${historical?button("up","收涨",d.up)+button("flat","收平",d.flat)+button("down","收跌",d.down)+button("risk","前高收跌",d.risk_count):
         [...new Set([1,2,3,...grades])].map(n=>button(String(n),n===1?"首板":n+" 板",g[n]?.length??(d.height!=null?0:null))).join("")+
         Object.keys(g).filter(k=>!/^[0-9]+$/.test(k)).map(k=>button(k,k,g[k].length)).join("")}</div>
@@ -256,9 +279,9 @@ function cycleBoard(root,source,historical){
         count=matches.length;rows=matches.slice(start,start+15);
       }
       if(r.signal.aborted||!box.isConnected)return;
-      box.innerHTML=`<p>${esc(d.day)}${group.startsWith("board/")?" · "+esc(group.slice(6)):""} · 匹配 ${count} 只 · ${count?start+1:0}–${start+rows.length}</p>`+
+      box.innerHTML=`<p>${esc(d.day)}${/^(topic|board)\//.test(group)?" · "+esc(group.slice(6)):""} · 匹配 ${count} 只 · ${count?start+1:0}–${start+rows.length}</p>`+
         rows.map(x=>`<details><summary>${esc(x.name||"名称待核")} · ${esc(x.code)}　收 ${esc(x.price)}　${esc(x.sector||"行业待核")}</summary>
-        ${historical?x.observation?limitNotes(x)+(x.bars.length?"<small>截至所选日 · "+x.bars.length+" 根日 K"+(x.bars.length<20?" · 短窗口，历史不足":"")+"</small>"+cycleCandles(x.bars):"<p>同口径连续日 K 待核</p>"):`<p>前一收盘 ${esc(x.prior)} · 变化 ${moodPct(x.change)} · 截至所选日的 20 根日 K</p>${cycleCandles(x.bars)}`:
+        ${historical?x.provider?providerDetail(x):x.observation?limitNotes(x)+(x.bars.length?"<small>截至所选日 · "+x.bars.length+" 根日 K"+(x.bars.length<20?" · 短窗口，历史不足":"")+"</small>"+cycleCandles(x.bars):"<p>同口径连续日 K 待核</p>"):`<p>前一收盘 ${esc(x.prior)} · 变化 ${moodPct(x.change)} · 截至所选日的 20 根日 K</p>${cycleCandles(x.bars)}`:
           `<p>${esc(x.reasons.join("、")||"涨跌原因待核")} · ${esc(x.risk.map(t=>t[0]+" "+(t[2]||"待核")).join("、")||"风险待核")}</p>`}
         </details>`).join("")+
         `<div class="periods"><button data-step="-15" ${!start?"disabled":""}>名单上页</button><button data-step="15" ${start+15>=count?"disabled":""}>名单下页</button></div>`;

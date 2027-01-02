@@ -38,23 +38,33 @@ def validate(old, new):
 
 
 class Library:
-    def __init__(self, path, build):
+    def __init__(self, path, build, supplement=None):
+        self.supplement = supplement
         self.path, self.build = path, build
         self.lock = Lock()
         self.live = (None, None, {})
         self.version = self.failed = None
 
+    def signature(self):
+        digest = sha256(private_read(self.path))
+        if self.supplement and self.supplement.exists():
+            stat = self.supplement.lstat()
+            digest.update(str((stat.st_ino, stat.st_ctime_ns, stat.st_size)).encode())
+        return digest.hexdigest()
+
     def read(self):
         with self.lock:
             version = None
             try:
-                version = sha256(private_read(self.path)).hexdigest()
+                version = self.signature()
                 if version == self.version:
                     self.failed = None
                     return self.live
                 _check(version != self.failed, "待重新发布")
                 result = self.build(self.path, self.live[2])
-                _check(sha256(private_read(self.path)).hexdigest() == version, "读取期间版本变化")
+                _check(self.signature() == version, "读取期间版本变化")
+                if self.live[1] and self.live[1].get("cycle") and getattr(self.live[2],"topics",None):
+                    _check(getattr(result[2],"topics",None),"专题回退")
                 validate(self.live, result)
                 for data in result[:2]:
                     if data is not None:
