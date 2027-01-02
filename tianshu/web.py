@@ -209,7 +209,7 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
     return public
 
 
-def handler(db, demo, required_bytes=None, *, research=None, historical_market=None):
+def handler(db, demo, required_bytes=None, *, research=None, historical_market=None, windows=None):
     demonstration = demo
     read_session = session_reader(db, demo, lambda: datetime.now(timezone.utc))
 
@@ -323,6 +323,14 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                 if path == "/api/history-market":
                     return self.send_json(None if demo else historical_market)
                 if path == "/api/history-research":
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if query:
+                        if (demo or not windows or not research or research.get("error")
+                                or query.keys() != {"code"} or len(query["code"]) != 1
+                                or query["code"][0] not in windows):
+                            return self.reply(404, "text/plain", b"Window unavailable")
+                        from .history_local import detail
+                        return self.send_json(detail(windows[query["code"][0]], historical_market, research))
                     return self.send_json(None if demo else research)
                 if path == "/api/reviews":
                     return self.send_json(public_reviews(db, datetime.now(timezone.utc), demo))
@@ -362,6 +370,7 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
         raise ValueError("请先在本机终端为此私有库执行 owner init，新建本人身份")
     if required_bytes is not None:
         capacity(db, required_bytes)
+    windows = {}
     research = historical_market = None
     if research_spec is not None and not demo:
         from .history_research import projection
@@ -373,6 +382,8 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
             config = decode(private_read(research_spec))
             if config.get("market_receipts"):
                 historical_market = snapshot(config["market_receipts"])
+                from .history_local import enrich
+                enrich(historical_market, config["market_receipts"], windows)
         except errors:
             historical_market = {"error": True}
         try:
@@ -391,7 +402,7 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
             historical_market = {"error": True}
         if historical_market and historical_market.get("error"):
             print("历史市场回执未通过核对，其余研究和正式记录仍可用。", flush=True)
-    view = handler(db, demo, required_bytes, research=research, historical_market=historical_market)
+    view = handler(db, demo, required_bytes, research=research, historical_market=historical_market, windows=windows)
     with service(db), ThreadingHTTPServer((host, port), view) as server:
         print(f"日线工作台 http://{host}:{server.server_port}/", flush=True)
         server.serve_forever()

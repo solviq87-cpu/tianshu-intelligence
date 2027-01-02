@@ -138,7 +138,13 @@ async function workspacePage(url,display,refresh=false,saved=null){
   try{
     const started=Date.now(), sessionStart=url==="/api/session"?sessionRequestClock():null;
     let data;
-    if(url==="/api/history-research")data=await readHistorySample();
+    if(url==="/api/history-research"&&studyPosition.localCode){
+      const res=await apiFetch(url+"?code="+encodeURIComponent(studyPosition.localCode),{signal:request.signal,cache:"no-store"});
+      if(!res.ok)throw Error();
+      data=await res.json();
+      if(request.signal.aborted)return;
+      studyPosition={...studyPosition,batch:data.batch,entity:data.rows[0].entity,window:0,query:""};
+    }else if(url==="/api/history-research")data=await readHistorySample();
     else{
       const res=await apiFetch(url,{signal:request.signal,cache:"no-store"});
       if(!res.ok)throw Error();

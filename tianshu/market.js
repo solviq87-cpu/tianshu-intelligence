@@ -230,7 +230,7 @@ function drawSeries(series,output,batch,row){
         (series.basis!=="unadjusted"?'<p>同期原收盘 '+f(p.raw_close)+' 元</p>':'')+
         (p.volume_ma5||p.amount_ma5?'<p>五期均量 '+f(p.volume_ma5)+' 股 · 均额 '+esc(moneyShort(p.amount_ma5))+'</p>':'')+
         (series.research?'<p>较前一根收盘 '+researchChange(p)+'</p>':'')+
-        '<small>来源 '+esc(p.source)+' · '+(p.source_time?esc(stamp(p.source_time)):"发布时间缺失")+'<br>接收 '+esc(stamp(p.received_time))+
+        '<small>来源 '+esc(p.source)+' · '+(p.source_time?esc(stamp(p.source_time)):"发布时间缺失")+'<br>接收 '+(p.received_time?esc(stamp(p.received_time)):"时间缺失")+
         (p.close_source&&p.close_source!==p.source?'<br>核准收盘 '+esc(p.close_source)+' · '+esc(stamp(p.close_source_time)):'')+'</small>';
     }
     const canvas=$("chart-svg").firstChild;
