@@ -35,6 +35,7 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/session.js": ("session.js", "text/javascript"), "/pools.js": ("pools.js", "text/javascript"),
           "/shadow.js": ("shadow.js", "text/javascript"),
           "/study.js": ("study.js", "text/javascript"),
+          "/history-market.js": ("history-market.js", "text/javascript"),
           "/history-workspace.js": ("history-workspace.js", "text/javascript"),
           "/review.js": ("review.js", "text/javascript"),
           "/outbox.js": ("outbox.js", "text/javascript"),
@@ -208,7 +209,7 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
     return public
 
 
-def handler(db, demo, required_bytes=None, *, research=None):
+def handler(db, demo, required_bytes=None, *, research=None, historical_market=None):
     demonstration = demo
     read_session = session_reader(db, demo, lambda: datetime.now(timezone.utc))
 
@@ -301,6 +302,8 @@ def handler(db, demo, required_bytes=None, *, research=None):
                         return self.reply(400, "text/plain", b"Invalid report request")
                     return self.send_json(public_studies(db, datetime.now(timezone.utc), demo,
                                                         query.get("report", [None])[0]))
+                if path == "/api/history-market":
+                    return self.send_json(None if demo else historical_market)
                 if path == "/api/history-research":
                     return self.send_json(None if demo else research)
                 if path == "/api/reviews":
@@ -349,7 +352,18 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
         except (ValueError, OSError, KeyError, IndexError, TypeError, ArithmeticError, AttributeError):
             research = {"error": True}
             print("历史研究清单或原件未通过核对，其他工作台功能仍可用。", flush=True)
-    view = handler(db, demo, required_bytes, research=research)
+    historical_market = None
+    if research_spec is not None and not demo:
+        from .collection_state import decode, private_read
+        from .history_market import snapshot
+        try:
+            config = decode(private_read(research_spec)).get("market_receipts")
+            if config:
+                historical_market = json.loads(json.dumps(snapshot(config), default=str, allow_nan=False))
+        except (ValueError, OSError, KeyError, IndexError, TypeError, ArithmeticError, AttributeError):
+            historical_market = {"error": True}
+            print("历史市场回执未通过核对，其余研究和正式记录仍可用。", flush=True)
+    view = handler(db, demo, required_bytes, research=research, historical_market=historical_market)
     with service(db), ThreadingHTTPServer((host, port), view) as server:
         print(f"日线工作台 http://{host}:{server.server_port}/", flush=True)
         server.serve_forever()

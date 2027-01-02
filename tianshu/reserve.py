@@ -160,8 +160,7 @@ def _volume(bars):
     return 0, "量能方向样本不足，未调整"
 
 
-def _score(bars, model, n, height, quote):
-    _, pct, main, cap, from_bar, _ = quote
+def _price_window(bars):
     price = float(bars[-1]["close"])
     average = sum(float(b["close"]) for b in bars[-5:]) / 5
     amount = sum(float(b["amount"]) for b in bars[-6:-1]) / 5
@@ -170,6 +169,12 @@ def _score(bars, model, n, height, quote):
     top = max(float(b["high"]) for b in bars[-20:])
     amplitude = _fixed((max(float(b["high"]) for b in bars[-10:]) - low) / low * 100, 1)
     gap = _fixed((top - price) / top * 100, 1)
+    return price, average, multiple, amplitude, gap
+
+
+def _score(bars, model, n, height, quote):
+    _, pct, main, cap, from_bar, _ = quote
+    price, average, multiple, amplitude, gap = _price_window(bars)
     profile, profile_why = _profile(bars, price)
     volume, volume_why = _volume(bars)
     raw = 30 + min(3.5*n, 22) + min(max(0, height-1)*4, 12)

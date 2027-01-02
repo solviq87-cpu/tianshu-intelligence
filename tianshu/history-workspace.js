@@ -102,7 +102,7 @@ function renderSample(box,page,data){
           ${rs.map(stock).join("")}</div>`;
       }).join("");
   }
-  const heading={overview:"行情与风险",home:"形态与策略依据",market:"行业样本",pools:"选股池分项",review:"同批逐日复盘",lookup:"历史搜索"}[page];
+  const heading={overview:"多日样本与风险",home:"形态与策略依据",market:"行业样本",pools:"选股池分项",review:"同批逐日复盘",lookup:"历史搜索"}[page];
   const movements=known.map(r=>Number(r.points.at(-1).change));
   box.innerHTML=`<div class="section-head"><h2>历史研究／当前复算 · ${heading}</h2>
     <button class="text-link" data-destination="research">全部日 K 与证据 →</button></div>
@@ -111,12 +111,12 @@ function renderSample(box,page,data){
       ${data.sources.map(s=>`<p>${esc(s.source)} · ${s.received?esc(stamp(s.received)):"实收时间缺失"} ${esc(s.error||"")}</p>`).join("")}</details>
     <p class="warning">仅比较相邻未复权收盘。无当日原判，适用前收、权益变动、交易连续性及正式风险待核。非实时推荐。</p>
     <div class="sample-metrics">
-      <button data-destination="market">末日样本 <b>${valid.length} 只</b>涨 ${movements.filter(x=>x>0).length} · 平 ${movements.filter(x=>x===0).length} · 跌 ${movements.filter(x=>x<0).length} · 缺 ${valid.length-known.length}</button>
+      <button data-destination="market">多日样本 <b>${valid.length} 只</b>涨 ${movements.filter(x=>x>0).length} · 平 ${movements.filter(x=>x===0).length} · 跌 ${movements.filter(x=>x<0).length} · 缺 ${valid.length-known.length}</button>
       <button data-destination="home">形态命中 <b>${valid.filter(r=>r.state==="命中").length} 只</b>查看判断依据</button>
       <button data-destination="review">历史复盘 <b>${total("review")} 条</b>共 ${total("points")} 根日线</button>
     </div>
     ${page==="market"?industries():page==="pools"?
-      '<p>按末日样本逐股核对。各池可共享同一条件，次数不可相加。缺市值、换手、限幅和原判等凭据，未执行正式排名或入池。</p>'+pools():
+      '<p>按多日样本逐股核对。各池可共享同一条件，次数不可相加。缺市值、换手、限幅和原判等凭据，未执行正式排名或入池。</p>'+pools():
       rows.map(stock).join("")}
     ${page==="home"||page==="pools"?breakdown("rules","研究规则")+breakdown("plays","战法模板")+
       `<details class="check"><summary>扩展因子 · ${data.missing_extensions.length} 项缺原始评分</summary>${data.missing_extensions.map(n=>`<p>${esc(n)} · 缺同日评分及来源</p>`).join("")}</details>`:""}
