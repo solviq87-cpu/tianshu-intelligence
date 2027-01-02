@@ -106,6 +106,7 @@ const fullPages=new Set(["history","lookup","events","tracking","outbox","review
 const needsHistory=()=>!!priorPage||fullPages.has(section);
 function navigate(key,prior=null){
   if(!Object.hasOwn(pages,key))return;
+  if(section==="research"&&key!=="research")studyPosition={};
   section=key;priorPage=prior;
   if(!prior&&fullPages.has(key)&&runs.some(r=>r.catalog_only)){
     preparing("正在核对历史批次…");

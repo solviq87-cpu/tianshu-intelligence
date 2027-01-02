@@ -170,3 +170,6 @@
  .current-study .study-stock {grid-template-columns:1fr;gap:3px}
  .current-study .check {padding:6px}
 }
+
+.current-study .study-stock[hidden]{display:none}
+.current-study input,.current-study select{max-width:100%;padding:8px;border:1px solid #bfd1dc;border-radius:6px}

@@ -241,3 +241,15 @@ def _assess(key, pct, turnover, factors, environment, *, amount_cny, volume_rati
             or not _finite(turnover) or turnover < 0):
         return None, evidence
     return Ensemble(key, "1.0.0", tuple(contributions)), evidence
+
+
+def research_components(bars):
+    """Show only measurable original components, never construct an ensemble."""
+    values = {}
+    amount = bars[-1]["amount"] if bars else None
+    ratio = observed_volume_ratio(bars) if len(bars) >= 6 and all(b["volume"] for b in bars[-6:]) else None
+    origins = _derive_scores(values, None, None, amount, ratio)
+    return [dict(name=name, observed=[label + " " + _display(values[key]) + origins[key]
+                                      for key, label, *_ in terms if key in values],
+                 missing=[label for key, label, *_ in terms if key not in values])
+            for name, _, terms in _RULES.values()]

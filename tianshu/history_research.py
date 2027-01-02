@@ -135,9 +135,31 @@ def build(spec, now, *, charts=False):
     if charts:
         for row in rows:
             group = groups[row["entity"]]
-            row["points"] = chart_points([group[d] for d in sorted(group)])
+            items = [group[d] for d in sorted(group)]
+            row["points"] = chart_points(items)
+            row["study"] = study_fields(items)
+        from .pools import research_pool_requirements
+        from .research_rules import missing_extensions
+        result["pool_requirements"] = research_pool_requirements()
+        result["missing_extensions"] = missing_extensions()
     result["created"] = now.isoformat()
     return result
+
+
+def study_fields(items):
+    from .research_rules import current_observations
+    from .strategy import research_components
+    bars = []
+    for x in items:
+        bar = {k: dp._positive(x[k+"_cny"]) for k in ("open", "high", "low")}
+        bar["close"] = dp._positive(x["close_cny_unadjusted"])
+        if None in bar.values():
+            bars.clear()
+            continue
+        bar.update(volume=x["volume_shares"], amount=x["amount_cny"])
+        bars.append(bar)
+    rules, plays = current_observations(bars, items[-1]["trade_date"])
+    return dict(rules=rules, plays=plays, families=research_components(bars))
 
 
 def chart_points(items):
