@@ -1,18 +1,67 @@
 "use strict";
-function loadRotation(batch,view){
+function moodPct(n){
+  return n==null||!Number.isFinite(Number(n))?"缺证":Number(n).toFixed(2)+"%";
+}
+function discipline(level,phase,blocked){
+  if(blocked)return "市场风险拦截，优先控制风险";
+  if(phase==="退潮")return "退潮，优先控制风险";
+  if(level==="过热")return (phase==="修复"?"修复待确认，":"")+"防追高，评估减仓";
+  if(level==="冰点"||level==="过冷")return "防守为主，谨慎开仓";
+  if(phase==="修复")return "修复期观察确认";
+  if(phase==="分歧")return "分歧期等待确认";
+  if(level==="温和")return "维持正常纪律";
+  if(level==="活跃")return "结合独立风险结论再评估加仓";
+  return "证据不足，观察确认，先核风险";
+}
+function historyMood(m){
+  const a=m.mood, t=a?.trend?.at(-1), v=a?.latest, p=moodPct;
+  if(!t||!v||a.day!==m.day)return '<div><b>大盘情绪 · 待核</b><br>缺同日可比样本，先核风险</div><div><b>赚钱效应 · 待核</b><br>缺历史分布</div>';
+  return `<div><b>大盘情绪 · 部分研判</b><br>全市场温度待核 · 短线接力缺证
+    <br>样本温度 ${esc(a.level||"指标未一致")} · 方向 ${esc(a.phase||"未确认")}
+    <br><strong>${esc(a.level==="活跃"?"活跃样本，风险未核，等待确认":discipline(a.level,a.phase,false))}</strong>
+    <br><small>历史纪律提示，不能单独决定买卖</small><div id="mood-live"></div>
+    <details><summary>依据与趋势 · ${esc(a.day)}</summary>
+    <p>通达信与扶摇未复权日线。末日名册中 ${t.count} 只连续 42 日可比。收涨占比、中位数和下十分位各与此前 20 日比较，按五等分从冰点、过冷、温和、活跃到过热，同档才标温度。并列取中秩。</p>
+    <p>三项同跌为退潮，同升且前日均低于参考中位数为修复，其他同升为升温，涨跌并存为分歧。仅看样本，未做样本外验证。</p>
+    <p>全市场缺点时名册及适用前收。主板、创业板、科创板、北交所须按逐股当日有效限价与例外核实。涨跌停、炸板率、连板梯队、晋级率、昨涨停及昨连板溢价均缺证。</p>
+    <p>通达信本机读取 ${a.read_at?esc(stamp(a.read_at)):"待核"}，原始实收待核。</p>
+    ${a.trend.slice().reverse().map(x=>`<p>${esc(x.day)} · 收涨 ${p(x.breadth)} · 中位 ${p(x.middle)} · 下十分位 ${p(x.tail)} · 股数变化 ${p(x.volume)}</p>`).join("")}</details></div>
+    <div><b>赚钱效应 · 历史样本</b><br>涨 ${v.up}　平 ${v.flat}　跌 ${v.down}
+    <br>收涨 ${p(v.breadth)} · 中位 ${p(v.middle)}<br>下十分位 ${p(v.tail)} · 下跌股中位 ${p(v.losses)}
+    <details><summary>亏钱效应与量能</summary>
+    <p>${v.count} 只相邻收盘变化，按股等权。下十分位取升序第 ⌊(样本数−1)/10⌋+1 只。</p>
+    <p>连续样本中 ${t.volume_count} 只同股成交股数较前日 ${p(t.volume)}，按来源原报，非资金流向。</p>
+    <p>昨日收盘处于近 20 日收盘最高的 ${t.high_count} 只，今收距两日最高价中位 ${p(t.retreat)}。</p>
+    <p>连续两个 5 日区间收涨的行业指数 ${t.sectors?t.persistent+" / "+t.sectors:"缺证"}。不推断板块资金。</p></details></div>`;
+}
+function closeMood(d){
+  const m=d.market,x=m.distribution,p=moodPct,[l,f]=d.mood.market,[r,g]=d.mood.relay;
+  const risk=d.risk.state;
+  return `<div class="brief"><div><b>大盘情绪 · 收盘研究 ${esc(m.trade_date)}</b><div id="mood-live"></div>
+    <br>全市场 ${esc(l||"待核")} · ${esc(f||"方向待核")}<br>短线接力 ${esc(r||"待核")} · ${esc(g||"方向待核")}
+    <br>${risk==="unknown"?"市场风险待核，观察确认":esc(discipline(l,f==="退潮"||g==="退潮"?"退潮":f,risk==="block"))}
+    <small> · 不单凭情绪交易</small></div>
+    <div><b>赚钱效应</b><br>中位 ${p(x?.middle)} · 下十分位 ${p(x?.tail)}
+    <details><summary>接力与风险依据</summary>涨停 ${m.sealed??"待核"} · 跌停 ${m.down_limit??"待核"} · 触板未封率 ${p(m.broken_pct)}
+    <br>晋级 ${p(m.promotion_pct)} · 昨封板 ${p(m.previous_sealed_return_pct)} · 昨连板 ${p(m.chain_pct)} · 昨连板日内回撤中位 ${p(m.chain_drawdown)}
+    <br>成交量变化 ${p(m.volume_change_pct)} · 强势延续 ${d.sectors.filter(s=>s.leading_days>1).map(s=>esc(s.name)).join("、")||"待核"}
+    <br>前 20 日五等分同档才显示。市场看宽度、中位、下十分位和涨跌停净占比，接力看晋级、昨日两队表现、回撤和封住比例。缺证或不同档不定级。量能和行业单列核对。</details></div></div>`;
+}
+function loadRotation(batch,view,compact=false){
   const area=document.createElement("section");
   area.className="panel data-panel";
   area.innerHTML='<p class="muted">正在核对历史覆盖与板块成分…</p>';
   view.append(area);
   const r=batch.rows[0], query=new URLSearchParams({signal:r.signal_id,snapshot:r.snapshot_id});
   const request=new AbortController();
-  workspaceRequest=request;
+  if(!compact)workspaceRequest=request;
   apiFetch("/api/rotation?"+query,{cache:"no-store",signal:request.signal})
     .then(response=>{if(!response.ok)throw Error();return response.json();})
     .then(data=>{
-      if(request.signal.aborted||!area.isConnected||batch!==run)return;
+      if(request.signal.aborted||!area.isConnected||batch!==run||exiting)return;
       if(data.market.trade_date!==batch.trade_date)throw Error();
-      showRotation(area,batch,data);
+      if(compact){area.innerHTML=closeMood(data);const c=$("receipt-clock");if(c?.health)paintDeskTape(c,$("pulse")?.deskTape);}
+      else showRotation(area,batch,data);
     }).catch(()=>{if(!request.signal.aborted)area.textContent="板块轮动证据未能读取，请核对批次。";});
 }
 function showRotation(area,batch,d){

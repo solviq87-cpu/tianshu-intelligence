@@ -393,6 +393,12 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
         except errors:
             research = {"error": True}
             print("历史研究清单或原件未通过核对，其他工作台功能仍可用。", flush=True)
+        if historical_market and windows:
+            try:
+                from .market_mood import history
+                historical_market["mood"] = history(historical_market, research or {}, windows)
+            except errors + (StopIteration,):
+                historical_market["mood"] = None
         if historical_market and config and config.get("market_receipts", {}).get("scan"):
             try:
                 from .history_scan import attach
