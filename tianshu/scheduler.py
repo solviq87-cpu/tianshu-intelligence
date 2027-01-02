@@ -429,7 +429,7 @@ def arguments(commands):
     return parser
 
 
-def execute(args):
+def execute(args, *, desktop_copy=None):
     window = getattr(args, "notice_auto", None)
     if getattr(args, "check_quote", False):
         from .quote_check import approve, inspect_quote
@@ -480,7 +480,22 @@ def execute(args):
     # Bind the generation before the prompt so concurrent recovery cannot
     # transfer an old approval to the replacement credentials.
     revision = owner.recovery_revision(args.db)
-    owner_cli.verify(args.db)
+    if desktop_copy is None:
+        owner_cli.verify(args.db)
+    else:
+        _check(plan.get("observation_only") and args.background and not window and
+               not (args.once or offline or request), "合并核准仅支持本人隔离观察")
+        password = owner_cli.read_secret("核准隔离观察并配对本人电脑，请输入原口令　")
+        try:
+            owner.verify_owner(args.db,password,owner_cli.now())
+            issued = owner_cli.now()
+            grant = owner.pairing_code(args.db,password,"本人电脑",issued)
+        finally:
+            del password
+        try:
+            desktop_copy(issued,grant)
+        finally:
+            del grant
 
     def current():
         return (owner.recovery_revision(args.db) == revision and private_read(args.profile) == raw
@@ -508,6 +523,10 @@ def execute(args):
                 result = local_file(reader, kind, Path(path))
             emit(result)
     elif args.background:
+        _check(current(), "身份或配置变化，未启动")
+        if desktop_copy is not None and (background.schedule_status(args.db) or {}).get("state")=="running":
+            print("本库已有运行中的调度，不重复启动。")
+            return
         background.launch(start)
         print("本库后台调度已启动。")
     else:

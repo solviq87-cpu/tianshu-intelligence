@@ -297,12 +297,15 @@ async function sourceHealth(){
     const active=job?.state==="running"&&job.jobs?.observation&&Date.parse(job.next_at)>Date.now();
     lines.unshift(active?"私有观察 · 下次进程检查 "+stamp(job.next_at)+"（非保证取数时间）":
       "私有观察 · 未见有效后续排期。仅本人在本机使用 TS-Auto.cmd 核准，已运行时不要重复启动。");
+    const planned=obs.value.planned_open;
+    if(planned)lines.push("下个完整观察日计划（北京） · "+stamp(planned.scope)+" 留范围 · "+
+      stamp(planned.auction)+" 竞价观察 · "+stamp(planned.focus)+" 重点价量与低频分布。计划不代表已启动或已成交。");
     lines.push("重点价量与低频市场分布分开采集，分布不覆盖全市场逐股行情，无等效备用，暂停正式信号。");
     for(const [key,label] of [["primary","通达信 · 本机重点价量（无逐股源时）"],["breadth_hint","AShareAPI · 低频涨跌分布"]]){
       const x=obs.value[key];
       lines.push(label+" · "+(x.status||"未收到观察回执")+(x.attempt?" · 尝试 "+stamp(x.attempt):"")+
         (x.received?" · 最近校验 "+stamp(x.received)+" · "+x.count+" 条 · 请求耗时 "+x.elapsed_ms+" 毫秒":"")+
-        " · "+(x.day||"本机每日")+" 请求预算 "+x.used+"/"+x.limit+"，供应商余额未知");
+        " · "+(x.day||"本机每日")+" 请求预算 "+x.used+"/"+x.limit+"，供应商余额未知"+(x.paused?" · 上游暂停":x.retry?" · 上游重试限制截至 "+stamp(x.retry):""));
     }
     lines.push("扶摇、TickFlow · 持续免费额度或许可待核，自动观察停用。无有效核价时暂停正式判断。");
   }
