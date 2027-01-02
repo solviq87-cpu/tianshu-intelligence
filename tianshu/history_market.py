@@ -170,6 +170,54 @@ def snapshot(spec):
             indexes = index_rows(spec["indexes"], day)
         except _ERRORS:
             stats["index_error"] = True
-    return dict(day=day, rows=rows, stats=stats, indexes=indexes, mode="historical_receipts",
+    sectors = []
+    if spec.get("sector_windows"):
+        try:
+            sectors = sector_windows(spec["sector_windows"], indexes, rows)
+        except _ERRORS:
+            stats["sector_error"] = True
+    return dict(day=day, rows=rows, stats=stats, indexes=indexes, sectors=sectors, mode="historical_receipts",
                 roster=spec["roster"][1], pages=pages, profiles=metadata,
                 created=datetime.now(CHINA).isoformat())
+
+
+def sector_windows(entry, indexes, rows):
+    """Use relative closes only. No guessed scale, share units or point-in-time membership."""
+    from pathlib import Path
+    from struct import iter_unpack
+
+    meta = pinned(entry)
+    root = Path(entry[0]).parent
+    cfg = private_read(root/"tdxzs3.cfg")
+    _check(sha256(cfg).hexdigest() == meta["cfg"], "板块定义摘要不符")
+    definitions = defaultdict(set)
+    for line in cfg.decode("gbk").splitlines():
+        fields = line.split("|")
+        if len(fields) >= 6:
+            definitions[fields[1]].add((fields[0], fields[-1]))
+    dates = next((i["series"] for i in indexes if i["code"] == "000001.SH"), [])
+    days = [d for d, _ in dates]
+    _check(len(days) == 103 and days == sorted(set(days)), "板块基准日期不完整")
+    profiles = {(r.get("industry"), r.get("industry_id")) for r in rows}
+    result = {}
+    for code, record in meta["series"].items():
+        try:
+            name_id, name, original, digest = record
+            _check(re.fullmatch("881[0-9]{3}", code) and re.fullmatch("[0-9a-f]{64}", original)
+                   and definitions[code] == {(name, name_id)} and (name, name_id) in profiles,
+                   "板块定义冲突")
+            raw = private_read(root/(code+".day"))
+            _check(len(raw) == len(days)*32 and sha256(raw).hexdigest() == digest, "板块切片不符")
+            closes = []
+            for day, (d, o, h, low, c) in zip(days, iter_unpack("<5I12x", raw), strict=True):
+                _check(str(d) == day.replace("-", "") and 0 < low <= min(o,c) <= max(o,c) <= h,
+                       "板块日期或四价冲突")
+                closes.append(c)
+            returns = {str(n): round(100*(closes[-1]/closes[-1-n]-1), 4) for n in (1,5,20,60)}
+            trace = [[d, round(100*c/closes[0], 5)] for d,c in zip(days,closes)]
+            _check(name_id not in result, "重复行业")
+            result[name_id] = dict(name=name, code=code, returns=returns, series=trace,
+                                   original=original, digest=digest)
+        except _ERRORS:
+            continue
+    return list(result.values())
