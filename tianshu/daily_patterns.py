@@ -719,15 +719,7 @@ def _quant(row, bars, f, profit_info, ranks):
                 ranks.sectors[key] = (row["sector"], reported, rule)
     else:
         add("板块放量守六十日线", None, "缺六十日线、六日成交量、换手或原主线热度排名")
-    if len(bars) >= 21 and _all(bars, 6, "volume") and _mean(bars[-6:-1], "volume") > 0:
-        a, b, c = (_mean(bars[-n:], "close") for n in (5, 10, 20))
-        top = _high(bars[-21:-1])
-        ratio = bars[-1]["volume"] / _mean(bars[-6:-1], "volume")
-        add("放量突破二十日高", a > b > c and today >= top and ratio > F(13, 10),
-            f"均线 {_fmt(a)} > {_fmt(b)} > {_fmt(c)}，收盘 {_fmt(today)} ≥ 前高 {_fmt(top)}，"
-            f"成交量较前五日均值 {_fmt(ratio)} > 1.3 倍")
-    else:
-        add("放量突破二十日高", None, "缺 21 根日线或前五日有效均量")
+    add(*_volume_breakout(bars, today))
     if not excluded and cap and any(r["hit"] is not False for r in rules):
         # Only compare a contiguous unadjusted history with its own last close.
         # This adjustment is applied after the two cross-sectional predicates settle.
@@ -740,3 +732,15 @@ def _quant(row, bars, f, profit_info, ranks):
             rules[0]["score_adjustments"] = dict(profile=2 * profile,
                                                  volume={"bad": -4, "warn": -2}.get(health, 0))
     return rules
+
+
+def _volume_breakout(bars, today):
+    if len(bars) >= 21 and _all(bars, 6, "volume") and _mean(bars[-6:-1], "volume") > 0:
+        a, b, c = (_mean(bars[-n:], "close") for n in (5, 10, 20))
+        top = _high(bars[-21:-1])
+        ratio = bars[-1]["volume"] / _mean(bars[-6:-1], "volume")
+        return ("放量突破二十日高", a > b > c and today >= top and ratio > F(13, 10),
+            f"均线 {_fmt(a)} > {_fmt(b)} > {_fmt(c)}，收盘 {_fmt(today)} ≥ 前高 {_fmt(top)}，"
+            f"成交量较前五日均值 {_fmt(ratio)} > 1.3 倍")
+    else:
+        return ("放量突破二十日高", None, "缺 21 根日线或前五日有效均量")

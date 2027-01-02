@@ -173,3 +173,15 @@
 
 .current-study .study-stock[hidden]{display:none}
 .current-study input,.current-study select{max-width:100%;padding:8px;border:1px solid #bfd1dc;border-radius:6px}
+
+#history-panel{margin:0 0 16px}
+.sample .section-head{flex-wrap:wrap;gap:8px}
+.sample-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:16px 0}
+.sample-metrics button{border:1px solid var(--line);border-radius:10px;background:#f4faf9}
+.sample-metrics b{display:block;font-size:21px;color:var(--ink)}
+.sample-sector h3{color:var(--blue)}
+.sample .study-stock small{color:var(--sub)}
+@media(max-width:600px){
+ .sample-metrics{grid-template-columns:1fr 1fr}
+ .sample-metrics button:first-child{grid-column:1/-1}
+}
