@@ -691,6 +691,11 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
                 and not (field == "sector_breadth_pct" and Decimal(_percent(value / 100)) == data[field][0])):
             raise ValueError("研究分项与冻结行情计算值冲突")
         data[field] = (value, observed)
+    return _evaluate_rules(data, cutoff, opening, late, frames, comparisons, industry_counts,
+                           closing_board) + playbooks
+
+
+def _evaluate_rules(data, cutoff, opening, late, frames, comparisons, industry_counts, closing_board):
     results = []
     for name, *rules in _RULES:
         reasons, outcomes = [], []
@@ -708,7 +713,7 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
             field = rule.split()[0]
             if field not in inputs:
                 passed, detail = None, "缺少证据"
-            elif at - inputs[field][1] > _maximum_age(name, field):
+            elif at is not None and at - inputs[field][1] > _maximum_age(name, field):
                 passed, detail = None, "证据已过期"
             else:
                 value = inputs[field][0]
@@ -719,6 +724,7 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
                 if field in comparisons:
                     detail += "，相对上证综指" if field.startswith("relative_return_") else "，按订单大小估算"
                 if field == "sector_breadth_pct" and industry_counts is not None:
+                    up, size = industry_counts
                     detail += f"%，当日行业上涨 {up}/{size} 只"
                 if field == "seal_turnover_ratio" and closing_board is not None:
                     detail += "，收盘封单金额除以竞价成交额"
@@ -727,4 +733,18 @@ def research(row, bars, proofs, day, cutoff, *, main_inflows=None, shanghai_clos
             reasons.append(f"{_explain(rule)}（{detail}）")
         results.append(dict(group="研究", name=name, hit=None if None in outcomes else all(outcomes),
                             reasons=reasons))
-    return results + playbooks
+    return results
+
+
+def current_observations(bars, day):
+    """Observed unadjusted series only. No timestamps or outside scores inferred."""
+    technical = _technical(bars)
+    playbooks = _playbooks({}, bars, technical, [], day, None)
+    technical.update(_prior_setup(bars))
+    inputs = {k: (v, None) for k, v in technical.items()}
+    rules = _evaluate_rules(inputs, None, {}, {}, None, {}, None, None)
+    return rules, playbooks
+
+
+def missing_extensions():
+    return [name for name, weight in _EXTENDED.values()]

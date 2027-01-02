@@ -49,3 +49,18 @@ class HistoricalResearchTests(TestCase):
         self.assertEqual(points[3]["pct"], 10)
         self.assertIsNone(points[3]["source_time"])
         self.assertEqual(points[3]["time"], bars[3]["trade_date"])
+
+    def test_current_rules_separate_close_data_from_missing_inputs(self):
+        from tianshu.history_research import study_fields
+        bars = history()
+        bars[-1].update(close_cny_unadjusted=11, high_cny=11, volume_shares=200, amount_cny=2100)
+        result = study_fields(bars)
+        rules = {r["name"]:r["hit"] for r in result["rules"]}
+        self.assertTrue(rules["平台突破"])
+        self.assertIsNone(rules["竞价确认"])
+        self.assertIsNone(rules["资金持续性"])
+        self.assertTrue(next(r["hit"] for r in result["plays"] if r["name"] == "平台放量突破"))
+        self.assertTrue(all(f["missing"] for f in result["families"]))
+        bars[-2]["volume_shares"] = None
+        changed = study_fields(bars)
+        self.assertIsNone(next(r["hit"] for r in changed["rules"] if r["name"] == "平台突破"))

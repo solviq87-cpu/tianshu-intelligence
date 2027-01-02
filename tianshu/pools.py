@@ -387,3 +387,8 @@ def project_pools(run, *, session=None, relay_reviews=(), market=None, previous_
                      | annotations.get(name, {}))
         _guard_members(pools[-1], guarded, name == "重点跟踪" and scan is None)
     return (pools, guarded) if with_guards else pools
+
+
+def research_pool_requirements():
+    """No point-in-time universe, frozen decisions or eligibility in this view."""
+    return dict(_DEPENDENCIES)
