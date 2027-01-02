@@ -109,13 +109,19 @@ function renderReceipts(box,page,m,studies,batch,prefs){
       ${m.pages.map((v,i)=>`<p>日线页 ${i+1} · ${esc(v)}</p>`).join("")}</details>`;
   const lists=["lookup","market","tracking","home","review","pools"].includes(page);
   const sector=page==="market"||page==="review";
+  const sectors=[...(m.sectors||[])].sort((a,b)=>b.returns["5"]-a.returns["5"]);
+  const sectorPanel=sector&&sectors.length?`<h3>通达信行业指数 · ${sectors.length} 个</h3>
+    <p>按近 5 日收盘变化排序。走势以首日为 100，按指数自身收盘计算，非资金流。行业归属时点待核。</p>
+    <details class="check"><summary>展开近 1、5、20、60 日变化与走势</summary>
+    ${sectors.map(i=>`<details class="check" data-sector-index><summary>${esc(i.name)} · ${esc(i.code)}　${[1,5,20,60].map(n=>n+" 日 "+esc(i.returns[n])+"%").join("　")}</summary>
+      ${indexTrace(i.series)}<p>通达信本机日线 · 截至 ${esc(m.day)} · 实收时刻缺失</p></details>`).join("")}</details>`:"";
   const groups=[...industries].map(([name,rs])=>({name,n:rs.length,
     move:rs.reduce((v,r)=>v+pct(r),0)/rs.length,wan:rs.reduce((v,r)=>v+Number(r.wan),0)}))
     .sort((a,b)=>b.move-a.move);
   box.innerHTML=(["overview","market"].includes(page)?summary:
     `<h2>${page==="tracking"?"我的研究自选":page==="lookup"?"候选名册搜索":page==="review"?"行业与个股日内回看":page==="pools"?"十四条件 · 单日股价核对":"日线候选核对"} · ${esc(m.day)}</h2>
     <p>通达信 · ${universe.length} 只候选 · 仅日线原件，发布与实收时间待核。历史研究，不作正式推荐。</p>`)+
-    (lists?`${sector?`<h3>行业样本 · 等权日内开收变化</h3>
+    (lists?`${sectorPanel}${sector?`<h3>行业样本 · 等权日内开收变化</h3>
       <p>按组内个股从开盘到收盘的变化均值排列。行业归属时间未核，不能判定跨日强弱、持续性、资金方向或龙头。</p>
       <details class="check"><summary>查看全部 ${groups.length} 组及关联股票</summary>
       <div class="industry-list">${groups.map((g,i)=>`<button data-ind="${i}">${esc(g.name)} · ${g.n} 只 · 开收 ${g.move.toFixed(2)}% · ${receiptMoney(g.wan/10000)} 亿元</button>`).join("")}</div></details>`:""}
