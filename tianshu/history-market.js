@@ -3,6 +3,7 @@ let deskJump,receiptReturn,receiptData, savingWatch=Promise.resolve();
 // One-shot tab-local filter state. Never cache quotes, messages or credentials.
 function restoreReceiptPage(){
   restoreReviewPage();
+  restoreBriefPage();
   const key="ts-receipt-view";
   try{
     const text=sessionStorage.getItem(key);
@@ -82,7 +83,7 @@ async function receiptPanel(page){
     }else renderReceipts(box,page,m,studies,sample?.batch,prefs,sample);
     if(m?.cycle?.series?.length&&["market","review","learning","overview"].includes(page)){
       const holder=document.createElement(page==="overview"?"details":"section");
-      holder.className="cycle-view";
+      holder.className="cycle-view";holder.dataset.cardId="cycle";
       holder.innerHTML=(page==="overview"?"<summary>短线情绪周期 · 近 20 日与历史回看 →</summary>":"")+"<div></div>";
       if(page==="overview")box.querySelector(".section-head")?.after(holder);
       else box.prepend(holder);
@@ -102,12 +103,12 @@ async function receiptPanel(page){
         </details>
         <small>各组独立，平盘计入正窗率分母。样本最大回撤按不重叠窗口均涨跌幅从 1 起依次复合，取峰值至后续低点的最大跌幅。未复权、事后样本，缺冻结原判、成交与费用，无法判定实盘胜率和扣费效果。</small>`);
     }
-    if(page==="learning"&&m?.cycle?.lessons)box.insertAdjacentHTML("afterbegin",`<details class="check"><summary>每日技术复核 · 阳线、突破与失败样本</summary>
+    if(page==="learning"&&m?.cycle?.lessons)box.insertAdjacentHTML("afterbegin",`<details class="check" data-card-id="daily-patterns"><summary>每日技术复核 · 阳线、突破与失败样本</summary>
       <p>末日名册，最近 10 个成熟交易日及末日待验。比较相邻未复权收盘，非适用前收或可成交收益。原突破沿用均线与 1.3 倍量门槛，触高未稳同量门槛，跌破前低看超过五日均量。</p>
       ${Object.entries(m.cycle.lessons).map(([name,t])=>`<p>${esc(name)} · 次收涨 ${t.up||0} 平 ${t.flat||0} 跌 ${t.down||0} · 末日待验 ${t.pending||0}</p>`).join("")}</details>`);
     if(page==="learning"&&m?.cycle?.board_lessons){
       const z=m.cycle.board_lessons;
-      box.insertAdjacentHTML("afterbegin",`<details class="check"><summary>首板回踩、接力、反包与题材对照 · ${z.dates} 个专题日</summary>
+      box.insertAdjacentHTML("afterbegin",`<details class="check" data-card-id="board-lessons"><summary>首板回踩、接力、反包与题材对照 · ${z.dates} 个专题日</summary>
         <p>扶摇涨停专题与未复权日线，按末日名册校对。价格、身份或量能未对齐 ${z.skipped} 条。次开仅与首板收盘比较，结果看当日收盘相对首板收盘，非适用前收高开率或竞价。</p>
         <p>回踩看首板后 1–3 日收跌且缩量，期间守住对应价格，下一日放量收过回踩日高点。反包仅核原报开板未封，隔日收过两日高点，量超昨日且不低于前五日均量。题材只用当日原报归因角色，不代替资金或行业成分。</p>
         ${Object.entries(z.groups).map(([label,t])=>{
@@ -239,7 +240,7 @@ function archiveClose(m,page){
     return `<p><button data-recap="${esc(name)}" ${rows.length?"":"disabled"}>${esc(name)} · ${rows.length} 只 →</button>
       ${flags?"其中风险标记 "+flags+" 只，仅回看。":""}${note}</p>`;
   }).join("");
-  return `<section class="check"><h3>收盘复盘 · ${esc(m.day)} · 历史复算</h3>
+  return `<section class="check" data-card-id="close-review"><h3>收盘复盘 · ${esc(m.day)} · 历史复算</h3>
     ${line(last,trend.length-1)}
     <p>市场风险 · ${esc(data.phase||"方向未确认")}，${esc(data.level==="活跃"?"活跃样本，先核风险":discipline(data.level,data.phase,false))}。仅为样本观察。</p>
     <p>可能解释 · ${last.middle>0&&last.volume<0?"价格修复未伴随成交股数增加，持续性仍需确认。":"量价同向性须结合资金方向和公告再核。"}缺同日可靠新闻与资金证据，未归因。</p>
@@ -696,7 +697,7 @@ function bollReview(m){
       "累计 "+pct(r.compounded_pct)+"，最大回撤 "+pct(r.max_drawdown_pct)).join("<br>")}
       ${tests.length?"<br>相对对照的校正概率 · "+tests.join(" ／ "):""}</p>`;
   };
-  return `<section><h3>布林威廉 · 四版历史回测</h3>
+  return `<section data-card-id="boll-review"><h3>布林威廉 · 四版历史回测</h3>
     <p>研究观察 · 截至 ${esc(b.day)} · ${esc(b.at.slice(0,19).replace("T"," "))} 北京时间复算。两源重合 ${b.shared} 股，分别统计。</p>
     <p>前 60 根预热。逐版展开核对两段表现。缺真实费率、复权链、点时名册、冻结入选和可成交证据，未验证实盘收益，未改正式策略。</p>
     <details><summary>公式、成本与防过拟合口径</summary>
@@ -716,7 +717,7 @@ function relayHistory(box,m){
   if(m?.relay_archive_error){box.insertAdjacentHTML("afterbegin","<p>接力归档失败，需核对同日原件、版本及私有存储。未替换原判。</p>");return}
   if(!m?.relay_days?.length)return;
   const part=document.createElement("details");
-  part.className="check";
+  part.className="check";part.dataset.cardId="relay-history";
   part.innerHTML=`<summary>跨日复核 · ${m.relay_days.length} 日首板和二板 · 后 1 / 5 / 10 日</summary>
     <p>扶摇原报母榜，未复权相邻交易日。按原日收盘比较。未观察到推送、成交或适用前收时，仅供研究。服务运行中每分钟检查本地版本，不发网络采集请求。</p>
     <div class="periods"><select aria-label="接力归档日">${m.relay_days.map(x=>`<option>${esc(x.day)}</option>`).join("")}</select>
@@ -726,6 +727,15 @@ function relayHistory(box,m){
   const days=part.querySelector("select"),q=part.querySelector("input"),rows=part.querySelector("[data-rows]");
   const [find,prev,next]=part.querySelectorAll("button");
   let cursor=0,serial=0;
+  const viewKey="ts-relay-view-"+section;
+  try{
+    const old=JSON.parse(sessionStorage.getItem(viewKey));
+    if(old?.until&&old.until===accessState.expires_at&&m.relay_days.some(x=>x.day===old.day)&&
+      typeof old.query==="string"&&old.query.length<=32&&Number.isSafeInteger(old.start)&&
+      old.start>=0&&old.start<=100000&&old.start%15===0){
+      days.value=old.day;q.value=old.query;cursor=old.start;
+    }
+  }catch{}
   async function draw(start){
     const id=++serial,day=days.value,r=m.relay_days.find(x=>x.day===day);
     const args=new URLSearchParams({day,query:q.value.trim(),start});
@@ -736,6 +746,8 @@ function relayHistory(box,m){
       const data=await res.json();
       if(id!==serial)return;
       if(!res.ok||data.generation!==m.generation||data.day!==day)throw Error();
+      if(start>=data.total&&start)return draw(0);
+      try{sessionStorage.setItem(viewKey,JSON.stringify({until:accessState.expires_at,day,query:args.get("query"),start}))}catch{}
       cursor=start;prev.disabled=!start;next.disabled=start+15>=data.total;
       rows.innerHTML=`<p>专题实收 ${esc(stamp(data.received))} · 匹配 ${data.total} 只 · ${data.total?start+1:0}–${start+data.rows.length}</p>`+
         data.rows.map(x=>`<details><summary>${esc(x.name)} · ${esc(x.code)} · ${x.level} 板 · 收 ${esc(x.price)} · ${x.continued==null?"次日资格、前收、限价或价格互证待核":x.continued?"互证晋级":"互证未晋级"}</summary>
@@ -745,7 +757,7 @@ function relayHistory(box,m){
         <small>最高价不是可实现收益。验证交易费用和买入后最早可卖日须使用正式学习档案。</small></details>`).join("");
     }catch{if(id===serial)rows.textContent="本机归档已变化或不可用，请刷新核对。"}
   }
-  part.ontoggle=()=>{if(part.open&&!serial)draw(0)};
+  part.ontoggle=()=>{if(part.open&&!serial)draw(cursor)};
   days.onchange=find.onclick=()=>draw(0);
   q.onkeydown=e=>{if(e.key==="Enter")draw(0)};
   prev.onclick=()=>draw(cursor-15);next.onclick=()=>draw(cursor+15);

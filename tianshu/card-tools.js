@@ -22,6 +22,7 @@ document.addEventListener("DOMContentLoaded",()=>{
       c.button.textContent=(opened?"收起 · ":"展开 · ")+c.title;
     }
     if(save)pref(c.key,opened);
+    if(!opened&&!c.native&&c.summary)c.button.textContent+=" · "+c.summary;
   }
   function label(el){
     const h=el.querySelector(":scope > summary,:scope > h2,:scope > h3,:scope > .section-head h2,:scope > .section-head b");
@@ -33,30 +34,34 @@ document.addEventListener("DOMContentLoaded",()=>{
     try{
       cards=[];
       const ids=new Map();
-      const nodes=root.querySelectorAll(".panel:not(.receipts),.receipts > section,.receipts > details,.receipts > .cycle-view,#workspace-view > section,#market-view > section,#history-panel > section,#news-summary,#combined");
+      const nodes=root.querySelectorAll(".panel:not(.receipts),.receipts > section,.receipts > details,.receipts > .cycle-view,#workspace-view > section,#market-view > section,#history-panel > section,#news-summary,#combined,[data-card-id]");
       for(const node of nodes){
         if(node.closest("[hidden]")||node.closest("dialog")||!node.childElementCount)continue;
         const native=node.tagName==="DETAILS";
         const title=(node.classList.contains("cycle-view")?"短线情绪周期 · 近 20 日与历史回看":label(node))||({summary:"结果汇总",stocks:"证券名单",details:"判定详情","news-summary":"近期情报",combined:"综合选中池"})[node.id];
         if(!title)continue;
         const group=node.closest("[id]")?.id||"panel";
-        const stem=node.id||node.dataset.cardId||title.split(/[·（\d]/)[0].trim()||"card";
+        const stem=node.id||title.split(/[·（\d]/)[0].trim()||"card";
         // Persist layout bits only. No security names, queries or report contents in storage.
         let hash=0;
         for(const ch of stem)hash=(31*hash+ch.charCodeAt(0))|0;
         const base=section+"."+group+"."+hash;
         const seq=ids.get(base)||0;ids.set(base,seq+1);
-        const key=base+"."+seq;
+        const legacy=base+"."+seq;
+        const stable=node.dataset.cardId||node.id;
+        const key=stable?section+".id."+stable:legacy;
         let button=node.querySelector(":scope > .ts-fold");
         if(!native&&!button){
           button=document.createElement("button");button.type="button";button.className="ts-fold";
           node.prepend(button);
         }
-        const c={node,native,key,title,button};
+        const lead=node.querySelector(":scope > p,:scope > small")?.textContent.trim()||"";
+        const summary=/风险|只|条|缺证|待核|过期|未核|暂停/.test(lead)?lead.slice(0,72):"";
+        const c={node,native,key,title,button,summary};
         cards.push(c);
         if(node.dataset.foldKey!==key||(!native&&!button.hasAttribute("aria-expanded"))){
           node.dataset.foldKey=key;
-          const saved=pref(key);
+          const saved=pref(key)??(stable?pref(legacy):null);
           const primary=section==="overview"&&!native||["stocks","details","combined","summary"].includes(node.id)||
             node.classList.contains("cycle-view")&&!native||/接力优选|布林威廉|综合策略/.test(title);
           show(c,saved==null?(primary||native&&node.open):saved==="1",false);
@@ -64,8 +69,7 @@ document.addEventListener("DOMContentLoaded",()=>{
         if(!native){
           button.onclick=()=>show(c,node.classList.contains("ts-folded"));
           if(node.classList.contains("ts-folded")){
-            const text=node.querySelector(":scope > p")?.textContent.trim()||"";
-            button.textContent="展开 · "+title+(/风险|只|条|缺证|待核|过期/.test(text)?" · "+text.slice(0,62):"");
+            button.textContent="展开 · "+title+(summary?" · "+summary:"");
           }
         }
       }

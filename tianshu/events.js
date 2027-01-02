@@ -108,6 +108,25 @@ function renderEvents(area,timeline){
 
 // Independent observations. Do not attach a signal or clear any risk here.
 let briefQuery={date:"",category:"",text:"",start:0};
+function restoreBriefPage(){
+  const key="ts-news-view";
+  try{
+    const saved=JSON.parse(sessionStorage.getItem(key));
+    sessionStorage.removeItem(key);
+    if(saved?.until&&saved.until===accessState.expires_at&&performance.getEntriesByType("navigation")[0]?.type==="reload"&&
+       Date.now()>=saved.at&&Date.now()-saved.at<60000&&Number.isSafeInteger(saved.start)&&saved.start>=0&&saved.start%15===0&&
+       [saved.date,saved.category,saved.text].every(s=>typeof s==="string"&&s.length<=128)){
+      section="events";briefQuery=saved;
+    }
+  }catch{}
+  window.addEventListener("pagehide",()=>{
+    try{
+      sessionStorage.removeItem(key);
+      if(!exiting&&section==="events"&&accessState?.state==="paired"&&$("brief-day"))
+        sessionStorage.setItem(key,JSON.stringify({...briefQuery,at:Date.now(),until:accessState.expires_at}));
+    }catch{}
+  });
+}
 const briefOrigins={"flash-list":"财经快讯","stock-timeline-list":"个股分时新闻","notice-list":"公告列表","notice-detail":"公告解读"};
 function briefDate(x){
   return (x.published_at||x.created_at||x.published_date||"").slice(0,10);
@@ -169,8 +188,8 @@ async function marketBrief(page){
         ${r.excess?" · 超出请求条数未采用 "+r.excess:""}${Object.entries(r.errors).map(([k,v])=>" · "+esc(k)+" "+v+" 条").join("")}</p>`).join("")||"暂无接收记录"}</details>
         <label>消息日期 <select id="brief-day"><option value="">全部日期</option>${days.map(d=>"<option>"+esc(d)+"</option>").join("")}</select></label>
         <label>情报分类 <select id="brief-category"><option value="">全部分类</option>${["政策","宏观","行业","公司","业绩","风险","快讯"].map(k=>"<option>"+k+"</option>").join("")}</select></label>
-        <input type="search" id="brief-text" placeholder="标题或代码" aria-label="情报标题或代码">
-        <small>日期优先按发布时间，快讯用创建日，公告用披露日。按同一来源编号合并版本。</small>
+        <input type="search" id="brief-text" maxlength="128" placeholder="标题或代码" aria-label="情报标题或代码">
+        <button id="brief-reset">清空筛选</button><small>日期优先按发布时间，快讯用创建日，公告用披露日。按同一来源编号合并版本。</small>
         <div id="brief-list"></div><button id="brief-prev">上一页情报</button> <button id="brief-next">下一页情报</button>`:
         top.slice(0,2).map(briefStory).join("")||"<p>最近一批没有匹配重点标签，不能排除其他风险。</p>"}
       ${archive?'<button data-brief-review>复盘与次日观察 →</button>':gulfWatch(topics)}`;
@@ -187,6 +206,7 @@ async function marketBrief(page){
         $("brief-list").innerHTML="<p>匹配 "+hits.length+" 条 · 另列同主题观察</p>"+gulfWatch(gulf)+hits.slice(start,start+15).map(briefStory).join("");
         $("brief-prev").disabled=!start;$("brief-next").disabled=start+15>=hits.length;
       }
+      $("brief-reset").onclick=()=>{day.value=kind.value=field.value="";draw(true);};
       day.onchange=kind.onchange=field.oninput=()=>draw(true);
       $("brief-prev").onclick=()=>{briefQuery.start-=15;draw(false);};
       $("brief-next").onclick=()=>{briefQuery.start+=15;draw(false);};

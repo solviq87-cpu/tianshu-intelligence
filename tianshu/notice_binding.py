@@ -89,6 +89,28 @@ def active_binding(db, now, *, include_paused=False):
         return _binding(con, identity[0], now, include_paused=include_paused)
 
 
+def public_binding(db, now):
+    """Read-only projection. Do not expire or alter the owner's binding on GET."""
+    with owner._checked_storage():
+        path, store, marker = owner._paths(db)
+        with closing(sqlite3.connect(store.as_uri()+"?mode=ro",uri=True)) as con:
+            con.execute("PRAGMA trusted_schema=OFF")
+            con.execute("BEGIN")
+            ident = owner._identity(con,path,marker)[0]
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE name='notice_binding'").fetchone():
+                return {"state":"unbound"}
+            row = con.execute("SELECT created,terms,digest FROM notice_binding WHERE slot=1").fetchone()
+            if not row:
+                return {"state":"unbound"}
+            created, raw, digest = row
+            _check(_fingerprint([ident,created,raw])==digest and created<=_utc(now),"通道状态待核")
+            terms = json.loads(raw)
+            end = _utc(terms["valid_until"])
+            state = "expired" if end<=_utc(now) else "paused" if terms.get("paused") else "bound"
+            _check(type(terms["daily_limit"]) is int and terms["daily_limit"]>0,"通道预算待核")
+            return dict(state=state, valid_until=end, daily_limit=terms["daily_limit"])
+
+
 def notice_revision(db, now):
     """Opaque change token for paired readers. Never inspect or consume a grant."""
     # A business restore must not hide an already consumed owner claim. Read

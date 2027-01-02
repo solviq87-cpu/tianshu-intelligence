@@ -275,6 +275,14 @@ async function sourceHealth(){
   const box=$("source-health"), request=new AbortController();
   box.request?.abort();box.request=request;
   box.textContent="正在核对本机留档与调度…";
+  const binding=$("binding-state");
+  binding.textContent="核对本人绑定…";
+  read("/api/notice-binding").then(v=>{
+    if(request.signal.aborted||exiting)return;
+    const names={bound:"绑定有效",paused:"已暂停",expired:"已过期",unbound:"未见绑定"};
+    binding.textContent="本机 · "+(names[v.state]||"状态待核")+(v.valid_until?
+      " · 有效至 "+stamp(v.valid_until)+" · 每日上限 "+v.daily_limit:"")+"。绑定状态不代表正在发送，其他机器状态未核。";
+  }).catch(()=>{if(!request.signal.aborted)binding.textContent="绑定状态读取失败，不推断发送权限。"});
   async function read(url,signal=request.signal){
     const res=await apiFetch(url,{cache:"no-store",signal});
     if(!res.ok)throw Error();

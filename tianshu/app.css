@@ -180,3 +180,10 @@ dt{color:var(--sub)}dd{margin:0;text-align:right;overflow-wrap:anywhere}
  .receipts .periods{display:flex;flex-wrap:wrap;gap:6px}
  .shell :is(section,details,article){min-width:0;max-width:100%}
 }
+
+@media(max-width:680px){
+  #device-dialog{max-width:calc(100vw - 20px);overflow-wrap:anywhere}
+  :is(#device-dialog,#private-gate) :is(button,select,input:not([type="checkbox"]),label){min-height:44px;max-width:100%;font-size:16px}
+  #pair-trusted{width:22px;height:22px;vertical-align:middle}
+  .shell :is(input,select){font-size:16px}
+}
