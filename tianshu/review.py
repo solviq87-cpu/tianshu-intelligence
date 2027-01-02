@@ -198,6 +198,8 @@ def _closing_facts(row, facts, decision):
     upper = limit_result(bar)
     if upper:
         facts["limit_state"] = upper
+        if upper == "收盘涨停" and all(bar.get(k) for k in ("open","low","high","close")):
+            facts["one_price"] = Decimal(bar["low"]) == Decimal(bar["upper_limit"])
         if (facts.get("board") and facts["board"]["breaks"] and facts["board"]["sealed"] is False
                 and upper == "触板未封"):
             facts["limit_state"] = "炸板"

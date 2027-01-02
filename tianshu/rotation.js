@@ -122,6 +122,12 @@ function showRotation(area,batch,d){
      　${f.conflict?"净流超过同口径成交额，已隔离":money(f.net_cny,f.estimated)} · ${esc(f.basis)}</p>`).join("")}
     ${d.etfs.map(f=>`<p class="check">${esc(f.name)} ${esc(f.code)}　成交额 ${esc(moneyShort(f.amount_cny))} · ${money(f.net_cny,f.estimated)} · ${esc(f.basis)}</p>`).join("")}
     ${!d.etfs.length&&!d.flows.length?'<p class="muted">本批没有可用资金或 ETF 原件。</p>':""}`;
+  if(d.cycle?.length){
+    const root=document.createElement("div");
+    root.className="cycle-view";
+    area.querySelector(".holding-fields").after(root);
+    cycleBoard(root,{series:d.cycle},false);
+  }
   area.onclick=e=>{
     const b=e.target.closest("[data-member]");
     if(b&&batch===run)openStock(batch,batch.rows[Number(b.dataset.member)],3);
@@ -141,4 +147,115 @@ function chartSupplement(series){
     (series.adjustments.length?`<details class="proof-group"><summary class="section-head">权益与复权依据 ${icon("down")}</summary>
     ${series.adjustments.slice().reverse().map(a=>`<p class="check">${esc(a.trade_date)} · ${actions[a.action]} · 累计因子 ${esc(a.factor)}
       <br><small>基准 ${esc(a.base_date)} · ${attribution(a)}</small></p>`).join("")}</details>`:"");
+}
+
+// Same date cursor for all three panels. Historical observations never fill formal lanes.
+function cycleCandles(bars){
+  const min=Math.min(...bars.map(b=>b[3])),max=Math.max(...bars.map(b=>b[2]));
+  const y=v=>5+90*(max-v)/(max-min||1);
+  return `<svg viewBox="0 0 300 102" role="img" aria-label="截至所选日的未复权日K">${bars.map(([day,o,h,l,c],i)=>{
+    const x=8+i*15,color=c>o?"#c44339":c<o?"#087765":"#697488";
+    return `<g stroke="${color}" fill="${color}"><title>${esc(day)} · 开 ${o} 高 ${h} 低 ${l} 收 ${c}</title>
+      <path d="M${x} ${y(h)}V${y(l)}"/><rect x="${x-4}" y="${Math.min(y(o),y(c))}" width="8" height="${Math.max(1,Math.abs(y(o)-y(c)))}"/></g>`;
+  }).join("")}</svg>`;
+}
+function cycleBoard(root,source,historical){
+  const all=source?.series;
+  if(!root||!all?.length)return;
+
+  let cursor=all.length-1, span=20, group=historical?"risk":"1", start=0, query="", request;
+  const fmt=x=>x??"待核", rate=(d,n)=>d.rates?.[n]?.rate;
+  function chart(title,values,max){
+    const width=values.length;
+    return `<div class="cycle-line"><b>${title}</b><div class="cycle-bars">${values.map((v,j)=>{
+      const i=all.length-width+j,t=all[i],value=v==null?"待核":Number(v).toFixed(2);
+      const bar=v==null?"·":`<svg viewBox="0 0 10 44" preserveAspectRatio="none"><rect x="1" width="8" y="${42-40*v/max}" height="${Math.max(.8,40*v/max)}"/></svg>`;
+      return `<button data-point="${i}" aria-label="${esc(t.day)} ${title} ${value}" aria-pressed="${i===cursor}" title="${esc(t.day)} · ${value}">${bar}</button>`;
+    }).join("")}</div></div>`;
+  }
+  function draw(){
+    const d=all[cursor], points=all.slice(-span), g=d.groups||{}, a=d.rates;
+    const grades=Object.keys(g).filter(k=>/^\d+$/.test(k)).map(Number);
+    const summary=historical?"历史复算 · 末日名册，存在幸存者偏差。每只须当日及此前连续 22 根日线，按未复权相邻收盘观察，不是全市场原判。":"同批收盘记录 · 逐股限价与连续可比母榜，非竞价入选";
+    const button=(id,label,n)=>`<button data-cohort="${esc(id)}" aria-pressed="${group===id}" ${n==null?"disabled":""}>${esc(label)} ${fmt(n)}</button>`;
+    const promotions=n=>a?.[n]?`${n} 进 ${n+1} · ${a[n].promoted}/${a[n].total} · ${moodPct(a[n].rate)}`:`${n} 进 ${n+1} · 无可核分母`;
+    const high=d.rates?Object.entries(a).filter(([n])=>Number(n)>=3):[];
+    root.innerHTML=`<div class="section-head"><h2>短线情绪周期 · ${esc(d.day)}</h2>
+      <div class="periods">${[20,all.length].filter((n,i)=>!i||n>20).map(n=>`<button data-span="${n}" aria-pressed="${span===n}">近 ${Math.min(n,all.length)} 日</button>`).join("")}</div></div>
+      <small>${summary}</small>
+      <div class="periods"><button data-point="${cursor-1}" ${cursor<=all.length-points.length?"disabled":""}>前一日</button>
+      <select aria-label="周期交易日">${points.map((t,j)=>`<option value="${all.length-points.length+j}" ${t===d?"selected":""}>${esc(t.day)}</option>`).reverse().join("")}</select>
+      <button data-point="${cursor+1}" ${cursor===all.length-1?"disabled":""}>后一日</button></div>
+      <div class="cycle-grid">
+        <section><h3>连板高度与梯队</h3>
+        ${historical?"<p>缺逐股适用限价和昨日封板母榜，首板、二板、高度与涨跌停待核。</p>":
+        chart("最高板数",points.map(x=>x.height),Math.max(1,...points.map(x=>x.height||0)))+
+        `<p>最高 ${fmt(d.height)} · 涨停 ${fmt(d.sealed)} · 跌停 ${fmt(d.down_limit)} · 触板未封 ${fmt(d.opened)}</p>`}
+        ${historical?chart("独立观察 · 前高收跌家数",points.map(x=>x.risk_count),Math.max(1,...points.map(x=>x.risk_count||0))):""}
+        <small>日线不能证明炸板或回封，另查逐股分时轨迹。</small></section>
+        <section><h3>晋级率与接力风险</h3>
+        ${historical?chart("独立观察 · 收跌占比 %",points.map(x=>x.count?100*x.down/x.count:null),100):
+          chart("一进二 %",points.map(x=>rate(x,1)),100)+chart("二进三 %",points.map(x=>rate(x,2)),100)}
+        <p>${promotions(1)}<br>${promotions(2)}</p>
+        ${high.length?"三板及以上断板 "+high.reduce((v,[,x])=>v+x.total-x.promoted,0)+" 只":"高位接力成败待核"}
+        <small> ${d.excluded?"前日封板 "+d.mother+" 只，母榜排除 "+esc(Object.entries(d.excluded).map(([k,n])=>k+" "+n).join("、")||"0 只"):d.conflict?"前日梯队记录冲突":"无可核前日梯队"}</small></section>
+        <section><h3>情绪与赚钱效应</h3>${chart("收涨占比 %",points.map(x=>x.breadth),100)}
+        <p>${historical?"样本":"接力"}温度 · ${esc(d.level||"未确认")}　阶段 · ${esc(d.phase||"未确认")}</p>
+        <p>中位 ${moodPct(d.middle)} · 下十分位 ${moodPct(d.tail)} · 量变 ${moodPct(d.volume)}</p>
+        <small>${historical?"上涨面、中位数和下十分位对比此前 20 日，同档才定温。量能单列，接力情绪待核。":"接力按晋级、溢价、回撤和封板证据另判。"}</small></section>
+      </div>
+      <small>${esc(points[0].day)} 至 ${esc(points.at(-1).day)} · 点击柱形联动，圆点表示缺证。各图纵轴独立。</small>
+      <div class="periods">${historical?button("up","收涨",d.up)+button("flat","收平",d.flat)+button("down","收跌",d.down)+button("risk","前高收跌",d.risk_count):
+        [...new Set([1,2,3,...grades])].map(n=>button(String(n),n===1?"首板":n+" 板",g[n]?.length??(d.height!=null?0:null))).join("")+
+        Object.keys(g).filter(k=>!/^[0-9]+$/.test(k)).map(k=>button(k,k,g[k].length)).join("")}</div>
+      ${historical?"<small>前高收跌指昨天收于此前 20 日最高收盘，今天回落。行业为末日归属，个股当日风险、消息和资金待核。</small>":'<button data-frozen>查看当日冻结复盘和轨迹 →</button>'}
+      <div class="periods"><input type="search" aria-label="周期名单筛选" placeholder="名称、代码或行业" maxlength="32" value="${esc(query)}"><button data-filter>筛选名单</button></div>
+      <div class="cycle-detail" aria-live="polite"></div>`;
+    root.querySelector("select").onchange=e=>choose(Number(e.target.value));
+    root.querySelector("input").onkeydown=e=>{if(e.key==="Enter")filter()};
+    load();
+  }
+  function choose(i){cursor=i;start=0;draw()}
+  function filter(){query=root.querySelector("input").value.trim();start=0;load()}
+  async function load(){
+    request?.abort();
+    const r=new AbortController();request=r;
+    const d=all[cursor], box=root.querySelector(".cycle-detail");
+    box.textContent="正在核对当日名单…";
+    try{
+      let rows,count;
+      if(historical){
+        const q=new URLSearchParams({day:d.day,group,query,start});
+        const res=await apiFetch("/api/history-cycle?"+q,{cache:"no-store",signal:r.signal});
+        if(!res.ok)throw Error();
+        const data=await res.json();
+        if(data.generation!==source.generation||data.day!==d.day)throw Error();
+        ({rows,count}=data);
+      }else{
+        if(!d.groups?.[group]&&!(d.height!=null&&/^\d+$/.test(group))){box.textContent="本档证据不足";return}
+        const matches=(d.groups[group]||[]).map(code=>({code,...d.stocks[code]})).filter(x=>[x.code,x.name,x.sector].some(v=>v?.includes(query)));
+        count=matches.length;rows=matches.slice(start,start+15);
+      }
+      if(r.signal.aborted||!box.isConnected)return;
+      box.innerHTML=`<p>${esc(d.day)} · 匹配 ${count} 只 · ${count?start+1:0}–${start+rows.length}</p>`+
+        rows.map(x=>`<details><summary>${esc(x.name||"名称待核")} · ${esc(x.code)}　收 ${esc(x.price)}　${esc(x.sector||"行业待核")}</summary>
+        ${historical?`<p>前一收盘 ${esc(x.prior)} · 变化 ${moodPct(x.change)} · 截至所选日的 20 根日 K</p>${cycleCandles(x.bars)}`:
+          `<p>${esc(x.reasons.join("、")||"涨跌原因待核")} · ${esc(x.risk.map(t=>t[0]+" "+(t[2]||"待核")).join("、")||"风险待核")}</p>`}
+        </details>`).join("")+
+        `<div class="periods"><button data-step="-15" ${!start?"disabled":""}>名单上页</button><button data-step="15" ${start+15>=count?"disabled":""}>名单下页</button></div>`;
+    }catch{if(!r.signal.aborted)box.textContent="名单不可读或版本变化，请刷新核对。"}
+  }
+  root.onclick=e=>{
+    const b=e.target.closest("button");if(!b||b.disabled)return;
+    if(b.dataset.span){span=Number(b.dataset.span);choose(Math.max(cursor,all.length-span))}
+    if(b.dataset.point)choose(Number(b.dataset.point));
+    if(b.dataset.cohort){group=b.dataset.cohort;start=0;draw()}
+    if(b.hasAttribute("data-filter"))filter();
+    if(b.dataset.step){start+=Number(b.dataset.step);load()}
+    if(b.hasAttribute("data-frozen")){
+      const d=all[cursor];
+      reviewSelection=JSON.stringify([d.day,d.mode,d.batch]);navigate("review");
+    }
+  };
+  draw();
 }

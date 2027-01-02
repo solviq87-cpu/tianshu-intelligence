@@ -652,7 +652,8 @@ def _cohorts(day, prior):
 def rotation(run, runs=()):
     """Read only previously verified daily views, from oldest to this decision."""
     from .market_mood import close_metrics, close_mood
-    previous, series = {}, []
+    from .market_cycle import formal
+    previous, series, cycle = {}, [], []
     for item in _history(run, runs):
         rows = {row["entity_id"]: row for row in item["rows"]}
         _require(len(rows) == len(item["rows"]) and rows)
@@ -668,10 +669,13 @@ def rotation(run, runs=()):
             research = _cohorts(day, previous) + _theme_flows(day, previous)
         close_metrics(day, previous)
         series.append(day["market"])
+        point = formal(day, previous, item)
+        point["level"], point["phase"] = close_mood(series)["relay"]
+        cycle.append(point)
         previous = day
     sectors = [g["sector"] | {"track": g["track"]} for g in day["groups"].values()]
     source = {k: evidence[k] for k in ("source", "source_time", "received_time", "known_at") if k in evidence}
     risk = _risk(run["rows"])
-    return dict(mood=close_mood(series), cohort_research=research, market=day["market"], series=series, sectors=sectors, attribution=source,
+    return dict(cycle=cycle, mood=close_mood(series), cohort_research=research, market=day["market"], series=series, sectors=sectors, attribution=source,
                 focus=_focus(sectors, rows) if risk["state"] == "clear" else [],
                 flows=_flow_view(day, evidence.get("flows", [])), etfs=evidence.get("etfs", []), risk=risk)

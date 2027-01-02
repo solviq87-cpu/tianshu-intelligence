@@ -77,6 +77,23 @@ async function receiptPanel(page){
       renderHistoryOutcomes(box,studies,sample.day,m?.scan);
       box.insertAdjacentHTML("afterbegin",archiveClose(m,page));
     }else renderReceipts(box,page,m,studies,sample?.batch,prefs,sample);
+    if(m?.cycle?.series?.length&&["market","review","learning","overview"].includes(page)){
+      const holder=document.createElement(page==="overview"?"details":"section");
+      holder.className="cycle-view";
+      holder.innerHTML=(page==="overview"?"<summary>短线情绪周期 · 近 20 日与历史回看 →</summary>":"")+"<div></div>";
+      if(page==="overview")box.querySelector(".section-head")?.after(holder);
+      else box.prepend(holder);
+      const drawCycle=()=>cycleBoard(holder.querySelector("div"),{...m.cycle,generation:m.generation},true);
+      if(page==="overview")holder.addEventListener("toggle",()=>{if(holder.open&&!holder.querySelector("button"))drawCycle()});
+      else drawCycle();
+      if(page==="learning")holder.insertAdjacentHTML("afterbegin",`<h3>阶段之后 · 次日样本中位数</h3>
+        ${m.cycle.follow.map(v=>`<p>${esc(v.phase)} · ${v.count} 日，次日中位为正 ${v.positive} 日 · 中位数的中位数 ${moodPct(v.median)}</p>`).join("")}
+        <details><summary>分阶段查看原研究规则与战法 · ${m.cycle.studies?.length??0} 组有成熟观察</summary>
+          <p>限扶摇逐日研究，按原条件、阶段和证券去重。同日起点取均值，再按时间剔除共享端点。最弱窗口仅为相邻收盘变化，未计算交易净值回撤。</p>
+          ${(m.cycle.studies||[]).map(t=>`<p>${esc(t.phase)} · ${esc(t.category)} · ${esc(t.name)} · ${t.records} 条 → ${t.count} 窗 · 正 ${t.positive} 负 ${t.negative} · 均涨／均跌幅绝对值 ${t.ratio==null?"缺双向样本":t.ratio.toFixed(2)} · 最弱 ${moodPct(t.worst)}</p>`).join("")}
+        </details>
+        <small>每个交易日一次，排除未成熟末日。缺冻结策略、连板高度和实际费用，不能据此计算策略胜率或盈亏比。</small>`);
+    }
     if(m?.generation)box.insertAdjacentHTML("afterbegin",`<small>历史版本 ${esc(m.generation.slice(0,12))} · ${esc(m.day)} · ${m.stale?"更新失败，保留上一版，可能过期":"本机清单版本"}</small>`);
     host.hidden=false;
   }catch{
@@ -203,7 +220,10 @@ function archiveClose(m,page){
     <p>盘前核公告与交易资格，竞价核真实撮合，盘中核独立报价、量能及风险。缺证暂停确认，硬风险优先。以下只列历史条件，不生成正式计划或通知。</p>
     <p>行业复核 · ${m.sectors.filter(s=>s.rotation===phases[0]).map(s=>`<button class="text-link" data-linked="${esc(s.name)}">${esc(s.name)}</button>`).join("　")||"暂无可列行业"}。复核相对强度和净流，转弱或冲突即暂停。</p>
     ${tags}
-    <p>接力待核 · 缺逐股限价、首次与末次封板、开板及回封轨迹，暂停首板、一进二、二进三和高度板认定。正式遗漏、撤回与误判另查当时冻结批次。</p>
+    <details class="check"><summary>接力预案 · 分档核验条件</summary>
+    <p>一进二 · 待前日首板母榜及连续交易资格。二进三 · 待二板母榜及同口径连板记录。不能按相邻涨幅推断。</p>
+    <p>龙头接力 · 待点时题材、主线角色与封单轨迹。盘前复核更正，09:25 核撮合价量额，09:30 后核承接。风险拦截、原依据撤回或交易资格变化时停止确认。</p>
+    <p>正式遗漏、撤回与误判另查冻结批次。缺少原判不以收盘补写。</p></details>
     </section>`;
 }
 

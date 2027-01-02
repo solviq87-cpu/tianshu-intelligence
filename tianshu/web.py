@@ -336,6 +336,18 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                                                         query.get("report", [None])[0]))
                 if path == "/api/research-watch":
                     return self.research_watch()
+                if path == "/api/history-cycle" and library and not demo:
+                    from .market_cycle import members
+                    sample, market, bars = library.read()
+                    q = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if (q.keys() != {"day","group","query","start"} or any(len(v)!=1 for v in q.values())
+                            or not market.get("cycle") or not q["start"][0].isdecimal()):
+                        return self.reply(400, "text/plain", b"Invalid cycle")
+                    try:
+                        return self.send_json(members(market, sample, bars, q["day"][0], q["group"][0],
+                                                      q["query"][0], int(q["start"][0])))
+                    except ValueError:
+                        return self.reply(400, "text/plain", b"Invalid cycle")
                 if path in ("/api/history-market", "/api/history-research"):
                     return self.history_view(path, *(library.read() if library else (research, historical_market, windows)))
                 if path == "/api/reviews":
@@ -445,6 +457,11 @@ def _load_history(research_spec, reuse=None):
             except errors:
                 historical_market["legacy_error"] = True
         if historical_market and historical_market.get("mood"):
+            try:
+                from .market_cycle import historical
+                historical_market["cycle"] = historical(historical_market, research or {}, windows)
+            except errors + (StopIteration,):
+                historical_market["cycle_error"] = True
             try:
                 from .market_mood import recap
                 recap(historical_market, research or {}, windows)
