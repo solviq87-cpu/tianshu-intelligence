@@ -115,6 +115,9 @@ def _trim(run):
     # Historical comparisons use bars, not recorded minute curves, book
     # levels or the detailed breakdown of each strategy. Keep the original
     # risk state, keys, source timestamps, prices, and adjustment chain.
+    if run.get("excluded") and run.get("session_evidence"):
+        from .facts import complete_traded_scope
+        run["_cycle_scope"] = complete_traded_scope(run)
     run.pop("session_evidence", None)
     run.pop("next_session", None)
     run.pop("market_view", None)

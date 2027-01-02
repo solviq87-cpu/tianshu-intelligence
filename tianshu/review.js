@@ -123,6 +123,9 @@ function boardReview(r,groups=new Map()){
     ${(m?.ladder||[]).map(x=>`<p>${x.level} 进 ${x.level+1} · ${x.promoted}/${x.total} · ${esc(x.pct)}%</p>`).join("")||"<p>逐档晋级分母待核</p>"}
     ${(r.linkage?.cohorts||[]).map(x=>`<p>${esc(x)}</p>`).join("")}
     ${group("涨停",upper,seal)}
+    ${group("一字板",t=>typeof t.one_price==="boolean",t=>t.one_price)}
+    ${group("非一字封板",t=>typeof t.one_price==="boolean",t=>!t.one_price)}
+    <small>非一字封板不能直接认定为换手充分。封板轨迹仅按已核分时记录。</small>
     ${group("有据无限价",t=>t.no_price_limit===true||upper(t),t=>t.no_price_limit===true)}
     ${group("限价或日线待核",()=>true,t=>!t.no_price_limit&&(!upper(t)||typeof t.at_lower!=="boolean"))}
     ${group("原判入选",t=>!!t.status,t=>t.status==="eligible")}
