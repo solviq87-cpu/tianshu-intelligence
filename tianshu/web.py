@@ -354,6 +354,9 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                     return self.send_json(public_outbox(db, datetime.now(timezone.utc), demo))
                 if path == "/api/tracking":
                     return self.send_json(public_tracking(db, datetime.now(timezone.utc), demo))
+                if path == "/api/market-news" and not demo:
+                    from .market_news import public_briefs
+                    return self.send_json(public_briefs(db, datetime.now(timezone.utc)))
                 if path == "/api/events":
                     return self.send_json(public_events(db, datetime.now(timezone.utc), demo))
                 if path == "/api/session":

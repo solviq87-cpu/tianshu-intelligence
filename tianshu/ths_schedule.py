@@ -95,9 +95,10 @@ def _fetch(reader, route, kind, entities, phase=None, *, sweep_at=None, **option
     return _authorized(reader, route, url, query, parse, phase, sweep_at=sweep_at, entities=entities)
 
 
-def _authorized(reader, route, url, query, parse, phase=None, *, sweep_at=None, entities=None):
+def _authorized(reader, route, url, query, parse, phase=None, *, sweep_at=None, entities=None, observation=False):
     mode = "intraday" if phase else "daily"
-    status, body, received, raw = reader._read_route(route, mode, {"phase": phase, "entity_id": entities},
+    status, body, received, raw = reader._read_route(route, mode, {"phase": phase, "entity_id": entities,
+                                                     "market_observation": observation},
                                                       native=(urlsplit(url), query), sweep_at=sweep_at)
     usage = reader.state["budgets"][HOST]
     try:

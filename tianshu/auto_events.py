@@ -16,7 +16,8 @@ def validate_settings(plan):
     opts, source = plan["events"], plan["routes"]["events"]
     start, end = (time.fromisoformat(opts[k]) for k in ("start_at", "end_at"))
     official = opts["official_sources"]
-    _check(opts.keys() == {"start_at", "end_at", "interval_seconds", "official_sources", "start_date"}
+    _check(type(opts.get("market_observation", False)) is bool
+           and opts.keys() - {"market_observation"} == {"start_at", "end_at", "interval_seconds", "official_sources", "start_date"}
            and start.tzinfo is None and end.tzinfo is None and start < end
            and type(opts["interval_seconds"]) is int and 0 < opts["interval_seconds"] <= 86400
            and date.fromisoformat(opts["start_date"]).isoformat() == opts["start_date"]
@@ -104,6 +105,9 @@ def collect_events(reader, db, required_bytes):
         with _read(db) as con:
             ready = _has_scope(con, batch, start, anchor)
     if not ready:
+        if opts.get("market_observation"):
+            from .market_news import poll
+            start = poll(reader, db, start)
         return dict(state="partial", accepted=0, reused=0, next=_utc(start + interval))
     page, received, _ = reader.request("events", "daily", start_date=opts["start_date"], after=after)
     _check(page.keys() == {"source", "upstream", "batch_id", "after", "events"}
@@ -154,5 +158,8 @@ def collect_events(reader, db, required_bytes):
         else:
             reader.state.pop("event_cursor")
         raise
+    if opts.get("market_observation"):
+        from .market_news import poll
+        received = poll(reader, db, reader.checked_time())
     # Even an empty response is not evidence of complete announcement coverage.
     return dict(state="events", accepted=count, reused=len(events) - count, next=_utc(received + interval))
