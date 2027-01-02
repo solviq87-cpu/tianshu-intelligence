@@ -404,6 +404,17 @@ class SessionTests(unittest.TestCase):
         for token in ("private-", "synthetic-origin", "evidence_ref"):
             self.assertNotIn(token, json.dumps(view))
 
+    def test_next_windows_are_distinct_and_do_not_create_requests(self):
+        data, permit, now = live_batch("timing", "10:00:00",
+            *(packet(e, "10:00:00", "trade", 102) for e in (A, B, C)))
+        data["refresh"].update(market_at=["10:05", "13:30"])
+        plan = analyze_session(data, permit, now)["refresh"]
+        self.assertEqual(plan["batches"], [])
+        for lane, seconds in (("focus", 8), ("market", 300)):
+            self.assertEqual(datetime.fromisoformat(plan["eligible_at"][lane]), now + timedelta(seconds=seconds))
+        data["refresh"]["limits"]["focus"] = 0
+        self.assertNotIn("focus", analyze_session(data, permit, now)["refresh"]["eligible_at"])
+
     def test_focus_frequency_obeys_last_receipt_without_retiming_a_delayed_source(self):
         data, permit, now = live_batch("arrival", "10:00:00",
             packet(B, "09:59:44", "trade", 102, receipt="10:00:00"))

@@ -19,6 +19,7 @@ from .facts import _check, _fingerprint, _utc
 def arguments(commands):
     command = commands.add_parser("notice", help="本人在本机终端核对私密通道及单条通知")
     verbs = command.add_subparsers(dest="operation", required=True)
+    verbs.add_parser("configure", help="交互核对本人私聊授权，不发送")
     verbs.add_parser("bind", help="核对新的本人私聊和转发许可").add_argument("policy", type=Path)
     verbs.add_parser("unbind", help="撤销绑定与未使用的通道授权")
     for verb, help_text in (("send", "核对并授权单条发送"), ("receipt", "凭对应消息内的核对码确认本人实收")):
@@ -135,17 +136,38 @@ def authorize_window(db, path, plan, clock, active, *, fresh=None):
             worker.join()
 
 
+def _interactive_terms():
+    print("只配置本人新建应用，不需要应用密钥，不发送消息。编辑前须单独撤销旧绑定。")
+    flags = {"new_owner_only_app": "应用为全新且仅限本人私聊",
+             "private_delivery_allowed": "原始数据许可允许经飞书私密转发",
+             "no_added_cost": "已核实零新增费用"}
+    for label in flags.values():
+        _check(input(label + "，确认请输入 是　") == "是", "未确认，已取消")
+    evidence = read_secret("许可依据编号（隐藏，不要输入密钥）　")
+    until = input("有效期截止，含时区，如 年-月-日T时:分:秒+08:00　").strip()
+    limit = input("每日上限（正整数）　").strip()
+    _check(limit.isdecimal() and len(limit) <= 16, "每日上限无效")
+    quiet = [s.split("-") for s in input("静默时段，如 22:00-08:00，多段用空格隔开，无则回车　").split()]
+    topics = [key for key, name in TOPICS.items() if input(name + "，订阅请输入 是，默认关闭　") == "是"]
+    return dict.fromkeys(flags, True) | dict(evidence_ref=evidence, valid_until=until,
+        daily_limit=int(limit), quiet_hours=quiet, topics=topics)
+
+
 def execute(args):
     db = args.db
     _terminal()
     verify(db)
     op = args.operation
-    if op == "bind":
-        policy = _load(args.policy)
+    if op in ("configure", "bind"):
+        if op == "configure":
+            _check(not active_binding(db, now()), "已有有效绑定，编辑请先单独撤销")
+            policy = _interactive_terms()
+        else:
+            policy = _load(args.policy)
         app, recipient = _destination()
         _check(recipient == read_secret("再次输入本人的 Open ID　"), "收件人不一致")
         terms = binding_terms(policy, app, recipient, now())
-        print("仅限本人新私聊，收件人尾号", recipient[-6:], "每日上限", terms["daily_limit"],
+        print("仅限本人新私聊，", "每日上限", terms["daily_limit"],
               "静默时段（北京时间）", terms["quiet_hours"], "到期（UTC）", terms["valid_until"])
         print("可选通知", "、".join(TOPICS[key] for key in terms["topics"]) or "未订阅")
         print("须已确认真实数据允许经该平台私密转发且零新增费用。此操作不会发送消息。")

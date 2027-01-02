@@ -198,3 +198,36 @@
 .receipts .single-day{width:min(324px,100%);height:auto;display:block;fill:var(--ink);font-size:13px}
 .index-grid svg.index-trace{display:block;width:100%;height:52px;color:#146b70;margin:6px auto}
 .receipt-tools select,.receipt-tools input{max-width:100%;min-width:0}.receipts .check{overflow-wrap:anywhere}
+
+#sections :is(#session,[data-route=session]),.receipts [data-goto=session],.brief [data-browse]{
+  background:#006760;color:white;border-radius:8px;padding:7px 12px;font-weight:600
+}
+#receipt-clock,#session-clock{background:#eef5fa;border-radius:6px;padding:7px 10px;margin:6px 0;font-size:13px;color:#244764}
+.tape-six,.brief,.pool-map{display:grid;gap:8px;margin:10px 0;grid-template-columns:repeat(6,minmax(0,1fr))}
+.tape-six>div,.brief>div,.pool-map button{padding:10px;background:#f4f8fa;border:1px solid #dae7eb;border-radius:9px;font-size:14px;overflow-wrap:anywhere}
+.tape-six strong{display:block;font:600 clamp(16px,1.5vw,22px)/1.45 Arial,sans-serif}
+.tape-six span{font-variant-numeric:tabular-nums}
+.rising{color:#ac302c}.falling{color:#006858}
+.brief{grid-template-columns:repeat(auto-fit,minmax(min(30%,290px),1fr))}
+.brief b{color:#17375b}.brief button{margin-right:6px}
+.pool-map small{display:block;color:inherit}
+.pool-map [aria-pressed=true],.pool-map button:hover{background:#075c60;color:white}
+#channel-tools button{padding:9px;color:#006760;font-weight:600}
+#channel-tools,#source-health{overflow-wrap:anywhere}
+@media(max-width:760px){
+  .tape-six,.pool-map{grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
+  .brief{grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
+  .tape-six>div,.brief>div,.pool-map button{padding:6px;font-size:13px;line-height:1.5}
+  .receipts .section-head{margin-bottom:4px}
+  #sections>div{gap:10px}
+}
+
+@media(max-width:520px){
+  body:has(#receipt-clock) .heading{margin:8px 0}
+  body:has(#receipt-clock) #caption{font-size:12px;margin:2px 0}
+  .receipts:has(#receipt-clock){padding:10px}
+  #receipt-clock{font-size:12px;line-height:1.35;padding:5px}
+  .receipts:has(#receipt-clock) .brief>div{font-size:12px;line-height:1.4}
+  .receipts:has(#receipt-clock) .brief button{font-size:12px;padding:3px 0}
+  .receipts:has(#receipt-clock) .brief,.tape-six{margin:5px 0}
+}

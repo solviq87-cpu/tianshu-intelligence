@@ -25,7 +25,7 @@ from .facts import _fingerprint
 from .evidence import project_evidence
 from .session_store import session_scope, session_reader
 from .pool_archive import public_pools
-from .maintenance import status
+from .maintenance import refresh_status, status
 from .operations import service, capacity, _read, _exists
 
 STATIC = Path(__file__).parent
@@ -293,6 +293,8 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                     return self.reply(200, mime, (STATIC / name).read_bytes())
                 if path.startswith("/api/") and not self.access(path):
                     return
+                if path == "/api/operations" and urlsplit(self.path).query == "view=schedule":
+                    return self.send_json(refresh_status(db, datetime.now(timezone.utc), demo))
                 if path == "/api/operations":
                     return self.send_json(status(db, datetime.now(timezone.utc), demo, required_bytes))
                 if path == "/api/runs":

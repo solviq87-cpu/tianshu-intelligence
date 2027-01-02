@@ -91,7 +91,7 @@ let runs=[], run, selected, filter="all", tab=0, section="overview";
 const pages={
   overview:["市场概览"],lookup:["证券搜索"],
   home:["日线选股"],market:["市场与板块"],history:["收盘留档"],
-  session:["盘中观察","/api/session",renderSession],
+  session:["盘中发现","/api/session",renderSession],
   pools:["选股池",poolQuery,renderPools],
   events:["新闻与公告","/api/events",renderEvents],
   tracking:["关注与持仓","/api/tracking",renderTracking],

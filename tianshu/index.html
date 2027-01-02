@@ -61,8 +61,8 @@
 </div></header>
 <main class="shell">
   <div id="sections">
-    <div data-group="overview"><button data-route="overview">综合概览</button><button id="market">市场板块</button><button id="session">盘中观察</button><button id="events">新闻公告</button></div>
-    <div data-group="home" hidden><button data-route="home">日线判定</button><button id="pools">选股池</button><button data-route="session">盘中筛选</button></div>
+    <div data-group="overview"><button data-route="overview">综合概览</button><button id="market">市场板块</button><button id="session">盘中发现</button><button id="events">新闻公告</button></div>
+    <div data-group="home" hidden><button data-route="home">日线判定</button><button id="pools">选股池</button><button data-route="session">盘中发现</button></div>
     <div data-group="tracking" hidden><button data-route="tracking">关注与持仓</button><button data-route="outbox">通知记录</button></div>
     <div data-group="review" hidden><button data-route="review">复盘与计划</button><button id="research">历史研究／当前复算</button><button id="history">收盘留档</button><button id="learning">学习日报</button><button id="shadows">候选审批</button></div>
   </div>
@@ -105,8 +105,14 @@
 <dialog id="device-dialog" aria-labelledby="settings-title">
   <div class="section-head"><h2 id="settings-title">设置与维护</h2><button class="text-link" id="close-settings">关闭</button></div>
   <div id="device-details"></div>
+  <section id="channel-tools" hidden>
+    <h3>本人飞书私聊 · 自动发送默认关闭</h3>
+    <button type="button">配置</button><button type="button">编辑</button><button type="button">撤销</button>
+    <p id="channel-guide" role="status">仅限本人电脑终端授权，网页不读取密钥、不发送。</p>
+    <h3>数据源与覆盖</h3><div id="source-health"></div>
+  </section>
   <details id="maintenance">
-    <summary>批次与本机性能</summary>
+    <summary>存储容量、批次与本机性能</summary>
     <div id="operation-report" role="status"></div>
     <button id="refresh-report" type="button" class="text-link">重新核对</button>
   </details>

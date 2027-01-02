@@ -104,7 +104,7 @@ function operationSummary(report){
         `<tr><td>${name}</td><td colspan="4" class="muted">暂无实测</td></tr>`;
     }).join("")}</tbody></table>`;
   const measurements=Object.fromEntries(Object.entries(viewSamples).map(([k,v])=>[k,tabTiming(v)]));
-  const format=n=>n>=1073741824?(n/1073741824).toFixed(2)+" GiB":(n/1048576).toFixed(2)+" MiB";
+  const format=n=>n<1048576?n+" 字节":n>=1073741824?(n/1073741824).toFixed(2)+" GiB":(n/1048576).toFixed(2)+" MiB";
   const batch=`<p>已留档 ${b.completed} 批 · 已重试 ${b.resumed} 批 · 待完成 ${b.unfinished} 批</p>
     <p class="muted">${b.last_as_of?"最近判定 "+esc(stamp(b.last_as_of)):"暂无完成的判定"}
     ${b.unfinished?"。请核对中断批次的原件、时效和许可，复用原批号续跑。":""}</p>
@@ -150,3 +150,70 @@ document.addEventListener("DOMContentLoaded",()=>{
     $("operation-report").replaceChildren();
   });
 });
+
+async function deskClock(node,tape){
+  if(!node)return;
+  try{
+    const res=await apiFetch("/api/operations?view=schedule",{cache:"no-store"});
+    if(!res.ok)throw Error();
+    node.health=await res.json();
+    paintDeskTape(node,node.id==="session-clock"?tape:$("pulse")?.deskTape);
+  }catch{node.textContent="调度状态读取故障 · 无法确认下次取数"}
+}
+function paintDeskTape(node,tape){
+  if(!node.isConnected)return;
+  clearTimeout(node.tick);
+  const liveNode=$("desk-live");
+  if(liveNode){
+    const rows=tape?.rows||[];
+    const describe=fn=>rows.filter(fn).slice(0,3).map(r=>r.name).join("、")||"本批暂无可展示记录";
+    liveNode.textContent=rows.length?"盘中核对 "+stamp(tape.checked_at)+" · "+
+      (tape.mode==="intraday"?"核对时正式信号":"留档回看")+" "+describe(r=>r.formal)+" · 风险 "+describe(r=>r.risk_stop||r.event_hold):tape?.unavailable||"";
+  }
+  if(!node.health)return;
+  const {schedule:s,closed_day:closed}=node.health;
+  const status={closed:"休市",pause:"暂停",stopping:"正在停止",stopped:"已停止",capacity:"容量不足暂停",
+    unknown:"状态待核",finished:"已结束",failed:"故障",rate_limit:"限流",timeout:"超时",unavailable:"来源不可用",
+    conflict:"证据冲突",waiting:"等待排期",rejected:"核验未通过",running:"调度运行中"};
+  const job=s?.jobs?.session?.state;
+  const plan=tape?.refresh;
+  const state=[closed?"休市":"",s?status[s.state]:"未见调度",status[s?.condition],status[job],
+    ...new Set(plan?.backoff?.map(e=>status[e.reason]||"退避暂停"))].filter(Boolean);
+  const active=!closed&&s?.state==="running"&&!s.condition&&["observed","partial"].includes(job)&&
+    tape?.mode==="intraday"&&tape.time_proof?.valid&&!tape.awaitingRefresh;
+  const receipts=(tape?.rows||[]).filter(r=>r.price!=null&&r.received_time&&r.timely)
+    .map(r=>Date.parse(r.received_time)).filter(Number.isFinite);
+  const last=receipts.length?stamp(new Date(Math.max(...receipts)).toISOString()):"未核到有效实收";
+  function tick(){
+    if(!node.isConnected)return;
+    let ticking=false;
+    function lane(key){
+      if(!active)return "未确认排期";
+      if(plan?.batches?.some(b=>b.lane===key))return "已到核对窗口";
+      const at=plan?.eligible_at?.[key];
+      if(!at)return "未确认排期";
+      const left=Math.ceil((Date.parse(at)-Date.now())/1000);
+      if(left<=0)return "已到期，等新回执";
+      ticking=true;
+      return clock(at)+"（"+left+" 秒）";
+    }
+    node.textContent=[...new Set(state)].join(" · ")+"　盘中 "+last+"｜下次可刷新 · 全市场 "+lane("market")+"　重点股 "+lane("focus");
+    if(ticking)node.tick=setTimeout(tick,1000);
+  }
+  tick();
+}
+
+async function sourceHealth(){
+  const box=$("source-health");
+  box.textContent="正在核对本机历史资料…";
+  try{
+    if(!receiptData)throw Error();
+    const m=await receiptData;
+    const times=m.indexes.map(i=>Date.parse(i.received)).filter(Number.isFinite);
+    box.textContent=[m.day+" 历史原件 · 非在线连通测试",
+      "扶摇指数 "+m.indexes.length+" 个 · 最近实收 "+(times.length?stamp(new Date(Math.max(...times)).toISOString()):"待核"),
+      "通达信 "+m.stats.accepted+" / "+m.rows.length+" 只 · 行业指数 "+(m.sectors?.length??"待核")+" · 实收时刻缺证",
+      "TickFlow、AShareAPI 同日有效回执待核，独立核价、资金与公告覆盖缺证。",
+      "日 K 长期保留，本页不清理本机缓存。"].join("　");
+  }catch{box.textContent="历史覆盖未载入，请在首页读取后重试。"}
+}

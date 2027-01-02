@@ -89,7 +89,18 @@ async function startAccess(){
   }
 }
 document.addEventListener("DOMContentLoaded",()=>{
-  $("settings").onclick=()=>$("device-dialog").showModal();
+  $("settings").onclick=()=>{
+    $("device-dialog").showModal();
+    $("channel-tools").hidden=accessState?.state!=="paired";
+    if(!$("channel-tools").hidden)sourceHealth();
+  };
+  $("channel-tools").querySelectorAll("button").forEach((b,i)=>b.onclick=()=>{
+    $("channel-guide").textContent="本人电脑打开 TS-Feishu.cmd，"+[
+      "选择 1 配置，逐项核对转发许可、限额、静默与到期时间。",
+      "先选择 2 单独撤销，成功后重新打开并选择 1 重新授权。撤销后旧授权立即失效。",
+      "选择 2 撤销，原通知记录保留。"
+    ][i]+"仅在本机终端验证本人口令，网页不接收凭据。";
+  });
   $("close-settings").onclick=()=>$("device-dialog").close();
   $("pair-form").onsubmit=async e=>{
     e.preventDefault();
