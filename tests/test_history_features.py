@@ -45,3 +45,16 @@ class FeatureTests(unittest.TestCase):
         self.assertAlmostEqual(v["GT18"]*result["values"]["ROC5"], 1)
         self.assertNotIn("GT58", diagnostics(rows[-20:])["comparisons"])
         self.assertNotIn("WQ54", diagnostics([dict(open=1, high=1, low=1, close=1)])["comparisons"])
+
+    def test_post_observation_path_requires_exact_dates(self):
+        from tianshu.history_features import followup
+        rows = [dict(time=str(i), close=10+i) for i in range(6)]
+        index = [(str(i), 20+i) for i in range(6)]
+        one, five, ten = followup(rows, index, "0")
+        self.assertIsNone(one["volatility"])
+        self.assertEqual(five["difference"], 25)
+        self.assertNotIn("change", ten)
+        self.assertNotIn("difference", followup(rows, index[1:], "0")[1])
+        rows[-1]["close"] = None
+        self.assertEqual(one, followup(rows, index, "0")[0])
+        self.assertNotIn("change", followup(rows, index, "0")[1])

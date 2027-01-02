@@ -237,9 +237,12 @@ def projection(spec, *, market=None):
     result = build(decode(private_read(spec)), datetime.now(CHINA), charts=True, market=market)
     for source in result["sources"]:
         source.pop("query", None)
-    from .history_features import diagnostics
+    from .history_features import diagnostics, followup
     for row in result["rows"]:
         row["diagnostics"] = diagnostics(row["points"])
+        index = next((i["series"] for i in (market or {}).get("indexes", []) if i["code"] == "000001.SH"), [])
+        for review in row["review"]:
+            review["followup"] = followup(row["points"], index, review["day"])
         del row["closes"]
     return json.loads(json.dumps(result, default=str, allow_nan=False))
 
