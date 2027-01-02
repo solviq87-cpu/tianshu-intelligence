@@ -38,7 +38,8 @@ def validate(old, new):
 
 
 class Library:
-    def __init__(self, path, build, supplement=None):
+    def __init__(self, path, build, supplement=None, journal=None):
+        self.journal = journal
         self.supplement = supplement
         self.path, self.build = path, build
         self.lock = Lock()
@@ -76,6 +77,13 @@ class Library:
                             _check(incoming[0].get(day, {}).get(kind) == page,
                                    "专题缺页或已归档内容变化")
                 validate(self.live, result)
+                if self.journal and getattr(result[2],"topics",None):
+                    try:
+                        from .relay_journal import sync
+                        from datetime import datetime, timezone
+                        result[1]["relay_days"]=sync(self.journal,result[1],result[2],datetime.now(timezone.utc))
+                    except (ValueError, OSError, TypeError, KeyError, IndexError, ArithmeticError, AttributeError):
+                        result[1]["relay_archive_error"]=True
                 for data in result[:2]:
                     if data is not None:
                         data["generation"] = version
