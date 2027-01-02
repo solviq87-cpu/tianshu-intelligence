@@ -8,7 +8,7 @@ async function receiptPanel(page){
   const host=$("receipt-panel");
   host.replaceChildren();
   host.hidden=true;
-  if(accessState?.state!=="paired"||run||!["overview","market","lookup","tracking","review","learning","home"].includes(page))return;
+  if(accessState?.state!=="paired"||run||!["overview","market","lookup","tracking","review","learning","home","pools"].includes(page))return;
   const box=document.createElement("section");
   box.className="panel data-panel current-study receipts";
   host.append(box);
@@ -88,22 +88,23 @@ function renderReceipts(box,page,m,studies,batch){
       <p>行情整批未通过 ${s.failed} · 资料整批未通过 ${s.failed_info}。零量额不推断停牌。量额区间冲突指原报金额与股数及高低价无法相容。</p>
       <p>名册摘要 ${esc(m.roster)} · 读取于 ${esc(stamp(m.created))}（北京）</p>
       ${m.pages.map((v,i)=>`<p>日线页 ${i+1} · ${esc(v)}</p>`).join("")}</details>`;
-  const lists=["lookup","market","tracking","home","review"].includes(page);
+  const lists=["lookup","market","tracking","home","review","pools"].includes(page);
   const sector=page==="market"||page==="review";
   const groups=[...industries].map(([name,rs])=>({name,n:rs.length,
     move:rs.reduce((v,r)=>v+pct(r),0)/rs.length,wan:rs.reduce((v,r)=>v+Number(r.wan),0)}))
     .sort((a,b)=>b.move-a.move);
   box.innerHTML=(["overview","market"].includes(page)?summary:
-    `<h2>${page==="tracking"?"本页研究自选":page==="lookup"?"候选名册搜索":page==="review"?"行业与个股日内回看":"日线候选核对"} · ${esc(m.day)}</h2>
+    `<h2>${page==="tracking"?"本页研究自选":page==="lookup"?"候选名册搜索":page==="review"?"行业与个股日内回看":page==="pools"?"十四条件 · 单日股价核对":"日线候选核对"} · ${esc(m.day)}</h2>
     <p>通达信 · ${universe.length} 只候选 · 仅日线原件，发布与实收时间待核。历史研究，不作正式推荐。</p>`)+
     (lists?`${sector?`<h3>行业样本 · 等权日内开收变化</h3>
       <p>按组内个股从开盘到收盘的变化均值排列。行业归属时间未核，不能判定跨日强弱、持续性、资金方向或龙头。</p>
       <details class="check"><summary>查看全部 ${groups.length} 组及关联股票</summary>
       <div class="industry-list">${groups.map((g,i)=>`<button data-ind="${i}">${esc(g.name)} · ${g.n} 只 · 开收 ${g.move.toFixed(2)}% · ${receiptMoney(g.wan/10000)} 亿元</button>`).join("")}</div></details>`:""}
+      <p>十四条件 · 原股价分项（收盘低于 40 元）满足 ${s.price_matches} / ${s.accepted}，单项满足不代表入池。</p>
       <div class="receipt-tools">
       ${page==="lookup"?"":'<input type="search" id="receipt-find" placeholder="名称、代码或行业" aria-label="筛选候选名册">'}
       <select aria-label="筛选范围" id="receipt-scope">
-      <option value="all">全部候选</option><option value="study">有多日研究</option><option value="watch">本页自选</option>
+      <option value="all">全部候选</option><option value="price">股价分项满足</option><option value="study">有多日研究</option><option value="watch">本页自选</option>
       <option value="risk">资料标记风险</option><option value="except">异常及缺失</option></select>
       <select id="receipt-sort" aria-label="候选排序"><option value="code">代码顺序</option><option value="amount">原报成交额从高到低</option><option value="move">日内开收变化从高到低</option></select></div>
       <small>自选仅在当前网页内保留，刷新清空，不写入持仓或触发提醒。开收变化不等于日涨跌幅。量为股，额为万元，均不含盘后分项。</small>
@@ -128,13 +129,15 @@ function renderReceipts(box,page,m,studies,batch){
   }
   const field=$(page==="lookup"?"query":"receipt-find"),scope=$("receipt-scope"),sort=$("receipt-sort");
   if(page==="tracking")scope.value="watch";
+  if(page==="pools")scope.value="price";
   if(page==="review")sort.value="move";
   let start=0,industry=null;
-  const size=30, list=$("receipt-list");
+  const size=page==="pools"?5:30, list=$("receipt-list");
   const normalize=v=>v.normalize("NFKC").toUpperCase().replace(/\s/g,"");
   function show(){
     const q=normalize(field.value);
     const rows=universe.filter(r=>{
+      if(scope.value==="price"&&r.price_check!==true)return false;
       if(industry&&(!usable(r)||r.industry!==industry))return false;
       if(scope.value==="watch"&&!researchWatch.has(r.code)||scope.value==="study"&&!history.has(r.code)||
         scope.value==="risk"&&!r.st||scope.value==="except"&&usable(r))return false;
@@ -154,7 +157,7 @@ function renderReceipts(box,page,m,studies,batch){
       const move=usable(r)?"开收 "+pct(r).toFixed(2)+"%":esc(r.state);
       const flags=r.st?" · 通达信风险标记，时点待核":"";
       return `<details class="check"><summary><strong>${esc(r.name)} · ${esc(r.code)}</strong>　${esc(r.industry||"行业待核")}　收 ${receiptPrice(r.close)}　${move}${flags}</summary>
-        ${candle(r)}<p>开 ${receiptPrice(r.opening)}　高 ${receiptPrice(r.high)}　低 ${receiptPrice(r.low)}　收 ${receiptPrice(r.close)} 元 · ${receiptMoney(r.shares)} 股 · ${receiptMoney(r.wan)} 万元</p>
+        ${candle(r)}${usable(r)?`<p>最高价至收盘回落 ${esc(r.drawdown_pct)}% · 股价分项${r.price_check?"满足":"未达"} · 原报折合 ${receiptMoney(r.amount_display_cny)} 元，精度以万元显示值为限。</p>`:""}<p>开 ${receiptPrice(r.opening)}　高 ${receiptPrice(r.high)}　低 ${receiptPrice(r.low)}　收 ${receiptPrice(r.close)} 元 · ${receiptMoney(r.shares)} 股 · ${receiptMoney(r.wan)} 万元</p>
         <p>原页 ${r.page??"待核"} · ${esc(r.state)} · ${h?"扶摇相邻收盘变化 "+researchChange(h.points.at(-1)):"缺适用前收和多日走势，无法判定趋势或涨跌幅"}。独立核价、交易状态、新闻及公告风险待核。</p>
         ${h?`<p>同日量价对照 · ${esc(h.comparison)}。金额显示精度及成交范围未统一，不构成独立核价。</p>`:""}
         <div class="receipt-tools"><button data-watch="${j}">${researchWatch.has(r.code)?"移出本页自选":"加入本页自选"}</button>
