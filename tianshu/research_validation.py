@@ -3,10 +3,10 @@ import json
 import os
 from collections import defaultdict
 from datetime import date, datetime, timezone, timedelta
-from math import comb, isfinite
+from math import comb, isfinite, isclose
 from statistics import fmean, stdev
 
-ALIASES = {"GT139": "WQ6", "TA_TYPPRICE": "GT126"}
+ALIASES = {"GT38": "WQ23", "GT139": "WQ6", "TA_TYPPRICE": "GT126"}
 CHECKS = ("point_in_time", "delistings", "suspensions", "adjustments",
           "execution_limits", "fees", "same_universe", "frozen_signals")
 
@@ -35,6 +35,15 @@ def evidence(values):
     unique = {}
     for source, value in values.items():
         key = ALIASES.get(source, source)
+        if source in ("TA_ROC","TA_ROCP","TA_ROCR","TA_ROCR100"):
+            # These are affine representations of the same 10-bar ratio.
+            ratio = value/100 if source in ("TA_ROC","TA_ROCR100") else value
+            if source in ("TA_ROC","TA_ROCP"):
+                ratio += 1
+            if not isfinite(ratio) or not isclose(unique.setdefault("TA_ROCR",ratio),ratio,
+                                                rel_tol=1e-12,abs_tol=1e-14):
+                raise ValueError("同窗价格比与涨幅冲突")
+            continue
         if unique.setdefault(key, value) != value:
             raise ValueError("同义公式结果冲突")
     return len(unique)
@@ -77,10 +86,13 @@ def _evaluate(plan, rows, attempts):
     intervals = defaultdict(list)
     seen = set()
     purged = 0
+    expected = plan.get("daily_members")
     for r in rows:
         a, b = r["day"], r["end"]
         if pos[b]-pos[a] != plan["bars"] or (a, r["code"]) in seen:
             raise ValueError("期限错误或重复证券")
+        if not isinstance(r["code"],str) or not r["code"].strip():
+            raise ValueError("证券身份缺失")
         seen.add((a, r["code"]))
         phase = sum(a >= d for d in bounds)-1
         if phase < 2 and b >= bounds[phase+1]:
@@ -101,7 +113,13 @@ def _evaluate(plan, rows, attempts):
         intervals[phase, a, b].append((x-cost, y-ref))
     if {a for a, _ in seen} != set(calendar[:-plan["bars"]]):
         raise ValueError("缺少交易日，禁止选择性提交")
-    result = dict(research_only=True, purged=purged, attempts=attempts)
+    if expected is not None:
+        if (not isinstance(expected,dict) or set(expected)!=set(calendar[:-plan["bars"]])
+                or any(not isinstance(codes,list) or len(codes)!=len(set(codes)) for codes in expected.values())
+                or seen!={(d,c) for d,codes in expected.items() for c in codes}):
+            raise ValueError("逐日对照名册不完整，不能遗漏失败样本")
+    result = dict(research_only=True, purged=purged, attempts=attempts,
+                  roster_verified=expected is not None)
     for phase, name in enumerate(("train", "validation", "holdout")):
         last, gains, dates, pairs = "", [], 0, []
         for (part, a, b), values in sorted(intervals.items()):
@@ -119,6 +137,8 @@ def _evaluate(plan, rows, attempts):
                             positive=sum(g > 0 for g in gains))
         if plan.get("return_unit") == "percent":
             result[name]["path"] = _paired_path(pairs)
+            result[name]["negative"] = sum(g<0 for g in gains)
+            result[name]["flat"] = sum(g==0 for g in gains)
     # Sequential alpha spending 1/(i*(i+1)). One-sided paired sign diagnostic only. Disjoint dates do not prove independence.
     n = sum(g != 0 for g in gains)
     wins = result["holdout"]["positive"]
