@@ -26,10 +26,19 @@ class Replay(TestCase):
                 self.assertEqual(path.stat().st_ino,inode)
                 self.assertEqual(before[-1]["counts"]["1"]["down"],int(n>1))
             row=detail(path,days[0],"",0,days[-1])["rows"][0]
-            self.assertFalse(row["continued"])
+            self.assertIsNone(row["continued"])
             self.assertEqual(row["results"]["1"]["move"],-10)
             self.assertEqual(detail(path,days[0],"",0,days[0])["rows"][0]["results"],{})
             data.topics[2]["X"][1][1]=(11,4,12,10,9)
             with self.assertRaises(ValueError):
                 sync(path,market,data,at)
             self.assertEqual(path.stat().st_ino,inode)
+
+    def test_old_flags_are_not_proof(self):
+        from tianshu.relay_journal import verified
+        for flag in (True, False):
+            row = dict(continuation=flag, results={"1":{"day":"2026-12-30"}})
+            self.assertIsNone(verified(row,"2026-12-31"))
+            row["promotion"]=dict(version="eligible-limit-v1",day="2026-12-30",source="page",promoted=flag)
+            self.assertIsNone(verified(row,"2026-12-29"))
+            self.assertIs(verified(row,"2026-12-30"),flag)
