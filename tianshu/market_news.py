@@ -81,11 +81,30 @@ def archive(db, page):
         fcntl.flock(handle, fcntl.LOCK_EX)
         target = branch/name
         if target.exists():
+            old = json.loads(private_read(target))
+            _check(old["check"] == _fingerprint(old["page"]) and old["page"]["digest"] == page["digest"],
+                   "原资讯回执冲突")
+            # Repeated payloads advance connection health, never first_seen.
+            marker = target.with_suffix(".last")
+            last = _last(target, old["page"])
+            if parse_timestamp(page["received"]) > parse_timestamp(last):
+                receipt = [name, page["received"]]
+                _replace(marker, json.dumps([receipt, _fingerprint(receipt)]).encode())
             return False
         _replace(target, json.dumps(dict(page=page, check=_fingerprint(page)), ensure_ascii=False).encode())
         return True
     finally:
         os.close(handle)
+
+
+def _last(path, page):
+    marker = path.with_suffix(".last")
+    if not marker.exists():
+        return page["received"]
+    receipt, digest = json.loads(private_read(marker))
+    _check(digest == _fingerprint(receipt) and receipt[0] == path.name
+           and parse_timestamp(receipt[1]) >= parse_timestamp(page["received"]), "重复实收时刻异常")
+    return receipt[1]
 
 
 def public_briefs(db, now):
@@ -102,8 +121,17 @@ def public_briefs(db, now):
             page = data["page"]
             kind, at = page["kind"], parse_timestamp(page["received"])
             _check(data["check"] == _fingerprint(page) and kind in KINDS and at <= now, "回执不完整")
-            if kind not in latest or at > parse_timestamp(latest[kind]["received"]):
+            try:
+                last = parse_timestamp(_last(path, page))
+                if last > now:
+                    last = at
+            except (ValueError, OSError, TypeError, IndexError, KeyError):
+                last = at
+                result["damaged"] += 1
+            if kind not in latest or last > parse_timestamp(latest[kind]["received"]):
                 latest[kind] = {k: v for k, v in page.items() if k not in ("rows", "digest")}
+                latest[kind]["received"] = last.isoformat()
+                latest[kind]["first_receipt"] = page["received"]
                 latest[kind]["accepted"] = len(page["rows"])
             for row in page["rows"]:
                 if kind == "notice-detail":

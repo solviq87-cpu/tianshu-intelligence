@@ -91,13 +91,25 @@ def advance(entries, market, windows, at):
     return changed
 
 
-def verified(row, cutoff):
+def contrast(row, cutoff):
     # Legacy continuation booleans never established eligibility. Preserve but ignore them.
     proof = row.get("promotion", {})
     day = row["results"].get("1", {}).get("day")
     if (day and day<=cutoff and proof.get("day")==day and proof.get("source")
             and proof.get("version")=="eligible-limit-v1" and type(proof.get("promoted")) is bool):
         return proof["promoted"]
+    return None
+
+
+def verified(row, cutoff):
+    # The local undated snapshot is only a historical contrast. Formal
+    # outcomes remain in market_cycle.formal under its timed linkage gate.
+    sample = contrast(row, cutoff)
+    if sample is not None:
+        prior = row.get("applicable_prior", {})
+        if (prior.get("day")==row["results"]["1"]["day"] and prior.get("source")
+                and prior.get("checked") is True and prior.get("value")==row["price"]):
+            return sample
     return None
 
 
@@ -115,6 +127,8 @@ def summary(entries, today, days):
             counts[key]=dict(up=sum(v>0 for v in values),flat=values.count(0),down=sum(v<0 for v in values),
                              pending=len(rows) if pending else 0,missing=0 if pending else len(rows)-len(values))
         result.append(dict(day=day,total=len(rows),counts=counts,plan=batch.get("plan_at"),
+                           sample_up=sum(contrast(r,today) is True for r in rows.values()),
+                           sample_count=sum(contrast(r,today) is not None for r in rows.values()),
                            continued=sum(verified(r,today) is True for r in rows.values()) if day<today else 0,
                            known=sum(verified(r,today) is not None for r in rows.values()) if day<today else 0))
     return result
@@ -136,7 +150,7 @@ def detail(path, day, query, offset, cutoff):
         results.append(dict(code=code,name=row["name"],price=row["price"],level=row["level"],
                             reason=row["reason"],state=origin.get("state"),rank=origin.get("verify"),
                             why=origin.get("excluded",[])+origin.get("pending",[]),
-                            continued=verified(row,cutoff),results=visible))
+                            continued=verified(row,cutoff),sample=contrast(row,cutoff),results=visible))
     return dict(total=len(results),rows=results[offset:offset+15],received=batch["received"],saved=batch["saved"],
                 plan=batch.get("plan_at"),day=day)
 

@@ -58,6 +58,7 @@ function scheduleSummary(schedule){
     capacity:"可用空间不足",conflict:"证据冲突，暂停处理",timeout:"请求超时",rate_limit:"请求限流",
     unavailable:"来源不可用",rejected:"核验未通过",failed:"任务失败",partial:"缺证，待补齐"};
   const labels={
+    observation:["隔离观察",{observed:"收到本机价量，缺逐股源时",partial:"观察覆盖不足"}],
     session:["盘中观测",{prepared:"盘前准备完成",observed:"仅观察",partial:"部分缺证，仅观察"}],
     close:["选股与复盘",{new:"已冻结",resume:"续跑后已冻结",complete:"已核对原冻结记录"}],
     events:["公告",{events:"已核对本批回包，覆盖待核",partial:"缺少关联依据"}],
@@ -225,7 +226,7 @@ function healthLines(m,tape,health,now){
     new:"已生成",resume:"恢复处理",complete:"已完成",events:"有事件",running:"运行中",pause:"暂停",
     stopped:"已停止",stopping:"正在停止",capacity:"容量不足",finished:"已结束",failed:"故障",
     zero_fields:"空字段",archive:"竞价资料已归档",unknown:"状态待核"};
-  const labels={session:"盘中",close:"收盘",events:"事件",study:"学习"};
+  const labels={observation:"隔离观察",session:"盘中",close:"收盘",events:"事件",study:"学习"};
   const stages={context:"市场环境",archive:"留档",daily:"日线",daily_inputs:"日线输入",reference:"独立核价",decision:"原判"};
   const s=health?.schedule, live=tape?.mode==="intraday"&&!tape.unavailable?tape:null;
   const lines=[health?(health.closed_day?"休市 · ":"")+(s?states[s.state]||"调度待核":"未见调度")+
@@ -284,7 +285,11 @@ async function sourceHealth(){
   if(request.signal.aborted||exiting||accessState?.state!=="paired")return;
   const lines=healthLines(market.value,tape.status==="rejected"?{unavailable:"本机盘中回执读取故障"}:tape.value,schedule.value,Date.now());
   if(obs.value?.primary){
-    lines.unshift("私有观察配置 · 不代表进程已启动，运行状态见调度。无同等时效备用，不切入正式信号。");
+    const job=schedule.value?.schedule;
+    const active=job?.state==="running"&&job.jobs?.observation&&Date.parse(job.next_at)>Date.now();
+    lines.unshift(active?"私有观察 · 下次进程检查 "+stamp(job.next_at)+"（非保证取数时间）":
+      "私有观察 · 未见有效后续排期。仅本人在本机使用 TS-Auto.cmd 核准，已运行时不要重复启动。");
+    lines.push("重点价量与低频市场分布分开采集，分布不覆盖全市场逐股行情，无等效备用，暂停正式信号。");
     for(const [key,label] of [["primary","通达信 · 本机重点价量（无逐股源时）"],["breadth_hint","AShareAPI · 低频涨跌分布"]]){
       const x=obs.value[key];
       lines.push(label+" · "+(x.status||"未收到观察回执")+(x.attempt?" · 尝试 "+stamp(x.attempt):"")+
@@ -311,7 +316,7 @@ function localSupply(m,news){
   if(!news)return lines.concat("市场情报回执不可读，未推断授权或连通状态");
   for(const [kind,label] of Object.entries(briefOrigins)){
     const r=news.receipts.find(t=>t.kind===kind);
-    lines.push("扶摇"+label+" · "+(r?"实收 "+stamp(r.received)+" · 返回 "+r.count+" · 采用 "+r.accepted+
+    lines.push("扶摇"+label+" · "+(r?"实收 "+stamp(r.received)+(r.first_receipt&&r.first_receipt!==r.received?" · 相同回包初收 "+stamp(r.first_receipt):"")+" · 返回 "+r.count+" · 采用 "+r.accepted+
       " · 超量未采用 "+r.excess+" · 异常 "+Object.values(r.errors).reduce((a,b)=>a+b,0):"暂无成功回执"));
   }
   lines.push("上述为本机归档。未核持续订阅和本日剩余额度，单次回执不能解除公告风险。");
