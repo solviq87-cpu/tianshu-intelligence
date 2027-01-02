@@ -64,7 +64,12 @@ class Library:
                 result = self.build(self.path, self.live[2])
                 _check(self.signature() == version, "读取期间版本变化")
                 if self.live[1] and self.live[1].get("cycle") and getattr(self.live[2],"topics",None):
-                    _check(getattr(result[2],"topics",None),"专题回退")
+                    incoming = getattr(result[2], "topics", None)
+                    _check(incoming, "专题回退")
+                    for day, batch in self.live[2].topics[0].items():
+                        for kind, page in batch.items():
+                            _check(incoming[0].get(day, {}).get(kind) == page,
+                                   "专题缺页或已归档内容变化")
                 validate(self.live, result)
                 for data in result[:2]:
                     if data is not None:

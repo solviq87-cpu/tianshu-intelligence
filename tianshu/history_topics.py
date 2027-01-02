@@ -53,13 +53,28 @@ def directory(db):
 
 def publish(db, receipts, now):
     target = directory(db)
+    import fcntl
+    import os
+    fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return _append(target, receipts, now)
+    finally:
+        os.close(fd)
+
+
+def _append(target, receipts, now):
     book = read(target) if target.exists() else {}
+    added = 0
     for r in receipts:
         page = map_receipt(r,now)
         batch = book.setdefault(page["day"],{})
+        added += int(page["kind"] not in batch)
         prev = batch.setdefault(page["kind"],page)
         _check(prev==page,"同日专题版本冲突，保留原版")
-    _replace(target,_canonical(dict(data=book,check=_fingerprint(book))).encode())
+    if added:
+        _replace(target,_canonical(dict(data=book,check=_fingerprint(book))).encode())
+    return added
 
 
 def read(path):
@@ -316,3 +331,19 @@ def details(market, windows, date, group, query, start):
     import json
     return json.loads(json.dumps(dict(count=len(rows),day=date,rows=rows[start:start+15],
                                       generation=market.get("generation")),default=str,allow_nan=False))
+
+
+if __name__ == "__main__":
+    import argparse
+    from .owner import configured
+    cli = argparse.ArgumentParser(description="追加本机已授权历史专题回执，不联网，不创建业务库")
+    cli.add_argument("--db", type=Path, required=True)
+    cli.add_argument("receipts", type=Path, nargs="+")
+    args = cli.parse_args()
+    try:
+        db = args.db.absolute()
+        _check(db == db.resolve() and configured(db), "业务库路径未核")
+        count = publish(db, (decode(private_read(p)) for p in args.receipts), datetime.now(CHINA))
+    except (OSError, ValueError, TypeError, KeyError, ArithmeticError, IndexError, AttributeError):
+        cli.exit(1, "历史专题导入失败，请核对私有路径、权限、日期、完整分页和原版冲突。\n")
+    print(f"检查 {len(args.receipts)} 页，新增 {count} 页。")
