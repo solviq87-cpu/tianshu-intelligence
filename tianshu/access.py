@@ -68,7 +68,7 @@ class Access:
                 or self.headers.get_all("X-Tianshu-Local") != ["1"]
                 or "Transfer-Encoding" in self.headers):
             return self.reply(403, "text/plain", b"Forbidden")
-        if self.path not in ("/api/pair", "/api/logout"):
+        if self.path not in ("/api/pair", "/api/logout", "/api/research-watch"):
             return self.reply(404, "text/plain", b"Not found")
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,3}", lengths[0]) or not 2 <= int(lengths[0]) <= 128:
@@ -80,6 +80,16 @@ class Access:
                 raise ValueError()
             data = json.loads(body.decode("ascii"), object_pairs_hook=lambda pairs: pairs)
             now = datetime.now(timezone.utc)
+            if self.path == "/api/research-watch":
+                if getattr(self.server, "phone_authority", None):
+                    return self.reply(403, "text/plain", b"Forbidden")
+                if not self.access(self.path):
+                    return
+                if (not isinstance(data, list) or len(data) != 2 or
+                        not all(type(pair) is tuple for pair in data) or
+                        set(dict(data)) != {"code", "selected"}):
+                    return self.reply(400, "text/plain", b"Invalid preference")
+                return self.research_watch(dict(data))
             if self.path == "/api/pair":
                 if (not isinstance(data, list) or len(data) != 1 or type(data[0]) is not tuple
                         or data[0][0] != "code" or not isinstance(data[0][1], str)):

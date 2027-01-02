@@ -1,7 +1,11 @@
 "use strict";
-// Only in-memory observations. The formal archive, subscriptions and owner DB stay untouched.
-let receiptData;
-const researchWatch=new Set();
+let receiptData, savingWatch=Promise.resolve();
+async function readResearchWatch(){
+  await savingWatch;
+  const res=await apiFetch("/api/research-watch",{cache:"no-store"});
+  if(!res.ok)throw Error();
+  return res.json();
+}
 const receiptMoney=n=>n==null?"缺证":Number(n).toLocaleString("zh-CN",{maximumFractionDigits:2});
 const receiptPrice=n=>n==null?"缺证":price(n);
 function indexTrace(series){
@@ -18,7 +22,7 @@ async function receiptPanel(page){
   const host=$("receipt-panel");
   host.replaceChildren();
   host.hidden=true;
-  if(accessState?.state!=="paired"||run||!["overview","market","lookup","tracking","review","learning","home","pools"].includes(page))return;
+  if(accessState?.state!=="paired"||(run&&page!=="tracking")||!["overview","market","lookup","tracking","review","learning","home","pools"].includes(page))return;
   const box=document.createElement("section");
   box.className="panel data-panel current-study receipts";
   host.append(box);
@@ -30,14 +34,15 @@ async function receiptPanel(page){
       if(!r.ok)throw Error();
       return r.json();
     });
-    const [m,sample]=await Promise.all([page==="learning"?null:receiptData,readHistorySample().catch(()=>null)]);
+    const [m,sample,prefs]=await Promise.all([page==="learning"?null:receiptData,readHistorySample().catch(()=>null),
+      ["overview","learning"].includes(page)?null:readResearchWatch().catch(()=>null)]);
     if(!box.isConnected||exiting||(!m&&page!=="learning"))return;
     if(page!=="learning"&&m.mode!=="historical_receipts")throw Error();
     const studies=page==="learning"?sample?.rows||[]:sample?.day===m.day?sample.rows:[];
     if(page==="learning"){
       if(!studies.length)return;
       renderHistoryOutcomes(box,studies,sample.day);
-    }else renderReceipts(box,page,m,studies,sample?.batch);
+    }else renderReceipts(box,page,m,studies,sample?.batch,prefs);
     host.hidden=false;
   }catch{
     receiptData=null;
@@ -68,7 +73,8 @@ function renderHistoryOutcomes(box,rows,day){
     <p class="warning">未复权样本，命中可重叠。无原判、成交与可比全样本，无法确认漏选、净收益或因子稳定性，不调整权重。</p>
     ${table("rules","研究规则")}${table("plays","战法模板")}`;
 }
-function renderReceipts(box,page,m,studies,batch){
+function renderReceipts(box,page,m,studies,batch,prefs){
+  const researchWatch=new Set(prefs?.codes||[]);
   const s=m.stats, usable=r=>r.state==="有成交记录";
   const universe=m.rows, valid=universe.filter(usable);
   const history=new Map(studies.filter(r=>r.last.trade_date===m.day).map(r=>[r.entity.slice(-6)+"."+r.entity.slice(0,2),r]));
@@ -104,7 +110,7 @@ function renderReceipts(box,page,m,studies,batch){
     move:rs.reduce((v,r)=>v+pct(r),0)/rs.length,wan:rs.reduce((v,r)=>v+Number(r.wan),0)}))
     .sort((a,b)=>b.move-a.move);
   box.innerHTML=(["overview","market"].includes(page)?summary:
-    `<h2>${page==="tracking"?"本页研究自选":page==="lookup"?"候选名册搜索":page==="review"?"行业与个股日内回看":page==="pools"?"十四条件 · 单日股价核对":"日线候选核对"} · ${esc(m.day)}</h2>
+    `<h2>${page==="tracking"?"我的研究自选":page==="lookup"?"候选名册搜索":page==="review"?"行业与个股日内回看":page==="pools"?"十四条件 · 单日股价核对":"日线候选核对"} · ${esc(m.day)}</h2>
     <p>通达信 · ${universe.length} 只候选 · 仅日线原件，发布与实收时间待核。历史研究，不作正式推荐。</p>`)+
     (lists?`${sector?`<h3>行业样本 · 等权日内开收变化</h3>
       <p>按组内个股从开盘到收盘的变化均值排列。行业归属时间未核，不能判定跨日强弱、持续性、资金方向或龙头。</p>
@@ -114,10 +120,11 @@ function renderReceipts(box,page,m,studies,batch){
       <div class="receipt-tools">
       ${page==="lookup"?"":'<input type="search" id="receipt-find" placeholder="名称、代码或行业" aria-label="筛选候选名册">'}
       <select aria-label="筛选范围" id="receipt-scope">
-      <option value="all">全部候选</option><option value="price">股价分项满足</option><option value="study">有多日研究</option><option value="watch">本页自选</option>
+      <option value="all">全部候选</option><option value="price">股价分项满足</option><option value="study">有多日研究</option><option value="watch">研究自选</option>
       <option value="risk">资料标记风险</option><option value="except">异常及缺失</option></select>
       <select id="receipt-sort" aria-label="候选排序"><option value="code">代码顺序</option><option value="amount">原报成交额从高到低</option><option value="move">日内开收变化从高到低</option></select></div>
       <small>自选仅在当前网页内保留，刷新清空，不写入持仓或触发提醒。开收变化不等于日涨跌幅。量为股，额为万元，均不含盘后分项。</small>
+      <p id="watch-status" role="status">${!prefs?"自选读取失败，请刷新重试。":prefs.editable?"研究自选保存在本机，跨重启保留，不触发交易或提醒。":"研究自选仅可在本机电脑修改。"}</p>
       <p id="receipt-total" role="status"></p><div id="receipt-list"></div><div class="receipt-tools">
       <button id="receipt-prev">上一页</button><button id="receipt-next">下一页</button></div>`:
       '<div class="receipt-tools"><button data-goto="market">行业与候选行情 →</button><button data-goto="lookup">搜索全部候选 →</button><button data-goto="learning">研究命中回看 →</button></div>');
@@ -138,7 +145,7 @@ function renderReceipts(box,page,m,studies,batch){
       <text x="74" y="73">${esc(m.day)} · 单根日 K</text></svg>`;
   }
   const field=$(page==="lookup"?"query":"receipt-find"),scope=$("receipt-scope"),sort=$("receipt-sort");
-  if(page==="tracking")scope.value="watch";
+  if(page==="tracking"&&prefs)scope.value="watch";
   if(page==="pools")scope.value="price";
   if(page==="review")sort.value="move";
   let start=0,industry=null;
@@ -170,13 +177,26 @@ function renderReceipts(box,page,m,studies,batch){
         ${candle(r)}${usable(r)?`<p>最高价至收盘回落 ${esc(r.drawdown_pct)}% · 股价分项${r.price_check?"满足":"未达"} · 原报折合 ${receiptMoney(r.amount_display_cny)} 元，精度以万元显示值为限。</p>`:""}<p>开 ${receiptPrice(r.opening)}　高 ${receiptPrice(r.high)}　低 ${receiptPrice(r.low)}　收 ${receiptPrice(r.close)} 元 · ${receiptMoney(r.shares)} 股 · ${receiptMoney(r.wan)} 万元</p>
         <p>原页 ${r.page??"待核"} · ${esc(r.state)} · ${h?"扶摇相邻收盘变化 "+researchChange(h.points.at(-1)):"缺适用前收和多日走势，无法判定趋势或涨跌幅"}。独立核价、交易状态、新闻及公告风险待核。</p>
         ${h?`<p>同日量价对照 · ${esc(h.comparison)}。金额显示精度及成交范围未统一，不构成独立核价。</p>`:""}
-        <div class="receipt-tools"><button data-watch="${j}">${researchWatch.has(r.code)?"移出本页自选":"加入本页自选"}</button>
+        <div class="receipt-tools"><button data-watch="${j}" ${prefs?.editable?"":"disabled"}>${researchWatch.has(r.code)?"移出研究自选":"加入研究自选"}</button>
         ${h?`<button data-open="${j}">日 K、策略与复盘 →</button>`:""}</div></details>`;
     }).join("");
     list.querySelectorAll("[data-watch]").forEach(b=>b.onclick=()=>{
       const code=rows[start+Number(b.dataset.watch)].code;
-      if(researchWatch.has(code))researchWatch.delete(code);else researchWatch.add(code);
-      if(scope.value==="watch")show();else b.textContent=researchWatch.has(code)?"移出本页自选":"加入本页自选";
+      const selected=!researchWatch.has(code), status=$("watch-status");
+      b.disabled=true;
+      status.textContent="正在保存自选…";
+      savingWatch=savingWatch.then(async()=>{
+        const res=await sendAccess("research-watch",{code,selected});
+        if(res.status===401)return leaveWorkspace();
+        if(!res.ok)throw Error();
+        const saved=await res.json();
+        researchWatch.clear();
+        saved.codes.forEach(c=>researchWatch.add(c));
+        if(!box.isConnected)return;
+        status.textContent=code+(selected?" 已加入研究自选":" 已移出研究自选");
+        if(scope.value==="watch"||!b.isConnected)show();
+        else b.textContent=selected?"移出研究自选":"加入研究自选";
+      }).catch(()=>{status.textContent="保存未确认，请刷新后核对自选。"}).finally(()=>{b.disabled=false});
     });
     list.querySelectorAll("[data-open]").forEach(b=>b.onclick=()=>{
       const r=history.get(rows[start+Number(b.dataset.open)].code);
