@@ -729,7 +729,7 @@ function relayHistory(box,m){
   async function draw(start){
     const id=++serial,day=days.value,r=m.relay_days.find(x=>x.day===day);
     const args=new URLSearchParams({day,query:q.value.trim(),start});
-    part.querySelector("[data-sum]").innerHTML=`<p>原报首板及二板 ${r.total} 股 · ${r.known?"同源次日延续 "+r.continued+"/"+r.known:"次日延续待核"} · ${r.plan?"研究快照保存于 "+esc(stamp(r.plan)):"无当日冻结优选，不倒填"}<br>${Object.entries(r.counts).map(([k,c])=>"后 "+k+" 日 · 涨 "+c.up+" 平 "+c.flat+" 跌 "+c.down+" 待到期 "+c.pending+" 缺证 "+c.missing).join("<br>")}</p>`;
+    part.querySelector("[data-sum]").innerHTML=`<p>原报首板及二板 ${r.total} 股 · ${r.known?"互证晋级 "+r.continued+"/"+r.known+" · 待核 "+(r.total-r.known):"次日延续待核"} · ${r.plan?"研究快照保存于 "+esc(stamp(r.plan)):"无当日冻结优选，不倒填"}<br>${Object.entries(r.counts).map(([k,c])=>"后 "+k+" 日 · 涨 "+c.up+" 平 "+c.flat+" 跌 "+c.down+" 待到期 "+c.pending+" 缺证 "+c.missing).join("<br>")}</p>`;
     rows.textContent="读取归档…";prev.disabled=next.disabled=true;
     try{
       const res=await apiFetch("/api/relay-history?"+args,{cache:"no-store"});
@@ -738,7 +738,7 @@ function relayHistory(box,m){
       if(!res.ok||data.generation!==m.generation||data.day!==day)throw Error();
       cursor=start;prev.disabled=!start;next.disabled=start+15>=data.total;
       rows.innerHTML=`<p>专题实收 ${esc(stamp(data.received))} · 匹配 ${data.total} 只 · ${data.total?start+1:0}–${start+data.rows.length}</p>`+
-        data.rows.map(x=>`<details><summary>${esc(x.name)} · ${esc(x.code)} · ${x.level} 板 · 收 ${esc(x.price)} · ${x.continued==null?"延续待核":x.continued?"次日原报延续":"次日未延续"}</summary>
+        data.rows.map(x=>`<details><summary>${esc(x.name)} · ${esc(x.code)} · ${x.level} 板 · 收 ${esc(x.price)} · ${x.continued==null?"次日资格、前收、限价或价格互证待核":x.continued?"互证晋级":"互证未晋级"}</summary>
         <p>原报归因 ${esc(x.reason||"待核")} · ${esc(x.state||"无冻结分档")} ${x.rank?"观察顺位 "+x.rank:""} ${esc(x.why.join(" ／ "))}</p>
         ${[1,5,10].map(k=>{const a=x.results[k];return a?`<p>后 ${k} 日 · ${esc(a.day)} · 开 ${a.opening} 高 ${a.high} 低 ${a.low} 收 ${a.close} · 较原收 ${moodPct(a.move)}</p>`:`<p>后 ${k} 日 · ${r.counts[k].pending?"待到期":"名称或连续同价日线缺证"}</p>`}).join("")}
         <small>最高价不是可实现收益。验证交易费用和买入后最早可卖日须使用正式学习档案。</small></details>`).join("");

@@ -192,6 +192,8 @@ def attach(market,sample,windows,book):
                     reason = "缺逐日交易资格与有效限价"
                 elif row.get("roster_status")!="正常交易":
                     reason = row.get("roster_status") or "缺名册"
+                elif obs.get("day")!=date or not obs.get("trading") or obs.get("issue"):
+                    reason = obs.get("issue") or "停牌标志或限价日期待核"
                 elif not obs.get("upper"):
                     reason = "限价或适用制度待核"
                 elif row.get("name") != old["name"] or (new and new["name"] != old["name"]):
@@ -200,6 +202,10 @@ def attach(market,sample,windows,book):
                     reason = "前日收盘不可比"
                 elif Decimal(row.get("prior_hint",{}).get("value","0"))!=Decimal(old["price_cny"]):
                     reason = "快照前收缺失或不符"
+                elif (Decimal(str(bars[j][0]))!=Decimal(row["close"]) or bars[j][1]<=0
+                      or not Decimal(obs["lower"])<=Decimal(row["close"])<=Decimal(obs["upper"])
+                      or (Decimal(row["close"])==Decimal(obs["upper"]))!=bool(new)):
+                    reason = "当日日线、限价或专题不一致"
                 elif bool(new)!=("收盘达上限" in obs["tags"]) or (new and (
                         new["streak"]!=level+1 or obs.get("reported")!=level+1
                         or Decimal(new["price_cny"])!=Decimal(row["close"]))):

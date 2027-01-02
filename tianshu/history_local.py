@@ -179,7 +179,7 @@ def attach_fields(market, entries):
                        "日期或状态不符")
                 limit = local_limits(pending[code], item, market["day"], len(pages))
                 if limit:
-                    pending[code]["limit_observation"] = limit
+                    pending[code]["limit_observation"] = dict(limit, trading=item.get("TPFlag")=="0", day=market["day"])
                 extra = {}
                 for field in ("Ltsz", "Zsz", "fHSL"):
                     name, _, factor = TQ_MORE[field]

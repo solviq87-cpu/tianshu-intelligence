@@ -15,7 +15,7 @@ def archive_path(db):
 
 
 def advance(entries, market, windows, at):
-    book, _, quotes, days, _ = windows.topics
+    book, groups, quotes, days, _ = windows.topics
     today = market["day"]
     _check(days[-1]==today and today < at.astimezone(CHINA).date().isoformat()
            or (days[-1]==today==at.astimezone(CHINA).date().isoformat()
@@ -40,7 +40,16 @@ def advance(entries, market, windows, at):
             batch.update(plan=market["relay_review"],plan_at=at.isoformat(),
                          lessons=market["cycle"].get("lessons",{}),version="relay-observation-1")
             changed = True
-        _check(_fingerprint(batch["plan"])==_fingerprint(market["relay_review"]), "同日研究原件或排序发生变化")
+        current = market["relay_review"]
+        if "eligible_rates_v1" not in batch:
+            # v1 embedded a descriptive denominator, never a sorting input.
+            # Allow only that aggregate to change, and bind the correction once.
+            _check(_fingerprint(batch["plan"])==_fingerprint(dict(current,rates=batch["plan"].get("rates"))),
+                   "同日研究原件或排序发生变化")
+            batch["eligible_rates_v1"] = current.get("rates")
+            changed=True
+        _check(_fingerprint(dict(batch["plan"],rates=batch["eligible_rates_v1"]))==_fingerprint(current),
+               "同日研究原件或排序发生变化")
     for day,batch in entries.items():
         if day not in days:
             continue
@@ -64,17 +73,32 @@ def advance(entries, market, windows, at):
                 else:
                     r["results"][key] = dict(sample,observed=at.isoformat())
                     changed=True
-            following = book.get(days[start+1],{}).get("limit-up-pool") if start+1<len(days) else None
-            if following and "1" in r["results"] and "continuation" not in r:
-                x = following["rows"].get(code)
-                if x and x["name"]==r["name"] and Decimal(x["price_cny"])==Decimal(str(bars[i+1][0])) and x["streak"]==r["level"]+1:
-                    r["continuation"]=True
-                elif not x and not following["rejected"]:
-                    r["continuation"]=False
-                else:
-                    continue
+            if start+1>=len(days) or days[start+1]!=today or "1" not in r["results"]:
+                continue
+            # Only groups built from same-day eligibility, matched prior, limits and closing evidence.
+            group = groups.get(today,{})
+            label = f"昨{r['level']}板"
+            ok, failed = (code in group.get(label+suffix,()) for suffix in ("延续","未延续"))
+            if ok==failed:
+                continue
+            proof = dict(day=today, promoted=ok, version="eligible-limit-v1",
+                         source=book[today]["limit-up-pool"]["digest"])
+            if "promotion" not in r:
+                r["promotion"]=proof
                 changed=True
+            else:
+                _check(r["promotion"]==proof,"晋级证据发生冲突")
     return changed
+
+
+def verified(row, cutoff):
+    # Legacy continuation booleans never established eligibility. Preserve but ignore them.
+    proof = row.get("promotion", {})
+    day = row["results"].get("1", {}).get("day")
+    if (day and day<=cutoff and proof.get("day")==day and proof.get("source")
+            and proof.get("version")=="eligible-limit-v1" and type(proof.get("promoted")) is bool):
+        return proof["promoted"]
+    return None
 
 
 def summary(entries, today, days):
@@ -91,8 +115,8 @@ def summary(entries, today, days):
             counts[key]=dict(up=sum(v>0 for v in values),flat=values.count(0),down=sum(v<0 for v in values),
                              pending=len(rows) if pending else 0,missing=0 if pending else len(rows)-len(values))
         result.append(dict(day=day,total=len(rows),counts=counts,plan=batch.get("plan_at"),
-                           continued=sum(r.get("continuation") is True for r in rows.values()) if day<today else 0,
-                           known=sum("continuation" in r for r in rows.values()) if day<today else 0))
+                           continued=sum(verified(r,today) is True for r in rows.values()) if day<today else 0,
+                           known=sum(verified(r,today) is not None for r in rows.values()) if day<today else 0))
     return result
 
 
@@ -112,7 +136,7 @@ def detail(path, day, query, offset, cutoff):
         results.append(dict(code=code,name=row["name"],price=row["price"],level=row["level"],
                             reason=row["reason"],state=origin.get("state"),rank=origin.get("verify"),
                             why=origin.get("excluded",[])+origin.get("pending",[]),
-                            continued=row.get("continuation") if "1" in visible else None,results=visible))
+                            continued=verified(row,cutoff),results=visible))
     return dict(total=len(results),rows=results[offset:offset+15],received=batch["received"],saved=batch["saved"],
                 plan=batch.get("plan_at"),day=day)
 
