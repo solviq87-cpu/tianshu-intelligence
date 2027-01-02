@@ -134,6 +134,8 @@ def themes(up, groups, names, windows, quotes, day, index, previous, partial):
 
 def transitions(book, days, i, groups):
     """Two dated observations. A label change does not prove a tradable signal."""
+    if i<=0:
+        return
     yesterday, today = book.get(days[i-1],{}),book[days[i]]
     for old,new,label in (("limit-break-pool","limit-up-pool","昨开板未封，今涨停"),
                           ("limit-up-pool","limit-break-pool","昨涨停，今开板未封"),
@@ -148,6 +150,8 @@ def attach(market,sample,windows,book):
     days, lanes = _lanes(market,sample,windows,minimum=2)
     names = {r["code"]:r for r in market["rows"]}
     wanted = {c for batch in book.values() for p in batch.values() for c in p["rows"]}
+    wanted.update(c for c,row in names.items()
+                  if "触板未封" in (row.get("limit_observation") or {}).get("tags",[]))
     quotes = {c:(i,b) for c,i,b in lanes if c in wanted}
     evidence, daily_roles, tracks = {}, {}, {}
     for frame in market["cycle"]["series"]:
@@ -169,6 +173,19 @@ def attach(market,sample,windows,book):
             groups["专题首板" if n==1 else f"专题{n}板"].append(code)
             if r.get("reported_opens"):
                 groups["原报有开板次数且收盘涨停"].append(code)
+        for code, r in up.items():
+            if r.get("reported_opens") is None:
+                groups["涨停原报开板次数待核"].append(code)
+            elif r["reported_opens"]==0:
+                groups["涨停原报零次开板"].append(code)
+        broken = batch.get("limit-break-pool",{}).get("rows",{})
+        overlap = set(broken)&set(up)
+        if overlap:
+            groups["专题名单冲突"].extend(sorted(overlap))
+        if date==market["day"]:
+            for code,row in names.items():
+                if "触板未封" in (row.get("limit_observation") or {}).get("tags",[]) and code not in broken and code not in up:
+                    groups["仅日线触板未封"].append(code)
         point = dict(counts=counts,high=max((x["streak"] for x in up.values()),default=None))
         if i and "limit-up-pool" in batch and "limit-up-pool" in book.get(days[i-1],{}):
             mother = book[days[i-1]]["limit-up-pool"]
@@ -304,7 +321,8 @@ def select_rows(rows, order, where):
     def caution(x):
         return bool(x["warnings"] or x["risk"] or x["st"])
     choices={"全部":lambda x:True, "龙头":lambda x:rank(x)==0, "中军":lambda x:any(v["role"]=="中军" for v in x["roles"]),
-             "其他角色":lambda x:rank(x)==2, "角色待核":lambda x:rank(x)==3,
+             "前排":lambda x:any(v["role"] in ("龙头","龙二") for v in x["roles"]),
+             "跟风":lambda x:any(v["role"]=="跟风" for v in x["roles"]), "其他角色":lambda x:rank(x)==2, "角色待核":lambda x:rank(x)==3,
              "曾开板":lambda x:(x["opens"] or 0)>0, "零次开板":lambda x:x["opens"]==0,
              "开板待核":lambda x:x["opens"] is None, "风险复核":caution}
     sorts={"梯队优先":lambda x:(caution(x),rank(x),descending(x["level"]),descending(x["ratio"])),
@@ -328,9 +346,10 @@ def details(market, windows, date, group, query, start, order="梯队优先", wh
         records = [dict(v["rows"][code], label=KINDS[k], received=v["received"]) for k,v in book[date].items()
                    if code in v["rows"]]
         old = book.get(days[pos-1],{}).get("limit-up-pool",{}).get("rows",{}).get(code) if pos else None
-        if not records and not old:
+        daily_only = group=="仅日线触板未封" and date==market["day"]
+        if not records and not old and not daily_only:
             continue
-        info = records[0] if records else old
+        info = candidate if daily_only else records[0] if records else old
         if query and query.casefold() not in (code+info["name"]+(sector or "")+info.get("vendor_reason","")).casefold():
             continue
         offset,bars = quotes.get(code,(0,[]))
@@ -338,6 +357,8 @@ def details(market, windows, date, group, query, start, order="梯队优先", wh
         match = candidate.get("name")==info["name"]
         price = info["price_cny"] if records else candidate.get("close")
         warnings = []
+        if daily_only:
+            warnings.append("仅同日通达信限价与日线，缺开板未封专题，不能还原封板轨迹")
         if not match:
             warnings.append("同码名称缺失或不一致，暂停关联行业与日线")
         if not 0<=i<len(bars) or Decimal(str(bars[i][0])) != Decimal(price):
@@ -357,7 +378,7 @@ def details(market, windows, date, group, query, start, order="梯队优先", wh
                                     in enumerate(bars[:i+1]) if j>i-20]
         if date==market["day"] and candidate.get("limit_observation",{}).get("issue"):
             warnings.append(candidate["limit_observation"]["issue"])
-        latest = date==market["day"] and match and line and records
+        latest = date==market["day"] and match and line and (records or daily_only)
         extra = (candidate.get("extra") or {}) if latest else {}
         amount = candidate.get("amount_display_cny") if latest else None
         shares = candidate.get("shares") if latest else None
@@ -374,7 +395,7 @@ def details(market, windows, date, group, query, start, order="梯队优先", wh
                          cap=extra.get("total_cap_cny"),floating=extra.get("float_cap_cny"),
                          turnover=extra.get("turnover_pct",current.get("turnover_pct")),
                          code=code,name=info["name"],price=str(price),sector=sector if match else None,
-                         bars=line,warnings=warnings,provider=records,roles=roles[date].get(code,[]),prior_streak=old and old["streak"],
+                         bars=line,warnings=warnings,provider=records,roles=roles[date].get(code,[]),prior_streak=old["streak"] if old and old["name"]==info["name"] else None,
                          st=info.get("is_st"),risk=candidate.get("st") if date==market["day"] else None))
     rows = select_rows(rows,order,where)
     import json

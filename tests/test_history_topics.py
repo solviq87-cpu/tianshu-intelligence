@@ -24,6 +24,17 @@ class BoardReceipts(TestCase):
         with self.assertRaises(ValueError):
             read("limit-break-pool",POOL,page(opening|dict(last_seal_time="10:09")))
 
+    def test_first_day_cannot_use_last_day_as_previous(self):
+        from tianshu.history_topics import transitions
+        from collections import defaultdict
+        page = {"rows":{"A":{"name":"甲"}}}
+        book = {"first":{"limit-up-pool":page},"last":{"limit-break-pool":page}}
+        groups = defaultdict(list)
+        transitions(book,["first","last"],0,groups)
+        self.assertFalse(groups)
+        transitions(book,["first","last"],1,groups)
+        self.assertEqual(groups["昨涨停，今开板未封"],["A"])
+
     def test_loss_kept_missing_not_zero_latest_excluded(self):
         dates=["1","2","3"]
         s=[dict(day=d,phase="升温") for d in dates]
