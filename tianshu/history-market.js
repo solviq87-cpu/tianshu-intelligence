@@ -340,9 +340,12 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
     <optgroup label="扩展因子 · 缺同日原始评分">
       ${(sample?.missing_extensions||[]).map(n=>`<option disabled>${esc(n)} · 缺证</option>`).join("")}
     </optgroup></select>`:"";
+  const oldChecks=m.legacy_conditions||{};
+  const oldOptions=Object.entries(oldChecks).map(([id,t])=>
+    `<option value="legacy/${esc(id)}">短线分项 · ${esc(t.name)} · 满足 ${t.hits} / 可判 ${t.known}</option>`).join("");
   const conditionOptions=scan?Object.entries(scan.stats).filter(([,t])=>t.known).map(([k,t])=>
     `<option value="${esc(k)}">${esc(k)} · 满足 ${t.hits||0} / 可判 ${t.known}</option>`).join(""):"";
-  box.innerHTML=(m.scan_error?'<p class="warning">扩围统计核对失败，仍可逐股查看日线。</p>':"")+
+  box.innerHTML=(m.legacy_error?'<p class="warning">短线分项索引未通过核对，其他筛选仍可使用。</p>':"")+(m.scan_error?'<p class="warning">扩围统计核对失败，仍可逐股查看日线。</p>':"")+
     (dashboard|| (page==="market"?summary:
     `<h2>${page==="tracking"?"我的研究自选 · 与盘中重点跟踪分列":page==="lookup"?"候选名册搜索":page==="review"?"行业与个股日内回看":page==="pools"?"选股池分项筛选":"日线候选核对"} · ${esc(m.day)}</h2>
     <p>通达信 · ${universe.length} 只候选 · 仅日线原件，发布与实收时间待核。历史研究，不作正式推荐。</p>`))+menu+recap+
@@ -357,11 +360,11 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
       <select aria-label="筛选范围" id="receipt-scope">
       <option value="all">全部候选</option><option value="price">股价分项满足</option><option value="study">有多日研究</option><option value="watch">研究自选</option>
       <option value="risk">资料标记风险</option><option value="except">异常及缺失</option></select>
-      ${scan||["market","review"].includes(page)?`<select id="receipt-condition" aria-label="历史分项筛选"><option value="">不限研究分项</option>${conditionOptions}${["review","market"].includes(page)?["相对强势收涨","前高收跌","相邻收跌"].map(t=>`<option>${t}</option>`).join(""):""}</select>`:""}
+      ${scan||oldOptions||["market","review"].includes(page)?`<select id="receipt-condition" aria-label="历史分项筛选"><option value="">不限研究分项</option>${oldOptions}${conditionOptions}${["review","market"].includes(page)?["相对强势收涨","前高收跌","相邻收跌"].map(t=>`<option>${t}</option>`).join(""):""}</select>`:""}
       ${factorMenu}<select id="receipt-sort" aria-label="候选排序"><option value="code">代码顺序</option><option value="amount">原报成交额从高到低</option><option value="move">日内开收变化从高到低</option></select></div>
       <small>开收变化不等于日涨跌幅。量为股，额为万元，均不含盘后分项。</small>
       <p id="watch-status" role="status">${!prefs?"自选读取失败，请刷新重试。":prefs.editable?"研究自选保存在本机，跨重启保留，不触发交易或提醒。":"研究自选仅可在本机电脑修改。"}</p>
-      <p id="receipt-total" role="status"></p>
+      <p id="legacy-note" class="muted" hidden></p><p id="receipt-total" role="status"></p>
       <button id="receipt-copy" type="button" disabled>复制历史筛选代码</button>
       <small role="status" id="receipt-copy-state"></small><div id="receipt-list"></div><div class="receipt-tools">
       <button id="receipt-prev">上一页</button><button id="receipt-next">下一页</button></div>`:
@@ -431,7 +434,9 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
     const q=normalize(field.value);
     const rows=universe.filter(r=>{
       if(!ready||!poolFilter(r)||!factorMatch(r))return false;
-      if(condition?.value&&!r.observed?.includes(condition.value)&&!r.recap?.includes(condition.value))return false;
+      if(condition?.value?.startsWith("legacy/")){
+        if(!r.legacy_checks?.includes(condition.value.slice(7)))return false;
+      }else if(condition?.value&&!r.observed?.includes(condition.value)&&!r.recap?.includes(condition.value))return false;
       if(scope.value==="price"&&r.price_check!==true)return false;
       if(industry&&(!usable(r)||r.industry!==industry))return false;
       if(scope.value==="watch"&&!researchWatch.has(r.code)||scope.value==="study"&&!history.has(r.code)&&!r.window||
@@ -443,6 +448,9 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
       rows.sort((a,b)=>usable(a)&&usable(b)?metric(b)-metric(a):Number(usable(b))-Number(usable(a)));
     }else rows.sort((a,b)=>a.code.localeCompare(b.code));
     if(start>=rows.length)start=0;
+    const legacyChoice=condition?.value?.startsWith("legacy/")?oldChecks[condition.value.slice(7)]:null;
+    $("legacy-note").hidden=!legacyChoice;
+    $("legacy-note").textContent=legacyChoice?"短线历史分项 · "+legacyChoice.name+"。仅此条件满足，不等于整套战法或正式入选。打开日 K 详情核对原日线分项。":"";
     $("receipt-total").textContent=!ready?"证据不足，未判定":rows.length?`匹配 ${rows.length} 只 · 第 ${start+1}–${Math.min(rows.length,start+size)} 只`:
       scope.value==="watch"?"暂无匹配自选，可从全部候选展开个股添加。":"没有匹配候选";
     const copy=$("receipt-copy"), note=$("receipt-copy-state");
