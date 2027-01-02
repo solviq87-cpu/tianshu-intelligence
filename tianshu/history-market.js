@@ -221,7 +221,7 @@ function archiveClose(m,page){
     <p>行业复核 · ${m.sectors.filter(s=>s.rotation===phases[0]).map(s=>`<button class="text-link" data-linked="${esc(s.name)}">${esc(s.name)}</button>`).join("　")||"暂无可列行业"}。复核相对强度和净流，转弱或冲突即暂停。</p>
     ${tags}
     <details class="check"><summary>接力预案 · 分档核验条件</summary>
-    <p>一进二 · 待前日首板母榜及连续交易资格。二进三 · 待二板母榜及同口径连板记录。不能按相邻涨幅推断。</p>
+    <p>一进二 · 上方可查原报首板，仍待母榜与连续交易资格。二进三 · 上方可查原报二板，仍待母榜与同口径连续记录。不能按相邻涨幅推断。</p>
     <p>龙头接力 · 待点时题材、主线角色与封单轨迹。盘前复核更正，09:25 核撮合价量额，09:30 后核承接。风险拦截、原依据撤回或交易资格变化时停止确认。</p>
     <p>正式遗漏、撤回与误判另查冻结批次。缺少原判不以收盘补写。</p></details>
     </section>`;
@@ -279,12 +279,24 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
   const lists=["lookup","market","tracking","home","review","pools","studyHits"].includes(page);
   const sector=page==="market"||page==="review";
   const sectors=[...(m.sectors||[])].sort((a,b)=>b.returns["5"]-a.returns["5"]);
+  const limitCounts=new Map();
+  for(const r of universe){
+    const item=r.limit_observation;
+    if(!item?.upper||!r.industry)continue;
+    const n=limitCounts.get(r.industry)||{valid:0,up:0,down:0,touch:0};
+    n.valid++;
+    n.up+=Number(item.tags.includes("收盘达上限"));
+    n.down+=Number(item.tags.includes("收盘达下限"));
+    n.touch+=Number(item.tags.includes("触板未封"));
+    limitCounts.set(r.industry,n);
+  }
   const industryEvidence=i=>{
+    const n=limitCounts.get(i.name);
     const x=i.sample;
     if(!x)return "<p>行业成分与基准未对齐。</p>";
     return `<p>行业样本 · ${esc(x.phase||"方向待核")} · 同期 ${x.aligned}/${x.count} 只 · 相邻收盘中位 ${moodPct(x.middle)} · 上涨家数 ${x.previous_up??"待核"} → ${x.up??"待核"}</p>
       <p>${[1,5,20].map(n=>n+" 日收涨 "+(x.rising[n]??"待核")+" 天 · 相对上证 "+(x.relative[n]==null?"待核":Number(x.relative[n]).toFixed(2)+" 个百分点")).join("<br>")}</p>
-      <p>有成交记录 ${x.count} 只 · ${x.shares==null?"成交量待核":receiptMoney(x.shares)+" 股"} · ${x.wan==null?"成交额待核":receiptMoney(Number(x.wan)/10000)+" 亿元"}。净流向缺资金原件，涨跌停分布缺逐股限价。</p>`;
+      <p>有成交记录 ${x.count} 只 · ${x.shares==null?"成交量待核":receiptMoney(x.shares)+" 股"} · ${x.wan==null?"成交额待核":receiptMoney(Number(x.wan)/10000)+" 亿元"}。净流向待核。 ${n?`通达信同日限价覆盖 ${n.valid} 只 · 收盘达上限 ${n.up} 只 · 达下限 ${n.down} 只 · 触板未封 ${n.touch} 只`:"未覆盖当日限价"}。</p>`;
   };
   const sectorPanel=sector&&sectors.length?`<h3>通达信行业指数 · ${sectors.length} 个</h3>
     <p>按近 5 日收盘变化排序。走势以首日为 100，按指数自身收盘计算，非资金流。行业归属时点待核。</p>
@@ -508,8 +520,9 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
       const flags=r.st?" · 通达信风险标记，时点待核":"";
       return `<details class="check"><summary><strong>${esc(r.name)} · ${esc(r.code)}</strong>　收 ${receiptPrice(r.close)}${selectedPool?" · "+esc(r.observed.filter(k=>selectedPool==="hits"?strategyTag(k):k.startsWith(pools[Number(selectedPool)][0]+" · " )).join("、")):""}<br>${esc(r.industry||"行业待核")}　${move}${esc(daily)}${flags}</summary>
         ${r.recap?.length?`<p>复盘 · ${esc(r.recap.join("、"))}</p>`:""}${r.observed?`<p>末日满足 · ${esc(r.observed.join("、")||"无已知满足项")}。仅研究分项。</p>`:""}
+        ${r.limit_observation?.upper?`<p>通达信原报 · 上限 ${esc(r.limit_observation.upper)} 元 · 下限 ${esc(r.limit_observation.lower)} 元 · ${esc(r.limit_observation.tags.join("、")||"未达收盘限价")} · ${esc(r.limit_observation.issue||"仅限当日价格观察")}</p>`:r.limit_observation?"<p>"+esc(r.limit_observation.issue)+"</p>":""}
         ${candle(r)}${usable(r)?`<p>最高价至收盘回落 ${esc(r.drawdown_pct)}% · 股价分项${r.price_check?"满足":"未达"} · 原报折合 ${receiptMoney(r.amount_display_cny)} 元，精度以万元显示值为限。</p>`:""}<p>开 ${receiptPrice(r.opening)}　高 ${receiptPrice(r.high)}　低 ${receiptPrice(r.low)}　收 ${receiptPrice(r.close)} 元 · ${receiptMoney(r.shares)} 股 · ${receiptMoney(r.wan)} 万元</p>
-        <p>${sectorLink(r)}</p><p>行业联动 · ${peerMove(r)}。行业归属时点待核，仅对比同日开收。</p><p>原页 ${r.page??"待核"} · ${esc(r.state)} · ${h?"扶摇相邻收盘变化 "+researchChange(h.points.at(-1)):r.window?"通达信 "+r.window.count+" 日 · 前次收盘 "+esc(r.window.previous)+" 元 · MA20 "+(r.window.ma20==null?"缺证":esc(r.window.ma20)+" 元")+" · 20 日高点回撤 "+(r.window.drawdown==null?"缺证":esc(r.window.drawdown)+"%"):"缺适用前收和多日走势，无法判定趋势或涨跌幅"}。同日名册状态 ${esc(r.roster_status||"待核")} · 独立核价、新闻及公告风险待核。</p>
+        <p>${sectorLink(r)}</p><p>行业联动 · ${peerMove(r)}。行业归属时点待核，仅对比同日开收。</p><p>原页 ${r.page??"待核"} · 原报复权因子 ${esc(r.forward_factor??"待核")}（单日值不证明跨日关系） · ${esc(r.state)} · ${h?"扶摇相邻收盘变化 "+researchChange(h.points.at(-1)):r.window?"通达信 "+r.window.count+" 日 · 前次收盘 "+esc(r.window.previous)+" 元 · MA20 "+(r.window.ma20==null?"缺证":esc(r.window.ma20)+" 元")+" · 20 日高点回撤 "+(r.window.drawdown==null?"缺证":esc(r.window.drawdown)+"%"):"缺适用前收和多日走势，无法判定趋势或涨跌幅"}。同日名册状态 ${esc(r.roster_status||"待核")} · 独立核价、新闻及公告风险待核。</p>
         ${r.prior_hint?`<p>通达信快照前收 ${esc(r.prior_hint.value)} 元 · 快照缺日期，仅供对照。${r.window&&Number(r.window.previous)!==Number(r.prior_hint.value)?"与前次收盘不同，待核。":""}</p>`:""}
         ${r.extra?.amount_to_float_pct!=null?`<p>成交额占流通市值 ${esc(r.extra.amount_to_float_pct)}% · 通达信同日显示口径，非换手率。同一收盘原始时点待核，仅作 LX-03 历史观察。</p>`:""}
         ${r.extra?`<p>通达信扩展页 ${r.extra.page} · 流通市值 ${receiptMoney(r.extra.float_cap_cny/1e8)} 亿元 · 总市值 ${receiptMoney(r.extra.total_cap_cny/1e8)} 亿元 · 换手 ${esc(r.extra.turnover_pct)}%</p>`:""}

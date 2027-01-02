@@ -9,14 +9,14 @@ from .market import limit_result
 from .market_mood import _stats, describe
 
 
-def _lanes(market, sample, windows):
+def _lanes(market, sample, windows, minimum=22):
     days = [d for d, _ in next(t["series"] for t in market["indexes"] if t["code"] == "000001.SH")]
     _check(len(days) >= 42 and sorted(set(days)) == days and days[-1] == market["day"], "基准日期断点")
     labels = [int(d.replace("-", "")) for d in days]
     def rows():
         for code, (raw, *_) in windows.items():
             n = len(raw)//_RECORD.size
-            if n < 22 or n > len(days):
+            if n < minimum or n > len(days):
                 continue
             # Align by trading date, never shift a suspension into a different session.
             bars = list(_RECORD.iter_unpack(raw))
@@ -25,10 +25,68 @@ def _lanes(market, sample, windows):
         for row in sample.get("rows", []):
             code = row["entity"][-6:]+"."+row["entity"][:2]
             points = row["points"][-len(days):]
-            if code not in windows and len(points)>=22 and [p["time"] for p in points] == days[-len(points):]:
+            if code not in windows and len(points)>=minimum and [p["time"] for p in points] == days[-len(points):]:
                 yield code, len(days)-len(points), [(float(p["close"]), int(p["volume"]), float(p["high"]),
                                                      float(p["open"]), float(p["low"])) for p in points]
     return days, rows()
+
+
+def local_limits(row, item, day, page):
+    """Same-day provider report, never a reconstructed exchange rule or intraday path."""
+    from re import fullmatch
+    date = day.replace("-", "")
+    if item.get("HqDate") != date or item.get("ErrorId","0") != "0" or row["state"] != "有成交记录":
+        return
+    if not all(fullmatch(r"[0-9]{1,10}[.][0-9]{2}", str(item.get(k,""))) for k in ("ZTPrice","DTPrice")):
+        return
+    upper, lower = Decimal(item["ZTPrice"]), Decimal(item["DTPrice"])
+    if upper == lower == 0:
+        return dict(issue="上下限原报均为零，不能认定无限价", page=page)
+    close, high, low = (Decimal(row[k]) for k in ("close","high","low"))
+    if not 0 < lower <= low <= close <= high <= upper or lower >= upper:
+        return dict(issue="限价与日线区间冲突", page=page)
+    sealed = close == upper
+    tags = []
+    if sealed:
+        tags.extend(["收盘达上限", "一字板" if low == upper else "非一字封板"])
+    elif high == upper:
+        tags.append("触板未封")
+    if close == lower:
+        tags.append("收盘达下限")
+    result = dict(upper=str(upper), lower=str(lower), page=page, tags=tags)
+    if sealed:
+        n = str(item.get("EverZTCount",""))
+        if not fullmatch("[1-9][0-9]{0,2}", n) or item.get("ZTDate_Recent") != date:
+            result["issue"] = "连板天数或最近涨停日与收盘不一致"
+        elif row.get("roster_status") != "正常交易" or item.get("TPFlag") != "0":
+            result["issue"] = "同日名称、交易资格或停牌标志待核"
+        else:
+            result["reported"] = int(n)
+            tags.append("首板" if n=="1" else n+"板")
+    if close == lower and item.get("DTDate_Recent") != date:
+        result["issue"] = "最近跌停日与收盘不一致"
+    return result
+
+
+def board_sample(market):
+    groups, reasons, industries = Counter(), Counter(), Counter()
+    valid, known = 0, []
+    for row in market["rows"]:
+        record = row.get("limit_observation") or {}
+        if record.get("issue"):
+            reasons[record["issue"]] += 1
+        if not record.get("upper"):
+            continue
+        valid += 1
+        groups.update(record["tags"])
+        if "收盘达上限" in record["tags"]:
+            industries[row.get("industry") or "归属待核"] += 1
+        if record.get("reported"):
+            known.append(record["reported"])
+    if not valid:
+        return None
+    return dict(valid=valid, total=len(market["rows"]), groups=dict(groups), reasons=dict(reasons),
+                high=max(known,default=None), graded=len(known), industries=dict(industries.most_common()))
 
 
 def historical(market, sample, windows):
@@ -59,6 +117,7 @@ def historical(market, sample, windows):
     for a, b in zip(result, result[1:]):
         if a.get("phase") and b.get("middle") is not None:
             groups[a["phase"]].append(b["middle"])
+    result[-1]["limits"] = board_sample(market)
     return dict(series=result, studies=by_phase(result, sample), follow=[dict(phase=k, count=len(v), positive=sum(x>0 for x in v),
                                           median=median(v)) for k, v in groups.items()])
 
@@ -100,12 +159,30 @@ def by_phase(series, sample):
 
 
 def members(market, sample, windows, day, group, query, start):
-    days, lanes = _lanes(market, sample, windows)
-    _check(day in days[21:] and group in ("up", "down", "flat", "risk") and len(query)<=32
+    board = group.startswith("board/") and day == market["day"]
+    days, lanes = _lanes(market, sample, windows, minimum=2 if board else 22)
+    _check(day in days[21:] and (board or group in ("up", "down", "flat", "risk")) and len(query)<=32
            and 0 <= start <= 100000, "筛选条件不符")
     pos = days.index(day)
     names = {r["code"]: r for r in market["rows"]}
     rows = []
+    if board:
+        selected = [r for r in market["rows"] if group[6:] in r.get("limit_observation",{}).get("tags",[])
+                    and query.casefold() in (r["code"]+r["name"]+(r.get("industry") or "")).casefold()]
+        page = selected[start:start+15]
+        need = {r["code"] for r in page}
+        data = {c: b for c,_,b in lanes if c in need}
+        for r in page:
+            bars = data.get(r["code"], [])[-20:]
+            if bars and Decimal(str(bars[-1][0])) != Decimal(r["close"]):
+                bars = []
+            if not bars:
+                bars = [(float(r["close"]), r["shares"], float(r["high"]), float(r["opening"]), float(r["low"]))]
+            rows.append(dict(code=r["code"], name=r["name"], price=r["close"], sector=r.get("industry"),
+                             observation=r["limit_observation"], turnover=r.get("extra",{}).get("turnover_pct"),
+                             risk=r.get("st"), status=r.get("roster_status"), amount=r["wan"],
+                             bars=[[d,o,h,l,c] for d,(c,_,h,o,l) in zip(days[-len(bars):],bars)]))
+        return dict(count=len(selected), rows=rows, day=day, generation=market.get("generation"))
     for code, offset, bars in lanes:
         i = pos-offset
         if i<21:

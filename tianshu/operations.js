@@ -280,8 +280,30 @@ async function sourceHealth(){
     return res.json();
   }
   if(!receiptData)receiptData=read("/api/history-market",null).catch(e=>{receiptData=null;throw e});
-  const [market,tape,schedule]=await Promise.allSettled([receiptData,read("/api/session"),read("/api/operations?view=schedule")]);
+  const [market,tape,schedule,news]=await Promise.allSettled([receiptData,read("/api/session"),read("/api/operations?view=schedule"),read("/api/market-news")]);
   if(request.signal.aborted||exiting||accessState?.state!=="paired")return;
   const lines=healthLines(market.value,tape.status==="rejected"?{unavailable:"本机盘中回执读取故障"}:tape.value,schedule.value,Date.now());
+  lines.push(...localSupply(market.value,news.value));
   box.replaceChildren(...lines.map(line=>{const p=document.createElement("p");p.textContent=line;return p;}));
+}
+
+
+function localSupply(m,news){
+  const lines=[];
+  if(m?.stats){
+    const l=m.cycle?.series?.at(-1)?.limits, p=m.prior_evidence?.counts, f=m.field_evidence?.counts;
+    lines.push("历史批次 "+m.day+(m.stale?" · 更新失败，仍是旧版":"")+" · 日线 "+m.stats.pages+" 页 · "+Object.entries(m.stats.counts).map(([k,n])=>k+" "+n).join("，"));
+    lines.push("同日名册 · "+(Object.entries(m.status_evidence?.counts||{}).map(([k,n])=>k+" "+n).join("，")||"未覆盖"));
+    lines.push("通达信扩展 · 市值换手 "+(f?.["市值换手"]??"待核")+" · 资金字段报零待核 "+(f?.["资金零值待核"]??"待核")+" · 可对照限价 "+(l?.valid??"待核"));
+    lines.push("快照前收 "+(p?.["快照前收"]??"待核")+" · 与前次收盘不同 "+(p?.["不同于前次收盘"]??"待核")+" · 缺快照日期，不作适用前收或独立核价");
+    lines.push("历史研究 "+(m.scan?.count??"未运行")+" 只 · 逐日复盘 "+(m.scan?.reviews??"待核")+" 条 · 不能证明正式入选与真实收益");
+  }
+  if(!news)return lines.concat("市场情报回执不可读，未推断授权或连通状态");
+  for(const [kind,label] of Object.entries(briefOrigins)){
+    const r=news.receipts.find(t=>t.kind===kind);
+    lines.push("扶摇"+label+" · "+(r?"实收 "+stamp(r.received)+" · 返回 "+r.count+" · 采用 "+r.accepted+
+      " · 超量未采用 "+r.excess+" · 异常 "+Object.values(r.errors).reduce((a,b)=>a+b,0):"暂无成功回执"));
+  }
+  lines.push("上述为本机归档。未核持续订阅和本日剩余额度，单次回执不能解除公告风险。");
+  return lines;
 }
