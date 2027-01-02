@@ -227,6 +227,14 @@ class _Round:
 
     def _check_watches(self, rows, now):
         from .batch import _read
+        rows = list(rows)
+        personal = [r for r in rows if r.get("personal_watch")]
+        if personal:
+            from .research_watch import licensed
+            current = licensed(self.db, self.permit["master"]["securities"])
+            self.priorities = self.priorities._replace(personal=frozenset(current))
+            _apply_priorities(personal, self.priorities, now)
+            now = self.now()
         pending = [r for r in rows if r.get("sector_watch") or r.get("trend_watch") or r.get("level_watch")]
         if not pending:
             return now

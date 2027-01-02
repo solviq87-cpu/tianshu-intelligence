@@ -46,3 +46,12 @@ def preferences(db, change=None):
         return sorted(codes)
     finally:
         os.close(directory)
+
+
+def licensed(db, stocks):
+    """Local preference may change cadence only within an existing permitted roster."""
+    try:
+        codes = preferences(db)
+    except (ValueError, OSError, RecursionError):
+        return set()
+    return {key for code in codes if (key := code[-2:] + ":stock:" + code[:6]) in stocks}

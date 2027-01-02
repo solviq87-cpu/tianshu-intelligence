@@ -619,6 +619,7 @@ class _Priorities(NamedTuple):
     holds: dict
     watch_until: datetime | None
     trends: dict
+    personal: frozenset = frozenset()
 
 
 def _priorities(con, now, permit, *, viewer=False):
@@ -629,7 +630,10 @@ def _priorities(con, now, permit, *, viewer=False):
     risks, _ = _risk_history(con, permit, _utc(now))
     holds = {} if viewer else _holds(con, permit, now)
     sectors, until, trends = session_watches(con, now, stocks)
-    return _Priorities(_tracked(con, now, stocks), sectors, risks, holds, until, trends)
+    from .research_watch import licensed
+    database = next((p for _, name, p in con.execute("PRAGMA database_list") if name == "main"), None)
+    personal = frozenset(licensed(database, stocks)) if database else frozenset()
+    return _Priorities(_tracked(con, now, stocks), sectors, risks, holds, until, trends, personal)
 
 
 def _apply_priorities(rows, priorities, now):
@@ -639,7 +643,8 @@ def _apply_priorities(rows, priorities, now):
     for row in rows:
         entity = row["entity_id"]
         inferred = row.pop("sector_watch", False)
-        if row.pop("trend_watch", None) or inferred:
+        personal = row.pop("personal_watch", False)
+        if row.pop("trend_watch", None) or inferred or personal:
             # Recheck only an inferred priority. Manual focus, positions and
             # active moves keep their own right to refresh a risky security.
             row.pop("priority", None)
@@ -649,6 +654,8 @@ def _apply_priorities(rows, priorities, now):
                   or _focus_exited(row))
         if entity in tracked:
             row["priority"] = True
+        elif entity in getattr(priorities, "personal", ()):
+            row["personal_watch"] = row["priority"] = True
         elif not paused and until and now < until and not _already_tracked(row):
             if entity in sectors:
                 row["sector_watch"] = row["priority"] = True
