@@ -218,17 +218,70 @@ function paintDeskTape(node,tape){
   tick();
 }
 
+function healthLines(m,tape,health,now){
+  const at=v=>Number.isFinite(Date.parse(v))?stamp(v):"未记录";
+  const states={closed:"休市",waiting:"等待排期",conflict:"证据冲突",timeout:"超时",rate_limit:"限流",
+    unavailable:"来源不可用",rejected:"核验失败",prepared:"已准备",observed:"有观测",partial:"部分覆盖",
+    new:"已生成",resume:"恢复处理",complete:"已完成",events:"有事件",running:"运行中",pause:"暂停",
+    stopped:"已停止",stopping:"正在停止",capacity:"容量不足",finished:"已结束",failed:"故障",
+    zero_fields:"空字段",archive:"竞价资料已归档",unknown:"状态待核"};
+  const labels={session:"盘中",close:"收盘",events:"事件",study:"学习"};
+  const stages={context:"市场环境",archive:"留档",daily:"日线",daily_inputs:"日线输入",reference:"独立核价",decision:"原判"};
+  const s=health?.schedule, live=tape?.mode==="intraday"&&!tape.unavailable?tape:null;
+  const lines=[health?(health.closed_day?"休市 · ":"")+(s?states[s.state]||"调度待核":"未见调度")+
+      (s?.condition?" · "+(states[s.condition]||"状态待核"):""):"调度状态读取失败"];
+  for(const [key,j] of Object.entries(s?.jobs||{})){
+    if(labels[key])lines.push(labels[key]+" · "+(states[j.state]||"状态待核")+" · "+at(j.at)+(stages[j.stage]?" · "+stages[j.stage]:""));
+  }
+  const active=!health?.closed_day&&s?.state==="running"&&!s.condition&&Date.parse(s.next_at)>now&&
+    ["observed","partial"].includes(s.jobs?.session?.state)&&live?.time_proof?.valid&&!live.awaitingRefresh&&!live.refresh?.backoff?.length;
+  const lane=k=>active&&!live.refresh?.batches?.some(b=>b.lane===k)&&Date.parse(live.refresh?.eligible_at?.[k])>now?at(live.refresh.eligible_at[k]):"排期待核";
+  lines.push("下次可核窗口 · 全市场 "+lane("market")+" · 重点股 "+lane("focus"));
+  if(m?.mode==="historical_receipts"){
+    const dates=m.indexes.map(i=>Date.parse(i.received)).filter(Number.isFinite);
+    lines.push(m.day+" 历史原件 · 非在线连通测试",
+      "同花顺扶摇 · 指数 "+m.indexes.length+" 个 · 最近实收 "+(dates.length?stamp(new Date(Math.max(...dates)).toISOString()):"未记录"),
+      "通达信 · 成交 "+m.stats.accepted+" / "+m.rows.length+" 只 · 行业指数 "+(m.sectors?.length??"待核")+" · 实收时刻缺证");
+  }else lines.push("历史原件未载入，指数和个股覆盖待核。");
+  lines.push(live?"盘中快照 · 核对时刻 "+at(live.checked_at)+" · 仅统计当批有效回执":tape?.unavailable||"无正式盘中回执，延迟和限流状态待核");
+  const routes=new Map(), recent=live?.last_refresh;
+  function group(name){
+    if(!routes.has(name))routes.set(name,{ids:new Set(),delays:[],alerts:[],last:null});
+    return routes.get(name);
+  }
+  for(const c of Object.values(recent?.circuits||{})){
+    if(c.source)group(c.source).alerts.push(c.state+(c.reason?" · "+(states[c.reason]||"异常待核")+" 连续 "+c.consecutive+" 次":""));
+  }
+  for(const r of live?.rows||[]){
+    if(!r.source)continue;
+    const g=group(r.source), received=Date.parse(r.received_time), source=Date.parse(r.source_time);
+    if(!live.time_proof?.valid||!r.timely||r.price==null||!r.entity_id||!(source<=received&&received<=Date.parse(live.checked_at)))continue;
+    g.ids.add(r.entity_id);
+    g.last=Math.max(g.last||0,received);
+    g.delays.push(received-source);
+  }
+  for(const [name,g] of routes){
+    lines.push(name+" · "+(g.last?"核时有效 "+g.ids.size+" 只 · 最近实收 "+stamp(new Date(g.last).toISOString())+
+      " · 最慢源到接收 "+Math.max(...g.delays)+" 毫秒":"本批无可核有效实收")+(g.alerts.length?" · "+g.alerts.join(" / "):" · 限流状态待核"));
+  }
+  for(const name of ["同花顺扶摇","通达信","TickFlow","AShareAPI"]){
+    if(!routes.has(name))lines.push(name+" · 缺同名盘中回执，未推断接口状态");
+  }
+  lines.push("独立核价、资金与公告须另核原件。日 K 长期保留，本页不清理缓存。");
+  return lines;
+}
 async function sourceHealth(){
-  const box=$("source-health");
-  box.textContent="正在核对本机历史资料…";
-  try{
-    if(!receiptData)throw Error();
-    const m=await receiptData;
-    const times=m.indexes.map(i=>Date.parse(i.received)).filter(Number.isFinite);
-    box.textContent=[m.day+" 历史原件 · 非在线连通测试",
-      "扶摇指数 "+m.indexes.length+" 个 · 最近实收 "+(times.length?stamp(new Date(Math.max(...times)).toISOString()):"待核"),
-      "通达信 "+m.stats.accepted+" / "+m.rows.length+" 只 · 行业指数 "+(m.sectors?.length??"待核")+" · 实收时刻缺证",
-      "TickFlow、AShareAPI 同日有效回执待核，独立核价、资金与公告覆盖缺证。",
-      "日 K 长期保留，本页不清理本机缓存。"].join("　");
-  }catch{box.textContent="历史覆盖未载入，请在首页读取后重试。"}
+  const box=$("source-health"), request=new AbortController();
+  box.request?.abort();box.request=request;
+  box.textContent="正在核对本机留档与调度…";
+  async function read(url,signal=request.signal){
+    const res=await apiFetch(url,{cache:"no-store",signal});
+    if(!res.ok)throw Error();
+    return res.json();
+  }
+  if(!receiptData)receiptData=read("/api/history-market",null).catch(e=>{receiptData=null;throw e});
+  const [market,tape,schedule]=await Promise.allSettled([receiptData,read("/api/session"),read("/api/operations?view=schedule")]);
+  if(request.signal.aborted||exiting||accessState?.state!=="paired")return;
+  const lines=healthLines(market.value,tape.status==="rejected"?{unavailable:"本机盘中回执读取故障"}:tape.value,schedule.value,Date.now());
+  box.replaceChildren(...lines.map(line=>{const p=document.createElement("p");p.textContent=line;return p;}));
 }

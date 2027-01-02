@@ -81,3 +81,17 @@ assert(quality.includes("3.00 个百分点"));
 assert(!quality.includes("50.00 个百分点"));
 assert(context.learningQuality([...cases,cases[0]]).includes("重复证券"));
 assert(context.learningQuality([item("a","01","02",null)]).includes("对齐 0 个起点日"));
+
+context.document={addEventListener(){}};
+context.stamp=String;
+vm.runInContext(fs.readFileSync("tianshu/operations.js","utf8"),context);
+const health={schedule:{state:"running",jobs:{session:{state:"observed",at:when("06")}},next_at:when("20")}};
+const live={...tape,refresh:{eligible_at:{market:when("21")}},rows:[{...quote,source:"A"},{...quote,source:"A"},
+  {...quote,source:"B",received_time:when("20")}],last_refresh:{circuits:{primary:{source:"B",state:"熔断",reason:"rate_limit",consecutive:3}}}};
+const lines=()=>context.healthLines(null,live,health,Date.parse(when("07"))).join("\n");
+assert(lines().includes("核时有效 1 只"));
+assert(lines().includes("限流 连续 3 次"));
+assert(lines().includes("B · 本批无可核有效实收"));
+assert(lines().includes("全市场 "+when("21")));
+health.closed_day=true;
+assert(!lines().includes(when("21")));
