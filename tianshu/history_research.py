@@ -240,7 +240,7 @@ def projection(spec, *, market=None):
     from .history_features import diagnostics, followup
     from .research_validation import coverage, evidence
     for row in result["rows"]:
-        row["diagnostics"] = diagnostics(row["points"])
+        row["diagnostics"] = diagnostics(row["points"], (row["extra"] or {}).get("turnover_pct"))
         index = next((i["series"] for i in (market or {}).get("indexes", []) if i["code"] == "000001.SH"), [])
         for review in row["review"]:
             review["followup"] = followup(row["points"], index, review["day"])
