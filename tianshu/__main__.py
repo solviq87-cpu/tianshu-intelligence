@@ -74,6 +74,7 @@ def main():
     demo = commands.add_parser("demo", help="启动合成样例，数据隔离")
     demo.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1")
     view = commands.add_parser("serve", help="本机查看私有留档")
+    view.add_argument("--research-spec", type=Path, help="只读加载本人历史研究清单，限复盘查看")
     for cmd in (view, demo):
         cmd.add_argument("--port", type=int, default=3000)
     process = commands.add_parser("run", help="核对授权快照、运行规则并冻结收盘记录")
@@ -113,6 +114,9 @@ def main():
     copy = commands.add_parser("backup", help="备份或恢复到全新路径")
     copy.add_argument("source", type=Path)
     copy.add_argument("destination", type=Path)
+    research = commands.add_parser("history-research", help="当前时点研究已存日线，导出本机只读工作台")
+    research.add_argument("spec", type=Path)
+    research.add_argument("destination", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "demo":
@@ -122,13 +126,17 @@ def main():
             examples = ROOT / "examples"
             ingest(db, examples / "synthetic.json", examples / "reference.json", demo=True)
             serve(db, args.host, args.port, demo=True)
+        elif args.command == "history-research":
+            from .history_research import export
+            export(args.spec, args.destination)
         elif args.command == "schedule":
             scheduler.execute(args)
         elif args.command == "run":
             ingest(args.db, args.snapshot, args.reference, args.authorization,
                    required_bytes=args.required_bytes, day_file=args.day_file)
         elif args.command == "serve":
-            serve(args.db, "127.0.0.1", args.port, demo=False, required_bytes=args.required_bytes)
+            serve(args.db, "127.0.0.1", args.port, demo=False, required_bytes=args.required_bytes,
+                  research_spec=args.research_spec)
         elif args.command == "mobile":
             mobile.execute(args)
         elif args.command == "train":

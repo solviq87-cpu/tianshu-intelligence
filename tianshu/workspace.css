@@ -159,3 +159,14 @@
  #outbox span{display:none}
  #outbox{padding:8px}
 }
+
+.current-study {overflow-wrap:anywhere;min-width:0}
+.current-study .study-stock {display:grid;width:100%;grid-template-columns:1fr 1fr 1fr;align-items:center;text-align:left;gap:10px;padding:16px 6px;border-bottom:1px solid #dae5ec;line-height:1.6;white-space:normal}
+.current-study button:hover,.current-study button:focus-visible {background:#edf7f7}
+.current-study button,.current-study summary {cursor:pointer;color:var(--teal);padding:10px 0;white-space:normal}
+.current-study h3 {margin-top:20px}
+.current-study #study-chart {max-width:780px;margin:auto}
+@media(max-width:680px){
+ .current-study .study-stock {grid-template-columns:1fr;gap:3px}
+ .current-study .check {padding:6px}
+}

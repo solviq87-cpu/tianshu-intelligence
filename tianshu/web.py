@@ -207,7 +207,7 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
     return public
 
 
-def handler(db, demo, required_bytes=None):
+def handler(db, demo, required_bytes=None, *, research=None):
     demonstration = demo
     read_session = session_reader(db, demo, lambda: datetime.now(timezone.utc))
 
@@ -300,6 +300,8 @@ def handler(db, demo, required_bytes=None):
                         return self.reply(400, "text/plain", b"Invalid report request")
                     return self.send_json(public_studies(db, datetime.now(timezone.utc), demo,
                                                         query.get("report", [None])[0]))
+                if path == "/api/history-research":
+                    return self.send_json(None if demo else research)
                 if path == "/api/reviews":
                     return self.send_json(public_reviews(db, datetime.now(timezone.utc), demo))
                 if path == "/api/outbox":
@@ -331,13 +333,22 @@ def handler(db, demo, required_bytes=None):
     return Workbench
 
 
-def serve(db, host, port, *, demo, required_bytes=None):
+def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
     if not demo and host != "127.0.0.1":
         raise ValueError("私有工作台只允许本机访问")
     if not demo and not configured(db):
         raise ValueError("请先在本机终端为此私有库执行 owner init，新建本人身份")
     if required_bytes is not None:
         capacity(db, required_bytes)
-    with service(db), ThreadingHTTPServer((host, port), handler(db, demo, required_bytes)) as server:
+    research = None
+    if research_spec is not None and not demo:
+        from .history_research import projection
+        try:
+            research = projection(research_spec)
+        except (ValueError, OSError, KeyError, IndexError, TypeError, ArithmeticError, AttributeError):
+            research = {"error": True}
+            print("历史研究清单或原件未通过核对，其他工作台功能仍可用。", flush=True)
+    view = handler(db, demo, required_bytes, research=research)
+    with service(db), ThreadingHTTPServer((host, port), view) as server:
         print(f"日线工作台 http://{host}:{server.server_port}/", flush=True)
         server.serve_forever()

@@ -164,11 +164,15 @@ function drawSeries(series,output,batch,row){
   const minute=series.period==="intraday"||series.period.endsWith("m");
   const all=series.points, n=all.length;
   let offset=Math.max(0,n-(minute?240:90));
+  if(series.research){
+    output.innerHTML='<div class="chart-head"><small>未复权日 K · 元</small><span><button id="earlier">更早</button> <button id="later">更近</button></span></div><div id="chart-svg"></div><div id="chart-values"></div>'+notes;
+  }else{
   const sector=batch.market_view.sectors.find(g=>g.name===row.sector);
   const comparison=(batch.context?.indexes||[]).map(i=>esc(i.name)+" "+esc(i.pct)+"%").join(" · ");
   output.innerHTML='<p class="muted">当日收盘对照 · 本股 '+esc(row.pct)+'% · 板块样本 '+esc(sector.mean_pct)+'%'+
     (comparison?' · '+comparison:'')+'</p><div class="chart-head"><small>'+basisNames[series.basis]+' · 元</small><span><button id="earlier">更早</button> <button id="later">更近</button></span></div>'+
     '<div id="chart-svg"></div><div id="chart-values"></div>'+notes+chartSupplement(series);
+  }
   function paint(){
     const data=all.slice(offset,offset+(minute?240:90)), size=data.length;
     $("earlier").disabled=offset===0;$("later").disabled=offset+size>=n;
@@ -178,7 +182,7 @@ function drawSeries(series,output,batch,row){
     high+=padding;low-=padding;
     const peak=Math.max(1,...data.map(p=>Number(p.volume)));
     const x=i=>6+(i+.5)*408/size, y=v=>8+160*(high-v)/(high-low), w=Math.min(12,300/size);
-    const label=t=>minute?clock(t).slice(0,5):stamp(t).slice(0,10);
+    const label=t=>series.research?t:minute?clock(t).slice(0,5):stamp(t).slice(0,10);
     let html='<svg viewBox="0 0 498 248" role="img" aria-label="'+periods[series.period]+'线价格，按左右键查看各期明细" tabindex="0">';
     for(let i=0;i<=4;i++){
       const pos=8+i*40;
@@ -220,12 +224,13 @@ function drawSeries(series,output,batch,row){
       current=i;
       const p=data[i], f=s=>s==null?"—":price(s);
       $("cross").setAttribute("transform","translate("+x(i)+" 0)");
-      $("chart-values").innerHTML='<b>'+esc(stamp(p.time))+(p.complete?"":" · 区间不完整")+'</b><p>开 '+f(p.open)+' · 高 '+f(p.high)+' · 低 '+f(p.low)+' · 收 '+f(p.close)+'</p>'+
+      $("chart-values").innerHTML='<b>'+esc(series.research?p.time:stamp(p.time))+(p.complete?"":" · 区间不完整")+'</b><p>开 '+f(p.open)+' · 高 '+f(p.high)+' · 低 '+f(p.low)+' · 收 '+f(p.close)+'</p>'+
         '<p>量 '+(p.volume==null?"缺失":esc(p.volume)+" 股")+' · 额 '+esc(moneyShort(p.amount))+'</p>'+
         '<p class="averages"><span>MA5 '+f(p.ma5)+'</span><span>MA10 '+f(p.ma10)+'</span><span>MA20 '+f(p.ma20)+'</span></p>'+
         (series.basis!=="unadjusted"?'<p>同期原收盘 '+f(p.raw_close)+' 元</p>':'')+
         (p.volume_ma5||p.amount_ma5?'<p>五期均量 '+f(p.volume_ma5)+' 股 · 均额 '+esc(moneyShort(p.amount_ma5))+'</p>':'')+
-        '<small>来源 '+esc(p.source)+' · '+esc(stamp(p.source_time))+'<br>接收 '+esc(stamp(p.received_time))+
+        (series.research?'<p>较前一根收盘 '+researchChange(p)+'</p>':'')+
+        '<small>来源 '+esc(p.source)+' · '+(p.source_time?esc(stamp(p.source_time)):"发布时间缺失")+'<br>接收 '+esc(stamp(p.received_time))+
         (p.close_source&&p.close_source!==p.source?'<br>核准收盘 '+esc(p.close_source)+' · '+esc(stamp(p.close_source_time)):'')+'</small>';
     }
     const canvas=$("chart-svg").firstChild;
