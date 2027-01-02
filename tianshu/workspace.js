@@ -228,7 +228,7 @@ function renderOverview(area,batch){
     <section class="panel desk summary-desk">${heading(m?"市场宽度":"本批涨跌分布","market","市场详情")}
     <div class="indices">${indexes.length?indexes.map(i=>`<div><small>${esc(i.name)}</small><strong>${price(i.close)}</strong>${signed(i.pct)}</div>`).join(""):
       `<div><small>本批等权涨跌</small><strong>${signed(v.mean_pct)}</strong></div><div><small>成交额 · 已知 ${v.amount_count} / ${v.count} 只</small><strong>${esc(moneyShort(v.amount))}</strong></div>`}</div>
-    ${distribution(m,v)}<small>${m?"合格覆盖 "+m.qualified_observed+" / "+m.universe_size+" 家 · "+(m.score===null?"未计分":esc(m.score)+" 分"):
+    <div id="close-mood" class="receipts"></div>${distribution(m,v)}<small>${m?"合格覆盖 "+m.qualified_observed+" / "+m.universe_size+" 家 · "+(m.score===null?"未计分":esc(m.score)+" 分"):
     "覆盖本批 "+v.count+" 只 · 未提供全市场分母"}${indexes.length?"":" · 指数缺证"}</small>
     <div class="desk-risk">${risk}</div></section>
     <section class="panel desk daily-desk">${heading("日线判定","pools","选股池")}
@@ -245,6 +245,7 @@ function renderOverview(area,batch){
     ${events.slice(0,3).map(({e,i})=>`<button class="notice-tip" data-notice="${i}"><small>${esc(stamp(e.known_at))} · ${eventLabel[e.kind]} · ${esc(batch.rows[i].name)}</small>${esc(e.title)}</button>`).join("")||
     '<p class="muted">本批暂无关联的重要后续情报，原判公告请在个股中核对。</p>'}</section></div>
     </div>`;
+  if($("close-mood")&&accessState?.state==="paired")loadRotation(batch,$("close-mood"),true);
   area.onclick=e=>{
     const btn=e.target.closest("button");
     if(!btn||batch!==run)return;

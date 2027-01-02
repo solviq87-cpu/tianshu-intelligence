@@ -239,3 +239,10 @@
 #combined{margin-bottom:16px}
 #combined small{overflow-wrap:anywhere}
 #combined .pool-item{width:100%;white-space:normal}
+
+.brief details summary{cursor:pointer;color:#195d74;padding:6px 0}
+.brief details[open]{line-height:1.6;max-height:24rem;overflow:auto}
+.brief>div:has(details[open]){grid-column:1/-1}
+@media(max-width:560px){
+  .receipts .brief>div:has(#mood-live),.receipts .brief>div:has(#mood-live)+div{grid-column:1/-1;font-size:14px;line-height:1.55}
+}

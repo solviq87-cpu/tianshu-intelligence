@@ -79,7 +79,10 @@ async function startAccess(){
       <p class="muted">有效至 ${esc(stamp(accessState.expires_at))}（北京）</p>
       <p>在本人终端管理其他设备、撤权或恢复。配对不授予批准策略、发送、交易或发布权限。</p>`:
       "<p>独立合成样例，未连接私有资料库。</p>";
-    if(paired)accessTimer=setTimeout(checkDevice,30000);
+    if(paired){
+      accessTimer=setTimeout(checkDevice,30000);
+      restoreReceiptPage();
+    }
     load();
   }catch{
     $("app-window").hidden=true;

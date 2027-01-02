@@ -172,6 +172,20 @@ function paintDeskTape(node,tape){
   }
   if(!node.health)return;
   const {schedule:s,closed_day:closed}=node.health;
+  const liveMood=$("mood-live");
+  if(liveMood){
+    const rows=tape?.rows||[], m=tape?.coverage?.market;
+    const ok=!closed&&tape?.mode==="intraday"&&tape.time_proof?.valid&&!tape.awaitingRefresh;
+    const full=ok&&m?.valid&&!m.absent&&!m.outside&&rows.length&&rows.length===m.total&&
+      rows.every(r=>(r.quote_timely||r.timely)&&r.kind==="trade"&&r.pct!=null&&Number.isFinite(Number(r.pct)));
+    const v=full?rows.map(r=>Number(r.pct)).sort((a,b)=>a-b):[];
+    const mid=v.length?(v[Math.floor(v.length/2)]+v[Math.floor((v.length-1)/2)])/2:null;
+    const prep=tape?.morning;
+    const matched=ok?rows.filter(r=>r.auction?.matched&&r.auction.matched.source_time).length:0;
+    liveMood.textContent=closed?"休市 · 上列仅为历史样本":ok?
+      tape.phase+" · "+stamp(tape.checked_at)+(matched?" · 有撮合记录 "+matched+" 只":"")+(full?" · 同钟 "+v.length+" 只，中位 "+mid.toFixed(2)+"%":" · 缺同钟全量成交")+
+      (rows.some(r=>r.risk_stop)?" · 有风险拦截":" · 接力待核"):prep?.previous?"盘前留档 "+prep.day+" · 前日 "+prep.previous+" 冻结环境 "+(prep.regime||"待核"):"当前阶段缺有效同钟观测";
+  }
   const status={closed:"休市",pause:"暂停",stopping:"正在停止",stopped:"已停止",capacity:"容量不足暂停",
     unknown:"状态待核",finished:"已结束",failed:"故障",rate_limit:"限流",timeout:"超时",unavailable:"来源不可用",
     conflict:"证据冲突",waiting:"等待排期",rejected:"核验未通过",running:"调度运行中"};

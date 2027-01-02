@@ -1,5 +1,33 @@
 "use strict";
 let deskJump,receiptReturn,receiptData, savingWatch=Promise.resolve();
+// One-shot tab-local filter state. Never cache quotes, messages or credentials.
+function restoreReceiptPage(){
+  const key="ts-receipt-view";
+  try{
+    const text=sessionStorage.getItem(key);
+    sessionStorage.removeItem(key);
+    if(text&&performance.getEntriesByType("navigation")[0]?.type==="reload"){
+      const s=JSON.parse(text);
+      if(s.until===accessState.expires_at&&s.until&&Date.now()>=s.at&&Date.now()-s.at<60000&&
+        ["lookup","studyHits","home","market","review","pools","tracking"].includes(s.page)&&
+        Number.isSafeInteger(s.start)&&s.start>=0&&s.start%30===0&&typeof s.query==="string"&&
+        typeof s.day==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(s.day)){
+        section=s.page;receiptReturn=s;
+      }
+    }
+  }catch{}
+  window.addEventListener("pagehide",()=>{
+    try{
+      sessionStorage.removeItem(key);
+      if(exiting||accessState?.state!=="paired")return;
+      const list=$("receipt-list");
+      if(!list?.isConnected||!list.saveSelection)return;
+      list.saveSelection();
+      if(receiptReturn?.page===section)sessionStorage.setItem(key,JSON.stringify({
+        ...receiptReturn,at:Date.now(),until:accessState.expires_at}));
+    }catch{}
+  });
+}
 async function readResearchWatch(){
   await savingWatch;
   const res=await apiFetch("/api/research-watch",{cache:"no-store"});
@@ -181,8 +209,6 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
       '<button data-tracking>重点跟踪 → 关注</button>':
       `<button data-browse="${i}">${esc(name)}<small>${predicate(name).length||"缺证"}${predicate(name).length?" 项可查":""}</small></button>`):"池目录暂不可读"}</details>
     <p id="pool-help" role="status">点击池名查看依据。满足任一分项不代表正式入池。</p>`:"";
-  const up=changes.filter(n=>n>0).length;
-  const down=changes.filter(n=>n<0).length;
   const strong=sectors.filter(i=>i.returns["5"]>0).slice(0,3);
   const times=m.indexes.map(i=>Date.parse(i.received)).filter(Number.isFinite);
   const leaders=!["market","review"].includes(page)?[]:valid.flatMap(r=>{
@@ -190,8 +216,7 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
     return prev>0&&r.close>prev?[{r,change:(r.close/prev-1)*100}]:[];
   }).sort((a,b)=>b.change-a.change).slice(0,3);
   const glance=`<div class="brief">
-    <div><b>大盘情绪 · 样本宽度</b><br>${changes.length?"涨 "+up+"　平 "+(changes.length-up-down)+"　跌 "+down:"缺相邻收盘"}</div>
-    <div><b>赚钱效应 · 收涨占比</b><br>${changes.length?(100*up/changes.length).toFixed(2)+"% · "+changes.length+" 只":"缺可比样本"}</div>
+    ${historyMood(m)}
     <div><b>资金动向与重要催化</b><br>净流量缺证 · <button class="text-link" data-news>新闻公告待核 →</button></div>
     <div><b>强势行业 · 近 5 日</b><br>${strong.map(i=>`<button class="text-link" data-peer="${esc(i.name)}">${esc(i.name)} +${Number(i.returns["5"]).toFixed(2)}% →</button>`).join(" ")||(sectors.length?"未见收高":"指数缺证")}</div>
     <div><b>新发现股票 · 历史</b><br>${picks.slice(0,3).map(r=>`<button class="text-link" data-stock="${esc(r.code)}">${esc(r.name)} →</button>`).join(" ")||(scan?"可判分项未见命中":"缺扫描结果")}<br>按名册展示 · 实时见盘中发现</div>
@@ -375,6 +400,8 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
   function applyJump(jump){
     field.value=jump.query;industry=jump.industry;scope.value="all";
     if(condition)condition.value="";
+    if(factor)factor.value="";
+    selectedPool="";
     if(page==="lookup")field.dispatchEvent(new Event("input"));else resetList();
     if(!industry)list.querySelector("details")?.setAttribute("open","");
     $("receipt-total").scrollIntoView({block:"center"});
@@ -383,20 +410,18 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
     selectedPool=b.dataset.browse===selectedPool?"":b.dataset.browse;
     if(condition)condition.value="";
     if(factor)factor.value="";
-    field.value="";scope.value="all";resetList();
+    field.value="";industry=null;scope.value="all";resetList();
     $("pool-help").scrollIntoView({block:"center"});
   });
   field.addEventListener("input",()=>{industry=null;resetList()});
   scope.onchange=sort.onchange=resetList;
   if(condition)condition.onchange=resetList;
   box.querySelectorAll("[data-linked]").forEach(b=>b.onclick=()=>{
-    field.value=industry=b.dataset.linked;
-    scope.value="all";if(condition)condition.value="";
-    resetList();field.scrollIntoView({block:"center"});
+    applyJump({query:b.dataset.linked,industry:b.dataset.linked});
   });
   box.querySelectorAll("[data-ind]").forEach(b=>b.onclick=()=>{
-    field.value=industry=groups[Number(b.dataset.ind)].name;
-    scope.value="all";resetList();field.scrollIntoView({block:"center"});
+    const name=groups[Number(b.dataset.ind)].name;
+    applyJump({query:name,industry:name});
   });
   for(const [id,delta] of [["receipt-prev",-size],["receipt-next",size]])$(id).onclick=()=>{
     start+=delta;show();$("receipt-total").scrollIntoView({block:"center"});
@@ -409,7 +434,7 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
   const saved=receiptReturn?.day&&receiptReturn.day!==m.day?null:receiptReturn;
   receiptReturn=null;
   if(saved?.page===page){
-    if(saved.selectedPool===""||saved.selectedPool==="hits"||pools[saved.selectedPool])selectedPool=saved.selectedPool;
+    if(saved.selectedPool===""||saved.selectedPool==="hits"||(/^\d+$/.test(saved.selectedPool)&&pools[saved.selectedPool]))selectedPool=saved.selectedPool;
     industry=saved.industry;field.value=saved.query;
     scope.value=saved.scope;sort.value=saved.sort;
     if(factor)factor.value=saved.factor||"";
@@ -422,6 +447,7 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
   if(saved?.page===page){
     const item=[...list.querySelectorAll("details")].find(el=>el.querySelector("summary").textContent.includes(saved.code));
     if(item){item.open=true;item.scrollIntoView({block:"center"});}
+    else if(saved.at)$("receipt-total").scrollIntoView({block:"center"});
   }
 }
 
