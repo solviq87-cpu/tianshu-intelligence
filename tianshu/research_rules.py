@@ -736,13 +736,23 @@ def _evaluate_rules(data, cutoff, opening, late, frames, comparisons, industry_c
     return results
 
 
-def current_observations(bars, day):
+def current_observations(bars, day, *, shanghai=None):
     """Observed unadjusted series only. No timestamps or outside scores inferred."""
     technical = _technical(bars)
     playbooks = _playbooks({}, bars, technical, [], day, None)
     technical.update(_prior_setup(bars))
+    comparisons = {}
+    if shanghai:
+        # Keep an index gap local to the affected horizon. No forward fill.
+        history = [item for item in shanghai if item[0] <= day]
+        for n in (61, 21):
+            window = history[-n:]
+            if len(window) == n and [v[0] for v in window] == [b["trade_date"] for b in bars[-n:]]:
+                comparisons = _market_comparisons(bars, None, window)
+                break
+        technical.update(comparisons)
     inputs = {k: (v, None) for k, v in technical.items()}
-    rules = _evaluate_rules(inputs, None, {}, {}, None, {}, None, None)
+    rules = _evaluate_rules(inputs, None, {}, {}, None, comparisons, None, None)
     return rules, playbooks
 
 

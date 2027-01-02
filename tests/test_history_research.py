@@ -11,6 +11,20 @@ def history():
 
 
 class HistoricalResearchTests(TestCase):
+    def test_index_alignment_and_future_cutoff(self):
+        from tianshu.history_research import study_fields
+        data = history()
+        data[-1].update(high_cny=11, close_cny_unadjusted=11, amount_cny=1100)
+        index = [[v["trade_date"], 100] for v in data]
+        def observed(series):
+            return {r["name"]: r["hit"] for r in study_fields(data, series)["rules"]}
+        results = observed(index)
+        self.assertIs(results["相对强弱RS"], True)
+        self.assertEqual(results, observed(index + [["2025-04-01", 200]]))
+        gap = observed(index[:-5]+index[-4:])
+        self.assertIsNone(gap["相对强弱RS"])
+        self.assertEqual(gap, observed(None))
+
     def test_future_bar_only_changes_outcome(self):
         data = history()
         day = data[-1]["trade_date"]
