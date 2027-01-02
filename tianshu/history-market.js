@@ -105,6 +105,17 @@ async function receiptPanel(page){
     if(page==="learning"&&m?.cycle?.lessons)box.insertAdjacentHTML("afterbegin",`<details class="check"><summary>每日技术复核 · 阳线、突破与失败样本</summary>
       <p>末日名册，最近 10 个成熟交易日及末日待验。比较相邻未复权收盘，非适用前收或可成交收益。原突破沿用均线与 1.3 倍量门槛，触高未稳同量门槛，跌破前低看超过五日均量。</p>
       ${Object.entries(m.cycle.lessons).map(([name,t])=>`<p>${esc(name)} · 次收涨 ${t.up||0} 平 ${t.flat||0} 跌 ${t.down||0} · 末日待验 ${t.pending||0}</p>`).join("")}</details>`);
+    if(page==="learning"&&m?.cycle?.board_lessons){
+      const z=m.cycle.board_lessons;
+      box.insertAdjacentHTML("afterbegin",`<details class="check"><summary>首板回踩、接力、反包与题材对照 · ${z.dates} 个专题日</summary>
+        <p>扶摇涨停专题与未复权日线，按末日名册校对。价格、身份或量能未对齐 ${z.skipped} 条。次开仅与首板收盘比较，结果看当日收盘相对首板收盘，非适用前收高开率或竞价。</p>
+        <p>回踩看首板后 1–3 日收跌且缩量，期间守住对应价格，下一日放量收过回踩日高点。反包仅核原报开板未封，隔日收过两日高点，量超昨日且不低于前五日均量。题材只用当日原报归因角色，不代替资金或行业成分。</p>
+        ${Object.entries(z.groups).map(([label,t])=>{
+          const n=(t.up||0)+(t.flat||0)+(t.down||0);
+          return `<p>${esc(label)} · ${n?"后收涨 "+(t.up||0)+" 平 "+(t.flat||0)+" 跌 "+(t.down||0)+" · 非重叠时间窗 "+t.windows:"无可比成熟样本"}${t.pending?" · 待验 "+t.pending:""}${t.lost?" · 破位 "+t.lost:""}${t.failed_attempts?" · 未确认次数 "+t.failed_attempts:""}${t.immature?" · 观察未满 "+t.immature:""}${t.missing?" · 缺量 "+t.missing:""}</p>`;
+        }).join("")}
+        <small>除次开分组外，比较确认后的下一收盘。各组可重叠，破位与未确认次数不计为交易亏损。平台突破对照见每日技术复核。研究版一，未核成交、成本和独立留出段，不晋级。</small></details>`);
+    }
     if(page==="learning")box.insertAdjacentHTML("afterbegin",bollReview(m));
     if(["overview","pools","studyHits","home","review"].includes(page))relayPanel(box,m,page!=="pools"&&page!=="studyHits");
     if(["review","learning"].includes(page))relayHistory(box,m);
