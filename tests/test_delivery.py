@@ -57,6 +57,29 @@ class DeliveryTests(TestCase):
         target = _fingerprint(binding_terms(spec, APP, USER, self.now))
         replace_binding(self.db, spec, APP, USER, self.confirm("bind", target), self.now)
 
+    def test_pause_revokes_revision_but_keeps_destination_and_allows_unbind(self):
+        from tianshu.notice_binding import set_paused
+        self.bind()
+        old = active_binding(self.db, self.now)
+        def toggle(pause):
+            rev = active_binding(self.db, self.now, include_paused=True)["revision"]
+            code = self.confirm("pause" if pause else "resume", rev)
+            set_paused(self.db, rev, pause, code, self.now)
+        toggle(True)
+        self.assertIsNone(active_binding(self.db, self.now))
+        with self.assertRaises(ValueError):
+            self.bind()
+        toggle(False)
+        new = active_binding(self.db, self.now)
+        self.assertNotEqual(old["revision"], new["revision"])
+        self.assertEqual(old["channel"], new["channel"])
+        toggle(True)
+        current = active_binding(self.db, self.now, include_paused=True)
+        replace_binding(self.db, None, None, None, self.confirm("unbind", current["revision"]), self.now)
+        self.assertIsNone(active_binding(self.db, self.now, include_paused=True))
+        self.auth.assert_not_called()
+        self.send.assert_not_called()
+
     def approve(self):
         notice = delivery.preview(self.db, self.selection, APP, USER, self.now)
         return notice["target"], self.confirm("send", notice["target"])
