@@ -44,7 +44,7 @@ def binding_terms(policy, app, recipient, now):
                 valid_until=_utc(policy["valid_until"]), quiet_hours=quiet, approval=_fingerprint(policy))
 
 
-def _binding(con, ident, now):
+def _binding(con, ident, now, *, include_paused=False):
     if not con.execute("SELECT 1 FROM sqlite_master WHERE name='notice_binding'").fetchone():
         return None
     row = con.execute("SELECT created,terms,digest FROM notice_binding WHERE slot=1").fetchone()
@@ -56,14 +56,37 @@ def _binding(con, ident, now):
     if _utc(now) < created or _utc(now) >= terms["valid_until"]:
         con.execute("DELETE FROM notice_binding")
         return None
+    if not include_paused and terms.get("paused"):
+        return None
     return terms | dict(revision=digest, owner_ref=_fingerprint(ident))
 
 
-def active_binding(db, now):
+def set_paused(db, revision, paused, code, now):
+    """Rotate the revision even on resume. Never revive an old dispatch window."""
+    action = "notice_pause" if paused else "notice_resume"
+    with owner._confirmed(db, code, action, revision, now) as (con, ident):
+        existing = _binding(con, ident, now, include_paused=True)
+        _check(existing and existing["revision"] == revision and
+               bool(existing.get("paused")) != paused, "状态已改变，请重新核对")
+        terms = {k: v for k, v in existing.items() if k not in ("revision", "owner_ref", "paused")}
+        # Old builds must not be able to match a paused destination either.
+        if paused:
+            terms["paused"] = True
+            terms["channel"] = "paused:" + terms["channel"]
+        else:
+            _check(terms["channel"].startswith("paused:"), "暂停状态不符")
+            terms["channel"] = terms["channel"][7:]
+        created = _utc(now)
+        raw = _canonical(terms | dict(nonce=secrets.token_hex(16)))
+        con.execute("UPDATE notice_binding SET created=?,terms=?,digest=? WHERE slot=1",
+                    (created, raw, _fingerprint([ident, created, raw])))
+
+
+def active_binding(db, now, *, include_paused=False):
     if not owner.configured(db):
         return None
     with owner._access(db, now, "authenticate") as (con, identity, _):
-        return _binding(con, identity[0], now)
+        return _binding(con, identity[0], now, include_paused=include_paused)
 
 
 def notice_revision(db, now):
@@ -80,7 +103,7 @@ def notice_revision(db, now):
             ident = owner._identity(con, path, marker)[0]
             change = con.execute("""SELECT rowid,at FROM audit WHERE success=1 AND at<=?
                 AND (operation='notice_claim' OR (operation='consume_confirmation'
-                     AND action IN ('notice_bind','notice_unbind')))
+                     AND action IN ('notice_bind','notice_unbind','notice_pause','notice_resume')))
                 ORDER BY rowid DESC LIMIT 1""", (_utc(now),)).fetchone()
             return _fingerprint([ident, *change]) if change else None
 
@@ -124,14 +147,14 @@ def window_terms(policy, binding, plan, now):
 def replace_binding(db, policy, app, recipient, code, now):
     """A revoke and a new grant require different single-use owner actions."""
     if policy is None:
-        current = active_binding(db, now)
+        current = active_binding(db, now, include_paused=True)
         _check(current, "尚无有效私密通道")
         target, action = current["revision"], "notice_unbind"
     else:
         terms = binding_terms(policy, app, recipient, now)
         target, action = _fingerprint(terms), "notice_bind"
     with owner._confirmed(db, code, action, target, now) as (con, ident):
-        existing = _binding(con, ident, now)
+        existing = _binding(con, ident, now, include_paused=True)
         if policy is None:
             _check(existing and existing["revision"] == target, "通道已变更")
             con.execute("DELETE FROM notice_binding")

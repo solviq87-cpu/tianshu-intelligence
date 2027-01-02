@@ -21,6 +21,9 @@ def arguments(commands):
     verbs = command.add_subparsers(dest="operation", required=True)
     verbs.add_parser("configure", help="交互核对本人私聊授权，不发送")
     verbs.add_parser("bind", help="核对新的本人私聊和转发许可").add_argument("policy", type=Path)
+    verbs.add_parser("status", help="核对本人绑定与暂停状态，不显示接收地址")
+    verbs.add_parser("pause", help="暂停本人通道并使旧授权失效")
+    verbs.add_parser("resume", help="恢复本人通道，派发仍需重新授权")
     verbs.add_parser("unbind", help="撤销绑定与未使用的通道授权")
     for verb, help_text in (("send", "核对并授权单条发送"), ("receipt", "凭对应消息内的核对码确认本人实收")):
         entry = verbs.add_parser(verb, help=help_text)
@@ -94,7 +97,7 @@ def authorize_window(db, path, plan, clock, active, *, fresh=None):
     app, recipient = _destination()
     _check(channel_id(app, recipient) == current["channel"], "目的地与本人绑定不符")
     labels = _LABELS | TOPICS
-    print("限本次前台进程、本日当前采集批次，收件人尾号", recipient[-6:])
+    print("限本次前台进程、本日当前采集批次，接收人已核对")
     print("只处理核准后新到的有效记录", "、".join(labels[k] for k in terms["kinds"]))
     print("本次上限", terms["limit"], "与逐条发送共享每日上限", current["daily_limit"],
           "静默时段（北京时间）", current["quiet_hours"], "截止（UTC）", terms["end"])
@@ -158,9 +161,29 @@ def execute(args):
     _terminal()
     verify(db)
     op = args.operation
+    if op in ("status", "pause", "resume"):
+        from .notice_binding import set_paused
+        binding = active_binding(db, now(), include_paused=True)
+        if not binding:
+            print("本机未绑定有效私聊。")
+            return
+        paused = bool(binding.get("paused"))
+        print("本机绑定已暂停" if paused else "本机绑定有效，自动派发须另行授权",
+              "到期（UTC）", binding["valid_until"], "每日上限", binding["daily_limit"])
+        if op == "status":
+            return
+        stop = op == "pause"
+        _check(stop != paused, "已经处于所选状态")
+        if not stop:
+            print("仅限原发送端。旧端状态不明或迁移未核对时，请取消。")
+        phrase = "暂停本人私聊" if stop else "确认原端唯一并恢复本人私聊"
+        code = _consent(db, "notice_" + op, binding["revision"], phrase)
+        set_paused(db, binding["revision"], stop, code, now())
+        print("已暂停，已在途的请求请核对记录。" if stop else "已恢复绑定，旧授权失效，未启用发送。")
+        return
     if op in ("configure", "bind"):
         if op == "configure":
-            _check(not active_binding(db, now()), "已有有效绑定，编辑请先单独撤销")
+            _check(not active_binding(db, now(), include_paused=True), "已有有效绑定，编辑请先单独撤销")
             policy = _interactive_terms()
         else:
             policy = _load(args.policy)
@@ -176,7 +199,7 @@ def execute(args):
         print("本人私聊已绑定。自动派发默认关闭，须另行核准。")
         return
     if op == "unbind":
-        current = active_binding(db, now())
+        current = active_binding(db, now(), include_paused=True)
         _check(current, "没有有效的私密通道")
         code = _consent(db, "notice_unbind", current["revision"], "撤销本人私聊")
         replace_binding(db, None, None, None, code, now())
@@ -196,7 +219,7 @@ def execute(args):
     _check(op == "send", "未知的本人操作")
     app, recipient = _destination()
     notice = preview(db, selection, app, recipient, now())
-    print("将通过飞书发送至新绑定的本人私聊。收件人尾号", recipient[-6:])
+    print("将通过飞书发送至新绑定的本人私聊。")
     print(notice["text"])
     print("另附单条实收核对码。请先核实本人许可、转发权与当前可用免费额度。")
     secret = read_secret("新应用密钥（仅本次使用，隐藏）　")
