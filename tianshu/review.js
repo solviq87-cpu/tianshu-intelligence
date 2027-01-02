@@ -184,6 +184,59 @@ function observationPath(v){
 }
 function featureEvidence(result){
   if(!result)return "";
+  const technical={
+    "TA_AVGPRICE": "均价",
+    "TA_MEDPRICE": "中间价",
+    "TA_TYPPRICE": "典型价",
+    "TA_WCLPRICE": "加权收盘",
+    "TA_TRANGE": "真实波幅",
+    "TA_MOM": "动量",
+    "TA_ROC": "百分比变化",
+    "TA_ROCP": "比例变化",
+    "TA_ROCR": "价格比",
+    "TA_ROCR100": "价格比乘百",
+    "TA_SMA": "简单均线",
+    "TA_WMA": "加权均线",
+    "TA_VAR": "方差",
+    "TA_STDDEV": "标准差",
+    "TA_LINEARREG": "线性拟合",
+    "TA_LINEARREG_SLOPE": "斜率",
+    "TA_LINEARREG_INTERCEPT": "截距",
+    "TA_MIDPOINT": "收盘中点",
+    "TA_MIDPRICE": "高低中点",
+    "TA_EMA": "指数均线",
+    "TA_DEMA": "双重指数均线",
+    "TA_TEMA": "三重指数均线",
+    "TA_KAMA": "自适应均线",
+    "TA_MACD": "快慢差／信号／柱",
+    "TA_RSI": "相对强弱",
+    "TA_ADX": "平均趋向",
+    "TA_ATR": "真实波幅均值",
+    "TA_NATR": "归一波幅",
+    "TA_BBANDS": "布林上／中／下轨",
+    "TA_CCI": "顺势指标",
+    "TA_MFI": "资金流量指标",
+    "TA_OBV": "能量潮",
+    "TA_AD": "累积派发",
+    "TA_ADOSC": "累积派发振荡",
+    "TA_BOP": "力量平衡",
+    "TA_WILLR": "威廉指标",
+    "TA_CMO": "钱德动量",
+    "TA_PPO": "百分比振荡",
+    "TA_AROON": "阿隆下行／上行",
+    "TA_AROONOSC": "阿隆振荡",
+    "TA_STOCH": "慢速K／D",
+    "TA_STOCHF": "快速K／D",
+    "TA_CORREL": "高低相关",
+    "TA_BETA": "低价对高价贝塔",
+    "TA_TSF": "趋势外推",
+    "TA_CDLDOJI": "十字线",
+    "TA_CDLHAMMER": "锤头",
+    "TA_CDLENGULFING": "吞没",
+    "TA_CDLMORNINGSTAR": "晨星",
+    "TA_CDLSHOOTINGSTAR": "流星"
+  };
+  const readings=x=>[x].flat().map(v=>Number(v).toPrecision(6)).join(" ／ ");
   const labels={KMID:"实体／开盘",KLEN:"振幅／开盘",KMID2:"实体占比",KUP:"上影／开盘",KUP2:"上影占比",
     KLOW:"下影／开盘",KLOW2:"下影占比",KSFT:"收盘偏位／开盘",KSFT2:"收盘偏位占比",
     OPEN0:"开收比",HIGH0:"高收比",LOW0:"低收比",VWAP0:"均价收盘比"};
@@ -195,14 +248,18 @@ function featureEvidence(result){
     VSTD:"量离散度",WVMA:"量加权波动离散度",VSUMP:"放量占比",VSUMN:"缩量占比",VSUMD:"放缩量差占比"};
   const value=k=>result.values[k]==null?"缺证":Number(result.values[k]).toPrecision(5);
   const windows=[5,10,20,30,60];
-  return `<details class="check"><summary>量价研究 · 可算 ${Object.keys(result.values).length} / 158 个特征位</summary>
+  return `<details class="check"><summary>短线研究 · 原日线分项 ${result.components?.length||0} 条</summary>
+    <p>仅核未复权历史量价。适用限价、权益变化和原判时点待核，不推断整套战法入选。箱体分项需前 20 根振幅大于零且不超过 12%。</p>
+    ${(result.components||[]).map(t=>`<p>${t.key.startsWith("28:")?"箱体震荡 · ":""}${esc(t.name)} · <b>${t.result===true?"满足":t.result===false?"未满足":t.result==null?"缺证":esc(t.result)}</b><br>${esc(t.note)}</p>`).join("")||"历史窗口或量价条件不足"}</details>
+    <details class="check"><summary>量价研究 · 可算 ${Object.keys(result.values).length} / 158 个特征位</summary>
     <p>参考 Qlib Alpha158 · 版本 ${esc(result.version.slice(0,12))}。本机未复权日线末段 ${result.length} 根，完整窗口计算。
     缺成交均价原件、窗口不足或相关性无定义时留缺。多窗口同族，不计入策略命中、评分或推送。</p>
     <p>${Object.entries(labels).map(([k,name])=>name+" "+value(k)).join("　")}</p>
     <details><summary>公开公式独立对照 · ${Object.keys(result.comparisons||{}).length} 个有值</summary>
     <p>WQ 为世界量化公式编号，GT 为国君公式编号，TA 为技术指标。动量和变化率取 10 日，均价、离散度、线性回归与中点取 20 日。
     同义项如 WQ6 与 GT139 只用于交叉核对。缺数不填补，未验证盈利或正式资格。</p>
-    ${Object.entries(result.comparisons||{}).map(([name,x])=>`<p>${esc(name)} · ${Number(x).toPrecision(6)}</p>`).join("")}</details>
+    <p>技术函数中有值 ${Object.keys(technical).filter(k=>result.comparisons?.[k]!=null).length}/50。最多取 61 根，递推值受起点影响。指数均线和布林取 20，波幅与强弱取 14，快慢差取 12、26、9。形态正负为形态编码。</p>
+    ${Object.entries(result.comparisons||{}).map(([name,x])=>`<p>${esc(technical[name]||"")} ${esc(name)} · ${readings(x)}</p>`).join("")}</details>
     ${windows.map(n=>`<details><summary>${n} 日窗口</summary>${Object.entries(rolling).map(([k,name])=>
       `<p>${name}（${k+n}） · ${value(k+n)}</p>`).join("")}</details>`).join("")}</details>`;
 }

@@ -114,7 +114,9 @@ def diagnostics(points):
             values[key], values[key+"2"] = v/o, v/span
         for n in (5, 10, 20, 30, 60):
             values.update({key+str(n): x for key, x in _rolling(bars, n).items()})
-    return dict(version=VERSION, length=len(bars), comparisons=_comparisons(bars),
+    from .history_technical import archived_components, extra, patterns
+    return dict(version=VERSION, length=len(bars), comparisons=_comparisons(bars) | extra(bars) | patterns(bars),
+                components=archived_components(points),
                 values={k: v for k, v in values.items() if v is not None and isfinite(v)})
 
 

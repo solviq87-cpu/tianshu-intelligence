@@ -183,6 +183,10 @@ def attach_fields(market, entries):
                 _check(0 < extra["float_cap_cny"] <= extra["total_cap_cny"]
                        and extra["turnover_pct"] > 0, "市值、换手待核")
                 pending[code]["extra"] = {k: str(v) for k,v in extra.items()} | {"page": len(pages)}
+                amount = pending[code].get("amount_display_cny")
+                if amount and Decimal(amount) > 0:
+                    pending[code]["extra"]["amount_to_float_pct"] = str(
+                        round(100*Decimal(amount)/extra["float_cap_cny"], 5))
                 counts["市值换手"] += 1
                 if item.get("Zjl_HB") == "0.00":
                     counts["资金零值待核"] += 1
