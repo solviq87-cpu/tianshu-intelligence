@@ -231,3 +231,11 @@
   .receipts:has(#receipt-clock) .brief button{font-size:12px;padding:3px 0}
   .receipts:has(#receipt-clock) .brief,.tape-six{margin:5px 0}
 }
+
+#sections #pools,.receipts [data-browse=hits][aria-pressed=true]{font-weight:700;color:#006760}
+.receipts [data-browse=hits][aria-pressed=true]{background:#def7ef}
+.pool-layout .pool-map{grid-template-columns:repeat(2,minmax(0,1fr))}
+.pool-map :is([data-browse="17"],[data-browse="18"]){font-weight:700;border-color:#00887d}
+#combined{margin-bottom:16px}
+#combined small{overflow-wrap:anywhere}
+#combined .pool-item{width:100%;white-space:normal}
