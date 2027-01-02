@@ -185,3 +185,14 @@
  .sample-metrics{grid-template-columns:1fr 1fr}
  .sample-metrics button:first-child{grid-column:1/-1}
 }
+
+#receipt-panel{margin-bottom:16px}
+.receipt-summary,.index-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr));gap:10px;margin:12px 0}
+.receipt-summary span,.index-grid article{border:1px solid var(--line);padding:12px;border-radius:9px;background:#f4faf9;font-size:13px}
+.receipt-summary b{display:block;font-size:20px;color:var(--ink)}
+.receipt-tools{display:flex;gap:9px;flex-wrap:wrap;margin:12px 0}
+.receipt-tools button,.industry-list button{padding:8px 12px;border-radius:8px;background:var(--pale)}
+.receipt-tools button:disabled{opacity:.45}
+.industry-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr));gap:6px;max-height:300px;overflow:auto}
+.receipts .check summary{line-height:1.7}
+.receipts .single-day{width:min(324px,100%);height:auto;display:block;fill:var(--ink);font-size:13px}

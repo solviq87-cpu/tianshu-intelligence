@@ -70,4 +70,13 @@ def components(items):
         result["稳态上行"] = [dp._result("连续收涨", run >= 3, f"近 {len(bars)} 根中末段连涨 {run} 根，须至少 3 根"),
                               dp._result("站上平升二十日线", price > m20 and rising,
                                          f"收盘 {dp._fmt(price)}，二十日均价 {dp._fmt(m20)}")]
+    if len(bars) >= 60 and all(b["amount"] and b["amount"] > 0 for b in bars[-6:]):
+        from .reserve import _price_window
+        last, avg, multiple, amplitude, gap = _price_window(bars)
+        result["蓄势池"] = [
+            dp._result("站上五日均线", last > avg, f"收盘 {last}，均价 {avg:.4f}"),
+            dp._result("距二十日高点", gap >= 5, f"相距 {gap}%，须至少 5%"),
+            dp._result("十日振幅", amplitude <= 25, f"振幅 {amplitude}%，须不超过 25%"),
+            dp._result("成交额放大", multiple >= dp.F(6, 5), f"相对前五日均额 {multiple} 倍，分档 1.2、1.5"),
+        ]
     return result

@@ -195,6 +195,7 @@ function render(saved=null){
   area.onclick=null;
   area.replaceChildren();
   historyPanel(section);
+  receiptPanel(section);
   const bound=typeof url==="function";
   $("batch").parentElement.hidden=!!priorPage || (!bound && !!url) || archiving || !run;
   $("mode").textContent=run && !archiving && (!url || bound) ? mode(run) : "";
@@ -314,7 +315,7 @@ function preparing(message){
   clearTimeout(workspaceTimer);workspaceTimer=null;
   syncNavigation();
   $("title").textContent=pages[section][0];
-  $("history-panel").hidden=true;
+  $("receipt-panel").hidden=$("history-panel").hidden=true;
   $("screen").hidden=$("archives").hidden=$("market-view").hidden=$("workspace-view").hidden=true;
   $("caption").textContent=message;
 }
@@ -457,5 +458,5 @@ async function load(keepSelection=false,reference=null,expandHistory=false,heads
 document.addEventListener("visibilitychange",()=>{
   if(!document.hidden && Date.now()>=nextRead)load(true);
 });
-$("reload").onclick=()=>{pinned=false;historySample=null;load();};
+$("reload").onclick=()=>{pinned=false;historySample=receiptData=null;load();};
 startAccess();
