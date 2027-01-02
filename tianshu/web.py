@@ -1,4 +1,4 @@
-"""Same-origin local archive viewer. Only owner pairing and logout accept a POST."""
+"""Same-origin local archive viewer. Research preferences are separate from formal records."""
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -218,6 +218,22 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
         business_db = db
         cookie = None
 
+        def research_watch(self, change=None):
+            from .research_watch import preferences
+            if demo:
+                return self.reply(404, "text/plain", b"Not found")
+            if change:
+                code, selected = change["code"], change["selected"]
+                if (not isinstance(code, str) or type(selected) is not bool or
+                        not any(r["code"] == code for r in (historical_market or {}).get("rows", []))):
+                    return self.reply(400, "text/plain", b"Invalid preference")
+                change = (code, selected)
+            try:
+                codes = preferences(db, change)
+            except (OSError, ValueError, RecursionError):
+                return self.reply(503, "text/plain", b"Preferences unavailable")
+            return self.send_json(dict(codes=codes, editable=not getattr(self.server, "phone_authority", None)))
+
         def archive_heads(self):
             return _heads(db, datetime.now(timezone.utc))
 
@@ -302,6 +318,8 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                         return self.reply(400, "text/plain", b"Invalid report request")
                     return self.send_json(public_studies(db, datetime.now(timezone.utc), demo,
                                                         query.get("report", [None])[0]))
+                if path == "/api/research-watch":
+                    return self.research_watch()
                 if path == "/api/history-market":
                     return self.send_json(None if demo else historical_market)
                 if path == "/api/history-research":
