@@ -1,0 +1,161 @@
+"""Read-only market observations, separate from signal-bound event decisions."""
+from datetime import datetime, time
+from hashlib import sha256
+from pathlib import Path
+import json
+import re
+
+from contracts.observation import parse_timestamp
+from tools.verify_daily import CHINA
+from .collection_state import runtime, private_read, _replace
+from .events import _document
+from .facts import _check, _fingerprint
+from . import ths_news
+
+KINDS = ("flash-list", "notice-list", "notice-detail", "stock-timeline-list")
+RULES = {
+    "风险": "风险|撤回|更正|退市|预亏|违约|战争|袭击|冲突|伊朗|霍尔木兹|空袭|打击|爆炸",
+    "政策": "政策|国务院|监管|证监会|财政部|发改委|央行|人民银行|部委",
+    "宏观": "伊朗|霍尔木兹|利率|央行|美联储|汇率|经济|通胀|原油|美国|伊拉克|沙特",
+    "行业": "芯片|半导体|产业|能源|汽车|票房|航运|铁路|行业|计算机|油价",
+    "业绩": "报告|业绩|预告|净利|快报|分红",
+}
+
+
+def classify(title, entity=None):
+    categories = [name for name, pattern in RULES.items() if re.search(pattern, title)]
+    if entity:
+        categories.append("公司")
+    gulf = bool(re.search("霍尔木兹|伊朗|波斯湾", title))
+    return dict(categories=categories or ["快讯"], topic="海湾局势" if gulf else None,
+                major=gulf or "风险" in categories or "政策" in categories,
+                caution=bool(re.search("传闻|据悉|消息称|尚未|待核|网传|或将", title)),
+                correction=bool(re.search("更正|澄清|撤回|撤稿|辟谣", title)))
+
+
+def map_page(kind, params, data, received, digest):
+    """Validate records independently. Never increase an approved page size."""
+    _check(kind in KINDS and re.fullmatch("[a-f0-9]{64}", digest), "非资讯回执")
+    p = ths_news.request(kind, params)
+    raw = [data] if kind == "notice-detail" else data["items"]
+    _check(isinstance(raw, list) and len(raw) <= 1000, "响应条数异常")
+    limit = p.get("limit", p.get("size", 100))
+    out = dict(kind=kind, received=received.astimezone(CHINA).isoformat(), digest=digest,
+               count=len(raw), errors={}, rows=[], excess=max(0, len(raw)-limit))
+    for entry in raw[:limit]:
+        try:
+            if kind == "notice-detail":
+                page = entry
+            else:
+                page = dict(items=[entry])
+                if kind == "notice-list":
+                    page["next_ctime"] = entry["time"]
+                if kind == "stock-timeline-list":
+                    page["has_more"] = False
+            item, = ths_news.parse(kind, p, page, received)["items"]
+            row = {k: item[k] for k in ("title", "url", "origin", "id", "seq", "guid", "topics", "source",
+                                         "received_time", "published_date", "published_at", "created_at",
+                                         "updated_at", "entity_id") if k in item}
+            _check(all(isinstance(row.get(k), str) or row.get(k) is None for k in row if k != "topics"),
+                   "字段异常")
+            if row.get("url"):
+                _document(row["url"])
+            out["rows"].append(row)
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            reason = "更新时间早于创建" if str(exc) == "快讯更新早于创建" else "来源、时间或链接不完整"
+            out["errors"][reason] = out["errors"].get(reason, 0)+1
+    return out
+
+
+def archive(db, page):
+    base = runtime(Path(db))
+    branch = base / (Path(db).name+".market-news")
+    branch.mkdir(exist_ok=True, mode=0o700)
+    _check(branch.resolve() == branch.absolute() and not branch.stat().st_mode & 0o077, "资讯目录非私有")
+    name = page["received"][:10]+"-"+page["kind"]+"-"+page["digest"]+".json"
+    _check(re.fullmatch(r"[0-9-]{11}[a-z-]+-[a-f0-9]{64}\.json", name), "资讯索引无效")
+    import fcntl
+    import os
+    handle = os.open(branch, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        target = branch/name
+        if target.exists():
+            return False
+        _replace(target, json.dumps(dict(page=page, check=_fingerprint(page)), ensure_ascii=False).encode())
+        return True
+    finally:
+        os.close(handle)
+
+
+def public_briefs(db, now):
+    result = dict(items=[], receipts=[], damaged=0)
+    try:
+        folder = runtime(Path(db), create=False)/(Path(db).name+".market-news")
+    except FileNotFoundError:
+        return result
+    _check(folder.resolve() == folder.absolute(), "市场观察目录无效")
+    stories, analyses, latest = {}, {}, {}
+    for path in sorted(folder.glob("*.json")):
+        try:
+            data = json.loads(private_read(path))
+            page = data["page"]
+            kind, at = page["kind"], parse_timestamp(page["received"])
+            _check(data["check"] == _fingerprint(page) and kind in KINDS and at <= now, "回执不完整")
+            if kind not in latest or at > parse_timestamp(latest[kind]["received"]):
+                latest[kind] = {k: v for k, v in page.items() if k not in ("rows", "digest")}
+                latest[kind]["accepted"] = len(page["rows"])
+            for row in page["rows"]:
+                if kind == "notice-detail":
+                    analyses.setdefault(row["seq"], []).append(row)
+                    continue
+                _document(row["url"])
+                identity = (kind, row.get("entity_id"), row.get("id") or row.get("seq"))
+                stories.setdefault(identity, []).append(row)
+        except (OSError, TypeError, KeyError, ValueError):
+            result["damaged"] += 1
+    result["receipts"] = list(latest.values())
+    for versions in stories.values():
+        versions.sort(key=lambda v: parse_timestamp(v["received_time"]))
+        unique = []
+        for row in versions:
+            if unique and row.get("updated_at") and row["updated_at"] < unique[-1][1]["updated_at"]:
+                continue
+            state = tuple(row.get(k) for k in ("title", "updated_at", "url", "published_at"))
+            if not unique or unique[-1][0] != state:
+                unique.append((state, row))
+        item = dict(unique[-1][1])
+        item["first_seen"] = versions[0]["received_time"]
+        item["earlier"] = [v for _, v in unique[:-1]]
+        if item["origin"] == "notice-list":
+            for detail in sorted(analyses.get(item["seq"], []), key=lambda d: parse_timestamp(d["received_time"])):
+                try:
+                    linked = ths_news.link_notice(item, detail)
+                    item["analysis"] = linked["analysis"]
+                except ValueError:
+                    continue
+        item.update(classify(item["title"], item.get("entity_id")))
+        result["items"].append(item)
+    result["items"].sort(key=lambda v: v.get("published_at") or v.get("created_at") or v.get("published_date") or "", reverse=True)
+    return result
+
+
+def poll(reader, db, at):
+    """One expressly approved query per slot. No expansion from holdings or signals."""
+    from . import ths_schedule as schedule, ths
+    from .auto_events import next_events
+    opts = reader.plan["events"]
+    _check(opts.get("market_observation") is True and schedule.native_route(reader.plan, "daily")
+           and next_events(reader.plan, at, {}) == at, "市场观察未获时段或路由授权")
+    queries = [q for q in schedule._queries(reader.plan["financial_api"], at).values() if q[0] in KINDS]
+    _check(queries, "未许可资讯查询")
+    begin = datetime.combine(at.astimezone(CHINA).date(), time.fromisoformat(opts["start_at"]), CHINA)
+    slot = int((at - begin).total_seconds()) // opts["interval_seconds"]
+    kind, params = queries[slot % len(queries)]
+    data, received, raw = schedule._authorized(
+        reader, "daily", schedule.ENDPOINTS[kind], params,
+        lambda status, body, now: ths._envelope(status, body, items=False), observation=True)
+    _check(at <= received and next_events(reader.plan, received, {}) == received, "实收已过许可时段")
+    page = map_page(kind, params, data, received, sha256(raw).hexdigest())
+    archive(db, page)
+    return received

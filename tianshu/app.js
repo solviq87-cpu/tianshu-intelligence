@@ -201,6 +201,7 @@ function render(saved=null){
   area.hidden=!url&&section!=="overview"&&section!=="lookup";
   area.onclick=null;
   area.replaceChildren();
+  marketBrief(section);
   historyPanel(section);
   receiptPanel(section);
   if(section==="studyHits"){

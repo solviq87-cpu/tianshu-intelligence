@@ -105,3 +105,104 @@ function renderEvents(area,timeline){
   };
   filterNews();
 }
+
+// Independent observations. Do not attach a signal or clear any risk here.
+let briefQuery={date:"",category:"",text:"",start:0};
+const briefOrigins={"flash-list":"财经快讯","stock-timeline-list":"个股分时新闻","notice-list":"公告列表","notice-detail":"公告解读"};
+function briefDate(x){
+  return (x.published_at||x.created_at||x.published_date||"").slice(0,10);
+}
+function briefTime(x){
+  const received=esc(stamp(x.received_time));
+  return (x.published_at?"发布 "+esc(stamp(x.published_at)):x.created_at?
+    "创建 "+esc(stamp(x.created_at))+" · 更新 "+esc(stamp(x.updated_at))+" · 发布时间未提供":
+    (x.origin==="notice-list"?"公告日期 "+esc(x.published_date||"未提供"):"个股新闻")+" · 发布时刻未提供")+" · 实收 "+received;
+}
+function briefStory(x){
+  const symbol=x.entity_id?x.entity_id.slice(-6)+"."+x.entity_id.slice(0,2):null;
+  const note=x.correction?"更正或澄清线索，暂停沿用原说法":x.caution?"消息待核":x.origin==="notice-list"?
+    "公告索引，原文以披露为准":"媒体报道，未独立核实";
+  return `<details class="check"><summary>${x.major?"重点 · ":""}${esc(x.title)}</summary>
+    <p>${esc(x.categories.join("／"))} · ${note} · ${esc(briefOrigins[x.origin])}</p>
+    <p>同花顺扶摇 ${esc(x.source||"")} · <a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">查看原文 ↗</a></p>
+    <p>${briefTime(x)}（北京）</p>
+    ${x.earlier.length?`<p>本机首次接收 ${esc(stamp(x.first_seen))}</p>`+x.earlier.map(v=>"<p>前版 · "+esc(v.title)+" · "+briefTime(v)+"</p>").join(""):""}
+    ${x.analysis?"<p>同序号公告解读 · "+esc(x.analysis.topics.join("、")||"未提供主题")+" · 实收 "+esc(stamp(x.analysis.received_time))+"。解读不能代替公告原文。</p>":""}
+    ${symbol?`<button data-brief-stock="${esc(symbol)}">查看关联证券 ${esc(symbol)} →</button><small> 关联依据为本次单股查询，非涨跌归因。</small>`:""}
+    ${x.topic?"<p>关联依据为标题出现伊朗、波斯湾或霍尔木兹。报道聚类不等于事实互证。</p>":""}</details>`;
+}
+function gulfWatch(items){
+  if(!items.length)return "";
+  const sector=(name,why)=>`<button class="text-link" data-brief-sector="${name}">${name} →</button> ${why}`;
+  return `<div class="check"><b>海湾局势 · 风险观察 · ${items.length} 条关联报道</b>
+    <p>按标题归组，未经独立核实。以下是待验证假设，行业名单来自历史样本，不是受益股或正式信号。</p>
+    <p>${sector("油气开采","核对原油供给与油价")}　${sector("石油化工","观察原料成本与价差")}<br>
+    ${sector("航运港口","核对航道、运费及保险成本")}　${sector("贵金属","观察避险需求与美元变化")}</p>
+    <p>下次开盘前核对最新澄清、原油及黄金实报。09:25 看实际撮合，开盘后核同向广度和成交。消息撤回、价格背离或风险拦截时停止沿用。外围同钟行情未在此核实。</p>
+    <details><summary>查看关联报道与时间</summary>${items.map(briefStory).join("")}</details></div>`;
+}
+async function marketBrief(page){
+  const host=$("market-brief");
+  if(!host)return;
+  host.hidden=true;host.replaceChildren();
+  host.fetcher?.abort();
+  if(!["overview","events","review","market"].includes(page)||accessState?.state!=="paired")return;
+  const req=new AbortController();host.fetcher=req;
+  try{
+    const res=await apiFetch("/api/market-news",{cache:"no-store",signal:req.signal});
+    if(!res.ok)throw Error();
+    const data=await res.json();
+    if(req.signal.aborted||section!==page||exiting)return;
+    const all=data.items, days=[...new Set(all.map(briefDate).filter(Boolean))].sort().reverse();
+    const dates=days[0], recent=all.filter(x=>briefDate(x)===dates);
+    const topics=recent.filter(x=>x.topic);
+    const top=recent.filter(x=>x.major);
+    const archive=page==="events";
+    if(!all.length&&!archive&&!data.damaged)return;
+    host.hidden=false;
+    host.innerHTML=`<div class="section-head"><h2>${archive?"市场情报 · 独立观察":"近期重大情报"} · ${esc(dates||"无可核日期")}</h2>
+      ${archive?"":'<button data-open-news>全部情报 →</button>'}</div>
+      <small>按标题归类 · 最近实收 ${esc(data.receipts.map(r=>r.received).sort().slice(-1).map(stamp).join("")||"无记录")}（北京）。仅供观察，不能解除公告风险。</small>
+      ${data.damaged?"<p>部分回执校验失败，保留已核记录。</p>":""}
+      ${page==="review"?"<p>本区是后续市场观察，未写入此前收盘原判。原判事件与盘后版本按信号另列。</p>":""}
+      ${archive?`<details><summary>本机接口回执与隔离原因</summary>${data.receipts.map(r=>`<p>${briefOrigins[r.kind]} · 返回 ${r.count} 条 · 观察采用 ${r.accepted} 条 · 实收 ${esc(stamp(r.received))}
+        ${r.excess?" · 超出请求条数未采用 "+r.excess:""}${Object.entries(r.errors).map(([k,v])=>" · "+esc(k)+" "+v+" 条").join("")}</p>`).join("")||"暂无接收记录"}</details>
+        <label>消息日期 <select id="brief-day"><option value="">全部日期</option>${days.map(d=>"<option>"+esc(d)+"</option>").join("")}</select></label>
+        <label>情报分类 <select id="brief-category"><option value="">全部分类</option>${["政策","宏观","行业","公司","业绩","风险","快讯"].map(k=>"<option>"+k+"</option>").join("")}</select></label>
+        <input type="search" id="brief-text" placeholder="标题或代码" aria-label="情报标题或代码">
+        <small>日期优先按发布时间，快讯用创建日，公告用披露日。按同一来源编号合并版本。</small>
+        <div id="brief-list"></div><button id="brief-prev">上一页情报</button> <button id="brief-next">下一页情报</button>`:
+        top.slice(0,2).map(briefStory).join("")||"<p>最近一批没有匹配重点标签，不能排除其他风险。</p>"}
+      ${archive?'<button data-brief-review>复盘与次日观察 →</button>':gulfWatch(topics)}`;
+    if(archive){
+      const day=$("brief-day"),kind=$("brief-category"),field=$("brief-text");
+      day.value=briefQuery.date;kind.value=briefQuery.category;field.value=briefQuery.text;
+      function draw(reset){
+        const text=field.value.trim().toLowerCase();
+        const hits=all.filter(x=>(!day.value||briefDate(x)===day.value)&&(!kind.value||x.categories.includes(kind.value))&&
+          (!text||[x.title,x.entity_id,x.source].some(s=>s?.toLowerCase().includes(text))));
+        const start=reset||briefQuery.start>=hits.length?0:briefQuery.start;
+        briefQuery={date:day.value,category:kind.value,text:field.value,start};
+        const gulf=hits.filter(x=>x.topic&&briefDate(x)===(day.value||dates));
+        $("brief-list").innerHTML="<p>匹配 "+hits.length+" 条 · 另列同主题观察</p>"+gulfWatch(gulf)+hits.slice(start,start+15).map(briefStory).join("");
+        $("brief-prev").disabled=!start;$("brief-next").disabled=start+15>=hits.length;
+      }
+      day.onchange=kind.onchange=field.oninput=()=>draw(true);
+      $("brief-prev").onclick=()=>{briefQuery.start-=15;draw(false);};
+      $("brief-next").onclick=()=>{briefQuery.start+=15;draw(false);};
+      draw(false);
+    }
+    host.onclick=e=>{
+      const b=e.target.closest("button");if(!b)return;
+      if(b.hasAttribute("data-open-news")){briefQuery={date:"",category:"",text:"",start:0};showNews(null);}
+      if(b.hasAttribute("data-brief-review"))navigate("review");
+      if(b.dataset.briefStock||b.dataset.briefSector){
+        const industry=b.dataset.briefSector||null;
+        deskJump={page:run?"review":industry?"market":"lookup",industry,query:industry||b.dataset.briefStock};
+        navigate(deskJump.page);
+      }
+    };
+  }catch{
+    if(!req.signal.aborted){host.hidden=false;host.textContent="本机市场情报暂不可读，个股事件单独核对。";}
+  }
+}

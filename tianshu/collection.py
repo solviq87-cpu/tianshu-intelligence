@@ -680,7 +680,7 @@ class Reader:
             phase = market_phase(sent)
             _check(phase == filters["phase"] and phase not in ("午休", "收盘及盘后")
                    and (phase != "盘前" or kind == "context"), "发出前盘中阶段已变化")
-        if kind == "events":
+        if kind == "events" or filters.get("market_observation"):
             from .auto_events import next_events
             _check(next_events(plan, sent, {}) == sent, "发出前已过公告订阅时段")
         end = parse_timestamp(plan["valid_until"])
@@ -702,7 +702,7 @@ class Reader:
                 raise TimeoutError()
             if mode == "intraday":
                 _check(market_phase(current) == phase, "建连期间交易阶段已变化")
-            if kind == "events":
+            if kind == "events" or filters.get("market_observation"):
                 _check(next_events(plan, current, {}) == current, "建连期间已过公告订阅时段")
 
         failure = delay = None
