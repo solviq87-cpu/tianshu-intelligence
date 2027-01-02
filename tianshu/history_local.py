@@ -127,6 +127,8 @@ def detail(window, market, research):
     result.update(name=row["name"], industry=dict(name=row.get("industry")), points=chart_points(items),
                   comparison="同源末日四价、股数一致，金额近似，不含盘后固定价格交易",
                   extra=extra, study=study_fields(items, series, extra), pool_checks=components(items, extra))
+    from .history_features import diagnostics
+    result["diagnostics"] = diagnostics(result["points"])
     for point in result["points"]:
         point["source"] = "通达信本机日线"
     for i, review in enumerate(result["review"], len(items)-len(result["review"])-1):
