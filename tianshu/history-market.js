@@ -83,7 +83,7 @@ function renderHistoryOutcomes(box,rows,day,scan){
       }
     }
     return `<h3>${title}</h3>`+[...counts].map(([name,c])=>`<details class="check"><summary>${esc(name)} · 可判 ${c.n} · 命中 ${c.hits} · 后一根上涨 ${c.up} / 平 ${c.flat} / 下跌 ${c.down} / 缺 ${c.missing}</summary>
-      ${c.samples.map(v=>`<p>${esc(v.name||v.entity)} · ${esc(v.day)} → ${esc(v.next_day)} · ${v.change==null?"缺证":esc(v.change)+"%"}</p>`).join("")||"<p>可判记录中没有命中。</p>"}</details>`).join("");
+      ${c.samples.map(v=>`<p>${esc(v.name||v.entity)} · ${esc(v.day)} → ${esc(v.next_day)} · ${v.change==null?"缺证":esc(v.change)+"%"}</p>${observationPath(v)}`).join("")||"<p>可判记录中没有命中。</p>"}</details>`).join("");
   }
   box.innerHTML=`<p>截至 ${esc(day)} · 当前复算，不能据此认定收益、漏选或因子稳定性。</p>${coverage(scan,true)}<h2>扶摇样本 · 命中后的相邻收盘</h2>
     <p>截至 ${esc(day)} · ${rows.length} 只 · ${entries.length} 条逐日复盘。只用当日及更早观测判断，下一根只核对方向。</p>

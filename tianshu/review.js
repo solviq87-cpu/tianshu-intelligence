@@ -174,6 +174,14 @@ function researchChange(p){
   return sign+Number(p.change).toFixed(2)+" 元（"+sign+esc(p.pct_display)+"%）";
 }
 let studyPosition={};
+function observationPath(v){
+  if(!v.followup)return "";
+  return `<p>事后观察 · 未复权收盘变化，非可执行收益。波动为相邻变化率样本标准差，差值按同日期上证指数核对。</p>
+    ${v.followup.map(f=>`<p>后 ${f.bars} 根　${esc(f.end||"")} · ${esc(f.state)}
+      ${f.change==null?"":" · 个股 "+esc(f.change)+"%"}
+      ${f.difference==null?"":" · 上证 "+esc(f.benchmark)+"% · 差 "+esc(f.difference)+" 个百分点"}
+      ${f.volatility==null?"":" · 波动 "+esc(f.volatility)+"%"}</p>`).join("")}`;
+}
 function featureEvidence(result){
   if(!result)return "";
   const labels={KMID:"实体／开盘",KLEN:"振幅／开盘",KMID2:"实体占比",KUP:"上影／开盘",KUP2:"上影占比",
@@ -273,7 +281,7 @@ function renderHistoryResearch(area,data){
       <details class="check"><summary>22 池 · 未执行正式入池</summary><p>缺点时名册、正式原判或相应盘中依据。各池范围如下。</p>${poolEvidence(r.pool_checks)}
       ${Object.entries(data.pool_requirements).map(([n,t])=>`<p>${esc(n)} · ${esc(t)}</p>`).join("")}</details>
       <h3>同批逐日复盘</h3><p>仅使用截至所列日期的观测。后一根涨跌仅作对照，末日后续缺失。</p>
-      ${r.review.map(v=>`<details class="check study-day"><summary>${esc(v.day)} · ${esc(v.hits.join("、")||(v.known===5?"未命中":"缺证"))} → ${esc(v.next_day)}　${v.change==null?"缺失":esc(v.change)+"%"}</summary>${rules(v.rules)}
+      ${r.review.map(v=>`<details class="check study-day"><summary>${esc(v.day)} · ${esc(v.hits.join("、")||(v.known===5?"未命中":"缺证"))} → ${esc(v.next_day)}　${v.change==null?"缺失":esc(v.change)+"%"}</summary>${observationPath(v)}${rules(v.rules)}
         <p>当日收盘距近 20 根最高价回撤 ${v.drawdown==null?"缺证":esc(v.drawdown)+"%"} · 正式风险待核</p>
         <details class="check"><summary>当日选股池分项 · 未判入池</summary>${poolEvidence(v.pool_checks)}</details>
         ${v.study?`<details class="check"><summary>当日五大策略族分项</summary>${familyEvidence(v.study)}</details>`:""}

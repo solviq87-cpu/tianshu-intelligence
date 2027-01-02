@@ -186,3 +186,33 @@ def _comparisons(bars):
     if v is not None:
         out["GT150"] = typical*v
     return {k: val for k, val in out.items() if isfinite(val)}
+
+
+def followup(points, index, day):
+    """Descriptive changes AFTER observation. Never used by feature generation."""
+    start = next((i for i, p in enumerate(points) if p["time"] == day), None)
+    benchmark = dict(index or ())
+    out = []
+    for n in (1, 5, 10):
+        item = {"bars": n, "state": "后续不足"}
+        out.append(item)
+        if start is None or start+n >= len(points):
+            continue
+        path = points[start:start+n+1]
+        item["end"] = path[-1]["time"]
+        item["state"] = "价格缺证"
+        if any(a["time"] >= b["time"] for a, b in zip(path, path[1:])):
+            continue
+        if any(p.get("close") is None or float(p["close"]) <= 0 for p in path):
+            continue
+        closes = [float(p["close"]) for p in path]
+        change = 100*(closes[-1]/closes[0]-1)
+        moves = [100*(b/a-1) for a, b in zip(closes, closes[1:])]
+        item.update(state="指数缺证", change=round(change, 4),
+                    volatility=round(_std(moves), 4) if n > 1 else None)
+        levels = [benchmark.get(p["time"]) for p in path]
+        if any(x is None or float(x) <= 0 for x in levels):
+            continue
+        base = 100*(float(levels[-1])/float(levels[0])-1)
+        item.update(state="日期已对齐", benchmark=round(base, 4), difference=round(change-base, 4))
+    return out
