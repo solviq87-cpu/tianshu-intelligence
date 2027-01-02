@@ -28,3 +28,24 @@ class Publication(TestCase):
             self.assertEqual(new[0]["generation"], new[1]["generation"])
             path.write_bytes(bytes([1, 2]))
             self.assertEqual(lib.read()[1]["day"], "3")
+
+    def test_partial_topic_replacement(self):
+        from tianshu.history_topics import Windows
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/"input"
+            path.touch(mode=0o600)
+
+            def load(spec, reuse):
+                data = Windows()
+                data.topics = ({"a":dict(enumerate(spec.read_bytes()))},)
+                return None, dict(day="1", stats={}, rows=[], cycle={"ok":True}), data
+
+            lib = Library(path, load)
+            path.write_bytes(b"12")
+            current = lib.read()
+            for conflict in (b"1", b"13"):
+                path.write_bytes(conflict)
+                self.assertTrue(lib.read()[1]["stale"])
+                self.assertIs(lib.read()[2], current[2])
+            path.write_bytes(b"123")
+            self.assertNotIn("stale", lib.read()[1])
