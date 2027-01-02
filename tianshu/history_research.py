@@ -132,6 +132,9 @@ def build(spec, now, *, charts=False):
             row["name"] = names.get(key[-6:]+"."+key[:2], "")
         sources.append(dict(source="通达信简称", received=None, sha256=sha256(raw).hexdigest()))
     result = dict(mode="current_research", day=day, sources=sources, rows=rows)
+    if charts and spec.get("market_pages"):
+        from .history_market import snapshot
+        result["market"] = snapshot(spec, day, sources)
     result["batch"] = sha256(json.dumps(result,sort_keys=True,default=str).encode()).hexdigest()[:16]
     if charts:
         from .history_workspace import components, industries

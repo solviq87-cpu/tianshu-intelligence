@@ -39,6 +39,20 @@ def _exchange(data, route, batch, day, stocks, received):
 _DATED = {"baostock-day", "tdx-tq-day", "akshare-day-em"}
 
 
+def check_tq_page(result):
+    values, counts = result["Value"], result["KlineTotal"]
+    _check(result["ErrorId"] == "0" and result["has_more"] is False and result["KlinePaged"] is True
+           and type(result["stock_total"]) is int and result["stock_total"] == len(values)
+           and counts.keys() == values.keys(), "通达信日线不完整或分页不明")
+    for field, expected in (("stock_page_index", 0), ("stock_page_count", len(values)),
+                            ("next_stock_page_index", len(values))):
+        if field in result:
+            _check(type(result[field]) is int and result[field] == expected, "通达信原件页码冲突")
+    if "stock_page_size" in result:
+        _check(type(result["stock_page_size"]) is int and result["stock_page_size"] >= len(values) > 0,
+               "通达信原件分页容量冲突")
+
+
 def _dated_rows(data, wire, day, pending, *, request_id=None):
     """Parse one unadjusted day. No date label is an issuer timestamp."""
     if wire == "baostock-day":
@@ -53,16 +67,7 @@ def _dated_rows(data, wire, day, pending, *, request_id=None):
         result = raw["result"]
         values = result["Value"]
         counts = result["KlineTotal"]
-        _check(result["ErrorId"] == "0" and result["has_more"] is False and result["KlinePaged"] is True
-               and type(result["stock_total"]) is int and result["stock_total"] == len(values)
-               and counts.keys() == values.keys(), "通达信日线不完整或分页不明")
-        for field, expected in (("stock_page_index", 0), ("stock_page_count", len(values)),
-                                ("next_stock_page_index", len(values))):
-            if field in result:
-                _check(type(result[field]) is int and result[field] == expected, "通达信原件页码冲突")
-        if "stock_page_size" in result:
-            _check(type(result["stock_page_size"]) is int and result["stock_page_size"] >= len(values) > 0,
-                   "通达信原件分页容量冲突")
+        check_tq_page(result)
         labels = {e[-6:]+"."+e[:2]: e for e in pending}
         columns = {"Date", "Time", "Open", "High", "Low", "Close", "Volume", "Amount", "ForwardFactor"}
         for code, entry in values.items():

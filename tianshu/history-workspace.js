@@ -123,6 +123,7 @@ function renderSample(box,page,data){
     <details class="check"><summary>风险核对 · 价格、成交量额与缺证</summary>
       <p>缺正式核价、市场与板块风险、资金、新闻公告覆盖，不能据此判为安全。</p>
       ${rows.map(r=>`<p>${label(r)} · ${risk(r)} · 通达信 ${esc(r.comparison)} ${esc(r.risks.join("、"))}</p>`).join("")}</details>`;
+  if(data.market) renderMarketPages(box,data.market,page);
   box.querySelectorAll("[data-destination]").forEach(b=>b.onclick=()=>navigate(b.dataset.destination));
   box.querySelectorAll("[data-sample-index]").forEach(b=>b.onclick=()=>{
     studyPosition={batch:data.batch,query:"",window:0,entity:rows[Number(b.dataset.sampleIndex)].entity,from:page};
@@ -146,4 +147,48 @@ function renderSample(box,page,data){
     field.addEventListener("input",filterSample);
     filterSample();
   }
+}
+
+function renderMarketPages(box,m,page){
+  const host=document.createElement("section");
+  box.querySelector(".section-head").after(host);
+  const valid=m.rows.filter(r=>r.price_check!=null);
+  const passed=valid.filter(r=>r.price_check).length;
+  const groups=new Map();
+  for(const r of valid){
+    const label=r.industry?.name||"行业待核";
+    groups.set(label,(groups.get(label)||0)+1);
+  }
+  host.innerHTML=`<h3>候选行情 · ${esc(m.day)} 收盘日线 · ${esc(m.source)}</h3>
+    <p>${m.batches.length} 批 · 名册 ${m.rows.length} 只 · ${Object.entries(m.counts).map(([k,v])=>esc(k)+" "+v).join(" · ")}</p>
+    <p>留存日线，实收时间未知。竞价量为股，显示额由万元折元。缺适用前收、停复牌核验、指数与资金，不能推算大盘涨跌。</p>
+    <p>十四条件 · 股价分项满足 ${passed}/${valid.length}，未判入池。开收变化以开盘为基准，回落以日高为基准。</p>
+    <label>筛选候选 <input type="search" placeholder="代码、简称、行业或状态"></label>
+    <select aria-label="留存行业"><option value="">所有留存行业</option>${[...groups].sort().map(([n,c])=>`<option value="${esc(n)}">${esc(n)}（有成交 ${c}）</option>`).join("")}</select>
+    <p data-count></p><div data-quotes></div>
+    <button data-back>上一页</button> <button data-more>下一页</button>
+    <h3>以下为多日历史样本</h3>`;
+  const find=s=>host.querySelector(s), field=find("input"), industry=find("select");
+  let offset=0;
+  function show(){
+    const q=field.value.trim().toUpperCase();
+    const rows=m.rows.filter(r=>(!industry.value||industry.value===(r.industry?.name||"行业待核"))&&
+      [r.entity,r.name,r.industry?.name,r.status].some(x=>x?.toUpperCase().includes(q)));
+    find("[data-count]").textContent=rows.length? (offset+1)+"–"+Math.min(offset+20,rows.length)+" / "+rows.length:"无匹配";
+    find("[data-quotes]").innerHTML=rows.slice(offset,offset+20).map(r=>
+      `<details class="check"><summary>${esc(r.entity.slice(-6))} ${esc(r.name)} · ${esc(r.industry?.name||"行业待核")} · ${r.close==null?esc(r.status):"收 "+esc(r.close)+" 元 · 回落 "+esc(r.drawdown_pct)+"%"}</summary>
+      ${r.close==null?"未参与计算":`开／高／低／收（元） ${[r.open,r.high,r.low,r.close].map(esc).join(" / ")} · ${esc(r.shares)} 股 · 约 ${esc(r.amount_display_cny)} 元 · 开收变化 ${esc(r.intraday_pct)}% · 股价分项${r.price_check?"满足":"未达"}`}</details>`).join("");
+    find("[data-back]").disabled=!offset;
+    find("[data-more]").disabled=offset+20>=rows.length;
+  }
+  field.oninput=industry.onchange=()=>{offset=0;show()};
+  find("[data-back]").onclick=()=>{offset-=20;show()};
+  find("[data-more]").onclick=()=>{offset+=20;show()};
+  if(page==="lookup"){
+    const query=$("query");
+    const sync=()=>{field.value=query.value;field.oninput()};
+    query.addEventListener("input",sync);
+    sync();
+  }
+  show();
 }
