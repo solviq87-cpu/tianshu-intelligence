@@ -108,6 +108,7 @@ function sessionEvidence(row){
   for(const s of row.intraday_signals||[]){
     fields.push(["盘中信号 "+esc(s.signal_id.slice(0,10)),esc(s.phase)+" · 第 "+s.version+" 版 · "+esc(s.state)],
       ["首次判断",esc(stamp(s.first_at))+" · "+price(s.first_price)+" 元 · 规则 "+esc(s.rule_version)],
+      ["原判条件",esc(s.first_reasons?.join(" · ")||"原始分项待核")],
       ["变化依据",esc(s.reasons.join(" · "))+" · 低于 "+price(s.invalid_below_cny)+" 元失效"]);
     if(s.changes?.length)fields.push(["盘中变化",signalChanges(s)]);
     if(s.formal)fields.push(["本机待审","有效至 "+esc(stamp(s.expires_at))+" · 不会自动发送"]);
@@ -295,11 +296,55 @@ function morningPanel(data,expanded=false){
       <p>${esc(w.plan)}${w.risk?" · 原风险待核":""} · 盘前 ${risk(w.hold)} · 当前 ${risk(w.current_hold)}</p>
       <p>${check(w)}</p></div>`).join("")||"<p>没有可核对的次日跟踪名单。</p>"}</section>`;
 }
+function signalMovement(data,row,s){
+  const first=Number(s.first_price), last=Number(row.price);
+  const origin=Date.parse(s.first_source_time), decision=Date.parse(s.first_at);
+  const source=Date.parse(row.source_time), received=Date.parse(row.received_time), checked=Date.parse(data.checked_at);
+  const sameDay=ms=>Number.isFinite(ms)&&new Date(ms+28800000).toISOString().slice(0,10)===data.trade_date;
+  if(data.mode!=="intraday"||!data.time_proof?.valid||data.awaitingRefresh||row.kind!=="trade"||
+    !row.timely||row.basic||!Number.isFinite(last/first)||!(first>0&&last>0)||
+    ![origin,decision,source,received,checked].every(sameDay)||
+    !(origin<=decision&&decision<source&&source<=received&&received<=checked&&checked-source<=15000))return null;
+  return (last/first-1)*100;
+}
+function decisionLanes(data){
+  const lanes=new Map(["风险暂停","已撤回或更正","已失效","待确认","已确认"].map(k=>[k,[]]));
+  for(const row of data.rows){
+    const latest=new Map();
+    for(const s of row.intraday_signals||[]){
+      const old=latest.get(s.signal_id);
+      if(!old||s.version>old.version)latest.set(s.signal_id,s);
+    }
+    for(const s of latest.values()){
+      const stop=row.risk_stop||row.event_hold||["暂停","冲突","风险拦截"].includes(row.status);
+      const lane=/撤回|更正/.test(s.state)?"已撤回或更正":/过期|失效|已到复核时限/.test(s.state)?"已失效":
+        stop?"风险暂停":s.formal&&s.state==="有效"&&row.formal&&data.mode==="intraday"&&
+        data.time_proof?.valid&&row.timely&&!data.awaitingRefresh&&Date.parse(s.expires_at)>Date.parse(data.checked_at)?"已确认":"待确认";
+      lanes.get(lane).push({row,s});
+    }
+  }
+  return lanes;
+}
+function decisionPanel(data){
+  if(!data?.rows)return '<p>盘前预案需有 09:10 截止证据，09:25 核实际撮合，开盘后核成交与风险。缺少当批原判，不能核对信号变化。</p>';
+  const lanes=decisionLanes(data);
+  if(![...lanes.values()].some(a=>a.length))return "<p>本批无逐笔信号留档，筛选线索和重点跟踪单列。</p>";
+  return '<h3>信号跟踪 · 先查风险</h3><small>同一信号只列最新版。发现后变化以同日后续有效成交报价对比原判价，非成交收益。点击证券查看原判与历次变化。</small>'+
+    [...lanes].map(([name,items])=>`<details class="check" ${items.length&&name!=="已确认"&&name!=="待确认"?"open":""}>
+      <summary>${name} · ${items.length} 条</summary>${items.slice(0,30).map(({row,s})=>{
+        const move=signalMovement(data,row,s);
+        return `<p><button class="text-link" data-screen-stock="${esc(row.entity_id)}">${esc(row.name)} · ${esc(row.entity_id.split(":").at(-1))} →</button>
+          ${esc(s.phase)} · ${esc(s.name)} · 第 ${s.version} 版 · 原记录 ${esc(s.state)}<br>
+          发现 ${esc(clock(s.first_at))} · ${price(s.first_price)} 元 · ${move==null?"缺同日后续有效成交":esc(clock(row.source_time))+" 报 "+price(row.price)+" 元 · "+(move>0?"+":"")+move.toFixed(2)+"%"}
+          <br>低于 ${price(s.invalid_below_cny)} 元失效 · ${esc(s.reasons.join("、"))}
+          ${row.risk_stop?" · 硬风险未解除":""}${row.event_hold?" · "+sessionHold(row):""}</p>`;
+      }).join("")}${items.length>30?"本组先列 30 条，完整记录见下方逐股依据。":""}</details>`).join("");
+}
 function discovery(data){
   const groups=[
     ["竞价",r=>r.auction?.matched||r.kind==="indicative"],["异动",r=>r.events.some(e=>e.kind==="move"&&e.active)],
     ["封板前哨",r=>r.screens?.some(s=>s.name.includes("封板"))],
-    ["趋势机会",r=>r.trend_watch],["风险拦截",r=>r.risk_stop||r.event_hold],
+    ["重点跟踪",r=>r.focus||r.priority],["趋势机会",r=>r.trend_watch],["风险拦截",r=>r.risk_stop||r.event_hold],
     ["失效跟踪",r=>r.intraday_signals?.some(s=>s.state!=="有效"||s.changes?.some(c=>c.state!=="有效"))]
   ];
   return `<section class="panel data-panel"><h2>盘中发现 · 观测与信号分列</h2>
@@ -307,7 +352,7 @@ function discovery(data){
       const rows=data?.rows?.filter(test)||[];
       return `<div><b>${label}</b><br>${rows.length?rows.slice(0,5).map(r=>
         `<button class="text-link" data-screen-stock="${esc(r.entity_id)}">${esc(r.name)} →</button>`).join(" "):data?.rows?"本批无可展示记录":"待取得时序证据"}</div>`;
-    }).join("")}</div><small>仅列本批前五条线索。风险、有效期与正式状态以逐股依据为准。</small></section>`;
+    }).join("")}</div><small>仅列本批前五条线索。风险、有效期与正式状态以逐股依据为准。</small>${decisionPanel(data)}</section>`;
 }
 function renderSession(area,data,elapsed){
   // A long evidence grant must not retain every previous full-market response.

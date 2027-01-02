@@ -46,3 +46,28 @@ assert.equal(context.reviewSlice(rows,view,groups).items[0],5570);
 assert.equal(view.page,0);
 view.query="";view.filter="涨停";
 assert.equal(context.reviewSlice(rows,view,groups).total,0);
+
+vm.runInContext(fs.readFileSync("tianshu/session.js","utf8"),context);
+context.price=String;
+context.clock=String;
+const when=t=>"2026-09-30T10:00:"+t+"+08:00";
+const first={signal_id:"test",version:1,phase:"连续竞价",name:"测试",formal:true,state:"有效",
+  expires_at:when("30"),first_price:"10",first_at:when("03"),first_source_time:when("01"),
+  invalid_below_cny:"9",reasons:["量价触发"]};
+const quote={name:"样本",entity_id:"SZ:stock:000001",formal:true,source_time:when("05"),received_time:when("06"),
+  kind:"trade",timely:true,price:"11",intraday_signals:[first]};
+const tape={rows:[quote],time_proof:{valid:true},mode:"intraday",trade_date:"2026-09-30",checked_at:when("07")};
+assert(context.decisionPanel(tape).includes("+10.00%"));
+for(const patch of [{kind:"indicative"},{source_time:when("03")},{source_time:when("08")},{timely:false},
+  {received_time:when("01")},{source_time:"2026-09-29T10:00:05+08:00"}])
+  assert.equal(context.signalMovement(tape,{...quote,...patch},first),null);
+for(const patch of [{mode:"historical"},{time_proof:{valid:false}},{awaitingRefresh:true},{checked_at:when("21")}])
+  assert.equal(context.signalMovement({...tape,...patch},quote,first),null);
+assert.equal(context.decisionLanes(tape).get("已确认").length,1);
+quote.risk_stop=true;
+assert.equal(context.decisionLanes(tape).get("风险暂停").length,1);
+quote.intraday_signals.push({...first,version:2,state:"已撤回",formal:false});
+assert.equal(context.decisionLanes(tape).get("已确认").length,0);
+assert.equal(context.decisionLanes(tape).get("已撤回或更正").length,1);
+assert.equal(quote.intraday_signals[0].first_price,"10");
+console.log("Signal timeline and stale quote checks passed");
