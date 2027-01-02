@@ -121,3 +121,55 @@ def close_mood(series):
                           sealed_rate=100-m["broken_pct"] if "broken_pct" in m else None))
     return dict(market=describe(market, ("breadth", "middle", "tail", "balance")),
                 relay=describe(relay, ("promotion", "premium", "chain", "draw", "sealed_rate")))
+
+
+def recap(market, research, windows):
+    """Summarize the verified day. No path back into pools, scores or dispatch."""
+    mood = market.get("mood")
+    if not mood or mood["day"] != market["day"]:
+        return
+    from .history_local import _RECORD
+    rows = {r["code"]: r for r in market["rows"]}
+    history = {}
+    for code, (raw, *_) in windows.items():
+        history[code] = [c for _,_,_,_,c,_,_,_ in _RECORD.iter_unpack(raw[-21*_RECORD.size:])]
+    for item in research.get("rows", []):
+        if item["points"][-1]["time"] == market["day"]:
+            history[item["entity"][-6:]+"."+item["entity"][:2]] = [float(p["close"]) for p in item["points"][-21:]]
+    for code, prices in history.items():
+        if len(prices)<2 or code not in rows or not all(x>0 for x in prices):
+            continue
+        r = rows[code]
+        tags = []
+        if prices[-1] < prices[-2]:
+            tags.append("相邻收跌")
+            if len(prices)==21 and prices[-2]==max(prices[:-1]):
+                tags.append("前高收跌")
+        if prices[-1] > prices[-2] and "规则 · 相对强弱RS" in r.get("observed", ()):
+            tags.append("相对强势收涨")
+        r["recap"] = tags
+    bench = next(i for i in market["indexes"] if i["code"]=="000001.SH")
+    for point in mood["trend"]:
+        day = point["day"]
+        point["indices"] = []
+        for index in market["indexes"]:
+            pair = [(d,x) for d,x in index["series"] if d<=day][-2:]
+            if len(pair)==2 and pair[-1][0]==day and all(x is not None and float(x)>0 for _,x in pair):
+                point["indices"].append([index["name"], 100*(float(pair[1][1])/float(pair[0][1])-1)])
+    for sector in market.get("sectors", []):
+        series = sector["series"]
+        if len(series)<11 or series[-1][0] != market["day"]:
+            continue
+        streak = 0
+        for i in range(len(series)-1,0,-1):
+            if series[i][1]<=series[i-1][1]:
+                break
+            streak += 1
+        sector["up_days"] = streak
+        recent = series[-1][1]>series[-6][1]
+        older = series[-6][1]>series[-11][1]
+        sector["rotation"] = ("连续两段收涨" if older else "转为收涨") if recent else ("前强后平跌" if older else "两段未收涨")
+        if [d for d,_ in series[-6:]] == [d for d,_ in bench["series"][-6:]]:
+            start, end = bench["series"][-6][1], bench["series"][-1][1]
+            if start and end:
+                sector["relative5"] = sector["returns"]["5"]-100*(float(end)/float(start)-1)

@@ -164,6 +164,8 @@ def _ladder(day, evidence, prior, sealed):
         return current
     # Two complete close rosters establish overall continuation even when
     # levels before the first close are unknown. Never infer a level from it.
+    if old_boards and old_boards <= previous.keys() and not day["basis_gaps"]:
+        market["prior_chain"] = {e: previous[e] for e in old_boards}
     if old_boards:
         market["promotion_pct"] = _percent(Fraction(len(sealed & old_boards), len(old_boards)))
     if not rows.keys() <= start.keys():

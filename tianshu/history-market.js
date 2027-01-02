@@ -50,7 +50,7 @@ async function receiptPanel(page){
   const host=$("receipt-panel");
   host.replaceChildren();
   host.hidden=true;
-  if(accessState?.state!=="paired"||(run&&!["tracking","studyHits"].includes(page))||!["overview","market","lookup","tracking","review","learning","home","pools","studyHits"].includes(page))return;
+  if(accessState?.state!=="paired"||(run&&!["tracking","studyHits","review","learning"].includes(page))||!["overview","market","lookup","tracking","review","learning","home","pools","studyHits"].includes(page))return;
   const box=document.createElement("section");
   box.className="panel data-panel current-study receipts";
   host.append(box);
@@ -70,6 +70,7 @@ async function receiptPanel(page){
     if(page==="learning"){
       if(!studies.length)return;
       renderHistoryOutcomes(box,studies,sample.day,m?.scan);
+      box.insertAdjacentHTML("afterbegin",archiveClose(m,page));
     }else renderReceipts(box,page,m,studies,sample?.batch,prefs,sample);
     host.hidden=false;
   }catch{
@@ -120,6 +121,58 @@ function renderHistoryOutcomes(box,rows,day,scan){
     <p>选股池只核对单项条件，重叠条件分别列示，不能据此认定正式入池。</p>
     ${table("conditions","选股池分项回看")}`;
 }
+function archiveClose(m,page){
+  const data=m?.mood, trend=data?.trend;
+  if(m?.recap_error||!trend?.length||!trend.at(-1).indices)return "";
+  const p=moodPct;
+  function line(t,i){
+    const prev=trend[i-1], direction=prev? t.breadth>prev.breadth&&t.middle>prev.middle?
+      (prev.middle<0&&t.middle>=0?"样本由负转正，呈修复迹象":"上涨面扩大，中位同步走强"):
+      t.breadth<prev.breadth&&t.middle<prev.middle?"上涨面与中位同步走弱":"分项未同向":"此前对照不足";
+    const energy=t.volume==null?"量能缺证":t.volume>0?"成交股数增加":t.volume<0?"成交股数下降":"股数持平";
+    return `<p><b>${esc(t.day)} · ${direction}</b> · ${energy} ${p(t.volume)}</p>
+      <p>${t.indices.map(([k,v])=>esc(k)+" "+p(v)).join("　")||"指数缺证"}</p>
+      <p>${t.count} 只连续样本，涨 ${t.up} 平 ${t.flat} 跌 ${t.down} · 中位 ${p(t.middle)} · 下十分位 ${p(t.tail)}
+      · 前高组 ${t.high_count} 只，两日高点回撤中位 ${p(t.retreat)} · 两段收涨行业 ${t.sectors?t.persistent+"/"+t.sectors:"待核"}</p>`;
+  }
+  const last=trend.at(-1);
+  const summary=`<details class="check"><summary>逐日市场回看 · ${trend.length} 日</summary>
+    <small>末日名册回看，存在幸存者偏差。指数各比前一留档收盘。仅按当日及此前量价描述，不回填原判。</small>
+    ${trend.map((t,i)=>`<details><summary>${esc(t.day)} · 中位 ${p(t.middle)}</summary>${line(t,i)}</details>`).reverse().join("")}</details>`;
+  if(page==="learning")return summary;
+  const plan=[
+    ["规则 · 二次启动","核对前高和启动量能能否延续，跌回突破区或量价失配时停止确认"],
+    ["战法 · 多头趋势缩量回踩","核对支撑和企稳，放量破位时停止确认"],
+    ["战法 · 平台放量突破","核对平台上沿和量能，冲高回落跌回平台时停止确认"],
+    ["相对强势收涨","核对相对强度及板块联动，缺有效限价不判未封板"],
+    ["前高收跌","风险回看，核对高位回撤及承接，不能据此判定断板"],
+    ["相邻收跌","弱势观察，核对下跌范围和行业扩散，不能据此认定信号失效"]
+  ];
+  const phases=["连续两段收涨","转为收涨","前强后平跌","两段未收涨"];
+  const tags=plan.map(([name,note],i)=>{
+    const known=i<3?m.scan?.stats?.[name]?.known:m.rows.some(r=>r.recap);
+    if(!known)return `<p>${esc(name)} · 缺证</p>`;
+    const rows=m.rows.filter(r=>(i<3?r.observed:r.recap)?.includes(name));
+    const flags=rows.filter(r=>r.st).length;
+    return `<p><button data-recap="${esc(name)}" ${rows.length?"":"disabled"}>${esc(name)} · ${rows.length} 只 →</button>
+      ${flags?"其中风险标记 "+flags+" 只，仅回看。":""}${note}</p>`;
+  }).join("");
+  return `<section class="check"><h3>收盘复盘 · ${esc(m.day)} · 历史复算</h3>
+    ${line(last,trend.length-1)}
+    <p>市场风险 · ${esc(data.phase||"方向未确认")}，${esc(data.level==="活跃"?"活跃样本，先核风险":discipline(data.level,data.phase,false))}。仅为样本观察。</p>
+    <p>可能解释 · ${last.middle>0&&last.volume<0?"价格修复未伴随成交股数增加，持续性仍需确认。":"量价同向性须结合资金方向和公告再核。"}缺同日可靠新闻与资金证据，未归因。</p>
+    ${summary}
+    <details class="check"><summary>板块轮动 · 前后两个 5 日区间</summary>
+    <p>相对变化为近 5 日减上证，单位为百分点。连续收涨天数不代表资金持续流入。主线、龙头、中军、补涨及掉队须原角色证据。</p>
+    ${phases.map(label=>{const a=m.sectors.filter(s=>s.rotation===label);return `<details><summary>${label} · ${a.length} 个</summary>${a.map(s=>`<p><button data-linked="${esc(s.name)}">${esc(s.name)} →</button> 连涨 ${s.up_days} 日 · 5 日 ${p(s.returns["5"])} · 相对上证 ${s.relative5==null?"待核":Number(s.relative5).toFixed(2)}</p>`).join("")}</details>`}).join("")}</details>
+    <h3>下一交易日观察预案 · 历史研究</h3>
+    <p>盘前核公告与交易资格，竞价核真实撮合，盘中核独立报价、量能及风险。缺证暂停确认，硬风险优先。以下只列历史条件，不生成正式计划或通知。</p>
+    <p>行业复核 · ${m.sectors.filter(s=>s.rotation===phases[0]).map(s=>`<button class="text-link" data-linked="${esc(s.name)}">${esc(s.name)}</button>`).join("　")||"暂无可列行业"}。复核相对强度和净流，转弱或冲突即暂停。</p>
+    ${tags}
+    <p>接力待核 · 缺逐股限价、首次与末次封板、开板及回封轨迹，暂停首板、一进二、二进三和高度板认定。正式遗漏、撤回与误判另查当时冻结批次。</p>
+    </section>`;
+}
+
 function renderReceipts(box,page,m,studies,batch,prefs,sample){
   const researchWatch=new Set(prefs?.codes||[]);
   const s=m.stats, usable=r=>r.state==="有成交记录";
@@ -226,8 +279,8 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
     <small>扶摇指数最近实收 · ${times.length?esc(stamp(new Date(Math.max(...times)).toISOString()))+" 北京时间":"待核"}　通达信实收待核</small>
     <div id="desk-live"></div><div id="receipt-clock">正在核对刷新状态…</div>
     <div class="tape-six">${m.indexes.map(i=>`<div>${esc(i.name)}<strong>${esc(i.close)}</strong><span class="${i.pct>0?"rising":i.pct<0?"falling":""}">${i.pct==null?"前收缺证":(i.pct>0?"+":"")+esc(i.pct)+"%"}</span></div>`).join("")||"指数缺证"}</div>
-    ${glance}<details class="check"><summary>指数走势、来源与覆盖核对</summary>${summary}</details>`:"";
-  const recap=["market","review"].includes(page)?`${glance}
+    ${glance}<button data-goto="review">收盘复盘与下一交易日观察 →</button><details class="check"><summary>指数走势、来源与覆盖核对</summary>${summary}</details>`:"";
+  const recap=["market","review"].includes(page)?`${glance}${archiveClose(m,page)}
     <p>样本收涨前列 · ${leaders.map(({r,change})=>`<button class="text-link" data-stock="${esc(r.code)}">${esc(r.name)} +${change.toFixed(2)}%</button>`).join(" ")||"无可展示样本"}。未复权，非龙头认定。</p>
     <p>概念、龙头／中军／补涨关系缺点时依据。行业可核多期变化，不能据此推断资金流向。</p>
     ${page==="review"?"<p>漏选归因、信号失效与次日预案缺正式原判及后续事件，当前仅回看历史样本。</p>":""}`:"";
@@ -265,7 +318,7 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
       <select aria-label="筛选范围" id="receipt-scope">
       <option value="all">全部候选</option><option value="price">股价分项满足</option><option value="study">有多日研究</option><option value="watch">研究自选</option>
       <option value="risk">资料标记风险</option><option value="except">异常及缺失</option></select>
-      ${scan?`<select id="receipt-condition" aria-label="历史分项筛选"><option value="">不限研究分项</option>${conditionOptions}</select>`:""}
+      ${scan||["market","review"].includes(page)?`<select id="receipt-condition" aria-label="历史分项筛选"><option value="">不限研究分项</option>${conditionOptions}${["review","market"].includes(page)?["相对强势收涨","前高收跌","相邻收跌"].map(t=>`<option>${t}</option>`).join(""):""}</select>`:""}
       ${factorMenu}<select id="receipt-sort" aria-label="候选排序"><option value="code">代码顺序</option><option value="amount">原报成交额从高到低</option><option value="move">日内开收变化从高到低</option></select></div>
       <small>开收变化不等于日涨跌幅。量为股，额为万元，均不含盘后分项。</small>
       <p id="watch-status" role="status">${!prefs?"自选读取失败，请刷新重试。":prefs.editable?"研究自选保存在本机，跨重启保留，不触发交易或提醒。":"研究自选仅可在本机电脑修改。"}</p>
@@ -337,7 +390,7 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
     const q=normalize(field.value);
     const rows=universe.filter(r=>{
       if(!ready||!poolFilter(r)||!factorMatch(r))return false;
-      if(condition?.value&&!r.observed?.includes(condition.value))return false;
+      if(condition?.value&&!r.observed?.includes(condition.value)&&!r.recap?.includes(condition.value))return false;
       if(scope.value==="price"&&r.price_check!==true)return false;
       if(industry&&(!usable(r)||r.industry!==industry))return false;
       if(scope.value==="watch"&&!researchWatch.has(r.code)||scope.value==="study"&&!history.has(r.code)&&!r.window||
@@ -360,7 +413,7 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
       const daily=Number.isFinite(adjacent)&&(!h||h.points.at(-1).pct_display!=null)?" · 较前次收盘 "+adjacent.toFixed(2)+"%":"";
       const flags=r.st?" · 通达信风险标记，时点待核":"";
       return `<details class="check"><summary><strong>${esc(r.name)} · ${esc(r.code)}</strong>　收 ${receiptPrice(r.close)}${selectedPool?" · "+esc(r.observed.filter(k=>selectedPool==="hits"?strategyTag(k):k.startsWith(pools[Number(selectedPool)][0]+" · " )).join("、")):""}<br>${esc(r.industry||"行业待核")}　${move}${esc(daily)}${flags}</summary>
-        ${r.observed?`<p>末日满足 · ${esc(r.observed.join("、")||"无已知满足项")}。仅研究分项。</p>`:""}
+        ${r.recap?.length?`<p>复盘 · ${esc(r.recap.join("、"))}</p>`:""}${r.observed?`<p>末日满足 · ${esc(r.observed.join("、")||"无已知满足项")}。仅研究分项。</p>`:""}
         ${candle(r)}${usable(r)?`<p>最高价至收盘回落 ${esc(r.drawdown_pct)}% · 股价分项${r.price_check?"满足":"未达"} · 原报折合 ${receiptMoney(r.amount_display_cny)} 元，精度以万元显示值为限。</p>`:""}<p>开 ${receiptPrice(r.opening)}　高 ${receiptPrice(r.high)}　低 ${receiptPrice(r.low)}　收 ${receiptPrice(r.close)} 元 · ${receiptMoney(r.shares)} 股 · ${receiptMoney(r.wan)} 万元</p>
         <p>${sectorLink(r)}</p><p>行业联动 · ${peerMove(r)}。行业归属时点待核，仅对比同日开收。</p><p>原页 ${r.page??"待核"} · ${esc(r.state)} · ${h?"扶摇相邻收盘变化 "+researchChange(h.points.at(-1)):r.window?"通达信 "+r.window.count+" 日 · 前次收盘 "+esc(r.window.previous)+" 元 · MA20 "+(r.window.ma20==null?"缺证":esc(r.window.ma20)+" 元")+" · 20 日高点回撤 "+(r.window.drawdown==null?"缺证":esc(r.window.drawdown)+"%"):"缺适用前收和多日走势，无法判定趋势或涨跌幅"}。同日名册状态 ${esc(r.roster_status||"待核")} · 独立核价、新闻及公告风险待核。</p>
         ${r.prior_hint?`<p>通达信快照前收 ${esc(r.prior_hint.value)} 元 · 快照缺日期，仅供对照。${r.window&&Number(r.window.previous)!==Number(r.prior_hint.value)?"与前次收盘不同，待核。":""}</p>`:""}
@@ -417,6 +470,14 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
   field.addEventListener("input",()=>{industry=null;resetList()});
   scope.onchange=sort.onchange=resetList;
   if(condition)condition.onchange=resetList;
+  box.querySelectorAll("[data-recap]").forEach(b=>b.onclick=()=>{
+    if(!condition)return;
+    industry=null;field.value="";scope.value="all";selectedPool="";
+    if(factor)factor.value="";
+    condition.value=b.dataset.recap;
+    if(!condition.value)return;
+    resetList();$("receipt-total").scrollIntoView({block:"center"});
+  });
   box.querySelectorAll("[data-linked]").forEach(b=>b.onclick=()=>{
     applyJump({query:b.dataset.linked,industry:b.dataset.linked});
   });

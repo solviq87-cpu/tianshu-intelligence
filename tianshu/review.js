@@ -35,10 +35,11 @@ function frozenMarket(link, names){
   const net=n=>n==null?"待核":esc(moneyShort(n));
   const groups=link.sectors.map(s=>{
     const roles=s.observed_roles.map(r=>stock(r.entity_id)+" · "+
-      (s.conflicts.includes(r.entity_id)?"梯队冲突待核":esc(r.role))).join("　");
+      (s.conflicts.includes(r.entity_id)?"梯队冲突待核":esc(r.role)+" · "+esc(r.basis||"依据待核"))).join("　");
     return `<details class="check"><summary>${esc(s.name)} · ${state(s)}</summary>
       <p>${esc(s.leadership_basis)} · 覆盖 ${s.count} / ${s.size} 只</p>
       <p>同组上涨占比 ${pct(s.breadth_pct)} · 相对市场 ${s.relative_pct==null?"待核":esc(s.relative_pct)+" 个百分点"}</p>
+      <p>封板 ${s.sealed??"待核"} · 量变化 ${pct(s.volume_change_pct)} · 额变化 ${pct(s.amount_change_pct)}</p>
       <p>披露净流 ${net(s.net_cny)} · 较前日变化 ${net(s.flow_change_cny)}</p>
       ${roles?"<p>"+roles+"</p>":""}</details>`;
   }).join("");
@@ -48,6 +49,49 @@ function frozenMarket(link, names){
     ${m.facts.map(s=>"<p>"+esc(s)+"</p>").join("")}
     ${groups?'<details><summary>主线、资金与梯队 · '+link.sectors.length+' 组</summary>'+groups+'</details>':""}
     ${link.focus.length?"<p>次日重点核价候选 · "+link.focus.map(stock).join("、")+"</p><small>仅在核准名册和已有额度内复查，不能据此入选。</small>":""}`;
+}
+function boardReview(r){
+  if(r.state!=="已冻结")return "";
+  const rows=r.rows, m=r.linkage?.market;
+  const group=(label,known,pick)=>{
+    const eligible=rows.map((x,i)=>[x,i]).filter(([x])=>known(x));
+    const selected=eligible.filter(([x])=>pick(x));
+    if(!eligible.length)return `<p>${label} · 缺证</p>`;
+    return `<details class="check"><summary>${label} · ${selected.length} 只 · 可核 ${eligible.length}/${rows.length}</summary>
+      ${selected.map(([t,i])=>`<p><button class="text-link" data-review-stock="${i}">${esc(t.name||t.entity_id)} →</button>
+      ${esc(t.sector||"板块待核")} · ${esc(t.comparison||t.plan||"待核")}
+      ${t.prior_chain!=null?" · 昨 "+t.prior_chain+" 板":""}
+      ${t.close_amount!=null?" · 成交额 "+esc(moneyShort(t.close_amount)):" · 成交额待核"}
+      ${t.board?`<br>首封 ${esc(clock(t.board.first_at))} · 末封 ${esc(clock(t.board.last_at))} · 开板 ${t.board.breaks} 次 · 封单 ${t.board.seal_shares} 股`:""}
+      ${t.limit_state==="收盘涨停"?"<br>涨停原因待核，原判策略和板块关联不能证明消息因果。":""}
+      ${seal(t)?`<button class="text-link" data-review-stock="${i}" data-notice-tab>核对原判公告及后续原文 →</button>`:""}
+      ${t.candidate?"<br>原判依据 "+esc((t.hits||[]).join("、")||"见原判")+" · 竞价确认撮合、盘中复核失效位，风险拦截即暂停。":""}
+      ${t.event_hold||t.risk_stop||t.status==="blocked"?" · 风险拦截或待核":""}</p>`).join("")}</details>`;
+  };
+  const upper=t=>!!t.limit_state, seal=t=>t.limit_state==="收盘涨停";
+  const graded=t=>seal(t)&&t.streak!=null;
+  const path=t=>upper(t)&&t.board&&Number.isInteger(t.board.breaks)&&typeof t.board.sealed==="boolean";
+  const n=m?.sealed!=null&&m?.opened!=null?m.sealed+m.opened:null;
+  const rate=n?(100*m.sealed/n).toFixed(2)+"%":n===0?"当日无触板分母":"待核";
+  return `<section class="panel data-panel"><h2>涨跌停、封板轨迹与梯队</h2>
+    <p>逐股使用当日有效限价 · 收盘封板占触板 ${rate} · 最高 ${m?.height??"待核"} 板</p>
+    <p>触板未封不等于有开板记录。以下晋级为收盘梯队，原战法名单以当时母榜和筛选证据为准。</p>
+    ${(m?.ladder||[]).map(x=>`<p>${x.level} 进 ${x.level+1} · ${x.promoted}/${x.total} · ${esc(x.pct)}%</p>`).join("")||"<p>逐档晋级分母待核</p>"}
+    ${(r.linkage?.cohorts||[]).map(x=>`<p>${esc(x)}</p>`).join("")}
+    ${group("涨停",upper,seal)}
+    ${group("跌停",t=>typeof t.at_lower==="boolean",t=>t.at_lower)}
+    ${group("触板未封",upper,t=>["触板未封","炸板"].includes(t.limit_state))}
+    ${group("炸板未封",path,t=>t.limit_state==="炸板"&&!t.board.sealed&&t.board.breaks>0)}
+    ${group("开板后回封",path,t=>seal(t)&&t.board.breaks>0&&t.board.sealed)}
+    ${["首板","一进二","二进三","四板及以上"].map((name,i)=>group(name,graded,t=>i===3?t.streak>=4:t.streak===i+1)).join("")}
+    ${group("未封板强势",t=>typeof t.unsealed_strong==="boolean",t=>t.unsealed_strong)}
+    ${group("信号撤回或更正",t=>t.intraday_signals?.length,t=>t.intraday_signals.some(s=>/撤回|更正|失效/.test(s.state)))}
+    ${group("风险拦截或暂停",t=>!!t.status,t=>t.risk_stop||t.event_hold||t.status==="blocked")}
+    ${group("强势但原规则未选",t=>t.status==="no_match"&&upper(t),t=>seal(t)||t.unsealed_strong)}
+    ${group("高位断板回看",t=>t.prior_chain!=null&&upper(t),t=>t.prior_chain>=2&&!seal(t))}
+    ${group("原计划复核对象",t=>!!r.next_date&&t.candidate!=null,t=>t.candidate)}
+    <small>仅展示当时冻结的计划。风险、资格、同钟报价与事件须重新确认，拦截或更正后暂停适用。后续开盘及失效记录见逐股复盘。</small>
+    </section>`;
 }
 function renderReview(area,reviews){
   if(!reviews.length){
@@ -116,6 +160,7 @@ function renderReview(area,reviews){
         ${r.next_source?`<small>${esc(r.next_source)} · 源 ${esc(stamp(r.next_source_time))} · 已知 ${esc(stamp(r.next_known_at))}</small>`:""}
         <p class="muted">原计划未使用次日开盘价。后续核实的开盘另列，不推算可成交价。</p>
       </section></div>
+      ${boardReview(r)}
       <section class="panel data-panel"><div class="section-head"><h2>逐股复盘</h2><small>保留当时入选与未入选原因</small></div>
       <p class="muted">按首次核实时点对照之后的行情，涨跌幅不代表成交收益或预测概率。</p>
       ${r.rows.map((t,i)=>`<article class="check">
@@ -152,7 +197,7 @@ function renderReview(area,reviews){
       const [batch,row]=locateSignal(r.mode,item.signal_id);
       if(row&&row.entity_id===item.entity_id&&r.trade_date===batch.trade_date&&r.batch_id===batch.batch_id){
         reviewSelection=key(r);
-        openStock(batch,row,item.event_hold?4:0);
+        openStock(batch,row,item.event_hold||b.hasAttribute("data-notice-tab")?4:0);
       }
     };
   }
