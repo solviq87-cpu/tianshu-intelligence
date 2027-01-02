@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, _in_units, _local_stamp, _price, _reported_number
+from .collection_state import TQ_MORE, TQMethodUnavailable
 from .facts import _check, _scheduled_closure, _text, _utc
 from .session import market_phase, phase_end
 
@@ -254,6 +255,54 @@ def tq_unreported(route):
     # valid for the fixed, display-only get_pricevol contract.
     return (route.get("format") == "tdx-tq-pricevol" and route.get("source") == "tdx-tq"
             and route.get("upstream") == "tdx" and route.get("version") == "TQ模块版本未回报")
+
+
+_DAY = {"tdx-tq-day": "tdx", "akshare-day-em": "eastmoney"}
+_CLOSE = {"sse-close": "sse", "szse-close": "szse", "baostock-day": "baostock", **_DAY}
+
+
+def _tq_request(wire, entities, request_id, day, fields=None):
+    # Only enumerated local read operations. No free-form client commands.
+    _check(isinstance(entities, list) and entities and len(entities) == len(set(entities))
+           and all(re.fullmatch(r"(?:SH:stock:(?:60[0-9]|688)|SZ:stock:(?:00|30)[0-9])[0-9]{3}", e)
+                   for e in entities), "通达信请求须为已核实的沪深 A 股")
+    codes = [e[-6:]+"."+e[:2] for e in entities]
+    if wire == "tdx-tq-more":
+        _check(len(codes) <= 100 and fields and set(fields) <= TQ_MORE.keys(),
+               "通达信扩展字段或数量超过本机可核验范围")
+        return dict(id=request_id, method="get_more_info_batch", params=dict(
+            stock_list=codes, field_list=["HqDate", *fields], return_df=False))
+    if wire == "tdx-tq-day":
+        _check(len(codes) <= 100, "日线单批超过本机可核验范围")
+        return dict(id=request_id, method="get_market_data", params=dict(
+            stock_list=codes, count=1, period="1d", end_time=day.replace("-", ""),
+            dividend_type="none", fill_data=False))
+    _check(wire == "tdx-tq-pricevol", "未核准的通达信本机取数类型")
+    return dict(id=request_id, method="get_pricevol", params=dict(stock_list=codes))
+
+
+def _tq_result(data, expected, route):
+    _check(isinstance(data, dict) and data.get("id") == expected and type(data["id"]) is int,
+           "通达信本机请求与返回不匹配")
+    error = data.get("error")
+    # A JSON-RPC error can arrive over HTTP 200. Only the exact unsupported
+    # method response, with no payload of any kind, can drop this supplement.
+    if (route.get("format") == "tdx-tq-more" and data.keys() - {"jsonrpc"} == {"id", "error"}
+            and data.get("jsonrpc", "2.0") == "2.0" and isinstance(error, dict)
+            and error.keys() - {"data"} == {"code", "message"} and error.get("data") is None
+            and type(error["code"]) is int and error["code"] == -32601 and _text(error["message"])):
+        raise TQMethodUnavailable("通达信未提供可选补数接口")
+    _check(not error and isinstance(data.get("result"), dict), "通达信本机请求与返回不匹配")
+    result = data["result"]
+    if (route.get("format") == "tdx-tq-more" and isinstance(result.get("ErrorId"), str)
+            and result["ErrorId"] not in ("", "0") and result.get("Value") in (None, {})
+            and result.keys() <= {"ErrorId", "ErrorInfo", "ErrorMsg", "Value"}):
+        # This optional operation returned only a client error. A malformed
+        # or contradictory data-bearing response must still fail validation.
+        raise ConnectionRefusedError("通达信未提供本次扩展字段")
+    _check(tq_success(result, route) and result.get("has_more", False) is False,
+           "通达信本机返回失败或仍有分页")
+    return result.get("Value", result)
 
 
 def tq_success(item, route):

@@ -6,6 +6,7 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import struct
 import stat
 from tempfile import NamedTemporaryFile
 
@@ -15,6 +16,7 @@ from .owner import private_uid
 
 
 # Shared wire contracts must not pull the active scheduler into archive readers.
+_RECORD = struct.Struct("<5If2I")
 BASIC = {"akshare-spot-em": "eastmoney", "tdx-tq-pricevol": "tdx"}
 # Zjl is net active buying, not main inflow. fLianB is not the five-close ratio.
 TQ_MORE = {

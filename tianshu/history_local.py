@@ -7,14 +7,12 @@ import json
 import math
 from pathlib import Path
 import re
-import struct
 
-from .collection_state import private_read
+from .collection_state import _RECORD, private_read
 from .facts import _check
 from .history_market import pinned
 from tools.verify_daily import CHINA
 
-_RECORD = struct.Struct("<5If2I")
 _ERRORS = (ValueError, TypeError, KeyError, OSError, IndexError, ArithmeticError, AttributeError)
 
 

@@ -108,7 +108,7 @@ def build(path, target):
 
 def attach_legacy_conditions(market, research, windows):
     """Index the very same historical clauses shown on the detail page, never pool hits."""
-    from .history_local import _RECORD
+    from .collection_state import _RECORD
     from .history_technical import archived_components
     index = {}
     for entry in research.get("rows", []):

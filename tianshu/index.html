@@ -120,6 +120,24 @@
     <button type="button">配置</button><button type="button">编辑</button><button type="button">撤销</button>
     <button type="button">状态</button><button type="button">暂停</button><button type="button">恢复绑定</button>
     <button type="button">更换密钥说明</button>
+    <details id="private-draft" hidden><summary>配置与编辑 · 生成本人终端草稿</summary>
+      <label>拟用发送端 <select id="draft-host"><option value="local">本人电脑</option><option value="remote">其他获准机器</option></select></label>
+      <div id="draft-local">
+        <p>接收人另在本人终端核对。编辑会更换原授权，先核对草稿，再单独撤销。这里不收取密钥。</p>
+        <label>北京到期时间 <input id="draft-end" type="datetime-local"></label>
+        <label>每日许可上限 <input id="draft-limit" type="number" min="1" inputmode="numeric"></label>
+        <label>静默时段，多个用空格分隔 <input id="draft-quiet" placeholder="22:00-08:00" maxlength="140"></label>
+        <fieldset><legend>可选订阅，默认全关</legend>
+          <label><input type="checkbox" value="official">官方重要公告</label>
+          <label><input type="checkbox" value="closing">收盘复盘</label>
+          <label><input type="checkbox" value="plan">次日观察</label>
+          <label><input type="checkbox" value="learning">学习日报</label>
+        </fieldset>
+        <button type="button" id="draft-build">生成草稿</button>
+        <textarea id="draft-text" aria-label="仅供本人终端粘贴" readonly hidden style="width:100%;box-sizing:border-box"></textarea>
+      </div>
+      <p role="status" id="draft-note"></p>
+    </details>
     <p id="channel-guide" role="status">仅限本人电脑终端授权，网页不读取密钥、不发送。</p>
     <h3>数据源与覆盖</h3><div id="source-health"></div>
   </section>

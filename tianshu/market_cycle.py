@@ -4,7 +4,7 @@ from decimal import Decimal
 from statistics import median
 
 from .facts import _check
-from .history_local import _RECORD
+from .collection_state import _RECORD
 from .market import limit_result
 from .market_mood import _stats, describe
 

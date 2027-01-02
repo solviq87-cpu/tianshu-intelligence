@@ -1,5 +1,5 @@
 """Read-only market observations, separate from signal-bound event decisions."""
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -173,8 +173,31 @@ def public_briefs(db, now):
     return result
 
 
+def validate_settings(plan):
+    opts, source = plan["events"], plan["routes"]["daily" if plan.get("observation_only") else "events"]
+    start, end = (time.fromisoformat(opts[k]) for k in ("start_at", "end_at"))
+    official = opts["official_sources"]
+    _check(type(opts.get("market_observation", False)) is bool
+           and opts.keys() - {"market_observation"} == {"start_at", "end_at", "interval_seconds", "official_sources", "start_date"}
+           and start.tzinfo is None and end.tzinfo is None and start < end
+           and type(opts["interval_seconds"]) is int and 0 < opts["interval_seconds"] <= 86400
+           and date.fromisoformat(opts["start_date"]).isoformat() == opts["start_date"]
+           and opts["start_date"] <= parse_timestamp(plan["valid_until"]).astimezone(CHINA).date().isoformat()
+           and {source["source"], source["upstream"]} <= set(plan["sources"])
+           and official in ([], [source["source"]]), "须明确公告时段、增量起日、来源及官方权限")
+
+
+def next_events(plan, now, job):
+    """Return the next Beijing polling instant, honouring the shared retry deadline."""
+    opts = plan["events"]
+    today = now.astimezone(CHINA).date()
+    start, end = (datetime.combine(today, time.fromisoformat(opts[k]), CHINA) for k in ("start_at", "end_at"))
+    earliest = max(start, datetime.combine(date.fromisoformat(opts["start_date"]), start.time(), CHINA))
+    due = max(now, earliest, parse_timestamp(job["next"]) if "next" in job else now)
+    return due if due < end else max(start + timedelta(days=1), due)
+
+
 def validate_observation(plan):
-    from .auto_events import validate_settings
     from . import ths_schedule as schedule
     opts = plan["financial_api"]
     validate_settings(plan)
@@ -187,7 +210,6 @@ def validate_observation(plan):
 
 def scheduled(reader, db):
     """Keep a separate, durable slot. Never displace the official event cursor."""
-    from .auto_events import next_events
     from .facts import _utc
     now = reader.checked_time()
     due = next_events(reader.plan,now,{})
@@ -209,7 +231,6 @@ def scheduled(reader, db):
 def poll(reader, db, at):
     """One expressly approved query per slot. No expansion from holdings or signals."""
     from . import ths_schedule as schedule, ths
-    from .auto_events import next_events
     opts = reader.plan["events"]
     _check(opts.get("market_observation") is True and schedule.native_route(reader.plan, "daily")
            and next_events(reader.plan, at, {}) == at, "市场观察未获时段或路由授权")

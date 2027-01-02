@@ -3,7 +3,7 @@ from hashlib import sha256
 from threading import Lock
 
 from .collection_state import private_read
-from .history_local import _RECORD
+from .collection_state import _RECORD
 from .facts import _check
 
 
