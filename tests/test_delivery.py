@@ -58,14 +58,21 @@ class DeliveryTests(TestCase):
         replace_binding(self.db, spec, APP, USER, self.confirm("bind", target), self.now)
 
     def test_pause_revokes_revision_but_keeps_destination_and_allows_unbind(self):
-        from tianshu.notice_binding import set_paused
+        from tianshu.notice_binding import set_paused, public_binding
         self.bind()
+        safe = public_binding(self.db,self.now)
+        self.assertEqual(set(safe), {"state","valid_until","daily_limit"})
+        self.assertEqual(safe["state"],"bound")
+        from datetime import datetime
+        self.assertEqual(public_binding(self.db,datetime.fromisoformat(safe["valid_until"]))["state"],"expired")
+        self.assertEqual(public_binding(self.db,self.now),safe)
         old = active_binding(self.db, self.now)
         def toggle(pause):
             rev = active_binding(self.db, self.now, include_paused=True)["revision"]
             code = self.confirm("pause" if pause else "resume", rev)
             set_paused(self.db, rev, pause, code, self.now)
         toggle(True)
+        self.assertEqual(public_binding(self.db,self.now)["state"],"paused")
         self.assertIsNone(active_binding(self.db, self.now))
         with self.assertRaises(ValueError):
             self.bind()

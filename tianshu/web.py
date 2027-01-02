@@ -308,6 +308,9 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                     return self.reply(200, mime, (STATIC / name).read_bytes())
                 if path.startswith("/api/") and not self.access(path):
                     return
+                if path == "/api/notice-binding" and not demo:
+                    from .notice_binding import public_binding
+                    return self.send_json(public_binding(db,datetime.now(timezone.utc)))
                 if path == "/api/local-observation" and not demo:
                     from .local_observation import health
                     return self.send_json(health(db))

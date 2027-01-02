@@ -343,7 +343,7 @@ function relayPanel(box,m,home){
   const d=m?.relay_review;
   if(!d||!d.items.length)return;
   const pane=document.createElement("section");
-  pane.className="check";
+  pane.className="check";pane.dataset.cardId="relay-focus";
   const amt=n=>n==null?"待核":(Number(n)/10000).toFixed(1)+" 万元";
   const yes=x=>x==null?"待核":x?"是":"否";
   const ranked=d.items.filter(x=>x.verify);
