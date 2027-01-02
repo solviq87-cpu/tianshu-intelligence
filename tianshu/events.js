@@ -148,10 +148,13 @@ function briefStory(x){
     ${x.earlier.length?`<p>本机首次接收 ${esc(stamp(x.first_seen))}</p>`+x.earlier.map(v=>"<p>前版 · "+esc(v.title)+" · "+briefTime(v)+"</p>").join(""):""}
     ${x.analysis?"<p>同序号公告解读 · "+esc(x.analysis.topics.join("、")||"未提供主题")+" · 实收 "+esc(stamp(x.analysis.received_time))+"。解读不能代替公告原文。</p>":""}
     ${symbol?`<button data-brief-stock="${esc(symbol)}">查看关联证券 ${esc(symbol)} →</button><small> 关联依据为本次单股查询，非涨跌归因。</small>`:""}
-    ${x.topic?"<p>关联依据为标题出现伊朗、波斯湾或霍尔木兹。报道聚类不等于事实互证。</p>":""}</details>`;
+    ${x.prior_topic?"<p>原报道涉及海湾局势，本条为同一记录的后续更正。</p>":x.topic?"<p>关联依据为标题出现伊朗、波斯湾或霍尔木兹。报道聚类不等于事实互证。</p>":""}</details>`;
 }
 function gulfWatch(items){
   if(!items.length)return "";
+  if(items.some(x=>x.correction))return `<div class="check"><b>海湾局势 · 有更正或澄清，暂停板块推断</b>
+    <p>按标题归组，需逐条核对。更正不代表整组报道均已撤回。</p>
+    <details><summary>查看关联报道与时间</summary>${items.map(briefStory).join("")}</details></div>`;
   const sector=(name,why)=>`<button class="text-link" data-brief-sector="${name}">${name} →</button> ${why}`;
   return `<div class="check"><b>海湾局势 · 风险观察 · ${items.length} 条关联报道</b>
     <p>按标题归组，未经独立核实。以下是待验证假设，行业名单来自历史样本，不是受益股或正式信号。</p>
@@ -202,7 +205,7 @@ async function marketBrief(page){
           (!text||[x.title,x.entity_id,x.source].some(s=>s?.toLowerCase().includes(text))));
         const start=reset||briefQuery.start>=hits.length?0:briefQuery.start;
         briefQuery={date:day.value,category:kind.value,text:field.value,start};
-        const gulf=hits.filter(x=>x.topic&&briefDate(x)===(day.value||dates));
+        const gulf=all.filter(x=>x.topic&&briefDate(x)===(day.value||dates));
         $("brief-list").innerHTML="<p>匹配 "+hits.length+" 条 · 另列同主题观察</p>"+gulfWatch(gulf)+hits.slice(start,start+15).map(briefStory).join("");
         $("brief-prev").disabled=!start;$("brief-next").disabled=start+15>=hits.length;
       }

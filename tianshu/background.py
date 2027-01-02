@@ -7,7 +7,7 @@ from .facts import _check, _utc
 from .collection import decode, private_read, runtime, _replace
 
 
-_JOBS = ("session", "close", "events", "study", "observation")
+_JOBS = ("session", "close", "events", "study", "observation", "briefs")
 _CONDITIONS = ("capacity", "closed", "pause", "waiting", "finished")
 _STATES = {"closed", "waiting", "conflict", "timeout", "rate_limit", "unavailable",
            "rejected", "prepared", "observed", "partial", "new", "resume", "complete", "events"}
