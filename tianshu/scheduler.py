@@ -240,6 +240,9 @@ def _cycle(db, plan, clock, required_bytes, current, finished, worker):
     reader = Reader(db, plan, clock, current)
     if worker:
         worker.start(clock())
+    if plan.get("observation_only"):
+        from .local_observation import cycle
+        return cycle(db, reader)
     events = {}
     if "events" in plan:
         events["events"] = _execute(reader, "events", lambda: collect_events(reader, db, required_bytes))
@@ -329,6 +332,7 @@ def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, rep
 
     try:
         validate(plan)
+        _check(not plan.get("observation_only") or notice_auto is None, "观察模式不允许派发")
         _close_at(plan)
         end = parse_timestamp(plan["valid_until"])
         start = parse_timestamp(plan["valid_from"])
@@ -376,7 +380,9 @@ def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, rep
                     continue
                 midnight = datetime.combine(today + timedelta(days=1), time(), CHINA)
                 due = datetime.combine(today, _close_at(plan), CHINA)
-                if "session" in result:
+                if "observation" in result:
+                    wake = parse_timestamp(result["observation"]["next"])
+                elif "session" in result:
                     wake = parse_timestamp(result["session"]["next"])
                 elif result.get("state") == "pause":
                     wake = next_tick(plan["intraday"], now, {})

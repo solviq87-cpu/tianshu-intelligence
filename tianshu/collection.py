@@ -105,7 +105,10 @@ def validate(plan):
     flags = {"automated_collection", "local_analysis_and_archive", "no_added_cost"}
     keys = flags | {"evidence_ref", "batch_id", "valid_from", "valid_until", "sources",
                     "timeout_ms", "max_bytes", "routes", "daily_at", "retry_seconds"}
-    if "daily" not in plan["routes"] and "intraday" in plan:
+    if "observation_only" in plan:
+        keys.remove("daily_at")
+        keys.add("observation_only")
+    elif "daily" not in plan["routes"] and "intraday" in plan:
         keys.remove("daily_at")
     if "closing_at" in plan:
         _check("daily" in plan["routes"], "收盘封板须有日线来源及单独许可")
@@ -120,6 +123,18 @@ def validate(plan):
     _check(isinstance(sources, list) and sources and all(_text(s) and not _simulated_source(s)
            for s in sources) and len(set(sources)) == len(sources), "许可缺少明确的实际来源及上游")
     routes = plan["routes"]
+    if "observation_only" in plan:
+        _check(plan.keys() == keys and plan["observation_only"] is True
+               and routes.keys() == {"primary", "breadth_hint"}
+               and routes["primary"]["format"] == "tdx-tq-pricevol"
+               and routes["primary"]["daily_limit"] <= 1000
+               and routes["primary"]["min_interval_ms"] >= 15000
+               and routes["breadth_hint"]["format"] == HINTS["breadth_hint"]
+               and routes["breadth_hint"]["url"] == "https://api.ashareapi.com/v1/changedist"
+               and 1000 <= plan["timeout_ms"] <= 5000, "仅限本机基础价量与低频分布隔离观察")
+        for route in routes.values():
+            _endpoint(route, set(sources))
+        return
     required = {"context"}
     if "daily_at" in keys:
         required.update({"daily", "reference"})
@@ -504,6 +519,8 @@ class Reader:
             else:
                 # Preserve the source cutoffs, per-leg first receipt and quota
                 # audit alongside that day's immutable response bodies.
+                if plan.get("observation_only") and saved["config"] == self.state["config"]:
+                    self.state["observations"] = saved.get("observations", {})
                 if "event_cursor" in saved:
                     self.state["event_cursor"] = saved["event_cursor"]
                 # Midnight resets the daily quota, never a minimum request interval.

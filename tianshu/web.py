@@ -308,6 +308,9 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                     return self.reply(200, mime, (STATIC / name).read_bytes())
                 if path.startswith("/api/") and not self.access(path):
                     return
+                if path == "/api/local-observation" and not demo:
+                    from .local_observation import health
+                    return self.send_json(health(db))
                 if path == "/api/operations" and urlsplit(self.path).query == "view=schedule":
                     return self.send_json(refresh_status(db, datetime.now(timezone.utc), demo))
                 if path == "/api/operations":
