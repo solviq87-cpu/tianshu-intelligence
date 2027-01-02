@@ -102,8 +102,8 @@ const pages={
   shadows:["候选与审批","/api/shadows",renderShadows],
 };
 let workspaceRequest, workspaceTimer, historyRequest;
-const fullPages=new Set(["history","lookup","events","tracking","outbox","review","learning"]);
-const needsHistory=()=>!!priorPage||fullPages.has(section);
+const fullPages=new Set(["history","lookup","events","tracking","outbox","learning"]);
+const needsHistory=()=>!!priorPage&&priorPage.section!=="review"||fullPages.has(section);
 function navigate(key,prior=null){
   if(!Object.hasOwn(pages,key))return;
   if(section==="research"&&key!=="research")studyPosition={};
@@ -146,7 +146,8 @@ async function workspacePage(url,display,refresh=false,saved=null){
       studyPosition={...studyPosition,batch:data.batch,entity:data.rows[0].entity,window:0,query:""};
     }else if(url==="/api/history-research")data=await readHistorySample();
     else{
-      const res=await apiFetch(url,{signal:request.signal,cache:"no-store"});
+      const target=url==="/api/reviews"?url+"?batch="+encodeURIComponent(reviewSelection||"null"):url;
+      const res=await apiFetch(target,{signal:request.signal,cache:"no-store"});
       if(!res.ok)throw Error();
       data=await res.json();
     }
@@ -408,7 +409,7 @@ function followArchive(heads,resume=null){
     workspacePage("/api/tracking",renderTracking,true);
   accessState.heads=heads;
 }
-async function load(keepSelection=false,reference=null,expandHistory=false,heads=null){
+async function load(keepSelection=false,reference=null,expandHistory=false,heads=null,reviewLink=null){
   const atSection=section;
   const request=new AbortController();
   loadRequest?.abort();
@@ -447,7 +448,11 @@ async function load(keepSelection=false,reference=null,expandHistory=false,heads
     if(keepSelection && next){
       selected=next.rows.find(r=>selected && r.signal_id===selected.signal_id);
     }else{priorPage=null;reset();}
-    render(saved);
+    if(reviewLink&&section==="review"&&reviewLink.button.isConnected&&run?.batch_ref===reference){
+      const item=run.rows.find(t=>t.signal_id===reviewLink.signal&&t.entity_id===reviewLink.entity);
+      if(item)openStock(run,item,reviewLink.tab);
+      else $("review-count").textContent="未定位到同批原判，请核对留档。";
+    }else render(saved);
     if(reading&&selected?.signal_id===reading.signal_id&&selected.snapshot_id===reading.snapshot_id)
       $("later-quotes").open=true;
     if(section==="lookup")$("query")?.focus({preventScroll:true});

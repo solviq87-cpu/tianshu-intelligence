@@ -27,3 +27,22 @@ for (const observed_hit of [true, false, null]) {
   assert.ok(!blocked.includes("命中"));
 }
 console.log("Review evidence rendering checks passed");
+
+assert.equal(context.reviewBreadth({up:1,down:0,flat:2}),"上涨 1 · 下跌 0 · 平盘 2");
+assert.equal(context.reviewBreadth({summary:{up:0}}),"上涨 0 · 下跌 待核 · 平盘 待核");
+context.code=r=>r.entity_id;
+const rows=Array.from({length:5571},(_,i)=>({entity_id:"SZ:stock:"+i,name:"样本"+i,status:"no_match",
+  limit_state:"触板未封",at_lower:false}));
+rows[42]={...rows[42],limit_state:"炸板",board:{sealed:false,breaks:1}};
+const groups=new Map();
+const htmlGroups=context.boardReview({state:"已冻结",rows},groups);
+assert(!htmlGroups.includes("data-review-stock"));
+assert.deepEqual(Array.from(groups.get("炸板未封")),[42]);
+assert.equal(groups.get("触板未封").length,5571);
+const view={query:"",page:185,filter:"触板未封"};
+assert.equal(context.reviewSlice(rows,view,groups).items.length,21);
+view.query="样本5570";
+assert.equal(context.reviewSlice(rows,view,groups).items[0],5570);
+assert.equal(view.page,0);
+view.query="";view.filter="涨停";
+assert.equal(context.reviewSlice(rows,view,groups).total,0);

@@ -15,7 +15,7 @@ from .events import apply_events, public_events
 from .tracking import public_tracking
 from .notice_binding import notice_revision
 from .outbox import apply_delivery, public_outbox
-from .review import apply_linkage, public_reviews
+from .review import apply_linkage, public_reviews, review_window
 from .study import public_studies
 from .shadow import public_shadows
 from .charts import PERIODS
@@ -335,6 +335,20 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                         return self.send_json(detail(windows[query["code"][0]], historical_market, research))
                     return self.send_json(None if demo else research)
                 if path == "/api/reviews":
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if query.keys() == {"batch"} and len(query["batch"]) == 1:
+                        selection = json.loads(query["batch"][0])
+                        if selection is not None and not (isinstance(selection, list) and len(selection) == 3
+                                                          and all(isinstance(v, str) for v in selection)):
+                            return self.reply(400, "text/plain", b"Invalid review selection")
+                        results = review_window(db, datetime.now(timezone.utc), demo, selection)
+                        for result in results:
+                            if "rows" in result:
+                                result["batch_ref"] = _batch_ref(result["mode"], result["trade_date"],
+                                                                 result["batch_id"], result["as_of"])
+                        return self.send_json(results)
+                    if query:
+                        return self.reply(400, "text/plain", b"Invalid review query")
                     return self.send_json(public_reviews(db, datetime.now(timezone.utc), demo))
                 if path == "/api/outbox":
                     return self.send_json(public_outbox(db, datetime.now(timezone.utc), demo))

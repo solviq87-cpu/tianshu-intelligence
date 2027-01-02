@@ -49,6 +49,11 @@ def daily_bar(payload, price, amount, native):
         # between auction and after-hours turnover.
         check_exact_amount((o, h, low, c), volume, amount)
     bar = {key: str(payload[key]) for key in ("open", "high", "low", "close", "volume")}
+    if "no_price_limit" in payload:
+        if payload["no_price_limit"] is not True or any(
+                k in payload or native.get(k) is not None for k in ("upper_limit", "lower_limit", "limit_pct")):
+            raise ValueError("无限价须有明确声明且不得与限价并存")
+        bar["no_price_limit"] = True
     for key in ("upper_limit", "lower_limit", "total_cap_cny", "float_cap_cny", "limit_pct"):
         if key in payload:
             bar[key] = str(_positive(payload[key]))

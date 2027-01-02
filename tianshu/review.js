@@ -1,5 +1,53 @@
 "use strict";
 let reviewSelection;
+const reviewKey=r=>JSON.stringify([r.trade_date,r.mode,r.batch_id]);
+let reviewView={};
+function restoreReviewPage(){
+  const k="ts-close-view";
+  try{
+    const raw=sessionStorage.getItem(k);
+    sessionStorage.removeItem(k);
+    if(raw&&performance.getEntriesByType("navigation")[0]?.type==="reload"){
+      const v=JSON.parse(raw);
+      if(v.until&&v.until===accessState.expires_at&&Date.now()-v.at>=0&&Date.now()-v.at<60000&&
+        typeof v.query==="string"&&Number.isSafeInteger(v.page)&&v.page>=0&&typeof v.key==="string"&&
+        Array.isArray(JSON.parse(v.key))&&JSON.parse(v.key).length===3&&JSON.parse(v.key).every(x=>typeof x==="string")){
+        reviewSelection=v.key;reviewView=v;section="review";
+      }
+    }
+  }catch{}
+  window.addEventListener("pagehide",()=>{
+    try{
+      sessionStorage.removeItem(k);
+      if(!exiting&&section==="review"&&accessState?.state==="paired"&&$("review-search")){
+        sessionStorage.setItem(k,JSON.stringify({...reviewView,until:accessState.expires_at,at:Date.now(),y:window.scrollY}));
+      }
+    }catch{}
+  });
+}
+function reviewBreadth(m){
+  const s=m?.summary??m;
+  return ["up","down","flat"].map((k,i)=>["上涨","下跌","平盘"][i]+" "+
+    (Number.isSafeInteger(s?.[k])&&s[k]>=0?s[k]:"待核")).join(" · ");
+}
+function reviewNews(t){
+  const events=t.related_events||[];
+  if(!events.length)return t.limit_state==="收盘涨停"?"<p>涨停原因待核 · 无关联原文记录，不能排除催化。</p>":"";
+  return '<details><summary>关联消息 '+events.length+' 条 · 因果待核</summary>'+
+    events.map(e=>"<p>"+esc(e.disclosure)+" · "+esc(e.available)+" · 实际入档 "+esc(stamp(e.imported_at))+"</p>"+newsCard(e)).join("")+"</details>";
+}
+function reviewSlice(rows,view,groups){
+  const query=view.query.trim().toUpperCase(), indices=groups.get(view.filter);
+  const hits=[];
+  for(let n=0;n<(indices?.length??rows.length);n++){
+    const i=indices?indices[n]:n,t=rows[i];
+    if(!query||[t.name,t.entity_id,t.sector,code(t)].some(x=>x&&x.toUpperCase().includes(query)))hits.push(i);
+  }
+  const pages=Math.ceil(hits.length/30);
+  view.page=Math.min(view.page,Math.max(0,pages-1));
+  return {total:hits.length,pages,items:hits.slice(view.page*30,view.page*30+30)};
+}
+
 function reviewRiskEvidence(risk){
   return risk.map(([name,state,reason])=>`<p>${esc(name)} · ${
     state==="block"?"拦截":state==="clear"?"通过":"资料不足"} · ${esc(reason)}</p>`).join("");
@@ -50,23 +98,16 @@ function frozenMarket(link, names){
     ${groups?'<details><summary>主线、资金与梯队 · '+link.sectors.length+' 组</summary>'+groups+'</details>':""}
     ${link.focus.length?"<p>次日重点核价候选 · "+link.focus.map(stock).join("、")+"</p><small>仅在核准名册和已有额度内复查，不能据此入选。</small>":""}`;
 }
-function boardReview(r){
+function boardReview(r,groups=new Map()){
   if(r.state!=="已冻结")return "";
   const rows=r.rows, m=r.linkage?.market;
   const group=(label,known,pick)=>{
-    const eligible=rows.map((x,i)=>[x,i]).filter(([x])=>known(x));
-    const selected=eligible.filter(([x])=>pick(x));
-    if(!eligible.length)return `<p>${label} · 缺证</p>`;
-    return `<details class="check"><summary>${label} · ${selected.length} 只 · 可核 ${eligible.length}/${rows.length}</summary>
-      ${selected.map(([t,i])=>`<p><button class="text-link" data-review-stock="${i}">${esc(t.name||t.entity_id)} →</button>
-      ${esc(t.sector||"板块待核")} · ${esc(t.comparison||t.plan||"待核")}
-      ${t.prior_chain!=null?" · 昨 "+t.prior_chain+" 板":""}
-      ${t.close_amount!=null?" · 成交额 "+esc(moneyShort(t.close_amount)):" · 成交额待核"}
-      ${t.board?`<br>首封 ${esc(clock(t.board.first_at))} · 末封 ${esc(clock(t.board.last_at))} · 开板 ${t.board.breaks} 次 · 封单 ${t.board.seal_shares} 股`:""}
-      ${t.limit_state==="收盘涨停"?"<br>涨停原因待核，原判策略和板块关联不能证明消息因果。":""}
-      ${seal(t)?`<button class="text-link" data-review-stock="${i}" data-notice-tab>核对原判公告及后续原文 →</button>`:""}
-      ${t.candidate?"<br>原判依据 "+esc((t.hits||[]).join("、")||"见原判")+" · 竞价确认撮合、盘中复核失效位，风险拦截即暂停。":""}
-      ${t.event_hold||t.risk_stop||t.status==="blocked"?" · 风险拦截或待核":""}</p>`).join("")}</details>`;
+    let count=0;
+    const selected=[];
+    rows.forEach((t,i)=>{if(known(t)){count++;if(pick(t))selected.push(i);}});
+    if(!count)return `<p>${label} · 缺少可核样本</p>`;
+    groups.set(label,selected);
+    return `<button data-review-group="${esc(label)}">${label} · ${selected.length} 只 · 可核 ${count}/${rows.length}</button> `;
   };
   const upper=t=>!!t.limit_state, seal=t=>t.limit_state==="收盘涨停";
   const graded=t=>seal(t)&&t.streak!=null;
@@ -79,6 +120,11 @@ function boardReview(r){
     ${(m?.ladder||[]).map(x=>`<p>${x.level} 进 ${x.level+1} · ${x.promoted}/${x.total} · ${esc(x.pct)}%</p>`).join("")||"<p>逐档晋级分母待核</p>"}
     ${(r.linkage?.cohorts||[]).map(x=>`<p>${esc(x)}</p>`).join("")}
     ${group("涨停",upper,seal)}
+    ${group("有据无限价",t=>t.no_price_limit===true||upper(t),t=>t.no_price_limit===true)}
+    ${group("限价或日线待核",()=>true,t=>!t.no_price_limit&&(!upper(t)||typeof t.at_lower!=="boolean"))}
+    ${group("原判入选",t=>!!t.status,t=>t.status==="eligible")}
+    ${group("原判观察",t=>!!t.status,t=>t.status==="observe")}
+    ${group("原规则未选",t=>!!t.status,t=>t.status==="no_match")}
     ${group("跌停",t=>typeof t.at_lower==="boolean",t=>t.at_lower)}
     ${group("触板未封",upper,t=>["触板未封","炸板"].includes(t.limit_state))}
     ${group("炸板未封",path,t=>t.limit_state==="炸板"&&!t.board.sealed&&t.board.breaks>0)}
@@ -95,20 +141,23 @@ function boardReview(r){
 }
 function renderReview(area,reviews){
   if(!reviews.length){
+    reviewView={};
     $("caption").textContent="尚无正式收盘复盘。历史复算与原判留档分开显示。";
-    area.replaceChildren();
+    area.innerHTML='<section class="panel data-panel"><h2>正式收盘复盘未运行或无可见留档</h2><p>尚无可核批次，不能判为零命中。下方如有历史观察，仅供复算。</p></section>';
     return;
   }
   $("caption").textContent="按收盘时点冻结 · 后续变化单列 · 计划仅供复核";
-  const key=r=>JSON.stringify([r.trade_date,r.mode,r.batch_id]);
+  const key=reviewKey;
+  const omitted=reviewSelection&&!reviews.some(r=>key(r)===reviewSelection);
+  if(omitted)$("caption").textContent="所选批次已不可见，当前显示最近可见留档。";
   let index=reviews.findIndex(r=>key(r)===reviewSelection);
-  if(index<0){index=0;reviewSelection=undefined;}
+  if(index<0){index=reviews.findIndex(r=>!r.catalog_only);reviewSelection=undefined;}
   const days=[...new Set(reviews.map(r=>r.trade_date))];
   area.innerHTML=`<section class="panel data-panel review-picker">
     <label>交易日<select id="review-date" aria-label="复盘交易日"></select></label>
     <label>收盘记录<select id="review-run" aria-label="复盘批次"></select></label>
     <span class="muted" id="freeze-state"></span></section><div id="review-content"></div>`;
-  $("review-date").replaceChildren(...days.map(day=>new Option(day,day)));
+  $("review-date").replaceChildren(...days.map(day=>new Option(day+(day===days[0]?" · 最近留档":""),day)));
   $("review-date").value=reviews[index].trade_date;
   function pick(){
     const options=[];
@@ -122,6 +171,8 @@ function renderReview(area,reviews){
   function draw(){
     index=Number($("review-run").value);
     const r=reviews[index], c=r.coverage, m=r.market;
+    if(r.catalog_only){reviewSelection=key(r);workspacePage("/api/reviews",renderReview);return;}
+    const groups=new Map();
     const readOnly=r.mode!=="daily"||r.expired;
     $("mode").textContent=mode(r);
     $("freeze-state").textContent=r.state+(r.captured_at?" · 记录于 "+stamp(r.captured_at):"");
@@ -140,16 +191,16 @@ function renderReview(area,reviews){
     <div class="personal-grid review-summary">
       <section class="panel data-panel"><div class="section-head"><h2>收盘环境</h2>
         <small>原规则 ${esc(r.version||"版本未记录")}</small></div>
-        ${m?`<p>本批上涨 ${m.up} · 下跌 ${m.down} · 平盘 ${m.flat}</p>
-        <p>市场情绪 ${r.sentiment===null?"缺证":esc(r.sentiment)+" 分"} · ${r.breadth?"全市场合格覆盖 "+r.breadth.qualified_observed+" / "+r.breadth.universe_size:"未提供全市场分母"}</p>
+        ${m?`<p>本批${reviewBreadth(m)}</p>
+        <p>市场情绪 ${r.sentiment==null?"缺证":esc(r.sentiment)+" 分"} · ${r.breadth?"全市场合格覆盖 "+r.breadth.qualified_observed+" / "+r.breadth.universe_size:"未提供全市场分母"}</p>
         ${regimeFacts(r.regime)}
         ${frozenMarket(r.linkage,stockNames)}
         ${reviewComparisons(c)}
         ${r.indexes.map(i=>`<p>${esc(i.name)}　${esc(i.pct)}%</p>`).join("")}
-        <details><summary>板块表现 · ${m.sectors.length} 个</summary>
-        ${m.sectors.map(s=>`<p>${esc(s.name)} · 本批等权 ${esc(s.mean_pct)}% · ${s.count} / ${s.size??"分母未知"}</p>`).join("")}</details>`:"无原始盘面复盘"}
+        <details><summary>板块表现 · ${(m.sectors||[]).length} 个</summary>
+        ${(m.sectors||[]).map(s=>`<p>${esc(s.name)} · 本批等权 ${esc(s.mean_pct)}% · ${s.count} / ${s.size??"分母未知"}</p>`).join("")}</details>`:"无原始盘面复盘"}
         <p class="muted">${r.session_at?"盘中批次 "+esc(clock(r.session_at))+" · 回包失败 "+r.session_failures+" 条":"无同批盘中证据"}</p>
-        ${r.ladder.length?r.ladder.map(l=>`<p>已核 ${l.streak} 板　${esc(l.members.map(id=>stockNames.get(id)).join("、"))}</p>`).join(""):"<p>未取得收盘封板梯队证据</p>"}
+        ${r.ladder.length?r.ladder.map(l=>`<p>已核 ${l.streak} 板　${l.members.length+" 只"}</p>`).join(""):"<p>未取得收盘封板梯队证据</p>"}
       </section>
       <section class="panel data-panel"><div class="section-head"><h2>次日复核</h2>
         <small>${readOnly?"只读留档":"原计划"}</small></div>
@@ -160,13 +211,32 @@ function renderReview(area,reviews){
         ${r.next_source?`<small>${esc(r.next_source)} · 源 ${esc(stamp(r.next_source_time))} · 已知 ${esc(stamp(r.next_known_at))}</small>`:""}
         <p class="muted">原计划未使用次日开盘价。后续核实的开盘另列，不推算可成交价。</p>
       </section></div>
-      ${boardReview(r)}
+      ${boardReview(r,groups)}
       <section class="panel data-panel"><div class="section-head"><h2>逐股复盘</h2><small>保留当时入选与未入选原因</small></div>
       <p class="muted">按首次核实时点对照之后的行情，涨跌幅不代表成交收益或预测概率。</p>
-      ${r.rows.map((t,i)=>`<article class="check">
+      <label>名称、代码或板块 <input type="search" id="review-search" maxlength="80"></label>
+      <label>复盘范围 <select id="review-filter"></select></label>
+      <p id="review-count" role="status"></p><button id="review-prev">上一页</button> <button id="review-next">下一页</button>
+      <div id="review-rows"></div></section>`;
+    const search=$("review-search"),filter=$("review-filter");
+    if(reviewView.key!==key(r))reviewView={key:key(r),query:"",filter:"",page:0};
+    const view=reviewView;
+    filter.replaceChildren(new Option("全部股票",""),...[...groups].map(([name,ids])=>new Option(name+" · "+ids.length,name)));
+    if(!groups.has(view.filter))view.filter="";
+    filter.value=view.filter;search.value=view.query;
+    function refresh(){
+      const {total,pages,items}=reviewSlice(r.rows,view,groups);
+      $("review-count").textContent=total?"匹配 "+total+" 只 · 第 "+(view.page+1)+" / "+pages+" 页":
+        view.query?"当前范围没有匹配股票":!r.rows.length?"本批无逐股留档":"可核样本中零命中";
+      $("review-prev").disabled=!view.page;$("review-next").disabled=view.page+1>=pages;
+      $("review-rows").innerHTML=items.map(i=>{const t=r.rows[i];return `<article class="check">
         <div class="section-head"><button class="text-link" data-review-stock="${i}">${esc(t.name||code(t))}　${esc(code(t))} →</button>
           <span>原判 ${t.price?price(t.price)+" 元":"价缺失"}　${badge(t.status)}</span></div>
-        <p>${esc(t.reasons.join(" · "))}</p>
+        <p>${esc(t.sector||"板块待核")} · ${esc(t.reasons.join(" · "))}</p>
+        <p>${t.no_price_limit?"当日有据无限价":t.at_lower===true?"收盘跌停":t.at_lower===false?"未收跌停":"跌停价待核"}${t.prior_chain!=null?" · 昨 "+t.prior_chain+" 板":""}
+        · 成交额 ${t.close_amount!=null?esc(moneyShort(t.close_amount)):"待核"}</p>
+        ${reviewNews(t)}
+        ${t.limit_state==="收盘涨停"?`<button class="text-link" data-review-stock="${i}" data-notice-tab>核对原判公告及后续原文 →</button>`:""}
         ${t.sector_warnings?.length?"<p>板块联动风险 · "+esc(t.sector_warnings.join(" · "))+"</p>":""}
         ${t.risk_stop?`<p class="warning">${esc(t.risk_stop.reasons.join(" · "))} · 已知于 ${esc(stamp(t.risk_stop.known_at))}，收盘仍未解除。</p>`:""}
         ${t.limit_state?`<p>${esc(t.limit_state)}${t.unsealed_strong?" · 未涨停强势股":""}${t.comparison?" · "+esc(t.comparison):""}</p>`:""}
@@ -189,16 +259,36 @@ function renderReview(area,reviews){
           ${t.research.length?"<p>独立研究 · "+esc([...new Set(t.research)].join("、"))+"</p>":""}
           ${reviewPendingResearch(t)}
           ${reviewRiskEvidence(t.risk)}
-        </details></article>`).join("")}</section>`;
+        </details></article>`}).join("");
+    }
+    search.oninput=()=>{view.query=search.value;view.page=0;refresh();};
+    filter.onchange=()=>{view.filter=filter.value;view.page=0;refresh();};
+    $("review-prev").onclick=()=>{view.page--;refresh();};
+    $("review-next").onclick=()=>{view.page++;refresh();};
+    refresh();
+    if(Number.isFinite(view.y)){window.scrollTo(0,view.y);delete view.y;}
     $("review-content").onclick=e=>{
+      const group=e.target.closest("[data-review-group]");
+      if(group){
+        search.value=view.query="";filter.value=group.dataset.reviewGroup;filter.onchange();
+        search.scrollIntoView({block:"center"});return;
+      }
       const b=e.target.closest("[data-review-stock]");
       if(!b)return;
       const item=r.rows[Number(b.dataset.reviewStock)];
-      const [batch,row]=locateSignal(r.mode,item.signal_id);
+      const batch=runs.find(v=>!v.catalog_only&&v.mode===r.mode&&v.trade_date===r.trade_date&&v.batch_id===r.batch_id);
+      const row=batch?.rows.find(v=>v.signal_id===item.signal_id);
+      if(!batch&&r.batch_ref&&runs.some(v=>v.batch_ref===r.batch_ref)){
+        reviewSelection=key(r);
+        $("review-count").textContent="正在读取所选原判…";
+        load(false,r.batch_ref,false,null,{button:b,entity:item.entity_id,signal:item.signal_id,
+          tab:item.event_hold||b.hasAttribute("data-notice-tab")?4:0});
+        return;
+      }
       if(row&&row.entity_id===item.entity_id&&r.trade_date===batch.trade_date&&r.batch_id===batch.batch_id){
         reviewSelection=key(r);
         openStock(batch,row,item.event_hold||b.hasAttribute("data-notice-tab")?4:0);
-      }
+      }else $("review-count").textContent="未定位到同批原判，请刷新留档后复核。";
     };
   }
   // Only an explicit date, batch or original-record link pins the review.

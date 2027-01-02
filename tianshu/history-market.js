@@ -2,6 +2,7 @@
 let deskJump,receiptReturn,receiptData, savingWatch=Promise.resolve();
 // One-shot tab-local filter state. Never cache quotes, messages or credentials.
 function restoreReceiptPage(){
+  restoreReviewPage();
   const key="ts-receipt-view";
   try{
     const text=sessionStorage.getItem(key);
