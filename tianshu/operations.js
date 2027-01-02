@@ -280,9 +280,19 @@ async function sourceHealth(){
     return res.json();
   }
   if(!receiptData)receiptData=read("/api/history-market",null).catch(e=>{receiptData=null;throw e});
-  const [market,tape,schedule,news]=await Promise.allSettled([receiptData,read("/api/session"),read("/api/operations?view=schedule"),read("/api/market-news")]);
+  const [market,tape,schedule,news,obs]=await Promise.allSettled([receiptData,read("/api/session"),read("/api/operations?view=schedule"),read("/api/market-news"),read("/api/local-observation")]);
   if(request.signal.aborted||exiting||accessState?.state!=="paired")return;
   const lines=healthLines(market.value,tape.status==="rejected"?{unavailable:"本机盘中回执读取故障"}:tape.value,schedule.value,Date.now());
+  if(obs.value?.primary){
+    lines.unshift("私有观察配置 · 不代表进程已启动，运行状态见调度。无同等时效备用，不切入正式信号。");
+    for(const [key,label] of [["primary","通达信 · 本机重点价量（无逐股源时）"],["breadth_hint","AShareAPI · 低频涨跌分布"]]){
+      const x=obs.value[key];
+      lines.push(label+" · "+(x.status||"未收到观察回执")+(x.attempt?" · 尝试 "+stamp(x.attempt):"")+
+        (x.received?" · 最近校验 "+stamp(x.received)+" · "+x.count+" 条 · 请求耗时 "+x.elapsed_ms+" 毫秒":"")+
+        " · "+(x.day||"本机每日")+" 请求预算 "+x.used+"/"+x.limit+"，供应商余额未知");
+    }
+    lines.push("扶摇、TickFlow · 持续免费额度或许可待核，自动观察停用。无有效核价时暂停正式判断。");
+  }
   lines.push(...localSupply(market.value,news.value));
   box.replaceChildren(...lines.map(line=>{const p=document.createElement("p");p.textContent=line;return p;}));
 }

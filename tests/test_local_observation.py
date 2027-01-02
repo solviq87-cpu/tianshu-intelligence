@@ -1,0 +1,69 @@
+from datetime import datetime
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from tianshu.collection import Reader, CHINA, validate
+from tianshu.local_observation import cycle, health
+
+
+def profile():
+    plan=dict(observation_only=True,automated_collection=True,local_analysis_and_archive=True,no_added_cost=True,
+ evidence_ref="仅测试",
+ batch_id="personal-local-observation",valid_from="2027-01-02T00:00:00+08:00",valid_until="2028-01-01T00:00:00+08:00",
+ sources=["tdx-tq","tdx","AShareAPI","ashareapi"],timeout_ms=3000,max_bytes=1048576,retry_seconds=60,
+ routes=dict(primary=dict(url="http://127.0.0.1:17709/",source="tdx-tq",upstream="tdx",format="tdx-tq-pricevol",version="TQ模块版本未回报",valid_seconds=15,daily_limit=1000,min_interval_ms=15000),
+ breadth_hint=dict(format="ashareapi-changedist",url="https://api.ashareapi.com/v1/changedist",source="AShareAPI",upstream="ashareapi",daily_limit=12,min_interval_ms=31000)))
+    return plan
+
+
+class ObservationTests(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name)/"test.db"
+        self.plan = profile()
+        config = self.db.parent/"collection.json"
+        config.write_text(json.dumps(self.plan))
+        config.chmod(0o600)
+        for target, value in (("tianshu.local_observation.scope", ["SZ:stock:000001"]),
+                              ("tianshu.collection._download", b"{}")):
+            obj = patch(target, return_value=value)
+            self.fetch = obj.start()
+            self.addCleanup(obj.stop)
+
+    def tick(self, day, hour, minute, second=0):
+        now = datetime(2027,1,day,hour,minute,second,tzinfo=CHINA)
+        return cycle(self.db, Reader(self.db,self.plan,lambda:now))["observation"]["state"]
+
+    def test_closed_and_lunch(self):
+        self.assertEqual(self.tick(2,10,0),"closed")
+        self.assertEqual(self.tick(4,12,0),"waiting")
+        self.tick(4,15,0)
+        self.fetch.assert_not_called()
+
+    def test_restart_and_rollover(self):
+        self.fetch.return_value = json.dumps(dict(id=1,result=dict(Value={
+            "000001.SZ":dict(Now=10,LastClose=10,Volume=2)}))).encode()
+        self.assertEqual(self.tick(4,9,25),"observed")
+        self.tick(4,9,26)
+        self.assertEqual(self.fetch.call_count,1)
+        self.fetch.side_effect = TimeoutError()
+        self.tick(4,9,30)
+        result = health(self.db)
+        self.assertEqual(result["primary"]["count"],1)
+        self.assertEqual(result["primary"]["status"],"超时")
+        self.assertEqual(result["breadth_hint"]["used"],1)
+        self.tick(5,9,25)
+        self.assertEqual(health(self.db)["primary"]["used"],1)
+        self.assertTrue(list((self.db.parent/"runtime").glob("*.collection.2027-01-04")))
+
+    def test_invalid_fields_and_no_signal_upgrade(self):
+        self.tick(4,10,10)
+        self.assertIsNone(health(self.db)["primary"]["received"])
+        with self.assertRaises(ValueError):
+            validate(dict(self.plan, intraday={}))
+        with self.assertRaises(ValueError):
+            validate(dict(self.plan,observation_only=False))
