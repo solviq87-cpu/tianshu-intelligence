@@ -177,10 +177,11 @@ function paintDeskTape(node,tape){
     conflict:"证据冲突",waiting:"等待排期",rejected:"核验未通过",running:"调度运行中"};
   const job=s?.jobs?.session?.state;
   const plan=tape?.refresh;
-  const state=[closed?"休市":"",s?status[s.state]:"未见调度",status[s?.condition],status[job],
+  const state=[closed?"休市":tape?.mode==="intraday"?tape.phase:"交易阶段待核",tape?.unavailable,tape?.awaitingRefresh?"已过期":"",s?status[s.state]:"未见调度",status[s?.condition],status[job],
     ...new Set(plan?.backoff?.map(e=>status[e.reason]||"退避暂停"))].filter(Boolean);
   const active=!closed&&s?.state==="running"&&!s.condition&&["observed","partial"].includes(job)&&
-    tape?.mode==="intraday"&&tape.time_proof?.valid&&!tape.awaitingRefresh;
+    tape?.mode==="intraday"&&tape.time_proof?.valid&&!tape.awaitingRefresh&&!plan?.backoff?.length&&
+    Number.isFinite(Date.parse(tape.checked_at))&&Number.isFinite(Date.parse(s.next_at));
   const receipts=(tape?.rows||[]).filter(r=>r.price!=null&&r.received_time&&r.timely)
     .map(r=>Date.parse(r.received_time)).filter(Number.isFinite);
   const last=receipts.length?stamp(new Date(Math.max(...receipts)).toISOString()):"未核到有效实收";
@@ -188,10 +189,10 @@ function paintDeskTape(node,tape){
     if(!node.isConnected)return;
     let ticking=false;
     function lane(key){
-      if(!active)return "未确认排期";
+      if(!active||Date.parse(s.next_at)<Date.now())return "未确认排期";
       if(plan?.batches?.some(b=>b.lane===key))return "已到核对窗口";
       const at=plan?.eligible_at?.[key];
-      if(!at)return "未确认排期";
+      if(!at||!Number.isFinite(Date.parse(at)))return "未确认排期";
       const left=Math.ceil((Date.parse(at)-Date.now())/1000);
       if(left<=0)return "已到期，等新回执";
       ticking=true;

@@ -132,7 +132,6 @@ function sessionDaily(data){
   const batch=runs.find(r=>sameSession(r,data));
   if(!batch)return linked;
   const prior=v=>String(v).replace(/(\.\d*?)0+$/,"$1").replace(/\.$/,"");
-  deskClock($("session-clock"),data);
   const tape=new Map(data.rows.map(r=>[r.entity_id,r]));
   for(const row of batch.rows){
     const item=tape.get(row.entity_id);
@@ -298,7 +297,7 @@ function morningPanel(data,expanded=false){
 }
 function discovery(data){
   const groups=[
-    ["竞价",r=>r.auction?.matched||r.kind==="auction"],["异动",r=>r.events.some(e=>e.kind==="move"&&e.active)],
+    ["竞价",r=>r.auction?.matched||r.kind==="indicative"],["异动",r=>r.events.some(e=>e.kind==="move"&&e.active)],
     ["封板前哨",r=>r.screens?.some(s=>s.name.includes("封板"))],
     ["趋势机会",r=>r.trend_watch],["风险拦截",r=>r.risk_stop||r.event_hold],
     ["失效跟踪",r=>r.intraday_signals?.some(s=>s.state!=="有效"||s.changes?.some(c=>c.state!=="有效"))]
@@ -320,7 +319,7 @@ function renderSession(area,data,elapsed){
     $("caption").textContent=data?.unavailable||"尚无盘中留档。等待获授权的盘中观测。";
     $("mode").textContent="";
     area.innerHTML=discovery(null)+morningPanel(data);
-    deskClock($("session-clock"),null);
+    deskClock(area.querySelector("#session-clock"),data);
     if(data?.morning)return 5000;
     return;
   }
@@ -367,6 +366,7 @@ function renderSession(area,data,elapsed){
     ${plan.waiting.length?'<p>在途或等待　'+plan.waiting.map(ticker).join("、")+'</p>':""}
     ${plan.cancelled.length?'<p>已超时　'+plan.cancelled.map(ticker).join("、")+'</p>':""}
     ${plan.backoff.map(e=>`<p>${ticker(e.entity_id)} · ${why[e.reason]}，暂停重试</p>`).join("")}</div>`;
+  deskClock(area.querySelector("#session-clock"),data);
   // Do not rebuild thousands of hidden evidence panels on every quote.
   // An opened row always uses the same local response as its summary.
   const tape=new Map(data.rows.map(r=>[r.entity_id,r]));

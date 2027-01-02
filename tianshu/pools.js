@@ -3,7 +3,86 @@ function poolQuery(batch){
   const r=batch.rows[0];
   return "/api/pools?"+new URLSearchParams({signal:r.signal_id,snapshot:r.snapshot_id});
 }
-const poolGroups=[["精选与扫描",0,5],["盘中与短线",5,11],["趋势与形态",11,17],["连板接力",17,22]];
+// The archived batch is the boundary. Never infer relay membership from streaks.
+const deskGroups=[
+  ["选股总览",["系统精选","量化发现","全部命中","全市场扫描","十四条件"]],
+  ["盘前与盘中",["竞价共振","盘中动量","封板前哨","短线信号","异动轨迹"]],
+  ["趋势与形态",["趋势轨道","稳态上行","小阳线","形态前沿","蓄势池","洗盘观察"]],
+  ["接力",["一进二","二进三","连板接力","补涨链","涨停图谱"]],
+  ["关注",["重点跟踪"]]
+];
+function poolSections(names,button){
+  return deskGroups.map(([group,ordered])=>`<section><h3>${group}</h3><div class="pool-map">${ordered.map(name=>{
+    const i=names.indexOf(name);
+    return i<0?"":button(name,i);
+  }).join("")}</div></section>`).join("");
+}
+function combinedDaily(batch,data){
+  const byId=new Map(batch.rows.map(row=>[row.signal_id,{row,labels:new Set(),past:new Set(),blocked:false}]));
+  for(const pool of data.pools){
+    if(pool.name==="重点跟踪")continue;
+    for(const [items,inactive] of [[pool.members,false],[pool.inactive||[],true]]){
+      for(const m of items){
+        const entry=byId.get(m.signal_id);
+        if(!entry||!samePoolStock(m,entry.row))continue;
+        const state=poolStateFor(entry.row,m);
+        if(state==="风险拦截")entry.blocked=true;
+        (inactive||state==="未生效或已失效"?entry.past:entry.labels).add(pool.name);
+      }
+    }
+  }
+  const lines=[];
+  for(const {row,labels,past,blocked} of byId.values()){
+    for(const s of row.rules||[])if(s.hit)labels.add(s.name);
+    if(!labels.size&&!past.size&&row.status!=="eligible"&&row.status!=="blocked")continue;
+    const state=blocked||row.status==="blocked"||row.risk_stop||row.event_hold==="block"?"风险拦截":
+      row.original_status==="eligible"&&row.status!=="eligible"||!labels.size&&past.size?"撤回或失效":
+      row.event_hold||row.sector_warnings?.length||row.session_warning||row.status==="observe"?"待确认":
+      batch.mode!=="daily"||batch.expired?"留档回看":row.status==="eligible"?"正式日线入选":"研究命中";
+    lines.push({row,state,labels:[...labels],past:[...past]});
+  }
+  return lines;
+}
+let combinedFilter="",combinedState="",combinedPage=0,combinedStrategy="";
+function renderCombined(batch,data){
+  const items=combinedDaily(batch,data);
+  const names=[...new Set(items.flatMap(i=>i.labels.concat(i.past)))];
+  const states=[...new Set(items.map(i=>i.state))];
+  const choices=arr=>arr.map(k=>`<option>${esc(k)}</option>`).join("");
+  $("combined").innerHTML=`<div class="section-head"><h2>综合策略选中池 · 同批日线</h2>
+    <button class="text-link" id="jump-history">历史研究单列 →</button></div>
+    <p>原判 ${esc(stamp(batch.as_of))} · ${data.pools.length!==22||data.pools.some(p=>p.state!=="ready")?"部分池缺证或未运行":"本批池已判"} · 盘中状态见盘中发现</p>
+    <div class="receipt-tools"><input id="comb-text" type="search" aria-label="综合池证券" placeholder="名称或代码">
+    <select id="comb-state" aria-label="综合状态"><option value="">全部状态</option>${choices(states)}</select>
+    <select id="comb-tag" aria-label="命中策略与池"><option value="">全部命中标签</option>${choices(names)}</select></div>
+    <div id="comb-rows"></div><div class="receipt-tools"><button id="comb-prev">上一页</button>
+    <span id="comb-count"></span><button id="comb-next">下一页</button></div>`;
+  $("jump-history").onclick=()=>navigate("studyHits");
+  const input=$("comb-text"),state=$("comb-state"),tag=$("comb-tag");
+  input.value=combinedFilter;
+  state.value=states.includes(combinedState)?combinedState:"";
+  tag.value=names.includes(combinedStrategy)?combinedStrategy:"";
+  function paint(){
+    const list=items.filter(i=>(!state.value||i.state===state.value)&&
+      (!tag.value||i.labels.includes(tag.value)||i.past.includes(tag.value))&&localSearch(i.row,input.value.trim().toLowerCase()));
+    if(combinedPage>=list.length)combinedPage=0;
+    $("comb-rows").innerHTML=list.slice(combinedPage,combinedPage+30).map(({row,state,labels,past})=>
+      `<button class="pool-item" data-open-stock="${esc(row.signal_id)}"><b>${esc(row.name)} · ${esc(code(row))}</b>
+      <span>${price(row.price)} 元 · ${esc(row.pct)}%</span><strong>${esc(state)}</strong>
+      <small>${esc(labels.join("、")||"见原判")}${past.length?" · 已失效 "+esc(past.join("、")):""}</small></button>`).join("")||
+      (items.length?"当前筛选没有匹配项":data.pools.length!==22||data.pools.some(p=>p.state!=="ready")?"证据不足，未确认完整名单":"本批无可列命中");
+    $("comb-prev").disabled=combinedPage===0;
+    $("comb-next").disabled=combinedPage+30>=list.length;
+    $("comb-count").textContent=list.length?`${combinedPage+1}–${Math.min(combinedPage+30,list.length)} / ${list.length}`:"";
+  }
+  input.oninput=state.onchange=tag.onchange=()=>{
+    combinedFilter=input.value;combinedState=state.value;combinedStrategy=tag.value;combinedPage=0;paint();
+  };
+  $("comb-prev").onclick=()=>{combinedPage-=30;paint()};
+  $("comb-next").onclick=()=>{combinedPage+=30;paint()};
+  paint();
+}
+
 const poolStates={ready:"本批已判",partial:"部分可判",missing:"待补证据",not_run:"未运行"};
 let poolChoice=1, poolSearch="",poolRow;
 function extendedEvidence(e){
@@ -160,7 +239,12 @@ function renderPools(area,data){
   const batch=run;
   if(!data){
     $("caption").textContent="此批留档没有当时的选股池结果，保留原日线判定。";
-    area.replaceChildren();
+    area.innerHTML='<section class="panel data-panel" id="combined"></section>';
+    renderCombined(batch,{pools:[]});
+    area.onclick=e=>{
+      const open=e.target.closest("[data-open-stock]");
+      if(open)openStock(batch,batch.rows.find(r=>r.signal_id===open.dataset.openStock));
+    };
     return;
   }
   const records=new Map(batch.rows.map(r=>[r.signal_id,r]));
@@ -172,10 +256,10 @@ function renderPools(area,data){
   const relayFacts=new Map(data.pools.flatMap(p=>(p.screen||[]).map(f=>[f.signal_id,{...f,name:p.name,group:"收盘接力"}])));
   $("caption").textContent="判定于 "+stamp(data.as_of)+" · 仅统计本批 "+batch.rows.length+" 只 · 研究命中不改变原入选资格";
   const metric=p=>p.state==="ready"?p.members.length+" 只":p.members.length?"已知 "+p.members.length+" 只":poolStates[p.state];
-  area.innerHTML=`<div class="pool-layout"><aside class="data-panel panel">
-    ${poolGroups.map(([label,start,end])=>`<section><h3>${label}</h3><div class="pool-options">${
-      data.pools.slice(start,end).map((p,i)=>`<button data-pool="${i+start}" aria-pressed="${poolChoice===i+start}">
-      ${esc(p.name)}<small>${metric(p)}</small></button>`).join("")}</div></section>`).join("")}</aside>
+  area.innerHTML=`<section class="panel data-panel" id="combined"></section><div class="pool-layout"><aside class="data-panel panel">
+    ${poolSections(data.pools.map(p=>p.name),(name,i)=>`<button data-pool="${i}" aria-pressed="${poolChoice===i}">
+      ${esc(name)}<small>${metric(data.pools[i])}</small></button>`)}
+    <button class="text-link" data-focus-page>关注与重点跟踪 →</button></aside>
     <div class="pool-main"><section class="data-panel panel">
     <div class="section-head"><h2 id="pool-title"></h2>
     <label class="search"><input id="filter-pool" type="search" placeholder="搜索本批证券" aria-label="搜索本批证券"></label></div>
@@ -183,6 +267,7 @@ function renderPools(area,data){
     <section class="data-panel panel"><div class="section-head"><h2>逐股核对</h2>
     <label class="calendar"><select id="pool-stock" aria-label="本批证券"></select></label></div><div id="pool-facts"></div></section>
     </div></div>`;
+  renderCombined(batch,data);
   $("filter-pool").value=poolSearch;
   function showFacts(){
     const row=records.get(poolRow), node=$("pool-facts");
@@ -259,6 +344,7 @@ function renderPools(area,data){
   $("filter-pool").oninput=e=>{poolSearch=e.target.value;choose();};
   $("pool-stock").onchange=e=>{poolRow=e.target.value;showFacts();};
   area.onclick=e=>{
+    if(e.target.closest("[data-focus-page]"))return navigate("tracking");
     const select=e.target.closest("[data-pool]"), member=e.target.closest("[data-pool-member]"), open=e.target.closest("[data-open-stock]");
     if(select){
       poolChoice=Number(select.dataset.pool);poolRow=null;choose();

@@ -90,7 +90,7 @@ function riskEvidence(r,name,reason){
 let runs=[], run, selected, filter="all", tab=0, section="overview";
 const pages={
   overview:["市场概览"],lookup:["证券搜索"],
-  home:["日线选股"],market:["市场与板块"],history:["收盘留档"],
+  studyHits:["历史命中"],home:["日线选股"],market:["市场与板块"],history:["收盘留档"],
   session:["盘中发现","/api/session",renderSession],
   pools:["选股池",poolQuery,renderPools],
   events:["新闻与公告","/api/events",renderEvents],
@@ -202,6 +202,12 @@ function render(saved=null){
   area.replaceChildren();
   historyPanel(section);
   receiptPanel(section);
+  if(section==="studyHits"){
+    $("batch").parentElement.hidden=true;
+    $("mode").textContent="仅研究";
+    $("caption").textContent="历史研究／当前复算 · 与正式批次分列";
+    return;
+  }
   const bound=typeof url==="function";
   $("batch").parentElement.hidden=!!priorPage || (!bound && !!url) || archiving || !run;
   $("mode").textContent=run && !archiving && (!url || bound) ? mode(run) : "";
@@ -464,5 +470,7 @@ async function load(keepSelection=false,reference=null,expandHistory=false,heads
 document.addEventListener("visibilitychange",()=>{
   if(!document.hidden && Date.now()>=nextRead)load(true);
 });
-$("reload").onclick=()=>{pinned=false;historySample=receiptData=null;load();};
+$("reload").onclick=()=>{pinned=false;
+  if($("receipt-list")?.isConnected)$("receipt-list").saveSelection?.();
+  historySample=receiptData=null;load();};
 startAccess();

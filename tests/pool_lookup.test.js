@@ -100,3 +100,45 @@ test("permission failure leaves selectable text, filter changes cancel pending r
   const t=setup(),pending=t.controls()[0].onclick();
   t.search("000002");await pending;assert.deepEqual(t.writes,[]);
 });
+
+test("one daily row keeps independent labels and later vetoes",()=>{
+  const {ctx,run,pools}=setup();
+  const row=run.rows[0];
+  row.rules=[{name:"动量",hit:true},{name:"突破",hit:true},{name:"质量",hit:false}];
+  pools[1].name="一进二";pools[2].name="二进三";
+  const line=()=>{
+    const rows=ctx.combinedDaily(run,{pools}).filter(i=>i.row===row);
+    assert.equal(rows.length,1);
+    return rows[0];
+  };
+  assert.equal(line().state,"正式日线入选");
+  assert.equal(line().labels.filter(n=>n==="一进二").length,1);
+  assert.ok(line().labels.includes("动量")&&line().labels.includes("突破"));
+  assert.ok(!line().labels.includes("质量"));
+  pools[2].members=[];
+  assert.ok(!line().labels.includes("二进三"));
+  row.risk_stop=true;
+  assert.equal(line().state,"风险拦截");
+  assert.ok(line().labels.includes("动量"));
+  row.risk_stop=false;row.original_status="eligible";row.status="no_match";
+  assert.equal(line().state,"撤回或失效");
+  row.status="eligible";run.expired=true;
+  assert.equal(line().state,"留档回看");
+});
+test("session clock attaches to the replacement node without any daily batch",()=>{
+  let current,called=[];
+  const area={dataset:{},querySelectorAll:()=>[],querySelector:q=>q==="#session-clock"?current:{addEventListener(){}},
+    set innerHTML(s){assert.match(s,/id="session-clock"/);current={}}};
+  const ctx=vm.createContext({runs:[],$:()=>({}),stamp:String,clock:String,esc:String,
+    deskClock:node=>called.push(node)});
+  vm.runInContext(fs.readFileSync("tianshu/session.js","utf8"),ctx);
+  const data={mode:"intraday",session_scope:"only",coverage:{delays_ms:[]},rows:[],time_proof:{},
+    refresh:{batches:[],cancelled:[],waiting:[],backoff:[]}};
+  for(const value of [data,data,null,data]){
+    const old=current;
+    ctx.renderSession(area,value);
+    assert.notEqual(current,old);
+    assert.equal(called.at(-1),current);
+  }
+  assert.equal(called.length,4);
+});
