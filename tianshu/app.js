@@ -97,6 +97,7 @@ const pages={
   tracking:["关注与持仓","/api/tracking",renderTracking],
   outbox:["私密通知","/api/outbox",renderOutbox],
   review:["复盘与次日计划","/api/reviews",renderReview],
+  research:["历史研究／当前复算","/api/history-research",renderHistoryResearch],
   learning:["学习日报","/api/studies",renderStudies],
   shadows:["候选与审批","/api/shadows",renderShadows],
 };

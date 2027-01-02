@@ -166,3 +166,56 @@ function laterOpening(open){
   return `<p>后续核验 · ${esc(open.date)} ${open.low_open?"低开":"开盘"} ${price(open.price)} 元
     · 相对适用前收 ${price(open.prior)} 元 ${esc(open.gap_pct)}%<br><small>${esc(open.basis)} · 留档于 ${esc(stamp(open.known_at))}</small></p>`;
 }
+
+// Research has no signal IDs, formal ranking or notification actions.
+function researchChange(p){
+  if(p.change==null||p.pct==null)return "缺相邻收盘";
+  const sign=Number(p.change)>0?"+":"";
+  return sign+Number(p.change).toFixed(2)+" 元（"+sign+Number(p.pct).toFixed(2)+"%）";
+}
+function renderHistoryResearch(area,data){
+  $("mode").textContent="仅研究";
+  if(!data||data.error||data.mode!=="current_research"){
+    $("caption").textContent=data?.error?"历史研究原件校验失败，请核对本机清单。":"本次工作台未载入历史研究清单。";
+    return;
+  }
+  const rows=[...data.rows].sort((a,b)=>Number(b.state==="命中")-Number(a.state==="命中"));
+  const summary=data.day+" · "+rows.length+" 只 · "+rows.filter(r=>r.state==="命中").length+" 只形态命中";
+  $("caption").textContent=summary+" · 复算于 "+stamp(data.created)+"（北京）";
+  const title=r=>esc(r.name||"简称缺失")+"　"+esc(r.entity.slice(-6)+"."+r.entity.slice(0,2));
+  const rules=list=>list.map(t=>`<details class="check" ${t.hit?"open":""}><summary>${t.hit==null?"缺证":t.hit?"命中":"未达"} · ${esc(t.name)}</summary>
+    <p>${esc(t.reasons.join(" · "))}</p></details>`).join("");
+  const note='<p class="warning">当前复算，仅供历史研究。无当日原判，不生成实时信号。适用前收、权益变动及交易日连续性未核，涨跌按相邻未复权收盘计算。</p>';
+  const evidence=`<details class="check"><summary>批次 ${esc(data.batch)} · 原件证据</summary>${data.sources.map(s=>
+    `<p>${esc(s.source)} · ${s.received?"实收 "+esc(stamp(s.received))+"（北京）":"实收时间缺失"} ${esc(s.error||"")}<br>SHA-256　${esc(s.sha256)}</p>`).join("")}</details>`;
+  function list(){
+    area.innerHTML=`<section class="panel data-panel current-study"><h2>形态筛选 · 同花顺扶摇</h2>${note}
+      <p>按已观测日线复算五项形态，任一命中即列出。点击股票查看日 K、风险与逐日依据。</p>
+      ${rows.map((r,i)=>`<button class="study-stock" data-stock="${i}"><strong>${title(r)}</strong>
+        <span>${esc(r.last.trade_date)} · 收 ${esc(r.last.close_cny_unadjusted??"缺失")} 元<br>${researchChange(r.points.at(-1))}</span>
+        <span>${esc(r.state==="命中"?r.hits.join("、"):r.state)} ›</span></button>`).join("")}${evidence}</section>`;
+    area.querySelectorAll("[data-stock]").forEach(b=>b.onclick=()=>detail(Number(b.dataset.stock)));
+  }
+  function detail(i){
+    const r=rows[i];
+    area.innerHTML=`<section class="panel data-panel current-study"><button id="study-back">← 返回研究列表</button>
+      <h2>${title(r)} · ${esc(r.state)}</h2><p>${esc(r.start)} 至 ${esc(r.last.trade_date)} · ${r.count} 根 · ${esc(data.batch)}</p>
+      ${note}<div id="study-chart"></div>
+      <h3>风险与数据核对</h3><p>距近 20 根最高价回撤 ${esc(r.metrics["近20根高点回撤%"]??"缺失")}% · 通达信对照　${esc(r.comparison)}</p>
+      <p class="warning">${esc(r.risks.join(" · "))} 独立名册与核价、盘后分项、换手、市值、资金、市场及板块风险、公告覆盖待核。正式评分缺失，不能判为安全。</p>
+      <h3>末日形态依据</h3>${rules(r.rules)}
+      <h3>同批逐日复盘</h3><p>仅使用截至所列日期的观测。后一根涨跌仅作对照，末日后续缺失。</p>
+      ${r.review.map(v=>`<details class="check study-day"><summary>${esc(v.day)} · ${esc(v.hits.join("、")||(v.known===5?"未命中":"缺证"))} → ${esc(v.next_day)}　${v.change==null?"缺失":esc(v.change)+"%"}</summary>${rules(v.rules)}</details>`).join("")}
+      ${evidence}<button id="study-return">← 返回研究列表</button></section>`;
+    $("study-back").onclick=$("study-return").onclick=()=>{
+      list();
+      area.querySelectorAll("[data-stock]")[i].focus();
+    };
+    const points=r.points.filter(p=>p.close!=null);
+    if(points.length)drawSeries({research:true,basis:"unadjusted",period:"day",points,markers:[],
+      notes:points.length===r.points.length?[]:["部分收盘价缺失，图中仅显示有价记录。"]},$("study-chart"));
+    else $("study-chart").textContent="缺收盘记录";
+    window.scrollTo(0,0);
+  }
+  list();
+}
