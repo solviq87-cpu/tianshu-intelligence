@@ -174,6 +174,30 @@ function researchChange(p){
   return sign+Number(p.change).toFixed(2)+" 元（"+sign+esc(p.pct_display)+"%）";
 }
 let studyPosition={};
+function featureEvidence(result){
+  if(!result)return "";
+  const labels={KMID:"实体／开盘",KLEN:"振幅／开盘",KMID2:"实体占比",KUP:"上影／开盘",KUP2:"上影占比",
+    KLOW:"下影／开盘",KLOW2:"下影占比",KSFT:"收盘偏位／开盘",KSFT2:"收盘偏位占比",
+    OPEN0:"开收比",HIGH0:"高收比",LOW0:"低收比",VWAP0:"均价收盘比"};
+  const rolling={ROC:"前收与末收比",MA:"均价收盘比",STD:"收盘离散度",BETA:"归一斜率",RSQR:"拟合优度",
+    RESI:"归一残差",MAX:"最高价收盘比",MIN:"最低价收盘比",QTLU:"上分位比",QTLD:"下分位比",
+    RANK:"收盘百分位",RSV:"区间位置",IMAX:"最高位置",IMIN:"最低位置",IMXD:"高低位置差",
+    CORR:"价与对数量相关",CORD:"价量变化相关",CNTP:"收涨频率",CNTN:"收跌频率",CNTD:"涨跌频差",
+    SUMP:"上涨幅度占比",SUMN:"下跌幅度占比",SUMD:"涨跌幅度差占比",VMA:"均量与末量比",
+    VSTD:"量离散度",WVMA:"量加权波动离散度",VSUMP:"放量占比",VSUMN:"缩量占比",VSUMD:"放缩量差占比"};
+  const value=k=>result.values[k]==null?"缺证":Number(result.values[k]).toPrecision(5);
+  const windows=[5,10,20,30,60];
+  return `<details class="check"><summary>量价研究 · 可算 ${Object.keys(result.values).length} / 158 个特征位</summary>
+    <p>参考 Qlib Alpha158 · 版本 ${esc(result.version.slice(0,12))}。本机未复权日线末段 ${result.length} 根，完整窗口计算。
+    缺成交均价原件、窗口不足或相关性无定义时留缺。多窗口同族，不计入策略命中、评分或推送。</p>
+    <p>${Object.entries(labels).map(([k,name])=>name+" "+value(k)).join("　")}</p>
+    <details><summary>公开公式独立对照 · ${Object.keys(result.comparisons||{}).length} 个有值</summary>
+    <p>WQ 为世界量化公式编号，GT 为国君公式编号，TA 为技术指标。动量和变化率取 10 日，均价、离散度、线性回归与中点取 20 日。
+    同义项如 WQ6 与 GT139 只用于交叉核对。缺数不填补，未验证盈利或正式资格。</p>
+    ${Object.entries(result.comparisons||{}).map(([name,x])=>`<p>${esc(name)} · ${Number(x).toPrecision(6)}</p>`).join("")}</details>
+    ${windows.map(n=>`<details><summary>${n} 日窗口</summary>${Object.entries(rolling).map(([k,name])=>
+      `<p>${name}（${k+n}） · ${value(k+n)}</p>`).join("")}</details>`).join("")}</details>`;
+}
 function renderHistoryResearch(area,data){
   $("mode").textContent="仅研究";
   if(!data||data.error||data.mode!=="current_research"){
@@ -238,6 +262,7 @@ function renderHistoryResearch(area,data){
       <h3>风险与数据核对</h3><p>通达信行业样本 · ${esc(r.industry?.name||"缺证")} · 归属时点未核</p><p>距近 20 根最高价回撤 ${r.metrics["近20根高点回撤%"]==null?"缺证":esc(r.metrics["近20根高点回撤%"])+"%"} · 通达信对照　${esc(r.comparison)}</p>
       <p>${r.extra?`通达信同日显示值 · 流通市值 ${receiptMoney(r.extra.float_cap_cny/1e8)} 亿元 · 总市值 ${receiptMoney(r.extra.total_cap_cny/1e8)} 亿元 · 换手率 ${esc(r.extra.turnover_pct)}%，只用于末日分项。`:"市值与换手缺证"}</p>
       <p class="warning">${esc(r.risks.join(" · "))} 独立名册与核价、盘后分项、资金、市场及板块风险、公告覆盖待核。正式评分缺失，不能判为安全。</p>
+      ${featureEvidence(r.diagnostics)}
       <h3>末日形态依据</h3>${rules(r.rules)}
       <h3>末日研究规则与战法</h3><p>以${data.local?"通达信本机日线（金额近似，不含盘后固定价格交易）":"扶摇原报量价"}计算，仅限当前观察窗口。以下结果不改变上方五项形态判断。</p>
       ${group("研究规则",r.study.rules)}${group("战法模板",r.study.plays)}
