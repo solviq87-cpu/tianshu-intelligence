@@ -10,7 +10,7 @@ function restoreReceiptPage(){
     sessionStorage.removeItem(key);
     if(text&&performance.getEntriesByType("navigation")[0]?.type==="reload"){
       const s=JSON.parse(text);
-      if(s.until===accessState.expires_at&&s.until&&Date.now()>=s.at&&Date.now()-s.at<60000&&
+      if(s.until===sessionView()&&s.until&&Date.now()>=s.at&&Date.now()-s.at<60000&&
         ["lookup","studyHits","home","market","review","pools","tracking"].includes(s.page)&&
         Number.isSafeInteger(s.start)&&s.start>=0&&s.start%30===0&&typeof s.query==="string"&&
         typeof s.day==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(s.day)){
@@ -26,7 +26,7 @@ function restoreReceiptPage(){
       if(!list?.isConnected||!list.saveSelection)return;
       list.saveSelection();
       if(receiptReturn?.page===section)sessionStorage.setItem(key,JSON.stringify({
-        ...receiptReturn,at:Date.now(),until:accessState.expires_at}));
+        ...receiptReturn,at:Date.now(),until:sessionView()}));
     }catch{}
   });
 }
@@ -535,7 +535,7 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
       try{
         const res=await apiFetch("/api/access",{cache:"no-store"});
         const info=res.ok&&await res.json();
-        if(!valid()||info?.state!=="paired"||info.expires_at!==accessState.expires_at||!(Date.parse(info.expires_at)>Date.now()))throw Error();
+        if(!valid()||info?.state!=="paired"||sessionView(info)!==sessionView()||!(Date.parse(info.expires_at)>Date.now()))throw Error();
         await navigator.clipboard.writeText(codes.join("\n"));
         if(valid())note.textContent=m.day+" 已复制 "+codes.length+" 个历史研究代码";
       }catch{
@@ -730,7 +730,7 @@ function relayHistory(box,m){
   const viewKey="ts-relay-view-"+section;
   try{
     const old=JSON.parse(sessionStorage.getItem(viewKey));
-    if(old?.until&&old.until===accessState.expires_at&&m.relay_days.some(x=>x.day===old.day)&&
+    if(old?.until&&old.until===sessionView()&&m.relay_days.some(x=>x.day===old.day)&&
       typeof old.query==="string"&&old.query.length<=32&&Number.isSafeInteger(old.start)&&
       old.start>=0&&old.start<=100000&&old.start%15===0){
       days.value=old.day;q.value=old.query;cursor=old.start;
@@ -747,7 +747,7 @@ function relayHistory(box,m){
       if(id!==serial)return;
       if(!res.ok||data.generation!==m.generation||data.day!==day)throw Error();
       if(start>=data.total&&start)return draw(0);
-      try{sessionStorage.setItem(viewKey,JSON.stringify({until:accessState.expires_at,day,query:args.get("query"),start}))}catch{}
+      try{sessionStorage.setItem(viewKey,JSON.stringify({until:sessionView(),day,query:args.get("query"),start}))}catch{}
       cursor=start;prev.disabled=!start;next.disabled=start+15>=data.total;
       rows.innerHTML=`<p>专题实收 ${esc(stamp(data.received))} · 匹配 ${data.total} 只 · ${data.total?start+1:0}–${start+data.rows.length}</p>`+
         data.rows.map(x=>`<details><summary>${esc(x.name)} · ${esc(x.code)} · ${x.level} 板 · 收 ${esc(x.price)} · ${x.continued==null?"次日资格、前收、限价或价格互证待核":x.continued?"互证晋级":"互证未晋级"}</summary>

@@ -1,5 +1,21 @@
 "use strict";
 let accessState, accessTimer, deviceRequest, pausedView, exiting=false;
+function sessionView(info=accessState){return info?.view_id||info?.expires_at}
+async function checkRenewal(info){
+  if(!info?.renewable||!info.renew_due||exiting)return info;
+  const response=await sendAccess("renew-device",{});
+  if(!response.ok)throw Error();
+  // The replacement stays in the browser's HttpOnly cookie jar. A second
+  // authenticated read confirms delivery before the prior value is retired.
+  const ack=await fetch("/api/access",{cache:"no-store",credentials:"same-origin",redirect:"error"});
+  if(!ack.ok)throw Error();
+  const updated=await ack.json();
+  if(updated.state!=="paired"||updated.view_id!==info.view_id)throw Error();
+  return updated;
+}
+function expiryLabel(info){
+  return (info.renewable?"可信设备 · 使用期间自动续期 · 当前凭证截至 ":"临时会话 · 有效至 ")+stamp(info.expires_at)+"（北京）";
+}
 function pauseWorkspace(){
   // An unchanged capture can expire while the tab is hidden or offline.
   // Pause this tab's reads only. The server continues collecting.
@@ -45,9 +61,11 @@ async function checkDevice(){
   try{
     const res=await apiFetch("/api/access",{cache:"no-store",signal:request.signal});
     if(!res.ok)throw Error();
-    const info=await res.json();
+    const info=await checkRenewal(await res.json());
     if(exiting||request.signal.aborted||document.hidden)return;
-    if(info.state!=="paired"||info.expires_at!==accessState.expires_at)return leaveWorkspace();
+    if(info.state!=="paired"||sessionView(info)!==sessionView())return leaveWorkspace();
+    accessState=info;
+    if($("device-expiry"))$("device-expiry").textContent=expiryLabel(info);
     $("private-gate").hidden=true;
     $("app-window").hidden=false;
     followArchive(info.heads,pausedView);
@@ -65,9 +83,11 @@ async function startAccess(){
   try{
     const res=await fetch("/api/access",{cache:"no-store",credentials:"same-origin",redirect:"error"});
     if(!res.ok)throw Error();
-    accessState=await res.json();
+    accessState=await checkRenewal(await res.json());
     if(accessState.state==="locked"){
       $("private-gate").hidden=false;
+      const fixed=location.origin==="http://127.0.0.1:18347"||location.protocol==="https:";
+      $("pair-duration").textContent=fixed?"信任本人设备，长期登录并自动续期":"信任此浏览器 14 天";
       $("pair-code").focus();
       return;
     }
@@ -76,7 +96,7 @@ async function startAccess(){
     $("app-window").hidden=false;
     $("sign-out").hidden=!paired;
     $("device-details").innerHTML=paired?`<p><b>${esc(accessState.device)}</b> · 此设备已配对</p>
-      <p class="muted">有效至 ${esc(stamp(accessState.expires_at))}（北京）</p>
+      <p id="device-expiry" class="muted">${esc(expiryLabel(accessState))}</p>
       <p>在本人终端管理其他设备、撤权或恢复。配对不授予批准策略、发送、交易或发布权限。</p>`:
       "<p>独立合成样例，未连接私有资料库。</p>";
     if(paired){

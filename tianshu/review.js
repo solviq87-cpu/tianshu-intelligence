@@ -9,7 +9,7 @@ function restoreReviewPage(){
     sessionStorage.removeItem(k);
     if(raw&&performance.getEntriesByType("navigation")[0]?.type==="reload"){
       const v=JSON.parse(raw);
-      if(v.until&&v.until===accessState.expires_at&&Date.now()-v.at>=0&&Date.now()-v.at<60000&&
+      if(v.until&&v.until===sessionView()&&Date.now()-v.at>=0&&Date.now()-v.at<60000&&
         typeof v.query==="string"&&Number.isSafeInteger(v.page)&&v.page>=0&&typeof v.key==="string"&&
         Array.isArray(JSON.parse(v.key))&&JSON.parse(v.key).length===3&&JSON.parse(v.key).every(x=>typeof x==="string")){
         reviewSelection=v.key;reviewView=v;section="review";
@@ -21,7 +21,7 @@ function restoreReviewPage(){
       sessionStorage.removeItem(k);
       if(!exiting&&section==="review"&&accessState?.state==="paired"&&$("review-search")&&
          $("review-content").getBoundingClientRect().top<innerHeight){
-        sessionStorage.setItem(k,JSON.stringify({...reviewView,until:accessState.expires_at,at:Date.now(),y:window.scrollY}));
+        sessionStorage.setItem(k,JSON.stringify({...reviewView,until:sessionView(),at:Date.now(),y:window.scrollY}));
       }
     }catch{}
   });

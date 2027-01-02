@@ -1,7 +1,7 @@
 """Local owner authentication. No credential is stored in the business database."""
 
 from contextlib import closing, contextmanager, suppress
-from datetime import timedelta
+from datetime import datetime, timedelta
 import hashlib
 import os
 from pathlib import Path
@@ -258,39 +258,91 @@ def session_lifetime(trusted=False):
     return timedelta(days=14) if trusted else timedelta(hours=12)
 
 
-def pair(db, code, now, *, trusted=False):
+TRUSTED_SCOPES = ("desktop-v1","phone-v1")
+DEVICE_LIFETIME = timedelta(days=365)
+_ROTATE = timedelta(days=7)
+
+
+def pair(db, code, now, *, trusted=False, scope=None):
     lifetime = session_lifetime(trusted)
+    _require(scope is None or (scope in TRUSTED_SCOPES and trusted))
     with _access(db, now, "pair") as (con, _, context):
         _, device, _, _ = _token(con, "pair", code, now, context)
+        if scope:
+            context["action"] = scope
+            lifetime = DEVICE_LIFETIME
         return _issue(con, "session", now, lifetime, context, device)
 
 
 def authenticate(db, session, now):
     with _access(db, now, "authenticate") as (con, _, context):
-        return _token(con, "session", session, now, context)[0]
+        return _browser(con,session,now,context,None)[0]
 
 
-def session_info(db, session, now):
+def _browser(con, session, now, context, scope):
+    digest = _digest(session)
+    stamp = _utc(now)
+    row = con.execute("""SELECT device_id,device,action,issued,expires,target,digest FROM tokens
+        WHERE kind='session' AND used IS NULL AND issued<=? AND expires>?
+        AND (digest=? OR (action=? AND substr(target,1,64)=?))""",
+        (stamp, stamp, digest, scope, digest.hex())).fetchone()
+    _require(row)
+    ident, label, action, issued, expires, pending, stored = row
+    context["device_id"] = ident
+    _require(action is None or (scope in TRUSTED_SCOPES and action == scope))
+    if stored != digest:
+        # The browser returned its replacement. Commit only after delivery.
+        _require(scope in TRUSTED_SCOPES and action==scope and pending[64:65]==":" and pending[65:]<=stamp)
+        issued, expires = stamp, _utc(now+DEVICE_LIFETIME)
+        con.execute("UPDATE tokens SET digest=?,issued=?,expires=?,target=NULL WHERE digest=?",
+                    (digest,issued,expires,stored))
+        pending = None
+    return ident, label, action, issued, expires, pending
+
+
+def session_info(db, session, now, *, scope=None):
     with _access(db, now, "authenticate") as (con, _, context):
-        device_id, device, _, _ = _token(con, "session", session, now, context)
-        expiry, = con.execute("SELECT expires FROM tokens WHERE device_id=? AND kind='session'",
-                              (device_id,)).fetchone()
-        return dict(state="paired", device=device, expires_at=expiry)
+        ident, label, mode, issued, expiry, pending = _browser(con,session,now,context,scope)
+        info = dict(state="paired", device=label, expires_at=expiry)
+        legacy = scope in TRUSTED_SCOPES and (
+            datetime.fromisoformat(expiry)-datetime.fromisoformat(issued)==session_lifetime(True))
+        if mode in TRUSTED_SCOPES or legacy:
+            info.update(renewable=True, renew_due=(legacy or issued<=_utc(now-_ROTATE)) and
+                        (not pending or pending[65:]<=_utc(now-timedelta(minutes=5))),
+                        view_id=hashlib.sha256(("view:"+ident).encode()).hexdigest())
+        return info
 
 
-def logout(db, session, now):
+def renew_device(db, session, now, scope):
+    _require(scope in TRUSTED_SCOPES)
+    with _access(db, now, "renew_device") as (con, _, context):
+        _, _, mode, issued, expires, pending = _browser(con,session,now,context,scope)
+        if mode is None:
+            _require(datetime.fromisoformat(expires)-datetime.fromisoformat(issued)==session_lifetime(True))
+        elif datetime.fromisoformat(expires)-datetime.fromisoformat(issued)==DEVICE_LIFETIME and issued>_utc(now-_ROTATE):
+            return None
+        if pending and pending[65:]>_utc(now-timedelta(minutes=5)):
+            return None
+        replacement = secrets.token_urlsafe(32)
+        con.execute("UPDATE tokens SET action=?,target=? WHERE digest=?",
+                    (scope,_digest(replacement).hex()+":"+_utc(now), _digest(session)))
+        return replacement
+
+
+def logout(db, session, now, *, scope=None):
     with _access(db, now, "logout") as (con, _, context):
-        _token(con, "session", session, now, context)
+        _browser(con,session,now,context,scope)
         con.execute("UPDATE tokens SET used=? WHERE digest=?", (_utc(now), _digest(session)))
 
 
 def devices(db, password, now):
     with _access(db, now, "devices") as (con, owner, _):
         _verify(owner, password)
-        rows = con.execute("""SELECT device_id,device,expires,used,kind FROM tokens
+        rows = con.execute("""SELECT device_id,device,expires,used,kind,action FROM tokens
                             WHERE kind='session' OR (kind='pair' AND used IS NULL) ORDER BY rowid DESC""")
         return [dict(device_id=key, device=name, expires_at=expires, revoked=used is not None,
-                     pending=kind == "pair") for key, name, expires, used, kind in rows]
+                     pending=kind == "pair", trust={"phone-v1":"私网手机","desktop-v1":"本人电脑"}.get(mode))
+                for key, name, expires, used, kind, mode in rows]
 
 
 def revoke(db, password, device_id, now):
