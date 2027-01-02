@@ -95,7 +95,7 @@ def attach_windows(market, entry, windows, reuse=None):
 
 
 def enrich(market, spec, windows, reuse=None):
-    for key, fn, args in (("daily_fields", attach_fields, ()), ("dated_status", attach_status, ()), ("local_days", attach_windows, (windows, reuse)),
+    for key, fn, args in (("dated_status", attach_status, ()), ("daily_fields", attach_fields, ()), ("local_days", attach_windows, (windows, reuse)),
                           ("short_days", attach_tails, (windows, reuse)), ("prior_pages", attach_prior, ())):
         if spec.get(key):
             try:
@@ -159,6 +159,7 @@ def detail(window, market, research):
 def attach_fields(market, entries):
     from .history_market import read_page
     from .collection_state import TQ_MORE
+    from .market_cycle import local_limits
     pending = {r["code"]: r for r in market["rows"] if r["state"] == "有成交记录"}
     seen, pages = set(), []
     counts = Counter()
@@ -176,6 +177,9 @@ def attach_fields(market, entries):
             try:
                 _check(item.get("ErrorId", "0") == "0" and item["HqDate"] == market["day"].replace("-", ""),
                        "日期或状态不符")
+                limit = local_limits(pending[code], item, market["day"], len(pages))
+                if limit:
+                    pending[code]["limit_observation"] = limit
                 extra = {}
                 for field in ("Ltsz", "Zsz", "fHSL"):
                     name, _, factor = TQ_MORE[field]

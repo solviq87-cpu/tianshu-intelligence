@@ -58,3 +58,19 @@ class Cycle(TestCase):
         self.assertEqual((one["records"], one["count"], one["ratio"]), (3,2,2))
         with self.assertRaises(ValueError):
             by_phase(series,dict(rows=[sample, dict(entity="A", review=[review[0] | {"change":-1}])]))
+
+    def test_provider_limit_observation_without_path_or_inferred_rate(self):
+        from tianshu.market_cycle import local_limits
+        row = dict(state="有成交记录", roster_status="正常交易", high="12", low="12", close="12")
+        item = dict(ZTPrice="12.00", DTPrice="8.00", EverZTCount="2", TPFlag="0",
+                    ZTDate_Recent="20261231", HqDate="20261231")
+        def read(r=row, **changes):
+            return local_limits(r,item|changes,"2026-12-31",1)
+        self.assertEqual(read()["tags"], ["收盘达上限","一字板","2板"])
+        self.assertEqual(read(row|dict(low="10", close="11"))["tags"], ["触板未封"])
+        self.assertNotIn("reported",read(row|dict(roster_status="简称待核")))
+        self.assertNotIn("reported",read(ZTDate_Recent="20261230"))
+        self.assertNotIn("reported",read(EverZTCount="0"))
+        self.assertNotIn("upper",read(ZTPrice="0.00", DTPrice="0.00"))
+        self.assertNotIn("upper",read(ZTPrice="11.99"))
+        self.assertIsNone(read(HqDate="20270104"))

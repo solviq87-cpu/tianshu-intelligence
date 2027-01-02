@@ -61,7 +61,7 @@ def read_day(item, day, code):
                          drawdown_pct=str(round((1-close/high)*100, 3)),
                          amount_display_cny=str(amount))
     return dict(state=state, opening=str(opening), high=str(high), low=str(low),
-                close=str(close), shares=int(shares), wan=str(wan), **extra)
+                close=str(close), shares=int(shares), wan=str(wan), forward_factor=str(factor), **extra)
 
 
 def read_page(entry, info):
