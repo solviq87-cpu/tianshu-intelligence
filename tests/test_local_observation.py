@@ -38,6 +38,24 @@ class ObservationTests(TestCase):
         now = datetime(2027,1,day,hour,minute,second,tzinfo=CHINA)
         return cycle(self.db, Reader(self.db,self.plan,lambda:now))["observation"]["state"]
 
+    def test_worker_reports_real_wake_and_stops_on_closed_day(self):
+        from threading import Event
+        from tianshu.background import schedule_status
+        from tianshu.scheduler import run
+        stop = Event()
+        reports = []
+        def wait(seconds):
+            reports.append((seconds,schedule_status(self.db)))
+            stop.set()
+        stop.wait = wait
+        run(self.db,self.plan,clock=lambda:datetime(2027,1,2,20,tzinfo=CHINA),stop=stop)
+        seconds, report = reports[0]
+        self.assertEqual(seconds,14400)
+        self.assertEqual(report["state"],"running")
+        self.assertEqual(report["jobs"]["observation"]["state"],"closed")
+        self.assertEqual(schedule_status(self.db)["state"],"stopped")
+        self.fetch.assert_not_called()
+
     def test_closed_and_lunch(self):
         self.assertEqual(self.tick(2,10,0),"closed")
         self.assertEqual(self.tick(4,12,0),"waiting")

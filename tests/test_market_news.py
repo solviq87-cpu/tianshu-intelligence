@@ -1,3 +1,4 @@
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -19,6 +20,17 @@ class Observation(TestCase):
         when = ms("2026-07-07T08:06:00")
         self.row = dict(seq="1001", title="测试伊朗传闻", id="100", encoded_url=URL,
                         create_time_ms=when, update_time_ms=when)
+
+    def test_repeated_receipt_preserves_first_knowledge(self):
+        now = self.reader.now
+        later = now + timedelta(minutes=2)
+        for at in (now,later):
+            news.archive(self.db, news.map_page("flash-list",self.p,dict(items=[self.row]),at,"a"*64))
+        report = news.public_briefs(self.db,later)
+        self.assertEqual(len(report["items"]),1)
+        self.assertEqual(report["items"][0]["first_seen"],now.isoformat())
+        self.assertEqual(report["receipts"][0]["received"],later.isoformat())
+        self.assertEqual(news.public_briefs(self.db,now)["receipts"][0]["received"],now.isoformat())
 
     def test_isolation_and_revision(self):
         now = self.reader.now

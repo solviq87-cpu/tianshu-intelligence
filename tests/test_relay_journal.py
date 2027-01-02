@@ -41,4 +41,8 @@ class Replay(TestCase):
             self.assertIsNone(verified(row,"2026-12-31"))
             row["promotion"]=dict(version="eligible-limit-v1",day="2026-12-30",source="page",promoted=flag)
             self.assertIsNone(verified(row,"2026-12-29"))
+            self.assertIsNone(verified(row,"2026-12-30"))
+            row.update(price="10",applicable_prior=dict(day="2026-12-29",checked=True,source="a",value="10"))
+            self.assertIsNone(verified(row,"2026-12-30"))
+            row["applicable_prior"]["day"]="2026-12-30"
             self.assertIs(verified(row,"2026-12-30"),flag)
