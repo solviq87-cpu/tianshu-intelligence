@@ -1,5 +1,6 @@
 """Licensed closing replies on the existing Reader, scheduler and v0 contracts."""
 
+import re
 from datetime import time
 from decimal import Decimal
 from fractions import Fraction
@@ -7,9 +8,9 @@ from hashlib import sha256
 
 from contracts.observation import parse_timestamp, validate_observation
 from tools.verify_daily import (CHINA, SSE_COLUMNS, _exchange_close, _in_units, _price, _reported_number,
-                                daily_measures, normalized_id)
+                                _source_id, daily_measures, feed_host, normalized_id)
 from .auto_close import EvidenceConflict
-from .collection_state import TQ_MORE, RequestPending, TQMethodUnavailable, decode
+from .collection_state import TQ_MORE, RequestPending, TQMethodUnavailable, decode, private_read
 from .market import check_exact_amount
 from .facts import _canonical, _check, _fingerprint, _text, _utc, traded_scope
 from .pipeline import _evidence_sources, _proof
@@ -38,7 +39,7 @@ def _exchange(data, route, batch, day, stocks, received):
 _DATED = {"baostock-day", "tdx-tq-day", "akshare-day-em"}
 
 
-def _dated_rows(data, wire, day, pending):
+def _dated_rows(data, wire, day, pending, *, request_id=None):
     """Parse one unadjusted day. No date label is an issuer timestamp."""
     if wire == "baostock-day":
         from .baostock import daily_rows
@@ -46,6 +47,9 @@ def _dated_rows(data, wire, day, pending):
     raw = decode(data)
     table = {}
     if wire == "tdx-tq-day":
+        if request_id is not None:
+            from .collection import _tq_result
+            _tq_result(raw, request_id, {"format": wire})
         result = raw["result"]
         values = result["Value"]
         counts = result["KlineTotal"]
@@ -202,6 +206,86 @@ def _bind(route, ev, bar, publication, at):
                    "零换手率与原件冲突")
     return dict(original, payload=dict(scope, trade_status="traded", close_cny_unadjusted=ohlc["close"],
                                        reference_close_cny=bar["reference_close_cny"]))
+
+
+def offline_day(inputs, reference, permit, original):
+    """Bind a single private receipt to an independently scoped run, without a Reader or requests."""
+    from .collection import _CLOSE, _tq_request
+
+    try:
+        supplemental = private_read(inputs)
+        bundle = decode(supplemental)
+        ref = decode(private_read(reference))
+        rights = decode(private_read(permit))
+        _check(bundle.keys() == {"snapshot", "publications", "receipt"},
+               "离线日线须提供快照、逐股发布证据和原始收件记录")
+        data, pubs, receipt = (bundle[k] for k in ("snapshot", "publications", "receipt"))
+        day, master = rights["trade_date"], rights["master"]
+        traded = traded_scope(master)
+        origin = ref["quote_origin"]
+        source, upstream = ref["source"], origin["upstream"]
+        wire = receipt["format"]
+        _check(wire in ("tdx-tq-day", "baostock-day"), "离线原件仅支持通达信单页日线或 BaoStock 日线 CSV")
+        provider = _CLOSE[wire]
+        _check(_source_id(upstream) == provider and feed_host(source) in (None, provider)
+               and origin.keys() == {"upstream", "evidence_ref"}
+               and _source_id(master["source"]) not in {provider, _source_id(source)},
+               "日线原件格式、来源、上游不符或缺独立名册")
+        _check("observations" not in data and data["mode"] == rights["mode"] in ("daily", "historical")
+               and rights["local_analysis_and_archive"] is True and {source, upstream} <= set(rights["sources"])
+               and rights["batch_id"] == ref["batch_id"] and master["trade_date"] == day
+               and traded.keys() == ref["closes"].keys() == pubs.keys()
+               and len(data["evidence"]) == len(traded)
+               and {ev["entity_id"] for ev in data["evidence"]} == traded.keys(),
+               "原件须有匹配用途、授权及同批逐股证据与独立核价，不能按回包缩小范围")
+        at = parse_timestamp(data.get("decision_at", ref["as_of"]))
+        received = parse_timestamp(receipt["received_time"])
+        _check(received <= at and parse_timestamp(master["known_at"]) <= at,
+               "原件收件或独立名册晚于原判定时刻")
+        route = dict(format=wire, source=source, upstream=upstream)
+        requested, request_id = list(traded), None
+        if wire == "tdx-tq-day":
+            _check(receipt.keys() == {"format", "received_time", "version", "request"},
+                   "缺少通达信原请求、收件时刻或实际模块版本")
+            req = receipt["request"]
+            request_id = req["id"]
+            _check(type(request_id) is int and isinstance(receipt["version"], str)
+                   and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", receipt["version"]),
+                   "须提供通达信原请求、收件时刻及实际模块版本")
+            route["version"] = receipt["version"]
+            requested = [s[-2:] + ":stock:" + s[:6] for s in req["params"]["stock_list"]]
+            expected = _tq_request(wire, requested, request_id, day)
+            if "jsonrpc" in req:
+                expected["jsonrpc"] = "2.0"
+            _check(_canonical(req) == _canonical(expected)
+                   and (set(requested) & master["securities"].keys()) == traded.keys(),
+                   "通达信原请求与名册、交易日或未复权单日口径不符")
+        else:
+            _check(receipt.keys() == {"format", "received_time"}, "日线 CSV 收件记录字段不符")
+
+        # Verify the whole requested page before projecting a smaller independent roster.
+        raw = private_read(original)
+        rows = _dated_rows(raw, wire, day, requested, request_id=request_id)
+        _check(rows.keys() == set(requested), "原件未完整覆盖原请求，禁止摘取部分结果")
+        digest = sha256(raw).hexdigest()
+        refs = {digest, sha256(supplemental).hexdigest(), normalized_id(origin["evidence_ref"])}
+        refs.update(normalized_id(p["payload"]["evidence_ref"]) for p in pubs.values())
+        benchmark = ref["benchmark"]
+        _check(all(normalized_id(p["evidence_ref"]) not in refs
+                   for p in (benchmark, *benchmark.get("origins", {}).values())),
+               "独立核价不能复用原件或逐股发布证据")
+        data["observations"] = []
+        for ev in data["evidence"]:
+            key = ev["entity_id"]
+            if wire == "tdx-tq-day":
+                _check("amount_parts" in ev, "通达信竞价量额不能作全日量额，缺少竞价及盘后成交额分项")
+            bar = rows[key] | dict(received_time=_utc(received), raw_sha256=digest)
+            data["observations"].append(_bind(route, ev, bar, pubs[key], at))
+        # Pin the local proof as well as the raw bytes, as in the scheduler.
+        origin["evidence_ref"] = _fingerprint([origin["evidence_ref"], digest, receipt, pubs])
+        return data, ref, rights
+    except (KeyError, TypeError, IndexError, ArithmeticError, AttributeError, RecursionError) as exc:
+        raise ValueError("离线日线原件、收件记录、逐股发布或全日量额依据不完整") from exc
 
 
 def _covers(route, entity):
