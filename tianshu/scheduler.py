@@ -180,7 +180,7 @@ def collect_close(reader, db, required_bytes):
 
 
 def _close_at(plan):
-    if "daily" not in plan["routes"]:
+    if plan.get("observation_only") or "daily" not in plan["routes"]:
         return time(15)
     at = time.fromisoformat(plan["daily_at"])
     _check(at.tzinfo is None and at >= time(15), "自动收盘时刻须为北京时间 15 点或以后")
@@ -240,13 +240,20 @@ def _cycle(db, plan, clock, required_bytes, current, finished, worker):
     reader = Reader(db, plan, clock, current)
     if worker:
         worker.start(clock())
+    independent = plan.get("events",{}).get("market_observation") is True
+    events = {}
     if plan.get("observation_only"):
         from .local_observation import cycle
-        return cycle(db, reader)
-    events = {}
-    if "events" in plan:
-        events["events"] = _execute(reader, "events", lambda: collect_events(reader, db, required_bytes))
-    return events | _market(db, reader, required_bytes, finished)
+        result = cycle(db,reader)
+    else:
+        if "events" in plan:
+            events["events"] = _execute(reader, "events", lambda: collect_events(
+                reader, db, required_bytes, independent=independent))
+        result = events | _market(db, reader, required_bytes, finished)
+    if independent:
+        from .market_news import scheduled
+        result["briefs"] = _execute(reader, "briefs", lambda: scheduled(reader,db))
+    return result
 
 
 def _market(db, reader, required_bytes, finished):
@@ -398,6 +405,8 @@ def run(db, plan, *, once=False, required_bytes=None, clock=None, stop=None, rep
                     wake = midnight
                 if "events" in result:
                     wake = min(wake, next_events(plan, last, result["events"]))
+                if "next" in result.get("briefs",{}):
+                    wake = min(wake, parse_timestamp(result["briefs"]["next"]))
                 wake = min(wake, midnight, end)
                 worker.update(last, wake, result)
                 if external_wait:

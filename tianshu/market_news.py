@@ -1,5 +1,5 @@
 """Read-only market observations, separate from signal-bound event decisions."""
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -163,9 +163,47 @@ def public_briefs(db, now):
                 except ValueError:
                     continue
         item.update(classify(item["title"], item.get("entity_id")))
+        if item["correction"]:
+            item["major"] = True
+            if not item["topic"] and any(classify(v["title"])["topic"] for v in item["earlier"]):
+                item["topic"] = "海湾局势"
+                item["prior_topic"] = True
         result["items"].append(item)
     result["items"].sort(key=lambda v: v.get("published_at") or v.get("created_at") or v.get("published_date") or "", reverse=True)
     return result
+
+
+def validate_observation(plan):
+    from .auto_events import validate_settings
+    from . import ths_schedule as schedule
+    opts = plan["financial_api"]
+    validate_settings(plan)
+    _check(plan["events"].get("market_observation") is True and not plan["events"]["official_sources"]
+           and "market_dumps" not in opts and schedule.validate_routes(plan)
+           and all(q.get("kind") in KINDS for q in opts.get("supplements", [])),
+           "隔离情报只接受四类已核准查询，不授予官方公告或行情权限")
+    _check(schedule._queries(opts,parse_timestamp(plan["valid_from"])), "缺少逐项资讯许可")
+
+
+def scheduled(reader, db):
+    """Keep a separate, durable slot. Never displace the official event cursor."""
+    from .auto_events import next_events
+    from .facts import _utc
+    now = reader.checked_time()
+    due = next_events(reader.plan,now,{})
+    if due>now:
+        return dict(state="waiting",next=_utc(due))
+    opts = reader.plan["events"]
+    start = datetime.combine(now.astimezone(CHINA).date(),time.fromisoformat(opts["start_at"]),CHINA)
+    step = timedelta(seconds=opts["interval_seconds"])
+    slot = start+((now-start)//step)*step
+    future = _utc(next_events(reader.plan,slot+step,{}))
+    if reader.state.get("brief_slot","")>=_utc(slot):
+        return dict(state="waiting",next=future)
+    reader.state["brief_slot"]=_utc(slot)
+    reader.save()
+    received = poll(reader,db,now)
+    return dict(state="observed",next=future,received=_utc(received))
 
 
 def poll(reader, db, at):

@@ -124,8 +124,10 @@ def validate(plan):
            for s in sources) and len(set(sources)) == len(sources), "许可缺少明确的实际来源及上游")
     routes = plan["routes"]
     if "observation_only" in plan:
-        _check(plan.keys() == keys and plan["observation_only"] is True
-               and routes.keys() == {"primary", "breadth_hint"}
+        news = "events" in plan
+        allowed_keys = keys | ({"financial_api", "events"} if news else set())
+        _check(plan.keys() == allowed_keys and plan["observation_only"] is True
+               and routes.keys() == ({"primary", "breadth_hint", "daily"} if news else {"primary", "breadth_hint"})
                and routes["primary"]["format"] == "tdx-tq-pricevol"
                and routes["primary"]["daily_limit"] <= 1000
                and routes["primary"]["min_interval_ms"] >= 15000
@@ -134,6 +136,9 @@ def validate(plan):
                and 1000 <= plan["timeout_ms"] <= 5000, "仅限本机基础价量与低频分布隔离观察")
         for route in routes.values():
             _endpoint(route, set(sources))
+        if news:
+            from .market_news import validate_observation
+            validate_observation(plan)
         return
     required = {"context"}
     if "daily_at" in keys:

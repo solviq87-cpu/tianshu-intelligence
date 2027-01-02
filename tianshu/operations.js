@@ -58,6 +58,7 @@ function scheduleSummary(schedule){
     capacity:"可用空间不足",conflict:"证据冲突，暂停处理",timeout:"请求超时",rate_limit:"请求限流",
     unavailable:"来源不可用",rejected:"核验未通过",failed:"任务失败",partial:"缺证，待补齐"};
   const labels={
+    briefs:["市场情报",{observed:"收到观察回执，未解除公告风险"}],
     observation:["隔离观察",{observed:"收到本机价量，缺逐股源时",partial:"观察覆盖不足"}],
     session:["盘中观测",{prepared:"盘前准备完成",observed:"仅观察",partial:"部分缺证，仅观察"}],
     close:["选股与复盘",{new:"已冻结",resume:"续跑后已冻结",complete:"已核对原冻结记录"}],
@@ -226,7 +227,7 @@ function healthLines(m,tape,health,now){
     new:"已生成",resume:"恢复处理",complete:"已完成",events:"有事件",running:"运行中",pause:"暂停",
     stopped:"已停止",stopping:"正在停止",capacity:"容量不足",finished:"已结束",failed:"故障",
     zero_fields:"空字段",archive:"竞价资料已归档",unknown:"状态待核"};
-  const labels={observation:"隔离观察",session:"盘中",close:"收盘",events:"事件",study:"学习"};
+  const labels={briefs:"市场情报",observation:"隔离观察",session:"盘中",close:"收盘",events:"事件",study:"学习"};
   const stages={context:"市场环境",archive:"留档",daily:"日线",daily_inputs:"日线输入",reference:"独立核价",decision:"原判"};
   const s=health?.schedule, live=tape?.mode==="intraday"&&!tape.unavailable?tape:null;
   const lines=[health?(health.closed_day?"休市 · ":"")+(s?states[s.state]||"调度待核":"未见调度")+

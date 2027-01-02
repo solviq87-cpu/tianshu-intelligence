@@ -46,8 +46,34 @@ class Observation(TestCase):
         self.assertTrue(old["caution"])
         self.assertIsNone(old["published_at"])
         item, = news.public_briefs(self.db, later)["items"]
-        self.assertTrue(item["correction"])
+        self.assertTrue(item["correction"] and item["major"] and item["prior_topic"])
         self.assertEqual(item["earlier"][0]["title"], old["title"])
+
+    def test_closed_restart_independent_news(self):
+        from tests.test_local_observation import profile
+        from tianshu.collection import CHINA, validate
+        from tianshu.scheduler import run
+        from unittest.mock import patch
+        from datetime import datetime
+        at = datetime(2027,1,3,9,12,tzinfo=CHINA)
+        plan = profile()
+        plan["sources"].append(schedule.HOST)
+        plan["routes"]["daily"] = dict(url=schedule.ENDPOINTS["daily"], source=schedule.HOST,
+            upstream=schedule.HOST, daily_limit=10, min_interval_ms=1000)
+        plan["financial_api"] = dict(key_file=str(self.db.parent/"unused"), auction=False,
+            valid_seconds=60, supplements=[dict(kind="flash-list",params=self.p,evidence_ref="test")])
+        plan["events"] = dict(start_date="2027-01-02",start_at="08:00",end_at="22:00",
+            official_sources=[],market_observation=True,interval_seconds=60)
+        with patch("tianshu.ths_schedule._authorized",return_value=(dict(items=[self.row]),at,b"fixture")) as get:
+            result = run(self.db,plan,once=True,clock=lambda:at)
+            self.assertEqual(result["observation"]["state"],"closed")
+            self.assertEqual(result["briefs"]["state"],"observed")
+            run(self.db,plan,once=True,clock=lambda:at)
+            get.assert_called_once()
+            self.assertEqual(len(news.public_briefs(self.db,at)["items"]),1)
+        plan["events"]["official_sources"] = [schedule.HOST]
+        with self.assertRaises(ValueError):
+            validate(plan)
 
     def test_no_signal_no_implicit_permission(self):
         reader = self.reader

@@ -13,7 +13,7 @@ from .facts import _check, _fingerprint
 
 
 def validate_settings(plan):
-    opts, source = plan["events"], plan["routes"]["events"]
+    opts, source = plan["events"], plan["routes"]["daily" if plan.get("observation_only") else "events"]
     start, end = (time.fromisoformat(opts[k]) for k in ("start_at", "end_at"))
     official = opts["official_sources"]
     _check(type(opts.get("market_observation", False)) is bool
@@ -84,7 +84,7 @@ def _associate(con, batch, events, received):
     return pending
 
 
-def collect_events(reader, db, required_bytes):
+def collect_events(reader, db, required_bytes, *, independent=False):
     """Consume one ordered page. Neither holdings nor signal identifiers leave the host."""
     plan = reader.plan
     validate_settings(plan)
@@ -105,7 +105,7 @@ def collect_events(reader, db, required_bytes):
         with _read(db) as con:
             ready = _has_scope(con, batch, start, anchor)
     if not ready:
-        if opts.get("market_observation"):
+        if opts.get("market_observation") and not independent:
             from .market_news import poll
             start = poll(reader, db, start)
         return dict(state="partial", accepted=0, reused=0, next=_utc(start + interval))
