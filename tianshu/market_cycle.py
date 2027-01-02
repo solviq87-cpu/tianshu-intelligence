@@ -94,7 +94,10 @@ def historical(market, sample, windows):
     returns = [[] for _ in days]
     volumes = [[0, 0] for _ in days]
     flags = [Counter() for _ in days]
+    lessons_by_name = {}
+    from .relay_observation import lessons
     for _, start, bars in lanes:
+        lessons(bars,lessons_by_name,len(days))
         for i in range(21, len(bars)):
             k = start+i
             close, qty = bars[i][:2]
@@ -118,7 +121,7 @@ def historical(market, sample, windows):
         if a.get("phase") and b.get("middle") is not None:
             groups[a["phase"]].append(b["middle"])
     result[-1]["limits"] = board_sample(market)
-    return dict(series=result, studies=by_phase(result, sample), follow=[dict(phase=k, count=len(v), positive=sum(x>0 for x in v),
+    return dict(series=result, lessons=lessons_by_name, studies=by_phase(result, sample), follow=[dict(phase=k, count=len(v), positive=sum(x>0 for x in v),
                                           median=median(v)) for k, v in groups.items()])
 
 
