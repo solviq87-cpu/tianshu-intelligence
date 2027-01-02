@@ -209,7 +209,7 @@ def public_runs(db, now, demo, *, minutes=False, sector_history=False, focus=Non
     return public
 
 
-def handler(db, demo, required_bytes=None, *, research=None, historical_market=None, windows=None):
+def handler(db, demo, required_bytes=None, *, research=None, historical_market=None, windows=None, library=None):
     demonstration = demo
     read_session = session_reader(db, demo, lambda: datetime.now(timezone.utc))
 
@@ -223,9 +223,10 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
             if demo:
                 return self.reply(404, "text/plain", b"Not found")
             if change:
+                available = library.read()[1] if library else historical_market
                 code, selected = change["code"], change["selected"]
                 if (not isinstance(code, str) or type(selected) is not bool or
-                        not any(r["code"] == code for r in (historical_market or {}).get("rows", []))):
+                        (selected and not any(r["code"] == code for r in (available or {}).get("rows", [])))):
                     return self.reply(400, "text/plain", b"Invalid preference")
                 change = (code, selected)
             try:
@@ -233,6 +234,19 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
             except (OSError, ValueError, RecursionError):
                 return self.reply(503, "text/plain", b"Preferences unavailable")
             return self.send_json(dict(codes=codes, editable=not getattr(self.server, "phone_authority", None)))
+
+        def history_view(self, path, research, historical_market, windows):
+            if path == "/api/history-market":
+                return self.send_json(None if demo else historical_market)
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            if query:
+                if (demo or not windows or not research or research.get("error")
+                        or query.keys() != {"code"} or len(query["code"]) != 1 or query["code"][0] not in windows):
+                    return self.reply(404, "text/plain", b"Window unavailable")
+                from .history_local import detail
+                data = detail(windows[query["code"][0]], historical_market, research)
+                return self.send_json(dict(data, generation=historical_market.get("generation")))
+            return self.send_json(None if demo else research)
 
         def archive_heads(self):
             return _heads(db, datetime.now(timezone.utc))
@@ -322,18 +336,8 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                                                         query.get("report", [None])[0]))
                 if path == "/api/research-watch":
                     return self.research_watch()
-                if path == "/api/history-market":
-                    return self.send_json(None if demo else historical_market)
-                if path == "/api/history-research":
-                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                    if query:
-                        if (demo or not windows or not research or research.get("error")
-                                or query.keys() != {"code"} or len(query["code"]) != 1
-                                or query["code"][0] not in windows):
-                            return self.reply(404, "text/plain", b"Window unavailable")
-                        from .history_local import detail
-                        return self.send_json(detail(windows[query["code"][0]], historical_market, research))
-                    return self.send_json(None if demo else research)
+                if path in ("/api/history-market", "/api/history-research"):
+                    return self.history_view(path, *(library.read() if library else (research, historical_market, windows)))
                 if path == "/api/reviews":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     if query.keys() == {"batch"} and len(query["batch"]) == 1:
@@ -389,9 +393,21 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
         raise ValueError("请先在本机终端为此私有库执行 owner init，新建本人身份")
     if required_bytes is not None:
         capacity(db, required_bytes)
+    library = None
+    if research_spec is not None and not demo:
+        from .history_library import Library
+        library = Library(research_spec, _load_history)
+        library.read()
+    view = handler(db, demo, required_bytes, library=library)
+    with service(db), ThreadingHTTPServer((host, port), view) as server:
+        print(f"日线工作台 http://{host}:{server.server_port}/", flush=True)
+        server.serve_forever()
+
+
+def _load_history(research_spec, reuse=None):
     windows = {}
     research = historical_market = None
-    if research_spec is not None and not demo:
+    if research_spec is not None:
         from .history_research import projection
         from .collection_state import decode, private_read
         from .history_market import market_config, snapshot
@@ -402,7 +418,7 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
             if config.get("market_receipts"):
                 historical_market = snapshot(config["market_receipts"])
                 from .history_local import enrich
-                enrich(historical_market, config["market_receipts"], windows)
+                enrich(historical_market, config["market_receipts"], windows, reuse=reuse)
         except errors:
             historical_market = {"error": True}
         try:
@@ -445,7 +461,4 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
             historical_market = {"error": True}
         if historical_market and historical_market.get("error"):
             print("历史市场回执未通过核对，其余研究和正式记录仍可用。", flush=True)
-    view = handler(db, demo, required_bytes, research=research, historical_market=historical_market, windows=windows)
-    with service(db), ThreadingHTTPServer((host, port), view) as server:
-        print(f"日线工作台 http://{host}:{server.server_port}/", flush=True)
-        server.serve_forever()
+    return research, historical_market, windows

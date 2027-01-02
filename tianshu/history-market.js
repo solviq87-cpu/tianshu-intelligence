@@ -67,12 +67,17 @@ async function receiptPanel(page){
       ["overview","learning"].includes(page)?null:readResearchWatch().catch(()=>null)]);
     if(!box.isConnected||exiting||(!m&&page!=="learning"))return;
     if(page!=="learning"&&m.mode!=="historical_receipts")throw Error();
+    if(m?.generation&&sample?.generation&&m.generation!==sample.generation){
+      historySample=receiptData=null;
+      box.textContent="本机历史版本已切换，请刷新后查看同批结果。";host.hidden=false;return;
+    }
     const studies=page==="learning"?sample?.rows||[]:sample?.day===m.day?sample.rows:[];
     if(page==="learning"){
       if(!studies.length)return;
       renderHistoryOutcomes(box,studies,sample.day,m?.scan);
       box.insertAdjacentHTML("afterbegin",archiveClose(m,page));
     }else renderReceipts(box,page,m,studies,sample?.batch,prefs,sample);
+    if(m?.generation)box.insertAdjacentHTML("afterbegin",`<small>历史版本 ${esc(m.generation.slice(0,12))} · ${esc(m.day)} · ${m.stale?"更新失败，保留上一版，可能过期":"本机清单版本"}</small>`);
     host.hidden=false;
   }catch{
     receiptData=null;
