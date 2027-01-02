@@ -38,6 +38,32 @@ class ObservationTests(TestCase):
         now = datetime(2027,1,day,hour,minute,second,tzinfo=CHINA)
         return cycle(self.db, Reader(self.db,self.plan,lambda:now))["observation"]["state"]
 
+    def test_owner_approval_once_and_no_issuer_on_wrong_password(self):
+        from types import SimpleNamespace
+        from tianshu import owner,scheduler
+        from tianshu.local_observation import planned_open
+        import secrets
+        now=datetime(2027,1,3,9,tzinfo=CHINA)
+        self.assertEqual(planned_open(self.plan,now)["scope"],"2027-01-04T09:10:00+08:00")
+        password=secrets.token_urlsafe(24)
+        owner.initialize(self.db,password,now)
+        args=SimpleNamespace(db=self.db,profile=self.db.parent/"collection.json",
+                             stop=False,background=True,once=False,required_bytes=None)
+        grants=[]
+        with patch("tianshu.owner_cli.now",return_value=now), patch("tianshu.background.launch") as launch:
+            def copy(issued,grant):
+                grants.append(issued)
+                owner.pair(self.db,grant,now,trusted=True,scope="desktop-v1")
+            with patch("tianshu.owner_cli.read_secret",return_value="invalid"), self.assertRaises(ValueError):
+                scheduler.execute(args,desktop_copy=copy)
+            launch.assert_not_called()
+            self.assertFalse(grants)
+            with patch("tianshu.owner_cli.read_secret",return_value=password) as prompt:
+                scheduler.execute(args,desktop_copy=copy)
+                prompt.assert_called_once()
+            launch.assert_called_once()
+            self.assertEqual(grants,[now])
+
     def test_worker_reports_real_wake_and_stops_on_closed_day(self):
         from threading import Event
         from tianshu.background import schedule_status

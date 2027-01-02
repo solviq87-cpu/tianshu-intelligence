@@ -115,6 +115,21 @@ def cycle(db, reader):
     return {"observation": dict(at=_utc(now), state=state, next=_utc(wake))}
 
 
+def planned_open(plan, now):
+    """Configuration preview, independent of worker liveness. Never a countdown."""
+    local = now.astimezone(CHINA)
+    start = datetime.fromisoformat(plan["valid_from"]).astimezone(CHINA)
+    end = datetime.fromisoformat(plan["valid_until"]).astimezone(CHINA)
+    day = max(local,start).date()
+    while day.year in _CLOSURES and day<=end.date():
+        freeze = datetime.combine(day,time(9,10),CHINA)
+        if not _scheduled_closure(day) and max(start,local)<=freeze and freeze+timedelta(minutes=20)<end:
+            return dict(scope=freeze.isoformat(), auction=(freeze+timedelta(minutes=5)).isoformat(),
+                        focus=(freeze+timedelta(minutes=20)).isoformat())
+        day += timedelta(days=1)
+    return None
+
+
 def health(db):
     from .collection import validate
     try:
@@ -128,12 +143,13 @@ def health(db):
             packet = decode(private_read(path))
             saved = packet["state"]
             _check(packet["digest"] == _fingerprint(saved) and saved["config"] == _fingerprint(plan), "摘要异常")
-        result = {}
+        result = {"planned_open":planned_open(plan,datetime.now(CHINA))}
         for key, route in plan["routes"].items():
             item = saved.get("observations", {}).get(key, {})
             used = saved.get("budgets", {}).get(route["upstream"], {})
             result[key] = {k:item.get(k) for k in ("status","received","elapsed_ms","count","attempt")}
-            result[key].update(limit=route["daily_limit"], used=used.get("count",0), day=saved.get("day"))
+            result[key].update(limit=route["daily_limit"], used=used.get("count",0), day=saved.get("day"),
+                               paused=bool(used.get("paused")), retry=used.get("retry_at"))
         return result
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return {}
