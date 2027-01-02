@@ -10,7 +10,7 @@ from tools.verify_daily import CHINA
 from . import ths_signals as signals
 from .collection_state import runtime, decode, private_read, _replace
 from .facts import _check, _fingerprint, _canonical
-from .market_cycle import _lanes
+from .market_cycle import _lanes, window_metrics
 
 KINDS = {"limit-up-pool":"涨停专题", "limit-break-pool":"开板未封专题", "limit-down-pool":"跌停专题"}
 
@@ -260,7 +260,7 @@ def relay_follow(series, book, quotes, days, names):
                 changes.append(sum(values)/len(values))
         rows.append(dict(phase=phase,level=level,total=sum(a for a,_ in samples.values()),
                          aligned=sum(len(b) for _,b in samples.values()), windows=len(changes),
-                         positive=sum(v>0 for v in changes), worst=min(changes,default=None)))
+                         **window_metrics(changes)))
     return rows
 
 
