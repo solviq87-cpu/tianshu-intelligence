@@ -49,3 +49,12 @@ class BoardReceipts(TestCase):
         tie,_ = compute(dict(a=50,b=50,c=30))
         self.assertIsNone(tie["甲"]["leader"])
         self.assertFalse(compute(dict(a=50,b=40))[1])
+
+    def test_sample_path_not_worst_window(self):
+        from tianshu.market_cycle import window_metrics
+        a = window_metrics([20, -10, 0, -10])
+        self.assertAlmostEqual(a["sample_drawdown"],19)
+        self.assertEqual((a["positive_pct"],a["ratio"],a["worst"]),(25,2,-10))
+        self.assertIsNone(window_metrics([])["sample_drawdown"])
+        self.assertIsNone(window_metrics([0,3])["ratio"])
+        self.assertEqual(window_metrics([0])["positive_pct"],0)

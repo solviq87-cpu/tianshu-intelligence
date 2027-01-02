@@ -122,6 +122,22 @@ def historical(market, sample, windows):
                                           median=median(v)) for k, v in groups.items()])
 
 
+def window_metrics(values):
+    """Ordered, disjoint gross sample moves in percent. No trade or fee assumptions."""
+    gains = [v for v in values if v > 0]
+    losses = [-v for v in values if v < 0]
+    index = peak = 1.0
+    depth = 0.0
+    for move in values:
+        index *= 1 + move/100
+        peak = max(peak, index)
+        depth = max(depth, 100*(1-index/peak))
+    return dict(positive=len(gains), negative=len(losses), worst=min(values, default=None),
+                positive_pct=100*len(gains)/len(values) if values else None,
+                sample_drawdown=depth if values else None,
+                ratio=(sum(gains)/len(gains))/(sum(losses)/len(losses)) if gains and losses else None)
+
+
 def by_phase(series, sample):
     """Only mature, disjoint close-to-close observations, grouped by existing definitions."""
     buckets = defaultdict(dict)
@@ -151,10 +167,8 @@ def by_phase(series, sample):
             if day > stop:
                 values.append(sum(moves)/len(moves))
                 stop = end
-        gains, losses = [v for v in values if v>0], [-v for v in values if v<0]
         output.append(dict(phase=phase, category=label, name=name, count=len(values), records=len(observations),
-                           positive=len(gains), negative=len(losses), worst=min(values),
-                           ratio=(sum(gains)/len(gains))/(sum(losses)/len(losses)) if gains and losses else None))
+                           **window_metrics(values)))
     return output
 
 
