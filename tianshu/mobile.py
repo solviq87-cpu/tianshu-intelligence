@@ -10,7 +10,8 @@ from threading import Thread
 
 from . import owner_cli
 from .operations import service
-from .web import handler
+from .web import handler, shared_library
+from .relay_journal import refresh
 
 
 _LAN = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
@@ -82,7 +83,7 @@ class _PhoneServer(ThreadingHTTPServer):
 
 
 @contextmanager
-def server(db, host, port, device, cert, key):
+def server(db, host, port, device, cert, key, *, research_spec=None):
     _addresses(host, device)
     if not 0 <= port <= 65535:
         raise ValueError("手机服务端口无效")
@@ -97,7 +98,11 @@ def server(db, host, port, device, cert, key):
         _check_identity(tls, cert, host)
     except ssl.SSLError as exc:
         raise ValueError("证书或私钥无效，请核对有效期和电脑 IP 地址") from exc
-    with service(db), _PhoneServer((host, port), handler(db, False)) as http:
+    library = shared_library(db,research_spec)
+    with service(db), _PhoneServer((host, port), handler(db, False, library=library)) as http, refresh(library):
+        http.library = library
+        if library is not None:
+            library.read()
         http.tls = tls
         http.device = device
         http.phone_authority = host if http.server_port == 443 else f"{host}:{http.server_port}"
@@ -105,13 +110,13 @@ def server(db, host, port, device, cert, key):
 
 
 @contextmanager
-def _desktop(db, port):
+def _desktop(db, port, library=None):
     if port is None:
         yield
         return
     if not 0 <= port <= 65535:
         raise ValueError("本机服务端口无效")
-    with ThreadingHTTPServer((_LOCAL, port), handler(db, False)) as local:
+    with ThreadingHTTPServer((_LOCAL, port), handler(db, False, library=library)) as local:
         thread = Thread(target=local.serve_forever, daemon=True)
         thread.start()
         try:
@@ -129,6 +134,7 @@ def arguments(commands):
     cmd.add_argument("--cert", required=True, type=Path, help="手机信任且含电脑 IP 的 PEM 证书链")
     cmd.add_argument("--key", required=True, type=Path, help="仅本人可读的 PEM 私钥文件")
     cmd.add_argument("--port", type=int, default=3443, help="手机 HTTPS 端口")
+    cmd.add_argument("--research-spec", type=Path, help="与电脑同一份本人私有历史清单")
     cmd.add_argument("--local-port", type=int, help="同时启用电脑回环地址的本机入口")
     return cmd
 
@@ -137,7 +143,7 @@ def execute(args):
     _addresses(args.host, args.device)
     print(f"核对电脑 {args.host} 和本人设备 {args.device}。仅限受信私网，禁止转发端口。"
           "确认开启请验证本人口令，取消请中断。")
-    with server(args.db, args.host, args.port, args.device, args.cert, args.key) as http, \
-            _desktop(args.db, args.local_port):
+    with server(args.db, args.host, args.port, args.device, args.cert, args.key, research_spec=args.research_spec) as http, \
+            _desktop(args.db, args.local_port, http.library):
         print(f"本人手机请核对证书，出现警告勿继续 https://{http.phone_authority}/", flush=True)
         http.serve_forever()

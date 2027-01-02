@@ -164,3 +164,19 @@ dt{color:var(--sub)}dd{margin:0;text-align:right;overflow-wrap:anywhere}
  .identity strong{font-size:19px}
  .tabbar{gap:21px}
 }
+
+#card-tools:not([hidden]){display:flex;flex-wrap:wrap;gap:8px;margin:8px 0;align-items:center}
+#card-tools select{min-width:0;max-width:24rem;flex:1 1 160px}
+#card-tools :is(select,button),.ts-fold{padding:8px 12px;min-height:40px;border-radius:10px;white-space:normal;overflow-wrap:anywhere}
+.ts-fold{display:block;width:fit-content;max-width:100%;margin-bottom:6px;text-align:left}
+.ts-folded>:not(.ts-fold){display:none!important}
+.ts-folded{display:block!important;min-height:0!important;height:auto!important}
+[data-fold-key]{scroll-margin-top:95px;min-width:0;overflow-wrap:anywhere}
+@media(max-width:680px){
+ .shell :is(.check,.cycle-view,.receipts,summary,p,select,input,button){font-size:max(15px,1em);line-height:1.55;overflow-wrap:anywhere;min-width:0;max-width:100%}
+ .shell :is(button,input,select,summary),#card-tools :is(button,select){min-height:44px}
+ .shell summary{padding-block:10px}
+ #card-tools select{flex-basis:100%}
+ .receipts .periods{display:flex;flex-wrap:wrap;gap:6px}
+ .shell :is(section,details,article){min-width:0;max-width:100%}
+}

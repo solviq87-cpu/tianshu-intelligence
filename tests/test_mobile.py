@@ -73,7 +73,13 @@ class MobileTests(TestCase):
             listener.assert_not_called()
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls.load_verify_locations(cafile=self.cert)
-        http = self.enterContext(mobile.server(*self.args))
+        from unittest.mock import Mock
+        library = Mock()
+        library.read.return_value = ({"generation":"abc"}, {"generation":"abc","day":"2026-12-31"}, {})
+        with patch.object(mobile,"shared_library",return_value=library) as build:
+            http = self.enterContext(mobile.server(*self.args,research_spec=Path("history.json")))
+            build.assert_called_once_with(self.db,Path("history.json"))
+        self.assertIs(http.library,library)
         with self.assertRaisesRegex(ValueError, "工作台服务"), service(self.db):
             pass
         thread = Thread(target=http.serve_forever, daemon=True)
@@ -111,6 +117,9 @@ class MobileTests(TestCase):
         for flag in ("Secure", "HttpOnly", "SameSite=Strict", "Path=/api/"):
             self.assertIn(flag, cookie)
         token = cookie.split(";", 1)[0]
+        for endpoint in ("/api/history-market","/api/history-research"):
+            data,_ = request(endpoint,200,Cookie=token)
+            self.assertEqual(json.loads(data)["generation"],"abc")
         payload, _ = request("/api/runs", 200, Cookie=token)
         self.assertEqual(json.loads(payload)[0]["mode"], "historical")
         self.assertNotIn(b"private-test-marker", payload)

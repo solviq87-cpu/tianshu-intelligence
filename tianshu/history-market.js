@@ -49,6 +49,8 @@ function indexTrace(series){
 }
 async function receiptPanel(page){
   const host=$("receipt-panel");
+  const previous=host.dataset.page===page&&host.querySelector(".receipts")?.cloneNode(true);
+  host.dataset.page=page;
   host.replaceChildren();
   host.hidden=true;
   if(accessState?.state!=="paired"||(run&&!["lookup","tracking","studyHits","review","learning"].includes(page))||!["overview","market","lookup","tracking","review","learning","home","pools","studyHits"].includes(page))return;
@@ -65,7 +67,8 @@ async function receiptPanel(page){
     });
     const [m,sample,prefs]=await Promise.all([page==="learning"?receiptData.catch(()=>null):receiptData,readHistorySample().catch(()=>null),
       ["overview","learning"].includes(page)?null:readResearchWatch().catch(()=>null)]);
-    if(!box.isConnected||exiting||(!m&&page!=="learning"))return;
+    if(!box.isConnected||exiting)return;
+    if(!m&&page!=="learning")throw Error();
     if(page!=="learning"&&m.mode!=="historical_receipts")throw Error();
     if(m?.generation&&sample?.generation&&m.generation!==sample.generation){
       historySample=receiptData=null;
@@ -110,7 +113,13 @@ async function receiptPanel(page){
   }catch{
     receiptData=null;
     if(!box.isConnected||exiting)return;
-    box.textContent="市场回执暂不可读，请核对本机名册、行情页和摘要。";
+    if(previous&&!exiting&&accessState?.state==="paired"&&Date.now()<Date.parse(accessState.expires_at)
+       &&section===page&&!["tracking","session"].includes(page)){
+      previous.querySelectorAll("button,input,select,textarea,a").forEach(n=>n.remove());
+      previous.querySelectorAll("[data-live],.desk-clock").forEach(n=>n.remove());
+      box.innerHTML="<strong role='alert'>读取失败 · 上次历史快照已过期，实时提示和操作暂停</strong>";
+      box.append(...previous.childNodes);
+    }else box.textContent="市场回执暂不可读，请核对本机名册、行情页和摘要。";
     host.hidden=false;
   }
 }
