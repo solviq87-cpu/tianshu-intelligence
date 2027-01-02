@@ -114,7 +114,7 @@ document.addEventListener("DOMContentLoaded",()=>{
     $("pair-submit").disabled=true;
     $("pair-message").textContent="正在核对一次性配对码…";
     try{
-      const pending=sendAccess("pair",{code:$("pair-code").value});
+      const pending=sendAccess("pair",{code:$("pair-code").value,trusted:$("pair-trusted").checked});
       $("pair-code").value="";
       const res=await pending;
       if(!res.ok)throw Error();

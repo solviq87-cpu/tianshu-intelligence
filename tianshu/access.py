@@ -91,11 +91,16 @@ class Access:
                     return self.reply(400, "text/plain", b"Invalid preference")
                 return self.research_watch(dict(data))
             if self.path == "/api/pair":
+                trusted = False
+                if (isinstance(data, list) and len(data) == 2 and all(type(p) is tuple for p in data)
+                        and set(dict(data)) == {"code", "trusted"} and type(dict(data)["trusted"]) is bool):
+                    trusted = dict(data)["trusted"]
+                    data = [("code", dict(data)["code"])]
                 if (not isinstance(data, list) or len(data) != 1 or type(data[0]) is not tuple
                         or data[0][0] != "code" or not isinstance(data[0][1], str)):
                     raise ValueError()
-                session = owner.pair(self.business_db, data[0][1], now)
-                lifetime = 43200
+                session = owner.pair(self.business_db, data[0][1], now, trusted=trusted)
+                lifetime = int(owner.session_lifetime(trusted).total_seconds())
             else:
                 if body.strip() != b"{}":
                     raise ValueError()

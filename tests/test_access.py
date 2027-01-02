@@ -31,6 +31,26 @@ class AccessTests(unittest.TestCase):
         self.case.cli("owner", "init", "--db", self.case.db, expected=1)
         self.assertFalse(owner.configured(self.case.db))
 
+    def test_trusted_browser_absolute_lifetime(self):
+        c = self.case
+        with c.serve(c.db) as port:
+            grant = owner.pairing_code(c.db, c.test_password, "测试", datetime.now(timezone.utc))
+            for trust, status in [(1,401),(True,200),(True,401)]:
+                with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+                    conn.request("POST", "/api/pair", json.dumps(dict(code=grant,trusted=trust)),
+                                 {"Content-Type":"application/json", "Origin":f"http://127.0.0.1:{port}",
+                                  "X-Tianshu-Local":"1"})
+                    reply = conn.getresponse()
+                    self.assertEqual(reply.status,status)
+                    if status == 200:
+                        cookie = reply.getheader("Set-Cookie")
+                        self.assertIn("Max-Age=1209600", cookie)
+                        session = cookie.split(";")[0].split("=")[1]
+        now = datetime.now(timezone.utc)
+        owner.authenticate(c.db,session,now+timedelta(days=13))
+        with self.assertRaises(ValueError):
+            owner.authenticate(c.db,session,now+timedelta(days=14))
+
     def test_pair_only_from_same_origin_logout_and_cross_owner_isolation(self):
         c = self.case
         now = datetime.now(timezone.utc)
