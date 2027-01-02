@@ -153,7 +153,7 @@ function sessionRows(rows,open,daily,lazy=false){
       <summary class="session-row"><span><b>${esc(r.name)}</b><small>${esc(code(r))}</small></span>
       <span>${r.basic?`基础观察 ${price(r.basic.value)} · ${esc(r.basic.pct)}%`:r.price===null?"—":price(r.price)}${r.pct==null?"":` <b class="${changeClass(r)}">${esc(r.pct)}%</b>`}
         <small>前收 ${price(r.prior)}${r.basic?" · 源时刻缺失":r.price===null?"":r.kind==="indicative"?" · 指示价":r.timely?" · 已核时":" · 仅观察"}</small></span>
-      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":r.trend_watch?"趋势观察 · ":r.sector_watch?"板块重点 · ":r.priority?"优先刷新 · ":r.level_watch?"量价待核 · ":""}${r.risk_stop?"风险拦截":r.formal?"信号有效":r.basic?"仅供核对":esc(r.status)}<small>${r.age_ms==null?"无源时间":"核对时距源 "+(r.age_ms/1000)+" 秒"}</small></span>
+      <span>${r.event_hold?sessionHold(r)+" · ":""}${r.focus?"重点 · ":r.personal_watch?"本人自选 · ":r.trend_watch?"趋势观察 · ":r.sector_watch?"板块重点 · ":r.priority?"优先刷新 · ":r.level_watch?"量价待核 · ":""}${r.risk_stop?"风险拦截":r.formal?"信号有效":r.basic?"仅供核对":esc(r.status)}<small>${r.age_ms==null?"无源时间":"核对时距源 "+(r.age_ms/1000)+" 秒"}</small></span>
       ${icon("down")}</summary><dl>${!lazy||open.has(r.entity_id)?sessionEvidence(r):""}</dl>
       ${daily.has(r.entity_id)?`<button class="text-link" data-session-daily="${esc(r.entity_id)}">查看同批日线判定 →</button>`:""}</details>`).join("");
 }

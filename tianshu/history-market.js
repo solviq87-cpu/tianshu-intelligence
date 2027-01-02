@@ -51,7 +51,7 @@ async function receiptPanel(page){
   const host=$("receipt-panel");
   host.replaceChildren();
   host.hidden=true;
-  if(accessState?.state!=="paired"||(run&&!["tracking","studyHits","review","learning"].includes(page))||!["overview","market","lookup","tracking","review","learning","home","pools","studyHits"].includes(page))return;
+  if(accessState?.state!=="paired"||(run&&!["lookup","tracking","studyHits","review","learning"].includes(page))||!["overview","market","lookup","tracking","review","learning","home","pools","studyHits"].includes(page))return;
   const box=document.createElement("section");
   box.className="panel data-panel current-study receipts";
   host.append(box);
@@ -355,6 +355,8 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
       <details class="check"><summary>查看全部 ${groups.length} 组及关联股票</summary>
       <div class="industry-list">${groups.map((g,i)=>`<button data-ind="${i}">${esc(g.name)} · ${g.n} 只 · 开收 ${g.move.toFixed(2)}% · ${receiptMoney(g.wan/10000)} 亿元</button>`).join("")}</div></details>`:""}
       <p>十四条件 · 原股价分项（收盘低于 40 元）满足 ${s.price_matches} / ${s.accepted}，单项满足不代表入池。</p>
+      ${page==="tracking"?`<p>输入名称或代码查全部 ${universe.length} 只证券，无需策略命中。清空搜索回到自选。</p>
+        <button id="watch-reset">只看我的自选</button>`:""}
       <div class="receipt-tools">
       ${page==="lookup"?"":'<input type="search" id="receipt-find" placeholder="名称、代码或行业" aria-label="筛选候选名册">'}
       <select aria-label="筛选范围" id="receipt-scope">
@@ -363,7 +365,7 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
       ${scan||oldOptions||["market","review"].includes(page)?`<select id="receipt-condition" aria-label="历史分项筛选"><option value="">不限研究分项</option>${oldOptions}${conditionOptions}${["review","market"].includes(page)?["相对强势收涨","前高收跌","相邻收跌"].map(t=>`<option>${t}</option>`).join(""):""}</select>`:""}
       ${factorMenu}<select id="receipt-sort" aria-label="候选排序"><option value="code">代码顺序</option><option value="amount">原报成交额从高到低</option><option value="move">日内开收变化从高到低</option></select></div>
       <small>开收变化不等于日涨跌幅。量为股，额为万元，均不含盘后分项。</small>
-      <p id="watch-status" role="status">${!prefs?"自选读取失败，请刷新重试。":prefs.editable?"研究自选保存在本机，跨重启保留，不触发交易或提醒。":"研究自选仅可在本机电脑修改。"}</p>
+      <p id="watch-status" role="status">${!prefs?"自选读取失败，请刷新重试。":prefs.editable?"自选保存在本机。仅当日授权名册内且采集已运行时参与重点调度，实际回执看盘中发现。不会自动交易或发送通知。":"研究自选仅可在本机电脑修改。"}</p>
       <p id="legacy-note" class="muted" hidden></p><p id="receipt-total" role="status"></p>
       <button id="receipt-copy" type="button" disabled>复制历史筛选代码</button>
       <small role="status" id="receipt-copy-state"></small><div id="receipt-list"></div><div class="receipt-tools">
@@ -534,7 +536,18 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
     field.value="";industry=null;scope.value="all";resetList();
     $("pool-help").scrollIntoView({block:"center"});
   });
-  field.addEventListener("input",()=>{industry=null;resetList()});
+  function search(){
+    industry=null;
+    if(page==="tracking"){
+      scope.value=field.value.trim()?"all":"watch";
+      selectedPool="";
+      if(condition)condition.value="";
+      if(factor)factor.value="";
+    }
+    resetList();
+  }
+  field.addEventListener("input",search);
+  if(page==="tracking")$("watch-reset").onclick=()=>{field.value="";search()};
   scope.onchange=sort.onchange=resetList;
   if(condition)condition.onchange=resetList;
   box.querySelectorAll("[data-recap]").forEach(b=>b.onclick=()=>{
