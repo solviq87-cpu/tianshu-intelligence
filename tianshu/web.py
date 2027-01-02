@@ -355,9 +355,9 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
     historical_market = None
     if research_spec is not None and not demo:
         from .collection_state import decode, private_read
-        from .history_market import snapshot
+        from .history_market import market_config, snapshot
         try:
-            config = decode(private_read(research_spec)).get("market_receipts")
+            config = market_config(decode(private_read(research_spec)), research)
             if config:
                 historical_market = json.loads(json.dumps(snapshot(config), default=str, allow_nan=False))
         except (ValueError, OSError, KeyError, IndexError, TypeError, ArithmeticError, AttributeError):

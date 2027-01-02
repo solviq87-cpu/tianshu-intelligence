@@ -3,7 +3,11 @@ from collections import Counter, defaultdict
 from datetime import date, datetime
 from decimal import Decimal
 from hashlib import sha256
+import json
 import re
+
+from .closing_rows import check_tq_page, _dated_rows
+from .history_workspace import components
 
 from .collection_state import decode, private_read
 from .facts import _check
@@ -23,7 +27,7 @@ def pinned(entry):
     return decode(raw)
 
 
-def read_day(item, day):
+def read_day(item, day, code):
     if item == {"ErrorId": "0", "Value": []}:
         return dict(state="空回执")
     _check(item["ErrorId"] == "0" and item["Date"] == [day.replace("-", "")]
@@ -42,11 +46,22 @@ def read_day(item, day):
            and bool(shares) == bool(wan), "量价异常")
     state = "量额为零" if not shares else "有成交记录"
     # Only flag a contradiction outside even a full last display unit.
-    unit = Decimal(1).scaleb(wan.as_tuple().exponent)
-    if (wan+unit)*10000 < low*shares or (wan-unit)*10000 > high*shares:
-        state = "量额区间冲突"
+    extra = {}
+    if shares:
+        entity = code[-2:]+":stock:"+code[:6]
+        single = dict(ErrorId="0", has_more=False, KlinePaged=True, stock_total=1,
+                      KlineTotal={code: 1}, Value={code: item})
+        bar = _dated_rows(json.dumps(dict(result=single)).encode(), "tdx-tq-day", day, [entity])[entity]
+        amount = bar["auction_wan"]*10000
+        if not (shares < 2**53 and low*shares-100 <= amount <= high*shares+100):
+            state = "量额区间冲突"
+        else:
+            tests = components([dict(bar, volume_shares=None, amount_cny=None)])["十四条件"]
+            extra = dict(price_check=next(t["hit"] for t in tests if t["name"] == "股价"),
+                         drawdown_pct=str(round((1-close/high)*100, 3)),
+                         amount_display_cny=str(amount))
     return dict(state=state, opening=str(opening), high=str(high), low=str(low),
-                close=str(close), shares=int(shares), wan=str(wan))
+                close=str(close), shares=int(shares), wan=str(wan), **extra)
 
 
 def read_page(entry, info):
@@ -60,10 +75,7 @@ def read_page(entry, info):
                and data["stock_batch_count"] == data["stock_batch_end_index"] == data["next_stock_batch_index"] == n
                and data["stock_batch_start_index"] == 0, "资料分页不符")
     else:
-        _check(data["KlinePaged"] is True and data["has_more"] is False
-               and data["stock_page_count"] == data["next_stock_page_index"] == n
-               and data["stock_page_index"] == 0 and data["stock_page_size"] >= n
-               and data["KlineTotal"].keys() == values.keys(), "行情分页不符")
+        check_tq_page(data)
     return data
 
 
@@ -86,8 +98,10 @@ def join_pages(entries, roster, day, info=False):
                     records[code] = dict(industry=item["rs_hyname"], industry_id=item["rs_hycode_sim"],
                                          st={"1": True, "0": False}.get(item.get("IsSTGP")))
                 else:
-                    _check(page["KlineTotal"][code] == 1, "非单日回执")
-                    records[code] = read_day(item, day) | {"page": len(pages)}
+                    count = page["KlineTotal"][code]
+                    _check(type(count) is int and (count == 1 or count == 0 and item.get("Value") == []),
+                           "非单日回执")
+                    records[code] = read_day(item, day, code) | {"page": len(pages)}
             except _ERRORS:
                 records[code] = {} if info else dict(state="重复或异常")
     return records, failed, pages
@@ -119,6 +133,15 @@ def index_rows(spec, day):
     return result
 
 
+def market_config(spec, research):
+    if spec.get("market_receipts"):
+        return spec["market_receipts"]
+    if spec.get("market_pages") and research and research.get("day"):
+        config = spec["market_pages"]
+        return dict(roster=[spec["names"], config["roster"]], days=config["pages"],
+                    profiles=spec.get("industry_pages", []), day=research["day"])
+
+
 def snapshot(spec):
     day = date.fromisoformat(spec["day"]).isoformat()
     _check(day < datetime.now(CHINA).date().isoformat(), "仅接入历史回执")
@@ -133,7 +156,7 @@ def snapshot(spec):
             for k, v in roster.items()]
     valid = [r for r in rows if r["state"] == "有成交记录"]
     counts = Counter(r["state"] for r in rows)
-    stats = dict(counts=counts, accepted=len(valid), failed=failed, failed_info=failed_info,
+    stats = dict(price_matches=sum(r["price_check"] for r in valid), counts=counts, accepted=len(valid), failed=failed, failed_info=failed_info,
                  profiles=sum(bool(r.get("industry")) for r in rows), pages=len(pages),
                  up=sum(Decimal(r["close"]) > Decimal(r["opening"]) for r in valid),
                  flat=sum(Decimal(r["close"]) == Decimal(r["opening"]) for r in valid),
