@@ -46,6 +46,30 @@ def _day(s):
     return s
 
 
+def _paired_path(pairs):
+    """Net percentage returns, rebalanced only between strictly disjoint windows."""
+    result = {}
+    for k, label in enumerate(("candidate", "baseline")):
+        nav = peak = 1.
+        drawdown = 0.
+        for item in pairs:
+            value = item[k]
+            if value < -100 or not isfinite(value):
+                raise ValueError("净收益不符合无杠杆百分比口径")
+            nav *= 1 + value/100
+            if not isfinite(nav):
+                raise ValueError("累计净值异常")
+            peak = max(peak, nav)
+            drawdown = max(drawdown, 100*(1-nav/peak))
+        result[label] = dict(compounded_pct=100*(nav-1), max_drawdown_pct=drawdown)
+    # A fixed chronological split is descriptive, never a tuned promotion threshold.
+    middle = len(pairs)//2
+    if middle:
+        first, recent = (fmean(x-y for x, y in block) for block in (pairs[:middle], pairs[middle:]))
+        result.update(early_gain_pp=first, recent_gain_pp=recent, turned_negative=recent < 0 <= first)
+    return result
+
+
 def _evaluate(plan, rows, attempts):
     calendar = plan["calendar"]
     pos = {d: i for i, d in enumerate(calendar)}
@@ -69,24 +93,32 @@ def _evaluate(plan, rows, attempts):
         x, y, cost, ref = (r[k] for k in ("gross", "base_gross", "cost", "base_cost"))
         if not all(type(v) in (float, int) and isfinite(v) for v in (x, y, cost, ref)) or min(cost, ref) < 0:
             raise ValueError("收益或费用无效")
-        intervals[phase, a, b].append((x-cost)-(y-ref))
+        if plan.get("return_unit") == "percent":
+            if any(r.get(k) != plan[k] for k in ("universe", "cost_model", "version", "return_unit")):
+                raise ValueError("名册、成本或版本与注册不一致")
+            if min(x-cost, y-ref) < -100:
+                raise ValueError("净收益低于无杠杆下界")
+        intervals[phase, a, b].append((x-cost, y-ref))
     if {a for a, _ in seen} != set(calendar[:-plan["bars"]]):
         raise ValueError("缺少交易日，禁止选择性提交")
     result = dict(research_only=True, purged=purged, attempts=attempts)
     for phase, name in enumerate(("train", "validation", "holdout")):
-        last, gains, dates = "", [], 0
+        last, gains, dates, pairs = "", [], 0, []
         for (part, a, b), values in sorted(intervals.items()):
             if part != phase:
                 continue
             dates += 1
             if a > last:
-                gains.append(fmean(values))
+                pairs.append(tuple(fmean(column) for column in zip(*values)))
+                gains.append(fmean(x-y for x, y in values))
                 last = b
         if not gains:
             raise ValueError("缺完整分段")
         result[name] = dict(dates=dates, disjoint=len(gains), net_gain=fmean(gains),
                             volatility=stdev(gains) if len(gains)>1 else None,
                             positive=sum(g > 0 for g in gains))
+        if plan.get("return_unit") == "percent":
+            result[name]["path"] = _paired_path(pairs)
     # Sequential alpha spending 1/(i*(i+1)). One-sided paired sign diagnostic only. Disjoint dates do not prove independence.
     n = sum(g != 0 for g in gains)
     wins = result["holdout"]["positive"]
@@ -117,6 +149,8 @@ def attempt(journal, plan, read_rows=None):
             i = len(events)+1
             record("attempt", id=i, plan=plan)
             try:
+                if "return_unit" in plan and plan["return_unit"] != "percent":
+                    raise ValueError("净值回撤仅支持百分比收益")
                 days = [_day(d) for d in plan["calendar"]]
                 if (days != sorted(set(days)) or not days[0] < plan["validation"] < plan["holdout"]
                         or not {plan["validation"], plan["holdout"]} <= set(days)
