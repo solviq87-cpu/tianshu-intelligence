@@ -104,6 +104,7 @@ async function receiptPanel(page){
       ${Object.entries(m.cycle.lessons).map(([name,t])=>`<p>${esc(name)} · 次收涨 ${t.up||0} 平 ${t.flat||0} 跌 ${t.down||0} · 末日待验 ${t.pending||0}</p>`).join("")}</details>`);
     if(page==="learning")box.insertAdjacentHTML("afterbegin",bollReview(m));
     if(["overview","pools","studyHits","home","review"].includes(page))relayPanel(box,m,page!=="pools"&&page!=="studyHits");
+    if(["review","learning"].includes(page))relayHistory(box,m);
     if(m?.generation)box.insertAdjacentHTML("afterbegin",`<small>历史版本 ${esc(m.generation.slice(0,12))} · ${esc(m.day)} · ${m.stale?"更新失败，保留上一版，可能过期":"本机清单版本"}</small>`);
     host.hidden=false;
   }catch{
@@ -689,4 +690,42 @@ function bollReview(m){
         ${k<4?`<p>全程命中 ${a.all_hits} / 可判 ${a.ready} 股日。与其他公式重叠</p>
           <p>${a.overlap.map(([n,u],j)=>j===k?"":esc(b.plan.labels[j])+" "+(u?n+"/"+u+"（"+pct(100*n/u)+"）":"并集为空")).filter(Boolean).join(" · ")}</p>`:""}
         ${a.periods.map(period).join("")}</details>`).join("")}`).join("")}</section>`;
+}
+
+function relayHistory(box,m){
+  if(m?.relay_archive_error){box.insertAdjacentHTML("afterbegin","<p>接力归档失败，需核对同日原件、版本及私有存储。未替换原判。</p>");return}
+  if(!m?.relay_days?.length)return;
+  const part=document.createElement("details");
+  part.className="check";
+  part.innerHTML=`<summary>跨日复核 · ${m.relay_days.length} 日首板和二板 · 后 1 / 5 / 10 日</summary>
+    <p>扶摇原报母榜，未复权相邻交易日。按原日收盘比较。未观察到推送、成交或适用前收时，仅供研究。服务运行中每分钟检查本地版本，不发网络采集请求。</p>
+    <div class="periods"><select aria-label="接力归档日">${m.relay_days.map(x=>`<option>${esc(x.day)}</option>`).join("")}</select>
+    <input type="search" aria-label="回看接力证券" placeholder="名称或代码" maxlength="32"><button>查找</button></div>
+    <div data-sum></div><div data-rows></div><div class="periods"><button>前一页</button><button>后一页</button></div>`;
+  box.prepend(part);
+  const days=part.querySelector("select"),q=part.querySelector("input"),rows=part.querySelector("[data-rows]");
+  const [find,prev,next]=part.querySelectorAll("button");
+  let cursor=0,serial=0;
+  async function draw(start){
+    const id=++serial,day=days.value,r=m.relay_days.find(x=>x.day===day);
+    const args=new URLSearchParams({day,query:q.value.trim(),start});
+    part.querySelector("[data-sum]").innerHTML=`<p>原报首板及二板 ${r.total} 股 · ${r.known?"同源次日延续 "+r.continued+"/"+r.known:"次日延续待核"} · ${r.plan?"研究快照保存于 "+esc(stamp(r.plan)):"无当日冻结优选，不倒填"}<br>${Object.entries(r.counts).map(([k,c])=>"后 "+k+" 日 · 涨 "+c.up+" 平 "+c.flat+" 跌 "+c.down+" 待到期 "+c.pending+" 缺证 "+c.missing).join("<br>")}</p>`;
+    rows.textContent="读取归档…";prev.disabled=next.disabled=true;
+    try{
+      const res=await apiFetch("/api/relay-history?"+args,{cache:"no-store"});
+      const data=await res.json();
+      if(id!==serial)return;
+      if(!res.ok||data.generation!==m.generation||data.day!==day)throw Error();
+      cursor=start;prev.disabled=!start;next.disabled=start+15>=data.total;
+      rows.innerHTML=`<p>专题实收 ${esc(stamp(data.received))} · 匹配 ${data.total} 只 · ${data.total?start+1:0}–${start+data.rows.length}</p>`+
+        data.rows.map(x=>`<details><summary>${esc(x.name)} · ${esc(x.code)} · ${x.level} 板 · 收 ${esc(x.price)} · ${x.continued==null?"延续待核":x.continued?"次日原报延续":"次日未延续"}</summary>
+        <p>原报归因 ${esc(x.reason||"待核")} · ${esc(x.state||"无冻结分档")} ${x.rank?"观察顺位 "+x.rank:""} ${esc(x.why.join(" ／ "))}</p>
+        ${[1,5,10].map(k=>{const a=x.results[k];return a?`<p>后 ${k} 日 · ${esc(a.day)} · 开 ${a.opening} 高 ${a.high} 低 ${a.low} 收 ${a.close} · 较原收 ${moodPct(a.move)}</p>`:`<p>后 ${k} 日 · ${r.counts[k].pending?"待到期":"名称或连续同价日线缺证"}</p>`}).join("")}
+        <small>最高价不是可实现收益。验证交易费用和买入后最早可卖日须使用正式学习档案。</small></details>`).join("");
+    }catch{if(id===serial)rows.textContent="本机归档已变化或不可用，请刷新核对。"}
+  }
+  part.ontoggle=()=>{if(part.open&&!serial)draw(0)};
+  days.onchange=find.onclick=()=>draw(0);
+  q.onkeydown=e=>{if(e.key==="Enter")draw(0)};
+  prev.onclick=()=>draw(cursor-15);next.onclick=()=>draw(cursor+15);
 }

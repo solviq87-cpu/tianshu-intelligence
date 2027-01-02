@@ -336,6 +336,18 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                                                         query.get("report", [None])[0]))
                 if path == "/api/research-watch":
                     return self.research_watch()
+                if path == "/api/relay-history" and library and not demo and library.journal:
+                    from .relay_journal import detail
+                    q = parse_qs(urlsplit(self.path).query,keep_blank_values=True)
+                    market=library.read()[1]
+                    if (not market.get("relay_days") or set(q)!={"day","query","start"}
+                            or any(len(v)!=1 for v in q.values()) or not q["start"][0].isdecimal()):
+                        return self.reply(400,"text/plain",b"Invalid relay request")
+                    try:
+                        result = detail(library.journal,q["day"][0],q["query"][0],int(q["start"][0]),market["day"])
+                        return self.send_json(dict(result,generation=market["generation"]))
+                    except (ValueError,KeyError,OSError):
+                        return self.reply(400,"text/plain",b"Invalid relay archive")
                 if path == "/api/history-cycle" and library and not demo:
                     from .market_cycle import members
                     sample, market, bars = library.read()
@@ -409,15 +421,17 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
         raise ValueError("请先在本机终端为此私有库执行 owner init，新建本人身份")
     if required_bytes is not None:
         capacity(db, required_bytes)
+    from .relay_journal import archive_path, refresh
     library = None
     if research_spec is not None and not demo:
         from .history_library import Library
         from .history_topics import directory
         topics = directory(db)
-        library = Library(research_spec, lambda path, old: _load_history(path, old, topics), topics)
-        library.read()
+        library = Library(research_spec, lambda path, old: _load_history(path, old, topics), topics, archive_path(db))
     view = handler(db, demo, required_bytes, library=library)
-    with service(db), ThreadingHTTPServer((host, port), view) as server:
+    with service(db), ThreadingHTTPServer((host, port), view) as server, refresh(library):
+        if library is not None:
+            library.read()
         print(f"日线工作台 http://{host}:{server.server_port}/", flush=True)
         server.serve_forever()
 
