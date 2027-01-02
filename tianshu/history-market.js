@@ -226,11 +226,19 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
   const lists=["lookup","market","tracking","home","review","pools","studyHits"].includes(page);
   const sector=page==="market"||page==="review";
   const sectors=[...(m.sectors||[])].sort((a,b)=>b.returns["5"]-a.returns["5"]);
+  const industryEvidence=i=>{
+    const x=i.sample;
+    if(!x)return "<p>行业成分与基准未对齐。</p>";
+    return `<p>行业样本 · ${esc(x.phase||"方向待核")} · 同期 ${x.aligned}/${x.count} 只 · 相邻收盘中位 ${moodPct(x.middle)} · 上涨家数 ${x.previous_up??"待核"} → ${x.up??"待核"}</p>
+      <p>${[1,5,20].map(n=>n+" 日收涨 "+(x.rising[n]??"待核")+" 天 · 相对上证 "+(x.relative[n]==null?"待核":Number(x.relative[n]).toFixed(2)+" 个百分点")).join("<br>")}</p>
+      <p>有成交记录 ${x.count} 只 · ${x.shares==null?"成交量待核":receiptMoney(x.shares)+" 股"} · ${x.wan==null?"成交额待核":receiptMoney(Number(x.wan)/10000)+" 亿元"}。净流向缺资金原件，涨跌停分布缺逐股限价。</p>`;
+  };
   const sectorPanel=sector&&sectors.length?`<h3>通达信行业指数 · ${sectors.length} 个</h3>
     <p>按近 5 日收盘变化排序。走势以首日为 100，按指数自身收盘计算，非资金流。行业归属时点待核。</p>
     <details class="check"><summary>展开近 1、5、20、60 日变化与走势</summary>
-    ${sectors.map(i=>`<details class="check" data-sector-index><summary>${esc(i.name)} · ${esc(i.code)}　${[1,5,20,60].map(n=>n+" 日 "+esc(i.returns[n])+"%").join("　")}</summary>
-      ${indexTrace(i.series)}<p>通达信本机日线 · 截至 ${esc(m.day)} · 实收时刻缺失</p><button data-linked="${esc(i.name)}">查看关联股票</button></details>`).join("")}</details>`:"";
+    <p>阶段仅描述历史行业样本。行业日涨且个股中位同涨时，近五日未涨记修复，前五日未涨而近五日转涨记启动，两段收涨且上涨家数增加记扩散，否则持续。日跌、中位跌且前强后弱记退潮，日涨跌与中位相反或近五日涨而当日跌记分歧。其余待核。缺点时成分，不能确认正式主线。</p>
+    ${sectors.map(i=>`<details class="check" data-sector-index><summary>${esc(i.name)} · ${esc(i.code)} · ${esc(i.sample?.phase||"方向待核")}　${[1,5,20,60].map(n=>n+" 日 "+esc(i.returns[n])+"%").join("　")}</summary>
+      ${industryEvidence(i)}${indexTrace(i.series)}<p>通达信本机日线 · 截至 ${esc(m.day)} · 实收时刻缺失</p><button data-linked="${esc(i.name)}">查看关联股票</button></details>`).join("")}</details>`:"";
   const sectorIndex=new Map(sectors.map(i=>[i.name,i]));
   function sectorLink(r){
     const i=sectorIndex.get(r.industry);
@@ -272,7 +280,7 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
   const glance=`<div class="brief">
     ${historyMood(m)}
     <div><b>资金动向与重要催化</b><br>净流量缺证 · <button class="text-link" data-news>新闻公告待核 →</button></div>
-    <div><b>强势行业 · 近 5 日</b><br>${strong.map(i=>`<button class="text-link" data-peer="${esc(i.name)}">${esc(i.name)} +${Number(i.returns["5"]).toFixed(2)}% →</button>`).join(" ")||(sectors.length?"未见收高":"指数缺证")}</div>
+    <div><b>强势行业 · 近 5 日</b><br>${strong.map(i=>`<button class="text-link" data-peer="${esc(i.name)}">${esc(i.name)} · ${esc(i.sample?.phase||"方向待核")} +${Number(i.returns["5"]).toFixed(2)}% →</button>`).join(" ")||(sectors.length?"未见收高":"指数缺证")}</div>
     <div><b>新发现股票 · 历史</b><br>${picks.slice(0,3).map(r=>`<button class="text-link" data-stock="${esc(r.code)}">${esc(r.name)} →</button>`).join(" ")||(scan?"可判分项未见命中":"缺扫描结果")}<br>按名册展示 · 实时见盘中发现</div>
     <div><b>风险预警</b><br>名册风险标记 ${universe.filter(r=>r.st).length} 只 · 时点未核<br>独立核价、公告与失效位待核</div></div>
     <small>相邻未复权收盘，仅限样本。非全市场情绪、实际收益或实时推荐。</small>`;
@@ -280,7 +288,9 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
     <small>扶摇指数最近实收 · ${times.length?esc(stamp(new Date(Math.max(...times)).toISOString()))+" 北京时间":"待核"}　通达信实收待核</small>
     <div id="desk-live"></div><div id="receipt-clock">正在核对刷新状态…</div>
     <div class="tape-six">${m.indexes.map(i=>`<div>${esc(i.name)}<strong>${esc(i.close)}</strong><span class="${i.pct>0?"rising":i.pct<0?"falling":""}">${i.pct==null?"前收缺证":(i.pct>0?"+":"")+esc(i.pct)+"%"}</span></div>`).join("")||"指数缺证"}</div>
-    ${glance}<button data-goto="review">收盘复盘与下一交易日观察 →</button><details class="check"><summary>指数走势、来源与覆盖核对</summary>${summary}</details>`:"";
+    ${glance}
+    ${m.mood?.trend?.length>=2?`<p>历史风险变化 · 连续 42 日 ${m.mood.trend.at(-1).count} 只 · 下十分位 ${moodPct(m.mood.trend.at(-2).tail)} → ${moodPct(m.mood.trend.at(-1).tail)} · 另查前高收跌 ${m.recap_error||!universe.some(r=>r.recap)?"待核":universe.filter(r=>r.recap?.includes("前高收跌")).length+" 只"}。下个交易日先复核回撤和行业持续性，冲突即暂停。</p>`:""}
+    <button data-goto="review">收盘复盘与下一交易日观察 →</button><details class="check"><summary>指数走势、来源与覆盖核对</summary>${summary}</details>`:"";
   const recap=["market","review"].includes(page)?`${glance}${archiveClose(m,page)}
     <p>样本收涨前列 · ${leaders.map(({r,change})=>`<button class="text-link" data-stock="${esc(r.code)}">${esc(r.name)} +${change.toFixed(2)}%</button>`).join(" ")||"无可展示样本"}。未复权，非龙头认定。</p>
     <p>概念、龙头／中军／补涨关系缺点时依据。行业可核多期变化，不能据此推断资金流向。</p>
@@ -323,7 +333,9 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
       ${factorMenu}<select id="receipt-sort" aria-label="候选排序"><option value="code">代码顺序</option><option value="amount">原报成交额从高到低</option><option value="move">日内开收变化从高到低</option></select></div>
       <small>开收变化不等于日涨跌幅。量为股，额为万元，均不含盘后分项。</small>
       <p id="watch-status" role="status">${!prefs?"自选读取失败，请刷新重试。":prefs.editable?"研究自选保存在本机，跨重启保留，不触发交易或提醒。":"研究自选仅可在本机电脑修改。"}</p>
-      <p id="receipt-total" role="status"></p><div id="receipt-list"></div><div class="receipt-tools">
+      <p id="receipt-total" role="status"></p>
+      <button id="receipt-copy" type="button" disabled>复制历史筛选代码</button>
+      <small role="status" id="receipt-copy-state"></small><div id="receipt-list"></div><div class="receipt-tools">
       <button id="receipt-prev">上一页</button><button id="receipt-next">下一页</button></div>`:
       '<div class="receipt-tools"><button data-goto="market">行业与候选行情 →</button><button data-goto="lookup">搜索全部候选 →</button><button data-goto="learning">研究命中回看 →</button></div>');
   box.querySelector("[data-tracking]")?.addEventListener("click",()=>navigate("tracking"));
@@ -405,6 +417,24 @@ function renderReceipts(box,page,m,studies,batch,prefs,sample){
     if(start>=rows.length)start=0;
     $("receipt-total").textContent=!ready?"证据不足，未判定":rows.length?`匹配 ${rows.length} 只 · 第 ${start+1}–${Math.min(rows.length,start+size)} 只`:
       scope.value==="watch"?"暂无匹配自选，可从全部候选展开个股添加。":"没有匹配候选";
+    const copy=$("receipt-copy"), note=$("receipt-copy-state");
+    const codes=[...new Set(rows.map(r=>r.code).filter(v=>/^\d{6}\.(SH|SZ|BJ)$/.test(v)))];
+    copy.disabled=!ready||!codes.length||codes.length!==rows.length;
+    note.textContent=copy.disabled?"无可复制清单":"全部匹配 "+codes.length+" 只 · 含市场后缀，仅研究";
+    copy.onclick=async function write(){
+      const valid=()=>copy.isConnected&&copy.onclick===write&&!exiting&&!document.hidden&&accessState?.state==="paired";
+      if(!valid()||copy.disabled)return;
+      copy.disabled=true;
+      try{
+        const res=await apiFetch("/api/access",{cache:"no-store"});
+        const info=res.ok&&await res.json();
+        if(!valid()||info?.state!=="paired"||info.expires_at!==accessState.expires_at||!(Date.parse(info.expires_at)>Date.now()))throw Error();
+        await navigator.clipboard.writeText(codes.join("\n"));
+        if(valid())note.textContent=m.day+" 已复制 "+codes.length+" 个历史研究代码";
+      }catch{
+        if(valid())note.textContent="复制未完成，请核对登录及剪贴板权限。";
+      }finally{if(valid())copy.disabled=false;}
+    };
     $("receipt-prev").disabled=!start;
     $("receipt-next").disabled=start+size>=rows.length;
     list.innerHTML=rows.slice(start,start+size).map((r,j)=>{

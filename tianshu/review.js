@@ -19,7 +19,8 @@ function restoreReviewPage(){
   window.addEventListener("pagehide",()=>{
     try{
       sessionStorage.removeItem(k);
-      if(!exiting&&section==="review"&&accessState?.state==="paired"&&$("review-search")){
+      if(!exiting&&section==="review"&&accessState?.state==="paired"&&$("review-search")&&
+         $("review-content").getBoundingClientRect().top<innerHeight){
         sessionStorage.setItem(k,JSON.stringify({...reviewView,until:accessState.expires_at,at:Date.now(),y:window.scrollY}));
       }
     }catch{}
@@ -84,7 +85,9 @@ function frozenMarket(link, names){
   const groups=link.sectors.map(s=>{
     const roles=s.observed_roles.map(r=>stock(r.entity_id)+" · "+
       (s.conflicts.includes(r.entity_id)?"梯队冲突待核":esc(r.role)+" · "+esc(r.basis||"依据待核"))).join("　");
-    return `<details class="check"><summary>${esc(s.name)} · ${state(s)}</summary>
+    return `<details class="check"><summary>${s.kind==="concept"?"概念":"行业"} · ${esc(s.name)} · ${state(s)}</summary>
+      <p>成分时点 ${s.effective_at?esc(stamp(s.effective_at)):"待核"} · 等权 ${pct(s.mean_pct)} · 成交 ${s.volume==null?"待核":esc(s.volume)+" 股"} · 金额 ${net(s.amount_cny)}</p>
+      <p>触板未封 ${s.opened??"待核"} · 跌停 ${s.down_limit??"待核"} · 概念成分可重叠，净流不跨组相加。</p>
       <p>${esc(s.leadership_basis)} · 覆盖 ${s.count} / ${s.size} 只</p>
       <p>同组上涨占比 ${pct(s.breadth_pct)} · 相对市场 ${s.relative_pct==null?"待核":esc(s.relative_pct)+" 个百分点"}</p>
       <p>封板 ${s.sealed??"待核"} · 量变化 ${pct(s.volume_change_pct)} · 额变化 ${pct(s.amount_change_pct)}</p>
@@ -178,6 +181,13 @@ function renderReview(area,reviews){
     $("freeze-state").textContent=r.state+(r.captured_at?" · 记录于 "+stamp(r.captured_at):"");
     const metric=(k,v,t)=>`<div><small>${k}</small><strong>${v}</strong><small>${t}</small></div>`;
     const total=c.total, stockNames=new Map(r.rows.map(t=>[t.entity_id,t.name]));
+    const memberGroups=new Map();
+    for(const s of r.linkage?.sectors||[]){
+      for(const id of s.members||[]){
+        if(!memberGroups.has(id))memberGroups.set(id,[]);
+        memberGroups.get(id).push((s.kind==="concept"?"概念":"行业")+" · "+s.name);
+      }
+    }
     const blocks=r.rows.filter(t=>t.candidate&&t.event_hold).length;
     const holdNote=t=>!t.event_hold?"":" · "+(t.event_hold==="block"?"关联事件风险拦截":"关联事件待复核")+
       (t.candidate?"，暂停适用":"");
@@ -235,6 +245,7 @@ function renderReview(area,reviews){
         <p>${esc(t.sector||"板块待核")} · ${esc(t.reasons.join(" · "))}</p>
         <p>${t.no_price_limit?"当日有据无限价":t.at_lower===true?"收盘跌停":t.at_lower===false?"未收跌停":"跌停价待核"}${t.prior_chain!=null?" · 昨 "+t.prior_chain+" 板":""}
         · 成交额 ${t.close_amount!=null?esc(moneyShort(t.close_amount)):"待核"}</p>
+        ${memberGroups.has(t.entity_id)?`<details><summary>当批关联行业与概念</summary>${esc(memberGroups.get(t.entity_id).join("、"))}</details>`:""}
         ${reviewNews(t)}
         ${t.limit_state==="收盘涨停"?`<button class="text-link" data-review-stock="${i}" data-notice-tab>核对原判公告及后续原文 →</button>`:""}
         ${t.sector_warnings?.length?"<p>板块联动风险 · "+esc(t.sector_warnings.join(" · "))+"</p>":""}

@@ -25,3 +25,21 @@ class CloseDesk(unittest.TestCase):
         recap(market,dict(rows=[r]),{})
         self.assertEqual(market["rows"][0]["recap"], ["相邻收跌"])
         self.assertAlmostEqual(market["mood"]["trend"][0]["indices"][0][1],10)
+
+    def test_sector_time_and_denominators(self):
+        from tianshu.market_mood import sector_context
+        trace = [[str(i), 100+i] for i in range(21)]
+        sector = dict(name="样本", series=trace, returns={"1": 1, "5": 5, "20": 20})
+        rows = [dict(code=c, industry="样本", shares=100, wan="1.1", state="有成交记录")
+                for c in ("a", "b")]
+        market = dict(rows=rows, sectors=[sector], day="20")
+        seq = {"a": [("18", 10), ("19", 9), ("20", 11)],
+               "b": [("18", 9), ("19", 10), ("21", 999)]}
+        sector_context(market, seq, trace)
+        sample = sector["sample"]
+        self.assertEqual((sample["aligned"], sample["count"], sample["shares"]), (1, 2, 200))
+        self.assertEqual(sample["phase"], "扩散")
+        self.assertNotIn("net_cny", sample)
+        sector_context(market, seq, trace[:10] + trace[11:])
+        self.assertNotIn("20", sector["sample"]["relative"])
+        self.assertNotIn("phase", sector["sample"])

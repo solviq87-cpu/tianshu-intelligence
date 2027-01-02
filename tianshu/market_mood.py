@@ -123,6 +123,63 @@ def close_mood(series):
                 relay=describe(relay, ("promotion", "premium", "chain", "draw", "sealed_rate")))
 
 
+def sector_context(market, recent, benchmark):
+    """Last-known industry sample. No historical membership, net flow or roles implied."""
+    from collections import defaultdict
+    from decimal import Decimal
+    groups = defaultdict(list)
+    for row in market["rows"]:
+        if row.get("state") == "有成交记录" and row.get("industry"):
+            groups[row["industry"]].append(row)
+    for sector in market.get("sectors", []):
+        # A relative window requires every benchmark date to match.
+        trace = sector["series"]
+        if not trace or not benchmark or trace[-1][0] != market["day"]:
+            continue
+        members = groups.get(sector["name"], [])
+        moves, prior = [], []
+        dates = [d for d, _ in benchmark[-3:]]
+        for row in members:
+            seq = recent.get(row["code"], ())
+            if len(dates) != 3 or [d for d, _ in seq] != dates or not all(x > 0 for _, x in seq):
+                continue
+            a, b, c = [x for _, x in seq]
+            moves.append(100*(c/b-1))
+            prior.append(100*(b/a-1))
+        sample = dict(count=len(members), aligned=len(moves), relative={}, rising={})
+        if members:
+            sample.update(shares=sum(r["shares"] for r in members),
+                          wan=str(sum(Decimal(r["wan"]) for r in members)))
+        if moves:
+            sample.update(middle=median(moves), up=sum(x > 0 for x in moves),
+                          previous_up=sum(x > 0 for x in prior))
+        for n in (1, 5, 20):
+            pairs = benchmark[-n-1:]
+            values = trace[-n-1:]
+            if len(pairs) != n+1 or [x[0] for x in pairs] != [x[0] for x in values]:
+                continue
+            sample["rising"][str(n)] = sum(b[1] > a[1] for a, b in zip(values, values[1:]))
+            if all(v and float(v) > 0 for _, v in pairs):
+                sample["relative"][str(n)] = sector["returns"][str(n)] - 100*(float(pairs[-1][1])/float(pairs[0][1])-1)
+        if moves and len(sample["relative"]) == 3 and len(trace) >= 21:
+            one, five = (sector["returns"][str(n)] for n in (1, 5))
+            old = trace[-6][1] > trace[-11][1]
+            rising = sample["up"] > sample["previous_up"]
+            broad = sample["middle"] > 0
+            if one > 0 and broad:
+                if five <= 0:
+                    sample["phase"] = "修复"
+                elif not old:
+                    sample["phase"] = "启动"
+                else:
+                    sample["phase"] = "扩散" if rising else "持续"
+            elif one < 0 and sample["middle"] < 0 and five < 0 and old:
+                sample["phase"] = "退潮"
+            elif one * sample["middle"] < 0 or one < 0 < five:
+                sample["phase"] = "分歧"
+        sector["sample"] = sample
+
+
 def recap(market, research, windows):
     """Summarize the verified day. No path back into pools, scores or dispatch."""
     mood = market.get("mood")
@@ -131,10 +188,14 @@ def recap(market, research, windows):
     from .history_local import _RECORD
     rows = {r["code"]: r for r in market["rows"]}
     history = {}
+    recent = {}
+    dates = {t["day"].replace("-", ""): t["day"] for t in mood["trend"][-3:]}
     for code, (raw, *_) in windows.items():
+        recent[code] = [(dates.get(str(d)), c) for d, _, _, _, c, *_ in _RECORD.iter_unpack(raw[-3*_RECORD.size:])]
         history[code] = [c for _,_,_,_,c,_,_,_ in _RECORD.iter_unpack(raw[-21*_RECORD.size:])]
     for item in research.get("rows", []):
         if item["points"][-1]["time"] == market["day"]:
+            recent[item["entity"][-6:]+"."+item["entity"][:2]] = [(p["time"], float(p["close"])) for p in item["points"][-3:]]
             history[item["entity"][-6:]+"."+item["entity"][:2]] = [float(p["close"]) for p in item["points"][-21:]]
     for code, prices in history.items():
         if len(prices)<2 or code not in rows or not all(x>0 for x in prices):
@@ -149,6 +210,7 @@ def recap(market, research, windows):
             tags.append("相对强势收涨")
         r["recap"] = tags
     bench = next(i for i in market["indexes"] if i["code"]=="000001.SH")
+    sector_context(market, recent, [p for p in bench["series"] if p[0] <= market["day"]])
     for point in mood["trend"]:
         day = point["day"]
         point["indices"] = []
@@ -166,9 +228,9 @@ def recap(market, research, windows):
                 break
             streak += 1
         sector["up_days"] = streak
-        recent = series[-1][1]>series[-6][1]
+        advancing = series[-1][1]>series[-6][1]
         older = series[-6][1]>series[-11][1]
-        sector["rotation"] = ("连续两段收涨" if older else "转为收涨") if recent else ("前强后平跌" if older else "两段未收涨")
+        sector["rotation"] = ("连续两段收涨" if older else "转为收涨") if advancing else ("前强后平跌" if older else "两段未收涨")
         if [d for d,_ in series[-6:]] == [d for d,_ in bench["series"][-6:]]:
             start, end = bench["series"][-6][1], bench["series"][-1][1]
             if start and end:

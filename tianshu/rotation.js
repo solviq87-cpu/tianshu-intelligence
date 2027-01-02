@@ -26,7 +26,7 @@ function historyMood(m){
     <p>全市场缺点时名册及适用前收。主板、创业板、科创板、北交所须按逐股当日有效限价与例外核实。涨跌停、炸板率、连板梯队、晋级率、昨涨停及昨连板溢价均缺证。</p>
     <p>通达信本机读取 ${a.read_at?esc(stamp(a.read_at)):"待核"}，原始实收待核。</p>
     ${a.trend.slice().reverse().map(x=>`<p>${esc(x.day)} · 收涨 ${p(x.breadth)} · 中位 ${p(x.middle)} · 下十分位 ${p(x.tail)} · 股数变化 ${p(x.volume)}</p>`).join("")}</details></div>
-    <div><b>赚钱效应 · 历史样本</b><br>涨 ${v.up}　平 ${v.flat}　跌 ${v.down}
+    <div><b>赚钱效应 · 相邻两日 ${v.count} 只</b><br>涨 ${v.up}　平 ${v.flat}　跌 ${v.down}
     <br>收涨 ${p(v.breadth)} · 中位 ${p(v.middle)}<br>下十分位 ${p(v.tail)} · 下跌股中位 ${p(v.losses)}
     <details><summary>亏钱效应与量能</summary>
     <p>${v.count} 只相邻收盘变化，按股等权。下十分位取升序第 ⌊(样本数−1)/10⌋+1 只。</p>

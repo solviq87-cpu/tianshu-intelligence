@@ -174,7 +174,9 @@ def _linkage(con, run, holds, instant):
                 "kind", "name", "count", "size", "relative_pct", "breadth_pct", "leading_days",
                 "net_cny", "flow_change_cny", "leadership", "leadership_basis", "mainline_conflict",
                 "observed_roles", "conflicts")})
-            groups[-1].update({k: sector.get(k) for k in ("sealed", "volume_change_pct", "amount_change_pct")})
+            groups[-1].update({k: sector.get(k) for k in (
+                "sealed", "volume_change_pct", "amount_change_pct", "volume", "amount_cny",
+                "effective_at", "mean_pct", "down_limit", "opened", "members")})
     link = dict(cohorts=comparison.get("cohort_research", []), market=comparison["market"], sectors=groups, focus=comparison["focus"],
                 attribution=comparison["attribution"])
     if run["mode"] == "daily" and run.get("authorization_until"):
