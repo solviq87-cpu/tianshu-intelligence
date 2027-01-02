@@ -40,3 +40,27 @@ class LocalHistoryTests(TestCase):
             item["HqDate"] = "20250101"
             attach_fields(market, [["p","d"]])
             self.assertNotIn("extra", market["rows"][0])
+
+    def test_short_tail_no_invented_ma(self):
+        raw = b"".join(struct.pack("<5If2I", d, 1000, 1100, 900, 1000, 100000, 10000, 0)
+                       for d in (20250102,20250103))
+        row = dict(state="有成交记录", shares=10000, wan="10", opening="10", high="11", low="9", close="10")
+        with self.assertRaises(ValueError):
+            checked_window(raw,[20250102,20250103],row)
+        summary = checked_window(raw,[20250102,20250103],row,partial=True)
+        self.assertIsNone(summary["ma20"])
+        self.assertIsNone(summary["drawdown"])
+
+    def test_undated_snapshot_stays_a_hint(self):
+        from tianshu.history_local import attach_prior
+        row = dict(code="600001.SH", extra={"page":1}, shares=10000, wan="10",
+                   opening="10", high="11", low="9", close="10")
+        market = dict(rows=[row])
+        item = dict(Now="10", Max="11", Min="9", Open="10", Volume="100", Amount="10", LastClose="9.80")
+        with patch("tianshu.history_market.read_page", return_value={"Value":{"600001.SH":item}}):
+            attach_prior(market, [["p","d"]])
+            self.assertEqual(row.pop("prior_hint")["value"], "9.80")
+            self.assertNotIn("reference_close_cny",row)
+            item["Volume"]="98"
+            attach_prior(market, [["p","d"]])
+            self.assertNotIn("prior_hint",row)

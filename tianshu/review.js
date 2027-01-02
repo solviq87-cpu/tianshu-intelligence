@@ -232,7 +232,7 @@ function renderHistoryResearch(area,data){
     area.innerHTML=`<section class="panel data-panel current-study"><button id="study-back">← 返回${studyPosition.from?pages[studyPosition.from][0]:"研究列表"}</button>
       <h2>${title(r)} · ${esc(r.state)}</h2><p>${esc(r.start)} 至 ${esc(r.last.trade_date)} · ${r.count} 根 · ${esc(data.batch)}</p>
       ${note}<label>日 K 范围 <select id="study-window"><option value="0">全部观测</option><option value="20">最近 20 根</option><option value="60">最近 60 根</option></select></label><div id="study-chart"></div>
-      <h3>风险与数据核对</h3><p>通达信行业样本 · ${esc(r.industry?.name||"缺证")} · 归属时点未核</p><p>距近 20 根最高价回撤 ${esc(r.metrics["近20根高点回撤%"]??"缺失")}% · 通达信对照　${esc(r.comparison)}</p>
+      <h3>风险与数据核对</h3><p>通达信行业样本 · ${esc(r.industry?.name||"缺证")} · 归属时点未核</p><p>距近 20 根最高价回撤 ${r.metrics["近20根高点回撤%"]==null?"缺证":esc(r.metrics["近20根高点回撤%"])+"%"} · 通达信对照　${esc(r.comparison)}</p>
       <p>${r.extra?`通达信同日显示值 · 流通市值 ${receiptMoney(r.extra.float_cap_cny/1e8)} 亿元 · 总市值 ${receiptMoney(r.extra.total_cap_cny/1e8)} 亿元 · 换手率 ${esc(r.extra.turnover_pct)}%，只用于末日分项。`:"市值与换手缺证"}</p>
       <p class="warning">${esc(r.risks.join(" · "))} 独立名册与核价、盘后分项、资金、市场及板块风险、公告覆盖待核。正式评分缺失，不能判为安全。</p>
       <h3>末日形态依据</h3>${rules(r.rules)}

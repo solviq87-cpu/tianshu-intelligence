@@ -50,6 +50,7 @@ def attach(market, research, entry, windows):
     index = next(i for i in market["indexes"] if i["code"] == "000001.SH")
     _check(result["day"] == market["day"] == research["day"]
            and result["batch"] == research["batch"] and result["rows"].keys() == expected
+           and result.get("short_digest") == market["local_history"].get("short_digest")
            and result["manifest"] == market["local_history"]["digest"]
            and result["index"] == index["digest"] and result["pages"] == market["field_evidence"]["pages"],
            "复算范围不一致")
@@ -87,6 +88,7 @@ def build(path, target):
     enrich(market, spec, windows)
     study = projection(path, market=market)
     data = dict(day=market["day"], manifest=spec["local_days"][1], index=spec["indexes"][1][1],
+                short_digest=market["local_history"].get("short_digest"),
                 batch=study["batch"], pages=market["field_evidence"]["pages"], rows={}, counts={}, reviews=0)
     def include(code, row):
         if code in data["rows"] or row["last"]["trade_date"] != data["day"]:

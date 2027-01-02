@@ -122,8 +122,9 @@ function renderReceipts(box,page,m,studies,batch,prefs){
   const summary=`<div class="section-head"><h2>市场数据 · ${esc(m.day)}</h2><b>历史观察 · 非实时</b></div>
     ${index?`<p>同花顺扶摇 · 指数日线，涨跌对比前次收盘</p><div class="index-grid">${index}</div>`:
       `<p class="warning">上证指数、深证成指、创业板指等 · ${s.index_error?"指数原件核对失败":"未取得同日指数日线"}，不以个股替代。</p>`}
-    ${m.local_history?`<p>通达信本机 · ${esc(m.local_history.start)} 起 103 日完整窗口 ${m.local_history.count} 只 · 已有扶摇 ${history.size} 只。展开候选查看日 K、策略及逐日复盘。历史成交额按浮点近似值观察。</p>`:""}
+    ${m.local_history?`<p>通达信本机 · ${esc(m.local_history.start)} 起 103 日完整窗口 ${m.local_history.count} 只 · 较短连续末段 ${m.local_history.partial||0} 只 · 已有扶摇 ${history.size} 只。展开候选查看日 K、策略及逐日复盘。历史成交额按浮点近似值观察。</p>`:""}
     ${m.status_evidence?`<p>BaoStock 同日名册 · ${Object.entries(m.status_evidence.counts).map(([k,v])=>esc(k)+" "+v).join(" · ")} · 实收 ${esc(stamp(m.status_evidence.received))}（北京）</p>`:""}
+    ${m.prior_evidence?`<p>通达信 · ${Object.entries(m.prior_evidence.counts).map(([k,v])=>esc(k)+" "+v).join(" · ")}。快照缺日期，已核同源四价、量额，未用作适用前收。</p>`:""}
     ${m.field_evidence?`<p>通达信同日扩展 · ${Object.entries(m.field_evidence.counts).map(([k,v])=>esc(k)+" "+v).join(" · ")} · 显示值仅供历史核对，资金零值不代表无流入。</p>`:""}
     ${marketFacts}
     ${changes.length?`<p>情绪观察 · ${changes.length} 只相邻未复权收盘比较，涨 ${changes.filter(n=>n>0).length} · 平 ${changes.filter(n=>n===0).length} · 跌 ${changes.filter(n=>n<0).length}。权益变动未核，不能代表全市场。</p>`:""}
@@ -242,7 +243,8 @@ function renderReceipts(box,page,m,studies,batch,prefs){
       return `<details class="check"><summary><strong>${esc(r.name)} · ${esc(r.code)}</strong>　${esc(r.industry||"行业待核")}　收 ${receiptPrice(r.close)}　${move}${esc(daily)}${flags}</summary>
         ${r.observed?`<p>末日满足 · ${esc(r.observed.join("、")||"无已知满足项")}。仅研究分项。</p>`:""}
         ${candle(r)}${usable(r)?`<p>最高价至收盘回落 ${esc(r.drawdown_pct)}% · 股价分项${r.price_check?"满足":"未达"} · 原报折合 ${receiptMoney(r.amount_display_cny)} 元，精度以万元显示值为限。</p>`:""}<p>开 ${receiptPrice(r.opening)}　高 ${receiptPrice(r.high)}　低 ${receiptPrice(r.low)}　收 ${receiptPrice(r.close)} 元 · ${receiptMoney(r.shares)} 股 · ${receiptMoney(r.wan)} 万元</p>
-        <p>${sectorLink(r)}</p><p>行业联动 · ${peerMove(r)}。行业归属时点待核，仅对比同日开收。</p><p>原页 ${r.page??"待核"} · ${esc(r.state)} · ${h?"扶摇相邻收盘变化 "+researchChange(h.points.at(-1)):r.window?"通达信 103 日 · 前次收盘 "+esc(r.window.previous)+" 元 · MA20 "+esc(r.window.ma20)+" 元 · 20 日高点回撤 "+esc(r.window.drawdown)+"%":"缺适用前收和多日走势，无法判定趋势或涨跌幅"}。同日名册状态 ${esc(r.roster_status||"待核")} · 独立核价、新闻及公告风险待核。</p>
+        <p>${sectorLink(r)}</p><p>行业联动 · ${peerMove(r)}。行业归属时点待核，仅对比同日开收。</p><p>原页 ${r.page??"待核"} · ${esc(r.state)} · ${h?"扶摇相邻收盘变化 "+researchChange(h.points.at(-1)):r.window?"通达信 "+r.window.count+" 日 · 前次收盘 "+esc(r.window.previous)+" 元 · MA20 "+(r.window.ma20==null?"缺证":esc(r.window.ma20)+" 元")+" · 20 日高点回撤 "+(r.window.drawdown==null?"缺证":esc(r.window.drawdown)+"%"):"缺适用前收和多日走势，无法判定趋势或涨跌幅"}。同日名册状态 ${esc(r.roster_status||"待核")} · 独立核价、新闻及公告风险待核。</p>
+        ${r.prior_hint?`<p>通达信快照前收 ${esc(r.prior_hint.value)} 元 · 快照缺日期，仅供对照。${r.window&&Number(r.window.previous)!==Number(r.prior_hint.value)?"与前次收盘不同，待核。":""}</p>`:""}
         ${r.extra?`<p>通达信扩展页 ${r.extra.page} · 流通市值 ${receiptMoney(r.extra.float_cap_cny/1e8)} 亿元 · 总市值 ${receiptMoney(r.extra.total_cap_cny/1e8)} 亿元 · 换手 ${esc(r.extra.turnover_pct)}%</p>`:""}
         ${h?`<p>同日量价对照 · ${esc(h.comparison)}。金额显示精度及成交范围未统一，不构成独立核价。</p>`:""}
         <div class="receipt-tools"><button data-watch="${j}" ${prefs?.editable?"":"disabled"}>${researchWatch.has(r.code)?"移出研究自选":"加入研究自选"}</button>
