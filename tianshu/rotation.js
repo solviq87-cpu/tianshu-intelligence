@@ -180,7 +180,14 @@ function providerPanel(t,button){
   if(!t)return "";
   const entries=Object.entries(t.counts);
   return `<div class="check"><b>扶摇历史专题 · 按当日名单回看</b>
-    <div class="periods">${Object.entries(t.groups).map(([k,n])=>button("topic/"+k,k,n)).join("")}</div>
+    <div class="periods">${Object.entries(t.groups).filter(([k])=>!k.startsWith("归因 · ")&&!t.plan?.[k]).map(([k,n])=>button("topic/"+k,k,n)).join("")}</div>
+    ${t.plan?`<h3>下一交易日 · 分档观察</h3>
+      <div class="periods">${Object.entries(t.plan).map(([k,n])=>button("topic/"+k,k,n)).join("")}</div>
+      <small>两源同名、同价且板高一致，剔除风险标记、新股及资格待核。按原报档位观察，未通过正式策略筛选。角色可能重叠。09:25 核撮合，09:30 后核量价承接，新增风险或来源冲突即暂停。</small>`:""}
+    ${t.themes?.length?`<details class="check"><summary>同题材归因与梯队观察 · ${t.themes.length} 组</summary>
+      <p>仅按扶摇涨停原因用加号拆分，同词至少两股才成组。按原连板高度、成交额排前列，前列以外成交额最高者为中军。并列或证据缺失不强判。同股可见多组，不累计资金。</p>
+      <small>首日指当前样本内连续出现的起日，信息在本机实收后才可知。归因不等于点时概念成分，换位不证明卡位。补涨须独立净流入与放量依据。</small>
+      ${t.themes.map(g=>`<div class="periods">${button("topic/归因 · "+g.name,g.name,g.count)}<span>从 ${esc(g.first)} 连续 ${g.days} 日 ${g.before?" · 上日 "+g.before+" 只":""} · ${g.leader?"样本龙头 "+esc(g.leader):esc(g.gap||"待核")}${g.center?" · 中军 "+esc(g.center):""}${g.changed?" · 前排变化，昨日 "+esc(g.changed):""}</span></div>`).join("")}</details>`:""}
     <p>前日涨停专题 ${t.mother??"待核"} 只 · ${Object.entries(t.excluded||{}).map(([k,n])=>esc(k)+"排除 "+n+" 只").join("，")||"无已知排除"}
     ${Object.entries(t.prior_rejected||{}).map(([k,n])=>" · 母榜"+esc(k)+" "+n+" 条").join("")}</p>
     ${Object.entries(t.rates||{}).map(([n,x])=>`<p>昨 ${esc(n)} 板 → 延续 ${x.promoted} / ${x.total} · ${moodPct(x.pct)} · 未延续 ${x.total-x.promoted} 只</p>`).join("")}
@@ -194,6 +201,7 @@ function providerDetail(x){
       <p>来源归因 · ${esc(p.vendor_reason||"待核")}。未按公开消息原文独立确认，不能倒填盘中原因。</p>`:
       p.label==="跌停专题"?`<p>原报首次跌停 ${esc(p.first_limit_minute)} · 末次 ${esc(p.last_limit_minute)}</p>`:
       `<p>原报开板次数 ${p.breaks??"待核"} · 首封 ${esc(p.first_seal_time||"待核")} · 末封 ${esc(p.last_seal_time||"待核")}</p>`}`).join("")+
+    (x.roles||[]).map(v=>`<p>归因组 · ${esc(v.name)} · 样本${esc(v.role)} · 同组 ${v.count} 只 · ${v.height} 板 · 通达信成交额约 ${(v.amount/10000).toFixed(2)} 万元</p>`).join("")+
     `<p>${x.prior_streak?"此前一日原报 "+x.prior_streak+" 板 · ":""}${x.st||x.risk?"有风险标记，须复核":"风险未核清"} · 行业按末日名册。 ${esc(x.warnings.join("、"))}</p>
     ${x.bars.length?"<small>同码同名同收盘 · 截至所选日 "+x.bars.length+" 根日 K</small>"+cycleCandles(x.bars):"<p>缺同口径 K 线，不拼接</p>"}`;
 }
@@ -253,6 +261,10 @@ function cycleBoard(root,source,historical){
       ${historical?"<small>前高收跌指昨天收于此前 20 日最高收盘，今天回落。行业为末日归属，个股当日风险、消息和资金待核。</small>":'<button data-frozen>查看当日冻结复盘和轨迹 →</button>'}
       <div class="periods"><input type="search" aria-label="周期名单筛选" placeholder="名称、代码或行业" maxlength="32" value="${esc(query)}"><button data-filter>筛选名单</button></div>
       <div class="cycle-detail" aria-live="polite"></div>`;
+    if(group.startsWith("topic/归因 · ")){
+      const active=root.querySelector("button[data-cohort][aria-pressed=true]");
+      if(active?.closest("details"))active.closest("details").open=true;
+    }
     root.querySelector("select").onchange=e=>choose(Number(e.target.value));
     root.querySelector("input").onkeydown=e=>{if(e.key==="Enter")filter()};
     load();

@@ -68,12 +68,73 @@ def read(path):
     return packet["data"]
 
 
+def themes(up, groups, names, windows, quotes, day, index, previous, partial):
+    """Exact attribution labels, never infer constituent membership or aggregate flows."""
+    from .history_local import _RECORD
+    from .pool_receipt import sector_roles
+    tags, amounts = defaultdict(set), {}
+    for code, row in up.items():
+        for tag in re.split(r"[+＋]",row.get("vendor_reason","")):
+            tag = tag.strip()
+            if tag and tag not in ("未知","其他","暂无","-","无"):
+                tags[tag].add(code)
+        offset,bars = quotes.get(code,(0,[]))
+        i = index-offset
+        if code not in windows or names.get(code,{}).get("name")!=row["name"] or not 0<=i<len(bars):
+            continue
+        if Decimal(str(bars[i][0])) != Decimal(row["price_cny"]):
+            continue
+        raw = windows[code][0]
+        bar = _RECORD.unpack_from(raw,i*_RECORD.size)
+        if bar[0]==int(day.replace("-","")) and bar[5]>0:
+            amounts[code] = round(bar[5],2)
+    trace, roles = {},defaultdict(list)
+    for label,codes in sorted(tags.items(),key=lambda t:(-len(t[1]),t[0])):
+        if len(codes)<2:
+            continue
+        old = previous.get(label)
+        theme = dict(name=label,count=len(codes),days=1+(old["days"] if old else 0),
+                     first=old["first"] if old else day, leader=None, center=None,
+                     before=old["count"] if old else None)
+        trace[label] = theme
+        groups["归因 · "+label] = sorted(codes)
+        if partial or not codes<=amounts.keys():
+            theme["gap"]="缺代码、同名同价或同口径成交额"
+            continue
+        ranking = sector_roles((c,label,up[c]["streak"],Decimal(str(amounts[c]))) for c in codes)
+        for c,(role,height,n) in ranking.items():
+            if not role:
+                continue
+            if role=="龙头":
+                theme["leader"]=c
+                if old and old.get("leader") and old["leader"]!=c:
+                    theme["changed"]=old["leader"]
+            if role=="中军":
+                theme["center"]=c
+            roles[c].append(dict(name=label,role=role,amount=amounts[c],height=height,count=n))
+        if not theme["leader"]:
+            theme["gap"]="排序并列，角色待核"
+    return trace, roles
+
+
+def transitions(book, days, i, groups):
+    """Two dated observations. A label change does not prove a tradable signal."""
+    yesterday, today = book.get(days[i-1],{}),book[days[i]]
+    for old,new,label in (("limit-break-pool","limit-up-pool","昨开板未封，今涨停"),
+                          ("limit-up-pool","limit-break-pool","昨涨停，今开板未封"),
+                          ("limit-up-pool","limit-down-pool","昨涨停，今跌停")):
+        before=yesterday.get(old,{}).get("rows",{})
+        for c,r in today.get(new,{}).get("rows",{}).items():
+            if c in before and r["name"]==before[c]["name"]:
+                groups[label].append(c)
+
+
 def attach(market,sample,windows,book):
     days, lanes = _lanes(market,sample,windows,minimum=2)
     names = {r["code"]:r for r in market["rows"]}
     wanted = {c for batch in book.values() for p in batch.values() for c in p["rows"]}
     quotes = {c:(i,b) for c,i,b in lanes if c in wanted}
-    evidence = {}
+    evidence, daily_roles, tracks = {}, {}, {}
     for frame in market["cycle"]["series"]:
         date = frame["day"]
         if date not in book:
@@ -141,10 +202,33 @@ def attach(market,sample,windows,book):
                 old = mother["rows"].get(code)
                 if old and old["name"]==x["name"] and old["streak"]+1==x["streak"]:
                     groups[f"同源昨{old['streak']}板延续"].append(code)
+        transitions(book,days,i,groups)
+        tracks[date],daily_roles[date] = themes(up,groups,names,windows,quotes,date,i,
+                                               tracks.get(days[i-1],{}),
+                                               bool(batch.get("limit-up-pool",{}).get("rejected")))
+        point["themes"] = list(tracks[date].values())
+        if date == market["day"]:
+            plan = defaultdict(set)
+            for c, x in up.items():
+                row = names.get(c,{})
+                obs = row.get("limit_observation") or {}
+                if (x["is_st"] or x["is_new"] or row.get("st") is not False
+                        or row.get("roster_status")!="正常交易" or row.get("name")!=x["name"]
+                        or x["streak"]!=obs.get("reported") or Decimal(row["close"])!=Decimal(x["price_cny"])):
+                    plan["排除与风险复核"].add(c)
+                    continue
+                if x["streak"] in (1,2):
+                    plan["一进二观察" if x["streak"]==1 else "二进三观察"].add(c)
+                for role in daily_roles[date].get(c,[]):
+                    if role["role"] in ("龙头","中军"):
+                        plan[role["role"]+"观察"].add(c)
+            for label,codes in plan.items():
+                groups[label] = sorted(codes)
+            point["plan"] = {k:len(v) for k,v in plan.items()}
         point["groups"] = {k:len(v) for k,v in groups.items()}
         frame["topics"] = point
         evidence[date] = dict(groups)
-    windows.topics = (book, evidence, quotes, days)
+    windows.topics = (book, evidence, quotes, days, daily_roles)
     market["cycle"]["relay_follow"] = relay_follow(market["cycle"]["series"], book, quotes, days, names)
 
 
@@ -186,7 +270,7 @@ class Windows(dict):
 
 def details(market, windows, date, group, query, start):
     _check(windows.topics and 0<=start<=100000 and len(query)<=32,"历史专题不可用")
-    book,evidence,quotes,days = windows.topics
+    book,evidence,quotes,days,roles = windows.topics
     _check(date in evidence and group in evidence[date],"不在当日名单")
     pos = days.index(date)
     meta = {r["code"]:r for r in market["rows"]}
@@ -213,12 +297,21 @@ def details(market, windows, date, group, query, start):
             warnings.append("同日 K 线缺失或收盘不符")
         if len(records)>1:
             warnings.append("当日专题名单重叠，须复核")
-        line = [] if warnings else [[days[j+offset],o,h,l,c] for j,(c,_,h,o,l)
+        if date==market["day"] and group in ("排除与风险复核","一进二观察","二进三观察","龙头观察","中军观察"):
+            if info.get("is_new"):
+                warnings.append("来源新股标记，复核限价制度")
+            if info.get("is_st") or candidate.get("st") is not False:
+                warnings.append("风险标记存在或未核")
+            if candidate.get("roster_status")!="正常交易":
+                warnings.append(candidate.get("roster_status") or "交易资格缺失")
+            if candidate.get("limit_observation",{}).get("reported")!=info.get("streak"):
+                warnings.append("两源梯队不一致或未覆盖")
+        line = [] if not match or not 0<=i<len(bars) or Decimal(str(bars[i][0]))!=Decimal(price) else [[days[j+offset],o,h,l,c] for j,(c,_,h,o,l)
                                     in enumerate(bars[:i+1]) if j>i-20]
         if date==market["day"] and candidate.get("limit_observation",{}).get("issue"):
             warnings.append(candidate["limit_observation"]["issue"])
         rows.append(dict(code=code,name=info["name"],price=str(price),sector=sector if match else None,
-                         bars=line,warnings=warnings,provider=records,prior_streak=old and old["streak"],
+                         bars=line,warnings=warnings,provider=records,roles=roles[date].get(code,[]),prior_streak=old and old["streak"],
                          st=info.get("is_st"),risk=candidate.get("st") if date==market["day"] else None))
     import json
     return json.loads(json.dumps(dict(count=len(rows),day=date,rows=rows[start:start+15],

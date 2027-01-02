@@ -32,3 +32,20 @@ class BoardReceipts(TestCase):
         r,=relay_follow(s,book,{"a":(0,[(10,),(9,),(10,)])},dates,{"a":x})
         self.assertEqual((r["aligned"],r["total"],r["positive"],r["windows"]),(1,2,0,1))
         self.assertAlmostEqual(r["worst"],-10)
+
+    def test_theme_tie_missing_amount_and_multiple_labels(self):
+        from tianshu.history_topics import themes
+        from tianshu.history_local import _RECORD
+        up = {k:dict(vendor_reason="甲+乙+乙", name=k, streak=1,price_cny=10) for k in ("a","b","c")}
+        quotes = {k:(0,[(10,)]) for k in up}
+        def compute(amounts,old=None):
+            windows = {k:(_RECORD.pack(20261231,1000,1000,1000,1000,v,10,0),) for k,v in amounts.items()}
+            return themes(up,{},up,windows,quotes,"2026-12-31",0,old or {},False)
+        a, roles = compute(dict(a=50,b=40,c=30))
+        self.assertEqual(len(roles["a"]),2)
+        self.assertEqual((a["甲"]["leader"],a["甲"]["center"]),("a","b"))
+        b,_ = compute(dict(a=40,b=50,c=30),a)
+        self.assertEqual(b["甲"]["changed"],"a")
+        tie,_ = compute(dict(a=50,b=50,c=30))
+        self.assertIsNone(tie["甲"]["leader"])
+        self.assertFalse(compute(dict(a=50,b=40))[1])
