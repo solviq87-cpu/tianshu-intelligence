@@ -110,9 +110,12 @@ def build(spec, now, *, charts=False, market=None):
             group[x["trade_date"]] = x
     day = max(d for g in groups.values() for d in g)
     peers = {}
+    fields = {}
     shanghai = None
     if market and market.get("day") == day:
         from decimal import Decimal
+        fields = {r["code"][-2:]+":stock:"+r["code"][:6]: r["extra"]
+                  for r in market["rows"] if r.get("extra")}
         for index in market["indexes"]:
             if index["code"] == "000001.SH":
                 shanghai = index["series"]
@@ -160,10 +163,12 @@ def build(spec, now, *, charts=False, market=None):
             group = groups[row["entity"]]
             items = [group[d] for d in sorted(group)]
             row["points"] = chart_points(items)
-            row["study"] = study_fields(items, shanghai)
-            row["pool_checks"] = components(items)
+            extra = fields.get(row["entity"]) if items[-1]["trade_date"] == day else None
+            row["extra"] = extra
+            row["study"] = study_fields(items, shanghai, extra)
+            row["pool_checks"] = components(items, extra)
             for i, review in enumerate(row["review"], len(items)-len(row["review"])-1):
-                review["study"] = study_fields(items[:i+1], shanghai)
+                review_fields(review, items[:i+1], shanghai)
         from .pools import research_pool_requirements
         from .research_rules import missing_extensions
         result["pool_requirements"] = research_pool_requirements()
@@ -172,7 +177,19 @@ def build(spec, now, *, charts=False, market=None):
     return result
 
 
-def study_fields(items, shanghai=None):
+def review_fields(review, items, shanghai):
+    from .history_workspace import components
+    review["pool_checks"] = components(items)
+    review["drawdown"] = (round(float(100*(1-dp._positive(items[-1]["close_cny_unadjusted"]) /
+        max(dp._positive(x["high_cny"]) for x in items[-20:]))), 2)
+        if len(items) >= 20 and dp._positive(items[-1]["close_cny_unadjusted"]) and
+        all(dp._positive(x["high_cny"]) for x in items[-20:]) else None)
+    review["study"] = study_fields(items, shanghai)
+
+
+def study_fields(items, shanghai=None, extra=None):
+    from decimal import Decimal
+    turnover = Decimal(extra["turnover_pct"]) if extra else None
     from .research_rules import current_observations
     from .strategy import research_components
     bars = []
@@ -184,8 +201,8 @@ def study_fields(items, shanghai=None):
             continue
         bar.update(volume=x["volume_shares"], amount=x["amount_cny"], trade_date=x["trade_date"])
         bars.append(bar)
-    rules, plays = current_observations(bars, items[-1]["trade_date"], shanghai=shanghai)
-    return dict(rules=rules, plays=plays, families=research_components(bars))
+    rules, plays = current_observations(bars, items[-1]["trade_date"], shanghai=shanghai, turnover=turnover)
+    return dict(rules=rules, plays=plays, families=research_components(bars, turnover=turnover))
 
 
 def chart_points(items):

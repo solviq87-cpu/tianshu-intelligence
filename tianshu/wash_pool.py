@@ -170,32 +170,8 @@ def _queue(rows, records, initial):
     return list(dict.fromkeys(urgent + initial + tracked))[:128]
 
 
-def _repair(bars, limits, prior):
-    """Compute only membership-relevant state and levels for the next close."""
-    close, high, low, vol = ([float(b[k]) for b in bars] for k in ("close", "high", "low", "volume"))
-    amount = [float(b["amount"]) for b in bars[-20:]]
-    enough = _avg(sorted(amount)[9:11]) >= 20_000_000 and amount[-1] >= 10_000_000
+def _price_setups(close, high, low, vol, ma20, rising, top, floor, h10, l10, threshold, trend):
     price = close[-1]
-    ma20 = _avg(close[-20:])
-    rising = ma20 >= _avg(close[-25:-5])
-    top, floor = max(high[-21:-1]), min(low[-21:-1])
-    h10, l10 = max(high[-11:-1]), min(low[-11:-1])
-    threshold = max(_avg(close[-10:]), max(high[-4:-1])) * 1.003
-    support = max(l10, min(ma20, min(low[-5:])))
-    frozen = prior and prior["lifecycle"] == "active" and prior["levels"]
-    failed = frozen and (price < float(frozen["invalidation"]) or
-                         prior["state"] == "repair_confirmed" and price < .99*float(frozen["confirmation"]))
-    trend = 100*(close[-11]/close[-31]-1)
-    extended = price/ma20 > 1.2 or trend > 40 or 100*(price/close[-21]-1) > 40
-    extreme = limits >= 2 or extended
-    ratio = vol[-1]/_avg(vol[-21:-1])
-    broken = (failed or price < .99*floor or price < ma20*.97 and not rising or 100*(price/top-1) < -15
-              or 100*(price/close[-2]-1) <= -3 and ratio >= 1.5 and (extended or trend >= 8 or price < ma20))
-    for i in range(len(close)-11, len(close)-1):
-        peak = max(high[i-20:i])
-        if close[i] > peak*1.003 and vol[i] >= 1.25*_avg(vol[i-20:i]):
-            broken = broken or price < .99*peak
-            break
     spread = [(h-l)/c for h, l, c in zip(high, low, close)]
     earlier = _avg(spread[-16:-6])
     tight = earlier > 0 and _avg(spread[-6:-1]) <= .75*earlier
@@ -212,6 +188,56 @@ def _repair(bars, limits, prior):
         (min(low[-6:-1]) >= min(low[-11:-6])*1.005 and min(low[-11:-6]) >= min(low[-16:-11])*1.005
          and rising and price > ma20, h10*1.003),
     )
+    return tests, holds, tight, dry, reclaim
+
+
+def _price_levels(close, high, low):
+    ma20 = _avg(close[-20:])
+    rising = ma20 >= _avg(close[-25:-5])
+    top, floor = max(high[-21:-1]), min(low[-21:-1])
+    h10, l10 = max(high[-11:-1]), min(low[-11:-1])
+    threshold = max(_avg(close[-10:]), max(high[-4:-1])) * 1.003
+    trend = 100*(close[-11]/close[-31]-1)
+    return ma20, rising, top, floor, h10, l10, threshold, trend
+
+
+def research_setups(bars):
+    """Only the four setup predicates. No lifecycle, confirmation or admission."""
+    if len(bars) < 40 or any(not b["volume"] for b in bars[-40:]):
+        return []
+    close, high, low, vol = ([float(b[k]) for b in bars[-40:]] for k in ("close", "high", "low", "volume"))
+    levels = _price_levels(close, high, low)
+    tests, *_ = _price_setups(close, high, low, vol, *levels)
+    labels = ("平台收窄缩量", "趋势回踩企稳", "上行后缩量整理", "低点逐段抬升")
+    return [dict(name=name, hit=passed, reasons=[
+        f"末收 {close[-1]:.2f}，二十日均线 {levels[0]:.3f}，形态确认参考 {line:.3f}",
+        "仅核形态前置条件，未核资金、限价、权益变动与失效状态"])
+        for name, (passed, line) in zip(labels, tests)]
+
+
+def _repair(bars, limits, prior):
+    """Compute only membership-relevant state and levels for the next close."""
+    close, high, low, vol = ([float(b[k]) for b in bars] for k in ("close", "high", "low", "volume"))
+    amount = [float(b["amount"]) for b in bars[-20:]]
+    enough = _avg(sorted(amount)[9:11]) >= 20_000_000 and amount[-1] >= 10_000_000
+    price = close[-1]
+    ma20, rising, top, floor, h10, l10, threshold, trend = _price_levels(close, high, low)
+    support = max(l10, min(ma20, min(low[-5:])))
+    frozen = prior and prior["lifecycle"] == "active" and prior["levels"]
+    failed = frozen and (price < float(frozen["invalidation"]) or
+                         prior["state"] == "repair_confirmed" and price < .99*float(frozen["confirmation"]))
+    extended = price/ma20 > 1.2 or trend > 40 or 100*(price/close[-21]-1) > 40
+    extreme = limits >= 2 or extended
+    ratio = vol[-1]/_avg(vol[-21:-1])
+    broken = (failed or price < .99*floor or price < ma20*.97 and not rising or 100*(price/top-1) < -15
+              or 100*(price/close[-2]-1) <= -3 and ratio >= 1.5 and (extended or trend >= 8 or price < ma20))
+    for i in range(len(close)-11, len(close)-1):
+        peak = max(high[i-20:i])
+        if close[i] > peak*1.003 and vol[i] >= 1.25*_avg(vol[i-20:i]):
+            broken = broken or price < .99*peak
+            break
+    tests, holds, tight, dry, reclaim = _price_setups(
+        close, high, low, vol, ma20, rising, top, floor, h10, l10, threshold, trend)
     ready = [level for passed, level in tests if passed]
     strong = high[-1] > low[-1] and (price-low[-1])/(high[-1]-low[-1]) >= .65
     confirmed = (ready and price > min(ready) and ratio >= 1.25 and strong and price > close[-2]

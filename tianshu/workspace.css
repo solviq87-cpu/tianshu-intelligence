@@ -197,3 +197,4 @@
 .receipts .check summary{line-height:1.7}
 .receipts .single-day{width:min(324px,100%);height:auto;display:block;fill:var(--ink);font-size:13px}
 .index-grid svg.index-trace{display:block;width:100%;height:52px;color:#146b70;margin:6px auto}
+.receipt-tools select,.receipt-tools input{max-width:100%;min-width:0}.receipts .check{overflow-wrap:anywhere}

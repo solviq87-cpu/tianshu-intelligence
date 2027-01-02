@@ -195,6 +195,12 @@ function renderHistoryResearch(area,data){
     return `<details class="check study-group"><summary>${label} · 可判 ${known.length}/${items.length} · 命中 ${hits.length}</summary>
       ${rules([...hits,...known.filter(x=>!x.hit),...items.filter(x=>x.hit==null)])}</details>`;
   }
+  function poolEvidence(checks){
+    return Object.entries(checks||{}).map(([pool,items])=>group(esc(pool)+"分项",items)).join("");
+  }
+  function familyEvidence(study){
+    return study.families.map(f=>`<p><b>${esc(f.name)}</b> ${esc(f.observed.join("、").replace(/\d+\.\d{6,}/g,x=>Number(x).toFixed(4)))}<br>缺少 ${esc(f.missing.join("、"))}</p>`).join("");
+  }
   function list(){
     studyPosition.entity=null;
     area.innerHTML=`<section class="panel data-panel current-study"><h2>形态筛选 · 同花顺扶摇</h2>${note}
@@ -227,22 +233,26 @@ function renderHistoryResearch(area,data){
       <h2>${title(r)} · ${esc(r.state)}</h2><p>${esc(r.start)} 至 ${esc(r.last.trade_date)} · ${r.count} 根 · ${esc(data.batch)}</p>
       ${note}<label>日 K 范围 <select id="study-window"><option value="0">全部观测</option><option value="20">最近 20 根</option><option value="60">最近 60 根</option></select></label><div id="study-chart"></div>
       <h3>风险与数据核对</h3><p>通达信行业样本 · ${esc(r.industry?.name||"缺证")} · 归属时点未核</p><p>距近 20 根最高价回撤 ${esc(r.metrics["近20根高点回撤%"]??"缺失")}% · 通达信对照　${esc(r.comparison)}</p>
-      <p class="warning">${esc(r.risks.join(" · "))} 独立名册与核价、盘后分项、换手、市值、资金、市场及板块风险、公告覆盖待核。正式评分缺失，不能判为安全。</p>
+      <p>${r.extra?`通达信同日显示值 · 流通市值 ${receiptMoney(r.extra.float_cap_cny/1e8)} 亿元 · 总市值 ${receiptMoney(r.extra.total_cap_cny/1e8)} 亿元 · 换手率 ${esc(r.extra.turnover_pct)}%，只用于末日分项。`:"市值与换手缺证"}</p>
+      <p class="warning">${esc(r.risks.join(" · "))} 独立名册与核价、盘后分项、资金、市场及板块风险、公告覆盖待核。正式评分缺失，不能判为安全。</p>
       <h3>末日形态依据</h3>${rules(r.rules)}
       <h3>末日研究规则与战法</h3><p>以${data.local?"通达信本机日线（金额近似，不含盘后固定价格交易）":"扶摇原报量价"}计算，仅限当前观察窗口。以下结果不改变上方五项形态判断。</p>
       ${group("研究规则",r.study.rules)}${group("战法模板",r.study.plays)}
       <details class="check"><summary>五大策略族 · 可计算分项与缺证</summary>
       <p>按原报股数与金额试算，量额范围待核，不计算正式组合分。</p>
-      ${r.study.families.map(f=>`<p><b>${esc(f.name)}</b> ${esc(f.observed.join("、"))}<br>缺少 ${esc(f.missing.join("、"))}</p>`).join("")}</details>
+      ${familyEvidence(r.study)}</details>
       <details class="check"><summary>扩展因子 · 缺原始评分</summary>${esc(data.missing_extensions.join("、"))}</details>
-      <details class="check"><summary>22 池 · 未执行正式入池</summary><p>缺点时名册、正式原判或相应盘中依据。各池范围如下。</p>
-      ${Object.entries(data.pool_requirements).map(([n,t])=>`<p>${esc(n)} · ${esc(t)}</p>${rules(r.pool_checks?.[n]||[])}`).join("")}</details>
+      <details class="check"><summary>22 池 · 未执行正式入池</summary><p>缺点时名册、正式原判或相应盘中依据。各池范围如下。</p>${poolEvidence(r.pool_checks)}
+      ${Object.entries(data.pool_requirements).map(([n,t])=>`<p>${esc(n)} · ${esc(t)}</p>`).join("")}</details>
       <h3>同批逐日复盘</h3><p>仅使用截至所列日期的观测。后一根涨跌仅作对照，末日后续缺失。</p>
       ${r.review.map(v=>`<details class="check study-day"><summary>${esc(v.day)} · ${esc(v.hits.join("、")||(v.known===5?"未命中":"缺证"))} → ${esc(v.next_day)}　${v.change==null?"缺失":esc(v.change)+"%"}</summary>${rules(v.rules)}
+        <p>当日收盘距近 20 根最高价回撤 ${v.drawdown==null?"缺证":esc(v.drawdown)+"%"} · 正式风险待核</p>
+        <details class="check"><summary>当日选股池分项 · 未判入池</summary>${poolEvidence(v.pool_checks)}</details>
+        ${v.study?`<details class="check"><summary>当日五大策略族分项</summary>${familyEvidence(v.study)}</details>`:""}
         ${v.study?group("当日研究规则",v.study.rules)+group("当日战法",v.study.plays):""}</details>`).join("")}
       ${evidence}<button id="study-return">← 返回研究列表</button></section>`;
     $("study-back").onclick=()=>{
-      if(studyPosition.from){navigate(studyPosition.from);return;}
+      if(studyPosition.from){receiptReturn=studyPosition.selection;navigate(studyPosition.from);return;}
       $("study-return").click();
     };
     $("study-return").onclick=()=>{

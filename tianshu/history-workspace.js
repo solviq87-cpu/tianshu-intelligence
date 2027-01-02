@@ -67,13 +67,14 @@ function renderSample(box,page,data){
   }
   function pools(){
     const gaps={
-      "量化发现":"缺流通市值硬门、适用前收及全市场换手排名",
+      "量化发现":"缺完整市值硬门、适用前收及全市场换手排名",
       "全部命中":"缺完整六条件扫描和正式去重结果",
-      "十四条件":"缺流通市值与四连板否决证据",
-      "趋势轨道":"缺主力净额、流通市值、换手和适用前收",
-      "稳态上行":"缺限幅、流通市值、适用前收及排序依据",
-      "小阳线":"缺适用前收、换手与流通市值",
+      "十四条件":"市值按同日显示值分项核对，缺四连板否决证据",
+      "趋势轨道":"缺主力净额和适用前收，市值换手覆盖不全",
+      "稳态上行":"缺限幅、适用前收及完整排序依据",
+      "小阳线":"缺适用前收及完整市值换手覆盖",
       "异动轨迹":"缺原始时序事件",
+      "洗盘观察":"仅核四种量价形态，缺板块资金排序、涨停、权益变动与连续状态",
       "重点跟踪":"缺本人跟踪与进出记录",
       "二进三":"缺二板接力判据",
       "涨停图谱":"缺当日限价与封板记录"
@@ -105,18 +106,18 @@ function renderSample(box,page,data){
   const heading={overview:"多日样本与风险",home:"形态与策略依据",market:"行业样本",pools:"选股池分项",review:"同批逐日复盘",lookup:"历史搜索"}[page];
   const movements=known.map(r=>Number(r.points.at(-1).change));
   box.innerHTML=`<div class="section-head"><h2>历史研究／当前复算 · ${heading}</h2>
-    <button class="text-link" data-destination="research">全部日 K 与证据 →</button></div>
+    <button class="text-link" data-destination="research">扶摇样本日 K 与证据 →</button></div>
     <p>${esc(data.day)} · 同花顺扶摇 · 复算于 ${esc(stamp(data.created))}（北京）</p>
     <details><summary>来源与日线实收时间（北京）</summary>
       ${data.sources.map(s=>`<p>${esc(s.source)} · ${s.received?esc(stamp(s.received)):"实收时间缺失"} ${esc(s.error||"")}</p>`).join("")}</details>
     <p class="warning">仅比较相邻未复权收盘。无当日原判，适用前收、权益变动、交易连续性及正式风险待核。非实时推荐。</p>
     <div class="sample-metrics">
-      <button data-destination="market">多日样本 <b>${valid.length} 只</b>涨 ${movements.filter(x=>x>0).length} · 平 ${movements.filter(x=>x===0).length} · 跌 ${movements.filter(x=>x<0).length} · 缺 ${valid.length-known.length}</button>
+      <button data-destination="market">扶摇样本 <b>${valid.length} 只</b>涨 ${movements.filter(x=>x>0).length} · 平 ${movements.filter(x=>x===0).length} · 跌 ${movements.filter(x=>x<0).length} · 缺 ${valid.length-known.length}</button>
       <button data-destination="home">形态命中 <b>${valid.filter(r=>r.state==="命中").length} 只</b>查看判断依据</button>
       <button data-destination="review">历史复盘 <b>${total("review")} 条</b>共 ${total("points")} 根日线</button>
     </div>
     ${page==="market"?industries():page==="pools"?
-      '<p>按多日样本逐股核对。各池可共享同一条件，次数不可相加。缺市值、换手、限幅和原判等凭据，未执行正式排名或入池。</p>'+pools():
+      '<p>按多日样本逐股核对。各池可共享同一条件，次数不可相加。市值和换手按可用末日显示值核对，缺限幅和原判等凭据，未执行正式排名或入池。</p>'+pools():
       rows.map(stock).join("")}
     ${page==="home"||page==="pools"?breakdown("rules","研究规则")+breakdown("plays","战法模板")+
       `<details class="check"><summary>扩展因子 · ${data.missing_extensions.length} 项缺原始评分</summary>${data.missing_extensions.map(n=>`<p>${esc(n)} · 缺同日评分及来源</p>`).join("")}</details>`:""}
