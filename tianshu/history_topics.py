@@ -247,6 +247,8 @@ def attach(market,sample,windows,book):
             market["relay_review"] = screen(market,frame,groups,names,up,quotes,daily_roles[date],
                                              tracks[date],batch["limit-up-pool"]["received"])
         evidence[date] = dict(groups)
+    from .board_lessons import compare
+    market["cycle"]["board_lessons"] = compare(book, quotes, days, names, daily_roles)
     windows.topics = (book, evidence, quotes, days, daily_roles)
     market["cycle"]["relay_follow"] = relay_follow(market["cycle"]["series"], book, quotes, days, names)
 
