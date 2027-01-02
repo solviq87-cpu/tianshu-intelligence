@@ -93,6 +93,33 @@ function coverage(scan,learning=false){
         t.known?`末日可判 ${t.known} · 满足 ${t.hits||0}`:"末日缺证"} </p>`;
     }).join("")}</details>`;
 }
+function learningQuality(samples){
+  if(!samples.length)return "";
+  return [1,5,10].map(n=>{
+    const days=new Map();
+    for(const sample of samples){
+      const f=sample.followup?.find(t=>t.bars===n&&t.state==="日期已对齐");
+      if(!f||!Number.isFinite(f.difference)||!f.end||f.end<=sample.day)continue;
+      if(!days.has(sample.day))days.set(sample.day,{end:f.end,values:new Map()});
+      const d=days.get(sample.day);
+      if(d.end!==f.end||d.values.has(sample.entity))return "<p>后 "+n+" 根 · 重复证券或终点冲突，暂停对比。</p>";
+      d.values.set(sample.entity,f.difference);
+    }
+    let last="";
+    const points=[];
+    for(const day of [...days.keys()].sort()){
+      if(day<=last)continue;
+      const d=days.get(day);
+      last=d.end;
+      points.push({day,end:d.end,x:[...d.values.values()].reduce((a,b)=>a+b,0)/d.values.size});
+    }
+    const current=points.at(-1),prior=points.at(-2);
+    const status=!prior?"无法比较两期":current.x<0&&prior.x>=0?"由非负转负，复查失效风险":
+      current.x<prior.x?"较前窗走弱":current.x>prior.x?"较前窗改善":"与前窗持平";
+    return `<p>后 ${n} 根 · 对齐 ${days.size} 个起点日 · 严格不重叠 ${points.length} 窗 · ${status}
+      ${points.slice(-2).map(v=>"<br>"+esc(v.day)+" → "+esc(v.end)+" · 同日起点等权相对上证 "+v.x.toFixed(2)+" 个百分点").join("")}</p>`;
+  }).join("");
+}
 function renderHistoryOutcomes(box,rows,day,scan){
   const entries=rows.flatMap(r=>r.review.map(v=>({...v,entity:r.entity,name:r.name,
     conditions:Object.entries(v.pool_checks||{}).flatMap(([pool,checks])=>
@@ -113,11 +140,12 @@ function renderHistoryOutcomes(box,rows,day,scan){
       }
     }
     return `<h3>${title}</h3>`+[...counts].map(([name,c])=>`<details class="check"><summary>${esc(name)} · 可判 ${c.n} · 命中 ${c.hits} · 后一根上涨 ${c.up} / 平 ${c.flat} / 下跌 ${c.down} / 缺 ${c.missing}</summary>
+      ${learningQuality(c.samples)}
       ${c.samples.map(v=>`<p>${esc(v.name||v.entity)} · ${esc(v.day)} → ${esc(v.next_day)} · ${v.change==null?"缺证":esc(v.change)+"%"}</p>${observationPath(v)}`).join("")||"<p>可判记录中没有命中。</p>"}</details>`).join("");
   }
   box.innerHTML=`<p>截至 ${esc(day)} · 当前复算，不能据此认定收益、漏选或因子稳定性。</p>${coverage(scan,true)}<h2>扶摇样本 · 命中后的相邻收盘</h2>
     <p>截至 ${esc(day)} · ${rows.length} 只 · ${entries.length} 条逐日复盘。只用当日及更早观测判断，下一根只核对方向。</p>
-    <p class="warning">未复权样本，命中可重叠。无原判、成交与可比全样本，无法确认漏选、净收益或因子稳定性，不调整权重。</p>
+    <p class="warning">按起点日合并同股，取最早起点并排除共享端点的后续窗口。仅比较最后两个完整不重叠时间窗，未复权，未经扣费。相对上证转弱仅供复查。无原判、成交与可比全样本，无法确认漏选、净收益或因子稳定性，不调整权重。</p>
     ${table("rules","研究规则")}${table("plays","战法模板")}
     <p>选股池只核对单项条件，重叠条件分别列示，不能据此认定正式入池。</p>
     ${table("conditions","选股池分项回看")}`;

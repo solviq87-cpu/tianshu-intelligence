@@ -71,3 +71,13 @@ assert.equal(context.decisionLanes(tape).get("已确认").length,0);
 assert.equal(context.decisionLanes(tape).get("已撤回或更正").length,1);
 assert.equal(quote.intraday_signals[0].first_price,"10");
 console.log("Signal timeline and stale quote checks passed");
+
+vm.runInContext(fs.readFileSync("tianshu/history-market.js","utf8"),context);
+const item=(entity,day,end,difference)=>({entity,day,followup:[{bars:1,state:"日期已对齐",end,difference}]});
+const cases=[item("a","01","02",2),item("b","01","02",4),item("a","02","03",50),item("a","03","04",-1)];
+const quality=context.learningQuality(cases);
+assert(quality.includes("由非负转负"));
+assert(quality.includes("3.00 个百分点"));
+assert(!quality.includes("50.00 个百分点"));
+assert(context.learningQuality([...cases,cases[0]]).includes("重复证券"));
+assert(context.learningQuality([item("a","01","02",null)]).includes("对齐 0 个起点日"));

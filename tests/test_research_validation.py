@@ -60,3 +60,19 @@ class Validation(unittest.TestCase):
         reviews = [dict(day=r["day"], followup=[dict(bars=5, state="日期已对齐", end=r["end"])])
                    for r in self.rows]
         self.assertEqual(coverage(reviews)[1], dict(bars=5, dates=16, disjoint=6))
+
+    def test_frozen_percentage_path_after_fees(self):
+        meta = dict(return_unit="percent", universe="frozen", cost_model="paired", version="1")
+        plan = self.plan | meta
+        rows = [r | meta for r in self.rows]
+        for r in rows:
+            if r["day"] == plan["calendar"][15]:
+                r["gross"] = -8
+        path = _evaluate(plan, rows, 2)["holdout"]["path"]
+        self.assertAlmostEqual(path["candidate"]["max_drawdown_pct"], 10)
+        self.assertAlmostEqual(path["baseline"]["max_drawdown_pct"], 0)
+        self.assertAlmostEqual(path["candidate"]["compounded_pct"], -9.1)
+        self.assertTrue(path["turned_negative"])
+        rows[-1]["cost_model"] = "different"
+        with self.assertRaises(ValueError):
+            _evaluate(plan, rows, 2)
