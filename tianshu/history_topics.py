@@ -287,7 +287,27 @@ class Windows(dict):
     topics = None
 
 
-def details(market, windows, date, group, query, start):
+def select_rows(rows, order, where):
+    def rank(x):
+        tags={v["role"] for v in x["roles"]}
+        return 0 if "龙头" in tags else 1 if "中军" in tags else 2 if tags else 3
+    def descending(v):
+        return (v is None,-v if v is not None else 0)
+    def caution(x):
+        return bool(x["warnings"] or x["risk"] or x["st"])
+    choices={"全部":lambda x:True, "龙头":lambda x:rank(x)==0, "中军":lambda x:any(v["role"]=="中军" for v in x["roles"]),
+             "其他角色":lambda x:rank(x)==2, "角色待核":lambda x:rank(x)==3,
+             "曾开板":lambda x:(x["opens"] or 0)>0, "零次开板":lambda x:x["opens"]==0,
+             "开板待核":lambda x:x["opens"] is None, "风险复核":caution}
+    sorts={"梯队优先":lambda x:(caution(x),rank(x),descending(x["level"]),descending(x["ratio"])),
+           "板数":lambda x:descending(x["level"]), "封单占比":lambda x:descending(x["ratio"]),
+           "开板次数":lambda x:descending(x["opens"]), "行业":lambda x:(not x["sector"],x["sector"] or "",rank(x)),
+           "代码":lambda x:x["code"]}
+    _check(order in sorts and where in choices,"未知排序或筛选")
+    return sorted(filter(choices[where],rows),key=lambda x:(sorts[order](x),x["code"]))
+
+
+def details(market, windows, date, group, query, start, order="梯队优先", where="全部"):
     _check(windows.topics and 0<=start<=100000 and len(query)<=32,"历史专题不可用")
     book,evidence,quotes,days,roles = windows.topics
     _check(date in evidence and group in evidence[date],"不在当日名单")
@@ -303,7 +323,7 @@ def details(market, windows, date, group, query, start):
         if not records and not old:
             continue
         info = records[0] if records else old
-        if query and query.casefold() not in (code+info["name"]+(sector or "")).casefold():
+        if query and query.casefold() not in (code+info["name"]+(sector or "")+info.get("vendor_reason","")).casefold():
             continue
         offset,bars = quotes.get(code,(0,[]))
         i = pos-offset
@@ -329,9 +349,26 @@ def details(market, windows, date, group, query, start):
                                     in enumerate(bars[:i+1]) if j>i-20]
         if date==market["day"] and candidate.get("limit_observation",{}).get("issue"):
             warnings.append(candidate["limit_observation"]["issue"])
-        rows.append(dict(code=code,name=info["name"],price=str(price),sector=sector if match else None,
+        latest = date==market["day"] and match and line and records
+        extra = (candidate.get("extra") or {}) if latest else {}
+        amount = candidate.get("amount_display_cny") if latest else None
+        shares = candidate.get("shares") if latest else None
+        if not latest and line and records and code in windows:
+            from .history_local import _RECORD
+            raw = _RECORD.unpack_from(windows[code][0],i*_RECORD.size)
+            if raw[0]==int(date.replace("-","")):
+                amount,shares = round(raw[5],2),raw[6]
+        current = records[0] if records else {}
+        seal = current.get("seal_amount_cny")
+        ratio = round(100*Decimal(str(seal))/Decimal(str(amount)),3) if seal is not None and amount and Decimal(str(amount))>0 else None
+        rows.append(dict(level=current.get("streak"),opens=current.get("reported_opens",current.get("breaks")),
+                         ratio=float(ratio) if ratio is not None else None,amount=amount,shares=shares,
+                         cap=extra.get("total_cap_cny"),floating=extra.get("float_cap_cny"),
+                         turnover=extra.get("turnover_pct",current.get("turnover_pct")),
+                         code=code,name=info["name"],price=str(price),sector=sector if match else None,
                          bars=line,warnings=warnings,provider=records,roles=roles[date].get(code,[]),prior_streak=old and old["streak"],
                          st=info.get("is_st"),risk=candidate.get("st") if date==market["day"] else None))
+    rows = select_rows(rows,order,where)
     import json
     return json.loads(json.dumps(dict(count=len(rows),day=date,rows=rows[start:start+15],
                                       generation=market.get("generation")),default=str,allow_nan=False))

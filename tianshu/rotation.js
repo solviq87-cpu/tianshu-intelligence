@@ -196,7 +196,10 @@ function providerPanel(t,button){
     <p>只用专题明细。汇总、天梯与通达信原报口径独立，分档和总数冲突不混算。专题分钟及开板次数不证明逐笔轨迹，缺记录不作零次。</p></details></div>`;
 }
 function providerDetail(x){
-  return x.provider.map(p=>`<p>扶摇 · ${esc(p.label)} · 涨跌 ${moodPct(p.change_pct)} · 实收 ${esc(stamp(p.received))}</p>
+  const cap=v=>v==null?"待核":(Number(v)/1e8).toFixed(2)+" 亿";
+  return `<p>总市值 ${cap(x.cap)} · 流通 ${cap(x.floating)} · 换手 ${x.turnover==null?"待核":esc(x.turnover)+"%"}<br>
+    成交 ${x.shares??"待核"} 股 · ${x.amount==null?"金额待核":(Number(x.amount)/10000).toFixed(2)+" 万元"} · 封单／成交额 ${x.ratio==null?"待核":x.ratio+"%"}</p>`+
+    x.provider.map(p=>`<p>扶摇 · ${esc(p.label)} · 涨跌 ${moodPct(p.change_pct)} · 实收 ${esc(stamp(p.received))}</p>
     ${p.streak?`<p>原报 ${p.streak} 板 · 涨停时间 ${esc(p.limit_up_minute)} · 原报开板 ${p.reported_opens??"待核"} · 封单额 ${esc(p.seal_amount_cny)} 元 · 峰值 ${esc(p.max_seal_amount_cny)} 元</p>
       <p>来源归因 · ${esc(p.vendor_reason||"待核")}。未按公开消息原文独立确认，不能倒填盘中原因。</p>`:
       p.label==="跌停专题"?`<p>原报首次跌停 ${esc(p.first_limit_minute)} · 末次 ${esc(p.last_limit_minute)}</p>`:
@@ -210,6 +213,19 @@ function cycleBoard(root,source,historical){
   if(!root||!all?.length)return;
 
   let cursor=all.length-1, span=20, group=historical?(all.at(-1).topics?"topic/涨停专题":"risk"):"1", start=0, query="", request;
+  const storeKey="ts-cycle-v1-"+section, orders=["梯队优先","行业","板数","封单占比","开板次数","代码"],
+    filters=["全部","龙头","中军","其他角色","角色待核","曾开板","零次开板","开板待核","风险复核"];
+  let order=orders[0],where=filters[0];
+  const opts=(arr,v)=>arr.map(t=>`<option ${t===v?"selected":""}>${t}</option>`).join("");
+  if(historical)try{
+    const p=JSON.parse(sessionStorage.getItem(storeKey));
+    const i=all.findIndex(x=>x.day===p?.day);
+    if(p&&i>=0&&p.generation===source.generation&&p.until===accessState.expires_at&&orders.includes(p.order)&&filters.includes(p.where)&&
+       Number.isInteger(p.start)&&p.start>=0&&p.start<=100000&&p.start%15===0&&typeof p.query==="string"&&p.query.length<=32&&typeof p.group==="string"&&
+       (["up","down","flat","risk"].includes(p.group)||/^(board|topic)\//.test(p.group))){
+      cursor=i;span=i<all.length-20?all.length:20;({order,where,query,group,start}=p);
+    }
+  }catch{}
   const fmt=x=>x??"待核", rate=(d,n)=>d.rates?.[n]?.rate;
   function chart(title,values,max){
     const width=values.length;
@@ -259,7 +275,9 @@ function cycleBoard(root,source,historical){
         [...new Set([1,2,3,...grades])].map(n=>button(String(n),n===1?"首板":n+" 板",g[n]?.length??(d.height!=null?0:null))).join("")+
         Object.keys(g).filter(k=>!/^[0-9]+$/.test(k)).map(k=>button(k,k,g[k].length)).join("")}</div>
       ${historical?"<small>前高收跌指昨天收于此前 20 日最高收盘，今天回落。行业为末日归属，个股当日风险、消息和资金待核。</small>":'<button data-frozen>查看当日冻结复盘和轨迹 →</button>'}
-      <div class="periods"><input type="search" aria-label="周期名单筛选" placeholder="名称、代码或行业" maxlength="32" value="${esc(query)}"><button data-filter>筛选名单</button></div>
+      <div class="periods"><input type="search" aria-label="周期名单筛选" placeholder="名称、代码、行业或题材" maxlength="32" value="${esc(query)}"><button data-filter>筛选名单</button><button data-reset>清空条件</button>
+        ${group.startsWith("topic/")?`<select aria-label="专题排序" data-sort>${opts(orders,order)}</select>
+        <select aria-label="角色开板与风险" data-where>${opts(filters,where)}</select>`:""}</div>
       <div class="cycle-detail" aria-live="polite"></div>`;
     if(group.startsWith("topic/归因 · ")){
       const active=root.querySelector("button[data-cohort][aria-pressed=true]");
@@ -267,6 +285,9 @@ function cycleBoard(root,source,historical){
     }
     root.querySelector("select").onchange=e=>choose(Number(e.target.value));
     root.querySelector("input").onkeydown=e=>{if(e.key==="Enter")filter()};
+    for(const node of root.querySelectorAll("[data-sort],[data-where]"))node.onchange=()=>{
+      order=root.querySelector("[data-sort]").value;where=root.querySelector("[data-where]").value;filter();
+    };
     load();
   }
   function choose(i){cursor=i;start=0;draw()}
@@ -280,6 +301,8 @@ function cycleBoard(root,source,historical){
       let rows,count;
       if(historical){
         const q=new URLSearchParams({day:d.day,group,query,start});
+        if(group.startsWith("topic/")){q.set("order",order);q.set("where",where)}
+        try{sessionStorage.setItem(storeKey,JSON.stringify({day:d.day,order,where,query,group,start,generation:source.generation,until:accessState.expires_at}))}catch{}
         const res=await apiFetch("/api/history-cycle?"+q,{cache:"no-store",signal:r.signal});
         if(!res.ok)throw Error();
         const data=await res.json();
@@ -303,8 +326,9 @@ function cycleBoard(root,source,historical){
     const b=e.target.closest("button");if(!b||b.disabled)return;
     if(b.dataset.span){span=Number(b.dataset.span);choose(Math.max(cursor,all.length-span))}
     if(b.dataset.point)choose(Number(b.dataset.point));
-    if(b.dataset.cohort){group=b.dataset.cohort;start=0;query="";draw()}
+    if(b.dataset.cohort){group=b.dataset.cohort;where=filters[0];start=0;query="";draw()}
     if(b.dataset.industryFilter){group="board/收盘达上限";query=b.dataset.industryFilter;start=0;draw()}
+    if(b.hasAttribute("data-reset")){order=orders[0];where=filters[0];query="";start=0;draw()}
     if(b.hasAttribute("data-filter"))filter();
     if(b.dataset.step){start+=Number(b.dataset.step);load()}
     if(b.hasAttribute("data-frozen")){

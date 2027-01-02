@@ -45,6 +45,7 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
           "/workspace.css": ("workspace.css", "text/css"),
           "/access.js": ("access.js", "text/javascript"),
           "/operations.js": ("operations.js", "text/javascript"),
+          "/card-tools.js": ("card-tools.js", "text/javascript"),
           "/app.js": ("app.js", "text/javascript")}
 
 
@@ -352,14 +353,15 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                     from .market_cycle import members
                     sample, market, bars = library.read()
                     q = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                    if (q.keys() != {"day","group","query","start"} or any(len(v)!=1 for v in q.values())
+                    if (not {"day","group","query","start"} <= q.keys() <= {"day","group","query","start","order","where"} or any(len(v)!=1 for v in q.values())
                             or not market.get("cycle") or not q["start"][0].isdecimal()):
                         return self.reply(400, "text/plain", b"Invalid cycle")
                     try:
                         if q["group"][0].startswith("topic/"):
                             from .history_topics import details
                             return self.send_json(details(market,bars,q["day"][0],q["group"][0][6:],
-                                                          q["query"][0],int(q["start"][0])))
+                                                          q["query"][0],int(q["start"][0]),
+                                                          q.get("order",["梯队优先"])[0],q.get("where",["全部"])[0]))
                         return self.send_json(members(market, sample, bars, q["day"][0], q["group"][0],
                                                       q["query"][0], int(q["start"][0])))
                     except ValueError:
@@ -414,6 +416,16 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
     return Workbench
 
 
+def shared_library(db, research_spec):
+    if research_spec is None:
+        return None
+    from .relay_journal import archive_path
+    from .history_library import Library
+    from .history_topics import directory
+    topics = directory(db)
+    return Library(research_spec, lambda path, old: _load_history(path, old, topics), topics, archive_path(db))
+
+
 def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
     if not demo and host != "127.0.0.1":
         raise ValueError("私有工作台只允许本机访问")
@@ -421,13 +433,8 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
         raise ValueError("请先在本机终端为此私有库执行 owner init，新建本人身份")
     if required_bytes is not None:
         capacity(db, required_bytes)
-    from .relay_journal import archive_path, refresh
-    library = None
-    if research_spec is not None and not demo:
-        from .history_library import Library
-        from .history_topics import directory
-        topics = directory(db)
-        library = Library(research_spec, lambda path, old: _load_history(path, old, topics), topics, archive_path(db))
+    from .relay_journal import refresh
+    library = None if demo else shared_library(db, research_spec)
     view = handler(db, demo, required_bytes, library=library)
     with service(db), ThreadingHTTPServer((host, port), view) as server, refresh(library):
         if library is not None:
