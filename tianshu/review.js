@@ -229,14 +229,14 @@ function renderHistoryResearch(area,data){
       <h3>风险与数据核对</h3><p>通达信行业样本 · ${esc(r.industry?.name||"缺证")} · 归属时点未核</p><p>距近 20 根最高价回撤 ${esc(r.metrics["近20根高点回撤%"]??"缺失")}% · 通达信对照　${esc(r.comparison)}</p>
       <p class="warning">${esc(r.risks.join(" · "))} 独立名册与核价、盘后分项、换手、市值、资金、市场及板块风险、公告覆盖待核。正式评分缺失，不能判为安全。</p>
       <h3>末日形态依据</h3>${rules(r.rules)}
-      <h3>末日研究规则与战法</h3><p>以扶摇原报量价计算，仅限当前观察窗口。以下结果不改变上方五项形态判断。</p>
+      <h3>末日研究规则与战法</h3><p>以${data.local?"通达信本机日线（金额近似，不含盘后固定价格交易）":"扶摇原报量价"}计算，仅限当前观察窗口。以下结果不改变上方五项形态判断。</p>
       ${group("研究规则",r.study.rules)}${group("战法模板",r.study.plays)}
       <details class="check"><summary>五大策略族 · 可计算分项与缺证</summary>
       <p>按原报股数与金额试算，量额范围待核，不计算正式组合分。</p>
       ${r.study.families.map(f=>`<p><b>${esc(f.name)}</b> ${esc(f.observed.join("、"))}<br>缺少 ${esc(f.missing.join("、"))}</p>`).join("")}</details>
       <details class="check"><summary>扩展因子 · 缺原始评分</summary>${esc(data.missing_extensions.join("、"))}</details>
       <details class="check"><summary>22 池 · 未执行正式入池</summary><p>缺点时名册、正式原判或相应盘中依据。各池范围如下。</p>
-      ${Object.entries(data.pool_requirements).map(([n,t])=>`<p>${esc(n)} · ${esc(t)}</p>`).join("")}</details>
+      ${Object.entries(data.pool_requirements).map(([n,t])=>`<p>${esc(n)} · ${esc(t)}</p>${rules(r.pool_checks?.[n]||[])}`).join("")}</details>
       <h3>同批逐日复盘</h3><p>仅使用截至所列日期的观测。后一根涨跌仅作对照，末日后续缺失。</p>
       ${r.review.map(v=>`<details class="check study-day"><summary>${esc(v.day)} · ${esc(v.hits.join("、")||(v.known===5?"未命中":"缺证"))} → ${esc(v.next_day)}　${v.change==null?"缺失":esc(v.change)+"%"}</summary>${rules(v.rules)}
         ${v.study?group("当日研究规则",v.study.rules)+group("当日战法",v.study.plays):""}</details>`).join("")}
@@ -246,6 +246,7 @@ function renderHistoryResearch(area,data){
       $("study-return").click();
     };
     $("study-return").onclick=()=>{
+      if(data.local){studyPosition={};navigate("research");return;}
       delete studyPosition.from;
       list();
       area.querySelectorAll("[data-stock]")[i].focus();
