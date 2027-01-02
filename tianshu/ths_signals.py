@@ -149,6 +149,11 @@ def _pool(kind, row, day, ready):
                     streak=_count(row["continue_day_cnt"], 1), is_st=row["is_st"], is_new=row["is_new"])
         _check(item["max_seal_amount_cny"] >= item["seal_amount_cny"]
                and all(type(item[k]) is bool for k in ("is_st", "is_new")), "封单峰值或风险标记无效")
+        reason = row.get("limit_up_reason")
+        if isinstance(reason, str) and 0 < len(reason.strip()) <= 256:
+            item["vendor_reason"] = reason.strip()
+        if row.get("open_times") is not None:
+            item["reported_opens"] = _count(row["open_times"])
     else:
         item["turnover_pct"] = _nonnegative(row["turnover_ratio_pct"])
         if kind == "limit-down-pool":
@@ -156,7 +161,14 @@ def _pool(kind, row, day, ready):
                         last_limit_minute=_minute(row["last_limit_time"], day, ready))
             _check(item["first_limit_minute"] <= item["last_limit_minute"], "跌停起止分钟倒置")
         else:
-            item.update(breaks=_count(row["open_times"], 1), turnover_raw=_nonnegative(row["turnover"]))
+            item["turnover_raw"] = _nonnegative(row["turnover"])
+            if row["open_times"] is not None:
+                item["breaks"] = _count(row["open_times"], 1)
+            for field in ("first_seal_time", "last_seal_time"):
+                if row.get(field):
+                    item[field] = _minute(row[field], day, ready)
+            if "first_seal_time" in item and "last_seal_time" in item:
+                _check(item["first_seal_time"] <= item["last_seal_time"], "封板区间倒置")
     return item
 
 
@@ -167,9 +179,9 @@ def _ladder(data, ready):
            and caps.keys() == _LEVELS.keys(), "连板窗口或板位上限不符")
     dates = {}
     for value in days:
-        _check(isinstance(value, str) and re.fullmatch("[0-9]{8}", value) and value not in dates, "梯队日期无效")
+        _check(isinstance(value, str) and re.fullmatch(r"[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}", value) and value not in dates, "梯队日期无效")
         d = date.fromisoformat(value)
-        _check(d <= ready.date(), "梯队日期晚于就绪日")
+        _check(d <= ready.date() and d.isoformat() not in dates.values(), "梯队日期重复或晚于就绪日")
         dates[value] = d.isoformat()
     records = _records(data["item"])
     _check([v["date"] for v in records] == days, "梯队日期与窗口不一致")
@@ -180,7 +192,7 @@ def _ladder(data, ready):
         seen = set()
         for key, level in _LEVELS.items():
             batch = _records(boards[key])
-            _check(len(batch) <= _count(caps[key]), "梯队超过原始档位容量")
+            _check((key == "seven_over" and caps[key] is None) or len(batch) <= _count(caps[key]), "梯队超过原始档位容量")
             for row in batch:
                 item = _identity(row)
                 n = _count(row["board_num"], 2)

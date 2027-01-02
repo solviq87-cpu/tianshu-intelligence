@@ -1,0 +1,34 @@
+from datetime import timedelta
+from unittest import TestCase
+
+from tests.test_ths_signals import AT, STOCK, UP, POOL, page, read
+from tianshu.history_topics import map_receipt, relay_follow
+
+
+class BoardReceipts(TestCase):
+    def test_null_opens_not_zero_and_missing_code_isolated(self):
+        payload = page(UP|dict(limit_up_reason="合成原因",open_times=None),UP|dict(thscode=None))
+        when = AT+timedelta(days=1)
+        rec = dict(kind="limit-up-pool",args=POOL,data=payload,started=when.isoformat(),
+                   at=when.isoformat(),status=200,code=0,digest="a"*64)
+        got = map_receipt(rec,when)
+        self.assertEqual(got["rejected"],{"证券代码缺失":1})
+        self.assertNotIn("reported_opens",got["rows"][STOCK["thscode"]])
+        self.assertEqual(got["rows"][STOCK["thscode"]]["vendor_reason"],"合成原因")
+        with self.assertRaises(ValueError):
+            map_receipt(rec|dict(at=AT.isoformat()),when)
+        opening = STOCK|dict(last_price=10, price_change_ratio_pct=0,turnover_ratio_pct=4,
+                             turnover=20,open_times=None,first_seal_time="10:10",last_seal_time="10:11")
+        x,=read("limit-break-pool",POOL,page(opening))["items"]
+        self.assertNotIn("breaks",x)
+        with self.assertRaises(ValueError):
+            read("limit-break-pool",POOL,page(opening|dict(last_seal_time="10:09")))
+
+    def test_loss_kept_missing_not_zero_latest_excluded(self):
+        dates=["1","2","3"]
+        s=[dict(day=d,phase="升温") for d in dates]
+        x=dict(name="测试",price_cny=10,streak=2)
+        book={d:{"limit-up-pool":dict(rows={"a":x,"b":x})} for d in ("1","3")}
+        r,=relay_follow(s,book,{"a":(0,[(10,),(9,),(10,)])},dates,{"a":x})
+        self.assertEqual((r["aligned"],r["total"],r["positive"],r["windows"]),(1,2,0,1))
+        self.assertAlmostEqual(r["worst"],-10)

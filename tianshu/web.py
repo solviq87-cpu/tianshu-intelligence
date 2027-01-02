@@ -344,6 +344,10 @@ def handler(db, demo, required_bytes=None, *, research=None, historical_market=N
                             or not market.get("cycle") or not q["start"][0].isdecimal()):
                         return self.reply(400, "text/plain", b"Invalid cycle")
                     try:
+                        if q["group"][0].startswith("topic/"):
+                            from .history_topics import details
+                            return self.send_json(details(market,bars,q["day"][0],q["group"][0][6:],
+                                                          q["query"][0],int(q["start"][0])))
                         return self.send_json(members(market, sample, bars, q["day"][0], q["group"][0],
                                                       q["query"][0], int(q["start"][0])))
                     except ValueError:
@@ -408,7 +412,9 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
     library = None
     if research_spec is not None and not demo:
         from .history_library import Library
-        library = Library(research_spec, _load_history)
+        from .history_topics import directory
+        topics = directory(db)
+        library = Library(research_spec, lambda path, old: _load_history(path, old, topics), topics)
         library.read()
     view = handler(db, demo, required_bytes, library=library)
     with service(db), ThreadingHTTPServer((host, port), view) as server:
@@ -416,8 +422,9 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
         server.serve_forever()
 
 
-def _load_history(research_spec, reuse=None):
-    windows = {}
+def _load_history(research_spec, reuse=None, topics=None):
+    from .history_topics import Windows
+    windows = Windows()
     research = historical_market = None
     if research_spec is not None:
         from .history_research import projection
@@ -462,6 +469,12 @@ def _load_history(research_spec, reuse=None):
                 historical_market["cycle"] = historical(historical_market, research or {}, windows)
             except errors + (StopIteration,):
                 historical_market["cycle_error"] = True
+            if topics and topics.exists() and historical_market.get("cycle"):
+                try:
+                    from .history_topics import attach as attach_topics, read
+                    attach_topics(historical_market, research or {}, windows, read(topics))
+                except errors + (StopIteration,):
+                    historical_market["topics_error"] = True
             try:
                 from .market_mood import recap
                 recap(historical_market, research or {}, windows)

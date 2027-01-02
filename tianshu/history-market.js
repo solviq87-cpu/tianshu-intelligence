@@ -88,6 +88,10 @@ async function receiptPanel(page){
       else drawCycle();
       if(page==="learning")holder.insertAdjacentHTML("afterbegin",`<h3>阶段之后 · 次日样本中位数</h3>
         ${m.cycle.follow.map(v=>`<p>${esc(v.phase)} · ${v.count} 日，次日中位为正 ${v.positive} 日 · 中位数的中位数 ${moodPct(v.median)}</p>`).join("")}
+        ${m.cycle.relay_follow?.length?`<details><summary>按原报板高和情绪阶段查看次日收盘</summary>
+          <p>仅取扶摇当日涨停专题，与未复权同名同价日线对齐。包括次日未继续上榜的证券。同日起点取均值，剔除共享端点窗口，末日不参与。原报为事后取得，不能证明当时可交易。</p>
+          ${m.cycle.relay_follow.map(x=>`<p>${esc(x.phase)} · ${x.level} 板 · 同价对齐 ${x.aligned}/${x.total} · ${x.windows} 窗中 ${x.positive} 窗为正 · 最弱 ${moodPct(x.worst)}</p>`).join("")}
+        </details>`:""}
         <details><summary>分阶段查看原研究规则与战法 · ${m.cycle.studies?.length??0} 组有成熟观察</summary>
           <p>限扶摇逐日研究，按原条件、阶段和证券去重。同日起点取均值，再按时间剔除共享端点。最弱窗口仅为相邻收盘变化，未计算交易净值回撤。</p>
           ${(m.cycle.studies||[]).map(t=>`<p>${esc(t.phase)} · ${esc(t.category)} · ${esc(t.name)} · ${t.records} 条 → ${t.count} 窗 · 正 ${t.positive} 负 ${t.negative} · 均涨／均跌幅绝对值 ${t.ratio==null?"缺双向样本":t.ratio.toFixed(2)} · 最弱 ${moodPct(t.worst)}</p>`).join("")}
