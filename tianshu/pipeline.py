@@ -169,7 +169,7 @@ def _market_breadth(market, scores, quotes, close, verified, known, replay, *, e
 def _bar(ev, price, amount, native, close, verified, known, replay):
     packet = ev["bar"]
     fields = {"open", "high", "low", "close", "volume", "currency", "price_basis", "volume_unit"}
-    options = {"upper_limit", "lower_limit", "float_cap_cny", "total_cap_cny", "limit_pct"}
+    options = {"no_price_limit", "upper_limit", "lower_limit", "float_cap_cny", "total_cap_cny", "limit_pct"}
     fields.update(options.intersection(packet["payload"]))
     payload = _bound_payload(packet, ev, ev["entity_id"], fields, close, verified, known, replay)
     return daily_bar(payload, price, amount, native) | {
@@ -223,6 +223,8 @@ def _check_market_totals(ev, native, bar, amount, turnover, independent):
         _check(type(turnover) in (int, Decimal) and abs(Fraction(turnover)-Fraction(reported)) <= Fraction(1, 200),
                "原表披露换手率与日线不一致")
     prices = independent["bar"]
+    if bar.get("no_price_limit") and any(k in prices for k in ("upper_limit", "lower_limit")):
+        raise ValueError("无限价与独立限价证据冲突")
     for k in ("open", "close", "high", "low", "upper_limit", "lower_limit"):
         if k in prices and k in bar:
             _check(Decimal(prices[k]) == Decimal(bar[k]), "独立原表与日线四价或限价不一致")

@@ -100,7 +100,8 @@ def _intraday(row, reading, cutoff):
                 and "upper_limit" in bar and Decimal(bar["upper_limit"]) != close):
             facts["session_status"] = "冲突"
         elif relay.get("touched") and facts["session_status"] not in ("冲突", "成交额待核"):
-            if (bar.get("upper_limit") and limit_result(bar) == "未触板"
+            if (bar.get("no_price_limit") or bar.get("upper_limit") and limit_result(bar) == "未触板"
+                    or relay.get("sealed") is True and limit_result(bar) == "触板未封"
                     or relay.get("sealed") is False and limit_result(bar) == "收盘涨停"):
                 facts["session_status"] = "冲突"
             else:
@@ -186,6 +187,8 @@ def _closing_facts(row, facts, decision):
     bar = row.get("bar", {})
     if facts["session_status"] in ("冲突", "成交额待核"):
         return
+    if bar.get("no_price_limit") is True:
+        facts["no_price_limit"] = True
     if bar.get("lower_limit") and bar.get("close"):
         facts["at_lower"] = Decimal(bar["close"]) == Decimal(bar["lower_limit"])
     if row.get("amount") is not None:
@@ -193,7 +196,8 @@ def _closing_facts(row, facts, decision):
     upper = limit_result(bar)
     if upper:
         facts["limit_state"] = upper
-        if facts.get("board") and facts["board"]["breaks"] and upper == "触板未封":
+        if (facts.get("board") and facts["board"]["breaks"] and facts["board"]["sealed"] is False
+                and upper == "触板未封"):
             facts["limit_state"] = "炸板"
         if upper == "收盘涨停" or Decimal(row["price"]) <= Decimal(row["prior"]):
             facts["unsealed_strong"] = False
@@ -502,6 +506,69 @@ def _later_openings(results, plans, now):
                                                     known_at=later["captured_at"], signal_id=actual["signal_id"])
         if observed:
             report["later_openings"] = observed
+
+
+def _news_window(event, review):
+    """Disclose publication and actual availability separately, never infer causation."""
+    close = datetime.combine(date.fromisoformat(review["trade_date"]), time(15), CHINA)
+    decision = parse_timestamp(review["as_of"])
+    known = max(parse_timestamp(event[k]) for k in
+                ("published_at", "known_at", "received_time", "imported_at"))
+    published = parse_timestamp(event["published_at"])
+    return dict(event, disclosure="盘后披露" if published > close else "收盘前或收盘时披露",
+                available="原判后入档" if known > decision else
+                "收盘后至原判时已知" if known > close else "收盘时已知")
+
+
+def review_window(db, now, demo, selection):
+    """Send one immutable batch plus a directory. Keep the full API for legacy consumers."""
+    if not db.exists():
+        return []
+    with _transaction(db, now) as (con, _):
+        catalog = []
+        for run in _checked_runs(con):
+            if (run["mode"] == "synthetic") != demo or (
+                    run["mode"] == "daily" and now < parse_timestamp(run["as_of"])):
+                continue
+            expired = run["mode"] == "daily" and (
+                now >= daily_deadline(run["trade_date"], parse_timestamp(run["expires_at"]))
+                or any(r["notification"] == "已过期" for r in run["rows"]))
+            catalog.append(dict(mode=run["mode"], trade_date=run["trade_date"],
+                                batch_id=run["batch_id"], as_of=run["as_of"], expired=expired,
+                                catalog_only=True))
+        if not catalog:
+            return []
+        catalog.sort(key=lambda h: (h["trade_date"], h["mode"] == "daily", _utc(h["as_of"])), reverse=True)
+        index = next((i for i, h in enumerate(catalog)
+                      if [h["trade_date"], h["mode"], h["batch_id"]] == selection), 0)
+        head = catalog[index]
+
+        def read(header):
+            args = tuple(header[k] for k in ("mode", "trade_date", "batch_id"))
+            run_id, = con.execute("SELECT id FROM runs WHERE mode=? AND trade_date=? AND batch_id=?", args).fetchone()
+            return next(_checked_runs(con, run_id)), dict(_records(con, run_id)).get(args)
+
+        original, record = read(head)
+        record = record or _empty(original, "旧档未生成")
+        report = dict(record, expired=head["expired"])
+        catalog[index] = report
+        if report.get("next_date") and original.get("next_session") and report.get("captured_at") and (
+                _utc(report["captured_at"]) <= _utc(now)):
+            later = [read(h)[1] for h in catalog if h["trade_date"] == report["next_date"]
+                     and h["mode"] == report["mode"]]
+            _later_openings([r for r in later if r], [(report, set(original["next_session"]["securities"]))], now)
+        if report["mode"] == "daily":
+            from .events import events_for_connection
+            holds = event_holds(con, now)
+            lookup = {r["signal_id"]: r for r in report["rows"]}
+            for signal, row in lookup.items():
+                if signal in holds:
+                    row["event_hold"] = holds[signal]
+            for event in events_for_connection(con, now, demo):
+                row = lookup.get(event["signal_id"])
+                if row and event["mode"] == report["mode"] and event["trade_date"] == report["trade_date"]:
+                    row.setdefault("related_events", []).append(_news_window(event, report))
+        return catalog
 
 
 def public_reviews(db, now, demo):
