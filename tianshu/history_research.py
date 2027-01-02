@@ -238,11 +238,14 @@ def projection(spec, *, market=None):
     for source in result["sources"]:
         source.pop("query", None)
     from .history_features import diagnostics, followup
+    from .research_validation import coverage, evidence
     for row in result["rows"]:
         row["diagnostics"] = diagnostics(row["points"])
         index = next((i["series"] for i in (market or {}).get("indexes", []) if i["code"] == "000001.SH"), [])
         for review in row["review"]:
             review["followup"] = followup(row["points"], index, review["day"])
+        row["validation"] = dict(windows=coverage(row["review"]),
+                                  unique=evidence(row["diagnostics"]["comparisons"]))
         del row["closes"]
     return json.loads(json.dumps(result, default=str, allow_nan=False))
 

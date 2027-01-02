@@ -128,12 +128,15 @@ def detail(window, market, research):
                   comparison="同源末日四价、股数一致，金额近似，不含盘后固定价格交易",
                   extra=extra, study=study_fields(items, series, extra), pool_checks=components(items, extra))
     from .history_features import diagnostics, followup
+    from .research_validation import coverage, evidence
     result["diagnostics"] = diagnostics(result["points"])
     for point in result["points"]:
         point["source"] = "通达信本机日线"
     for i, review in enumerate(result["review"], len(items)-len(result["review"])-1):
         review_fields(review, items[:i+1], series)
         review["followup"] = followup(result["points"], series, review["day"])
+    result["validation"] = dict(windows=coverage(result["review"]),
+                              unique=evidence(result["diagnostics"]["comparisons"]))
     sources = [dict(source=label, sha256=sha, received=None) for label, sha in
                (("通达信本机原文件", original), (f"{len(items)} 日切片", digest),
                 ("同源末日页", market["pages"][row["page"]-1]))]
