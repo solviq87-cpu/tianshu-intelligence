@@ -18,8 +18,8 @@ _RECORD = struct.Struct("<5If2I")
 _ERRORS = (ValueError, TypeError, KeyError, OSError, IndexError, ArithmeticError, AttributeError)
 
 
-def checked_window(raw, dates, row):
-    _check(len(raw) == len(dates)*_RECORD.size and len(dates) >= 80
+def checked_window(raw, dates, row, *, partial=False):
+    _check(len(raw) == len(dates)*_RECORD.size and len(dates) >= (2 if partial else 80)
            and sorted(set(dates)) == dates, "日线窗口不完整")
     bars = list(_RECORD.iter_unpack(raw))
     for expected, (day, o, h, low, c, amount, shares, _) in zip(dates, bars):
@@ -32,8 +32,8 @@ def checked_window(raw, dates, row):
            and [o, h, low, c] == [Decimal(row[k])*100 for k in ("opening","high","low","close")],
            "与末日通达信原页不符")
     return dict(count=len(bars), previous=str(Decimal(bars[-2][4])/100),
-                ma20=round(sum(b[4] for b in bars[-20:])/2000, 3),
-                drawdown=round(100*(1-c/max(b[2] for b in bars[-20:])), 2))
+                ma20=round(sum(b[4] for b in bars[-20:])/2000, 3) if len(bars) >= 20 else None,
+                drawdown=round(100*(1-c/max(b[2] for b in bars[-20:])), 2) if len(bars) >= 20 else None)
 
 
 def attach_status(market, entry):
@@ -94,7 +94,8 @@ def attach_windows(market, entry, windows):
 
 
 def enrich(market, spec, windows):
-    for key, fn, args in (("daily_fields", attach_fields, ()), ("dated_status", attach_status, ()), ("local_days", attach_windows, (windows,))):
+    for key, fn, args in (("daily_fields", attach_fields, ()), ("dated_status", attach_status, ()), ("local_days", attach_windows, (windows,)),
+                          ("short_days", attach_tails, (windows,)), ("prior_pages", attach_prior, ())):
         if spec.get(key):
             try:
                 fn(market, spec[key], *args)
@@ -125,7 +126,7 @@ def detail(window, market, research):
     for i, review in enumerate(result["review"], len(items)-len(result["review"])-1):
         review["study"] = study_fields(items[:i+1], series)
     sources = [dict(source=label, sha256=sha, received=None) for label, sha in
-               (("通达信本机原文件", original), ("103 日切片", digest),
+               (("通达信本机原文件", original), (f"{len(items)} 日切片", digest),
                 ("同源末日页", market["pages"][row["page"]-1]))]
     data = dict(mode="current_research", day=market["day"], rows=[result], sources=sources,
                 batch=digest[:16], created=datetime.now(CHINA).isoformat(), local=True,
@@ -167,3 +168,60 @@ def attach_fields(market, entries):
             except _ERRORS:
                 counts["字段待核"] += 1
     market["field_evidence"] = dict(counts=counts, pages=pages)
+
+
+def attach_tails(market, entry, windows):
+    records = pinned(entry)
+    root = Path(entry[0]).parent/"tails"
+    index = next((i for i in market["indexes"] if i["code"] == "000001.SH"), None)
+    _check(market.get("local_history") and index, "缺基准日期")
+    days = [int(d.replace("-", "")) for d,_ in index["series"]]
+    count = 0
+    for row in market["rows"]:
+        code = row["code"]
+        if code in windows or code not in records:
+            continue
+        try:
+            original, digest, n = records[code]
+            _check(type(n) is int and 2 <= n < 103 and re.fullmatch("[0-9a-f]{64}", original),
+                   "非连续末段")
+            raw = private_read(root/(code+".day"))
+            _check(sha256(raw).hexdigest() == digest, "末段摘要不符")
+            summary = checked_window(raw, days[-n:], row, partial=True)
+        except _ERRORS:
+            continue
+        row["window"] = summary
+        windows[code] = (raw, row, original, digest)
+        count += 1
+    market["local_history"]["partial"] = count
+
+
+def attach_prior(market, entries):
+    from .history_market import read_page
+    lookup = {r["code"]:r for r in market["rows"] if r.get("extra")}
+    seen, pages = set(), []
+    counts = Counter()
+    for entry in entries:
+        try:
+            values = read_page(entry, True)["Value"]
+            _check(not seen.intersection(values), "重复快照")
+        except _ERRORS:
+            counts["拒收页"] += 1
+            continue
+        pages.append(entry[1])
+        seen.update(values)
+        for code, item in values.items():
+            try:
+                row = lookup[code]
+                _check(item.get("ErrorId","0") == "0" and re.fullmatch("[0-9]{1,8}[.][0-9]{2}", item["LastClose"])
+                       and Decimal(item["LastClose"]) > 0, "快照前收无效")
+                for key, ref in (("Now","close"),("Open","opening"),("Max","high"),("Min","low"),("Amount","wan")):
+                    _check(Decimal(item[key]) == Decimal(row[ref]), "同源价额不符")
+                _check(abs(Decimal(item["Volume"])*100-row["shares"]) <= 100, "手股差异超过一手")
+                row["prior_hint"] = dict(value=item["LastClose"], page=len(pages))
+                counts["快照前收"] += 1
+                if row.get("window") and Decimal(row["window"]["previous"]) != Decimal(item["LastClose"]):
+                    counts["不同于前次收盘"] += 1
+            except _ERRORS:
+                counts["待核"] += 1
+    market["prior_evidence"] = dict(counts=counts, pages=pages)
