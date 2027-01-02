@@ -485,6 +485,14 @@ def _load_history(research_spec, reuse=None, topics=None):
                 legacy = market_config(config, research)
                 if legacy:
                     historical_market = snapshot(legacy)
+            if historical_market and not historical_market.get("error"):
+                try:
+                    from .boll_history import read as read_boll
+                    historical_market["boll"] = read_boll(Path(research_spec),historical_market["day"])
+                except FileNotFoundError:
+                    pass
+                except errors:
+                    historical_market["boll_error"] = True
             if historical_market:
                 historical_market = json.loads(json.dumps(historical_market, default=str, allow_nan=False))
         except errors:
