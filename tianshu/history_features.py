@@ -137,6 +137,26 @@ def _comparisons(bars):
         if v is not None and vols[-2] is not None:
             out.update(WQ12=((v > vols[-2])-(v < vols[-2]))*(closes[-2]-c),
                        GT178=(c/closes[-2]-1)*v)
+    # Kakushadze, 101 Formulaic Alphas, Appendix A. Use exact decimal
+    # comparisons at the piecewise boundaries, no epsilon in #53.
+    if size >= 6:
+        diff = [b-a for a,b in zip(closes[-6:], closes[-5:])]
+        out["WQ9"] = diff[-1] if min(diff)>0 or max(diff)<0 else -diff[-1]
+    if size >= 10 and c>low and closes[-10]>lows[-10]:
+        def location(i):
+            return (highs[i]-closes[i])/(closes[i]-lows[i])
+        out["WQ53"] = location(-1)-location(-10)
+    if size >= 20:
+        from decimal import Decimal
+        ceiling = list(map(lambda x: Decimal(str(x)), highs[-20:]))
+        out["WQ23"] = highs[-3]-h if sum(ceiling)<20*ceiling[-1] else 0.
+        if size >= 21:
+            older, prior, last = [Decimal(str(closes[i])) for i in (-21,-11,-1)]
+            bend = (older-2*prior+last)/10
+            reverse = closes[-2]-c
+            out["WQ46"] = -1 if bend>Decimal(".25") else 1 if bend<0 else reverse
+            out["WQ49"] = 1 if bend<Decimal("-.1") else reverse
+            out["WQ51"] = 1 if bend<Decimal("-.05") else reverse
     if size >= 6:
         out.update(GT14=c-closes[-6], GT18=c/closes[-6])
         if v is not None and vols[-6]:
