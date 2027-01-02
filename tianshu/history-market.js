@@ -73,8 +73,8 @@ async function receiptPanel(page){
     }
     const studies=page==="learning"?sample?.rows||[]:sample?.day===m.day?sample.rows:[];
     if(page==="learning"){
-      if(!studies.length)return;
-      renderHistoryOutcomes(box,studies,sample.day,m?.scan);
+      if(!studies.length&&!m?.boll&&!m?.boll_error)return;
+      if(studies.length)renderHistoryOutcomes(box,studies,sample.day,m?.scan);
       box.insertAdjacentHTML("afterbegin",archiveClose(m,page));
     }else renderReceipts(box,page,m,studies,sample?.batch,prefs,sample);
     if(m?.cycle?.series?.length&&["market","review","learning","overview"].includes(page)){
@@ -99,6 +99,7 @@ async function receiptPanel(page){
         </details>
         <small>各组独立，平盘计入正窗率分母。样本最大回撤按不重叠窗口均涨跌幅从 1 起依次复合，取峰值至后续低点的最大跌幅。未复权、事后样本，缺冻结原判、成交与费用，无法判定实盘胜率和扣费效果。</small>`);
     }
+    if(page==="learning")box.insertAdjacentHTML("afterbegin",bollReview(m));
     if(m?.generation)box.insertAdjacentHTML("afterbegin",`<small>历史版本 ${esc(m.generation.slice(0,12))} · ${esc(m.day)} · ${m.stale?"更新失败，保留上一版，可能过期":"本机清单版本"}</small>`);
     host.hidden=false;
   }catch{
@@ -652,4 +653,36 @@ async function detailWatch(button,code){
     };
   }
   try{update(await readResearchWatch())}catch{button.textContent="研究自选读取失败"}
+}
+
+function bollReview(m){
+  if(m?.boll_error)return "<p>布林威廉回测与当前原件或方案不符，已隔离，需重新核对本机研究摘要。</p>";
+  const b=m?.boll;
+  if(!b)return "";
+  const pct=v=>Number.isFinite(v)?v.toFixed(2)+"%":"待核";
+  const period=x=>{
+    const p=x.path;
+    const start=`第 ${x.h} 日退出 · ${esc(x.start)} 至 ${esc(x.end)} · ${x.count} 条`;
+    if(!p)return `<p>${start} · ${x.missing} 条缺后验，整段不估计</p>`;
+    const prefix=`${start} · 全部命中均值 ${x.count?pct(x.mean):"无命中"} · 固定网格有样本 ${p.invested}/${p.windows} 窗`;
+    if(!p.paths)return `<p>${prefix} · 无可估路径</p>`;
+    const tests=p.controls.map((a,j)=>esc(b.plan.labels[j+4])+" "+(a?.adjusted_sign_p==null?"不可比":a.adjusted_sign_p.toFixed(3)));
+    return `<p>${prefix} · ${p.positions} 股次<br>${p.paths.map((r,i)=>(i?b.plan.drag_bps[i-1]+" 基点情景":"毛")+
+      "累计 "+pct(r.compounded_pct)+"，最大回撤 "+pct(r.max_drawdown_pct)).join("<br>")}
+      ${tests.length?"<br>相对对照的校正概率 · "+tests.join(" ／ "):""}</p>`;
+  };
+  return `<section><h3>布林威廉 · 四版历史回测</h3>
+    <p>研究观察 · 截至 ${esc(b.day)} · ${esc(b.at.slice(0,19).replace("T"," "))} 北京时间复算。两源重合 ${b.shared} 股，分别统计。</p>
+    <p>前 60 根预热。逐版展开核对两段表现。缺真实费率、复权链、点时名册、冻结入选和可成交证据，未验证实盘收益，未改正式策略。</p>
+    <details><summary>公式、成本与防过拟合口径</summary>
+      <p>1.0 看布林相对位置上穿带宽线、柱不降且排除前三收连降。2.0 加 60 日均线上行且收盘在线上。新版加 20 日均线上行、收盘在线上及威廉三日均值低于 0.8 且下降。波段看柱升、快线在信号线上，上穿零线或中线，中线另需能量潮确认。</p>
+      <p>逐版全程按各自预热。对照只取六项共同可判的同股同日，重叠取交集除以并集。按交易日对半切分，跨界标签丢弃。信号次日收盘至第 2 或 5 日收盘，用未复权价格。逐条均值有重叠，不作复利。</p>
+      <p>每段从首日每隔 3 或 6 日取样，组内等权，空窗留现金。回撤只计各窗结算点。每个有样本窗口扣 10 或 30 基点仅为往返压力假设，实际佣金、税费、滑点未核。校正概率来自毛路径单侧符号检验，按 64 项比较校正。窗口少、可能相关，无独立未见样本。</p>
+    </details>
+    ${b.results.map(s=>`<h4>${s.source==="tdx"?"通达信":"扶摇"} · ${s.usable}/${s.requested} 股 · ${s.bars} 根</h4>
+      <p>${s.source==="tdx"?"全日股数口径未核，中线需要能量潮时留空。":"末条时刻未核，截去尾段 "+s.cut+" 根。"}共同可判 ${s.common} 股日，预热后排除 ${s.excluded} 股日。</p>
+      ${s.stats.map((a,k)=>`<details class="check"><summary>${k<4?"候选":"原形态对照"} · ${esc(a.name)} · 共同样本命中 ${a.hits}</summary>
+        ${k<4?`<p>全程命中 ${a.all_hits} / 可判 ${a.ready} 股日。与其他公式重叠</p>
+          <p>${a.overlap.map(([n,u],j)=>j===k?"":esc(b.plan.labels[j])+" "+(u?n+"/"+u+"（"+pct(100*n/u)+"）":"并集为空")).filter(Boolean).join(" · ")}</p>`:""}
+        ${a.periods.map(period).join("")}</details>`).join("")}`).join("")}</section>`;
 }

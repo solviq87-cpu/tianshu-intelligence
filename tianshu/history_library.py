@@ -50,6 +50,11 @@ class Library:
         if self.supplement and self.supplement.exists():
             stat = self.supplement.lstat()
             digest.update(str((stat.st_ino, stat.st_ctime_ns, stat.st_size)).encode())
+        from pathlib import Path
+        study = Path(self.path).with_suffix(".boll.json")
+        if study.exists():
+            meta = study.lstat()
+            digest.update(str(("boll", meta.st_ino, meta.st_ctime_ns, meta.st_size)).encode())
         return digest.hexdigest()
 
     def read(self):
