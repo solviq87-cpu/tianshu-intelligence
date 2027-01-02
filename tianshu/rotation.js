@@ -188,6 +188,7 @@ function providerPanel(t,button){
       <p>仅按扶摇涨停原因用加号拆分，同词至少两股才成组。按原连板高度、成交额排前列，前列以外成交额最高者为中军。并列或证据缺失不强判。同股可见多组，不累计资金。</p>
       <small>首日指当前样本内连续出现的起日，信息在本机实收后才可知。归因不等于点时概念成分，换位不证明卡位。补涨须独立净流入与放量依据。</small>
       ${t.themes.map(g=>`<div class="periods">${button("topic/归因 · "+g.name,g.name,g.count)}<span>从 ${esc(g.first)} 连续 ${g.days} 日 ${g.before?" · 上日 "+g.before+" 只":""} · ${g.leader?"样本龙头 "+esc(g.leader):esc(g.gap||"待核")}${g.center?" · 中军 "+esc(g.center):""}${g.changed?" · 前排变化，昨日 "+esc(g.changed):""}</span></div>`).join("")}</details>`:""}
+    <p>回封轨迹待核 · 原报开板后收盘涨停、开板未封专题与日线触板分别列示，不合算炸板率。次日高开概率缺逐日适用前收与完整可比样本。</p>
     <p>前日涨停专题 ${t.mother??"待核"} 只 · ${Object.entries(t.excluded||{}).map(([k,n])=>esc(k)+"排除 "+n+" 只").join("，")||"无已知排除"}
     ${Object.entries(t.prior_rejected||{}).map(([k,n])=>" · 母榜"+esc(k)+" "+n+" 条").join("")}</p>
     ${Object.entries(t.rates||{}).map(([n,x])=>`<p>昨 ${esc(n)} 板 → 延续 ${x.promoted} / ${x.total} · ${moodPct(x.pct)} · 未延续 ${x.total-x.promoted} 只</p>`).join("")}
@@ -200,11 +201,11 @@ function providerDetail(x){
   return `<p>总市值 ${cap(x.cap)} · 流通 ${cap(x.floating)} · 换手 ${x.turnover==null?"待核":esc(x.turnover)+"%"}<br>
     成交 ${x.shares??"待核"} 股 · ${x.amount==null?"金额待核":(Number(x.amount)/10000).toFixed(2)+" 万元"} · 封单／成交额 ${x.ratio==null?"待核":x.ratio+"%"}</p>`+
     x.provider.map(p=>`<p>扶摇 · ${esc(p.label)} · 涨跌 ${moodPct(p.change_pct)} · 实收 ${esc(stamp(p.received))}</p>
-    ${p.streak?`<p>原报 ${p.streak} 板 · 涨停时间 ${esc(p.limit_up_minute)} · 原报开板 ${p.reported_opens??"待核"} · 封单额 ${esc(p.seal_amount_cny)} 元 · 峰值 ${esc(p.max_seal_amount_cny)} 元</p>
+    ${p.streak?`<p>原报 ${p.streak} 板 · 涨停时间 ${esc(p.limit_up_minute)} · 原报开板 ${p.reported_opens??"待核"} · 首封、末封与逐笔回封待核 · 封单额 ${esc(p.seal_amount_cny)} 元 · 峰值 ${esc(p.max_seal_amount_cny)} 元</p>
       <p>来源归因 · ${esc(p.vendor_reason||"待核")}。未按公开消息原文独立确认，不能倒填盘中原因。</p>`:
       p.label==="跌停专题"?`<p>原报首次跌停 ${esc(p.first_limit_minute)} · 末次 ${esc(p.last_limit_minute)}</p>`:
       `<p>原报开板次数 ${p.breaks??"待核"} · 首封 ${esc(p.first_seal_time||"待核")} · 末封 ${esc(p.last_seal_time||"待核")}</p>`}`).join("")+
-    (x.roles||[]).map(v=>`<p>归因组 · ${esc(v.name)} · 样本${esc(v.role)} · 同组 ${v.count} 只 · ${v.height} 板 · 通达信成交额约 ${(v.amount/10000).toFixed(2)} 万元</p>`).join("")+
+    (x.roles||[]).map(v=>`<p>归因组 · ${esc(v.name)} · 样本${esc(v.role)}${["龙头","龙二"].includes(v.role)?"（前排）":""} · 同组 ${v.count} 只 · ${v.height} 板 · 通达信成交额约 ${(v.amount/10000).toFixed(2)} 万元</p>`).join("")+
     `<p>${x.prior_streak?"此前一日原报 "+x.prior_streak+" 板 · ":""}${x.st||x.risk?"有风险标记，须复核":"风险未核清"} · 行业按末日名册。 ${esc(x.warnings.join("、"))}</p>
     ${x.bars.length?"<small>同码同名同收盘 · 截至所选日 "+x.bars.length+" 根日 K</small>"+cycleCandles(x.bars):"<p>缺同口径 K 线，不拼接</p>"}`;
 }
@@ -214,7 +215,7 @@ function cycleBoard(root,source,historical){
 
   let cursor=all.length-1, span=20, group=historical?(all.at(-1).topics?"topic/涨停专题":"risk"):"1", start=0, query="", request;
   const storeKey="ts-cycle-v1-"+section, orders=["梯队优先","行业","板数","封单占比","开板次数","代码"],
-    filters=["全部","龙头","中军","其他角色","角色待核","曾开板","零次开板","开板待核","风险复核"];
+    filters=["全部","龙头","前排","中军","跟风","其他角色","角色待核","曾开板","零次开板","开板待核","风险复核"];
   let order=orders[0],where=filters[0];
   const opts=(arr,v)=>arr.map(t=>`<option ${t===v?"selected":""}>${t}</option>`).join("");
   if(historical)try{
