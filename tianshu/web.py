@@ -405,6 +405,12 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
                 attach(historical_market, research, config["market_receipts"]["scan"], windows)
             except errors + (StopIteration,):
                 historical_market["scan_error"] = True
+        if historical_market and historical_market.get("mood"):
+            try:
+                from .market_mood import recap
+                recap(historical_market, research or {}, windows)
+            except errors + (StopIteration,):
+                historical_market["recap_error"] = True
         try:
             if historical_market is None and config and config.get("market_pages"):
                 legacy = market_config(config, research)

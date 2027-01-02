@@ -173,7 +173,8 @@ def _linkage(con, run, holds, instant):
                 "kind", "name", "count", "size", "relative_pct", "breadth_pct", "leading_days",
                 "net_cny", "flow_change_cny", "leadership", "leadership_basis", "mainline_conflict",
                 "observed_roles", "conflicts")})
-    link = dict(market=comparison["market"], sectors=groups, focus=comparison["focus"],
+            groups[-1].update({k: sector.get(k) for k in ("sealed", "volume_change_pct", "amount_change_pct")})
+    link = dict(cohorts=comparison.get("cohort_research", []), market=comparison["market"], sectors=groups, focus=comparison["focus"],
                 attribution=comparison["attribution"])
     if run["mode"] == "daily" and run.get("authorization_until"):
         link["focus_until"] = min(_utc(batch["authorization_until"]) for batch in [run, *prior])
@@ -185,6 +186,10 @@ def _closing_facts(row, facts, decision):
     bar = row.get("bar", {})
     if facts["session_status"] in ("冲突", "成交额待核"):
         return
+    if bar.get("lower_limit") and bar.get("close"):
+        facts["at_lower"] = Decimal(bar["close"]) == Decimal(bar["lower_limit"])
+    if row.get("amount") is not None:
+        facts["close_amount"] = str(row["amount"])
     upper = limit_result(bar)
     if upper:
         facts["limit_state"] = upper
@@ -262,6 +267,9 @@ def _snapshot(run, instant, session, holds=None, *, con=None):
             # Preserve only the unresolved internal hold, not another feed's facts.
             facts["risk_stop"] = dict(stops[entity], reasons=["既有硬风险缺后续实报与更新依据"])
         _closing_facts(row, facts, decision)
+        prior_board = linkage["market"].get("prior_chain", {}).get(entity)
+        if prior_board is not None and "limit_state" in facts and linkage["market"].get("height") is not None:
+            facts["prior_chain"] = prior_board
         if entity in warnings:
             facts["sector_warnings"] = warnings[entity]
         hold = holds.get(row["signal_id"]) if holds else None
