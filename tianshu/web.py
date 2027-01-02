@@ -391,6 +391,12 @@ def serve(db, host, port, *, demo, required_bytes=None, research_spec=None):
         except errors:
             research = {"error": True}
             print("历史研究清单或原件未通过核对，其他工作台功能仍可用。", flush=True)
+        if historical_market and config and config.get("market_receipts", {}).get("scan"):
+            try:
+                from .history_scan import attach
+                attach(historical_market, research, config["market_receipts"]["scan"], windows)
+            except errors + (StopIteration,):
+                historical_market["scan_error"] = True
         try:
             if historical_market is None and config and config.get("market_pages"):
                 legacy = market_config(config, research)

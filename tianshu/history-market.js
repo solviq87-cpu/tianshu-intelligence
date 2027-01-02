@@ -1,5 +1,5 @@
 "use strict";
-let receiptData, savingWatch=Promise.resolve();
+let receiptReturn,receiptData, savingWatch=Promise.resolve();
 async function readResearchWatch(){
   await savingWatch;
   const res=await apiFetch("/api/research-watch",{cache:"no-store"});
@@ -27,21 +27,21 @@ async function receiptPanel(page){
   box.className="panel data-panel current-study receipts";
   host.append(box);
   if(page==="lookup")$("workspace-view").after(host);
-  else if(page==="home"||page==="review")$("history-panel").after(host);
+  else if(page==="home"||page==="review")$("history-panel").before(host);
   else $("history-panel").before(host);
   try{
-    if(page!=="learning"&&!receiptData)receiptData=apiFetch("/api/history-market",{cache:"no-store"}).then(r=>{
+    if(!receiptData)receiptData=apiFetch("/api/history-market",{cache:"no-store"}).then(r=>{
       if(!r.ok)throw Error();
       return r.json();
     });
-    const [m,sample,prefs]=await Promise.all([page==="learning"?null:receiptData,readHistorySample().catch(()=>null),
+    const [m,sample,prefs]=await Promise.all([page==="learning"?receiptData.catch(()=>null):receiptData,readHistorySample().catch(()=>null),
       ["overview","learning"].includes(page)?null:readResearchWatch().catch(()=>null)]);
     if(!box.isConnected||exiting||(!m&&page!=="learning"))return;
     if(page!=="learning"&&m.mode!=="historical_receipts")throw Error();
     const studies=page==="learning"?sample?.rows||[]:sample?.day===m.day?sample.rows:[];
     if(page==="learning"){
       if(!studies.length)return;
-      renderHistoryOutcomes(box,studies,sample.day);
+      renderHistoryOutcomes(box,studies,sample.day,m?.scan);
     }else renderReceipts(box,page,m,studies,sample?.batch,prefs);
     host.hidden=false;
   }catch{
@@ -51,27 +51,46 @@ async function receiptPanel(page){
     host.hidden=false;
   }
 }
-function renderHistoryOutcomes(box,rows,day){
-  const entries=rows.flatMap(r=>r.review);
+function coverage(scan,learning=false){
+  if(!scan)return "";
+  const items=Object.entries(scan.stats);
+  return `<h3>历史研究／当前复算 · ${scan.count} 只 · ${scan.reviews} 条逐日复盘</h3>
+    <p>复算于 ${esc(stamp(scan.created))}（北京）。通达信与扶摇分别按原报口径计算，未复权，缺适用前收。条件可重叠，未判正式入池。</p>
+    <details class="check" ${learning?"open":""}><summary>${learning?"分项命中后的相邻收盘":"全部研究分项与可判范围"}</summary>
+    ${items.map(([key,t])=>{
+      const hits=(t.up||0)+(t.flat||0)+(t.down||0)+(t.missing||0);
+      return `<p>${esc(key)} · ${learning?t.past?`可判 ${t.past} · 命中 ${hits} · 后一根涨 ${t.up||0} / 平 ${t.flat||0} / 跌 ${t.down||0} / 缺 ${t.missing||0}`:"当日所需字段缺证":
+        t.known?`末日可判 ${t.known} · 满足 ${t.hits||0}`:"末日缺证"} </p>`;
+    }).join("")}</details>`;
+}
+function renderHistoryOutcomes(box,rows,day,scan){
+  const entries=rows.flatMap(r=>r.review.map(v=>({...v,entity:r.entity,name:r.name,
+    conditions:Object.entries(v.pool_checks||{}).flatMap(([pool,checks])=>
+      checks.map(c=>({...c,name:pool+" · "+c.name})))
+  })));
 
   function table(key,title){
     const counts=new Map();
-    for(const v of entries)for(const rule of v.study?.[key]||[]){
+    for(const v of entries)for(const rule of (key==="conditions"?v.conditions:v.study?.[key]||[])){
       if(rule.hit==null)continue;
-      if(!counts.has(rule.name))counts.set(rule.name,{n:0,hits:0,up:0,flat:0,down:0,missing:0});
+      if(!counts.has(rule.name))counts.set(rule.name,{n:0,hits:0,up:0,flat:0,down:0,missing:0,samples:[]});
       const c=counts.get(rule.name);
       c.n++;
       if(rule.hit){
         c.hits++;
+        c.samples.push(v);
         c[v.change==null?"missing":v.change>0?"up":v.change<0?"down":"flat"]++;
       }
     }
-    return `<h3>${title}</h3>`+[...counts].map(([name,c])=>`<p class="check">${esc(name)} · 可判 ${c.n} · 命中 ${c.hits} · 后一根上涨 ${c.up} / 平 ${c.flat} / 下跌 ${c.down} / 缺 ${c.missing}</p>`).join("");
+    return `<h3>${title}</h3>`+[...counts].map(([name,c])=>`<details class="check"><summary>${esc(name)} · 可判 ${c.n} · 命中 ${c.hits} · 后一根上涨 ${c.up} / 平 ${c.flat} / 下跌 ${c.down} / 缺 ${c.missing}</summary>
+      ${c.samples.map(v=>`<p>${esc(v.name||v.entity)} · ${esc(v.day)} → ${esc(v.next_day)} · ${v.change==null?"缺证":esc(v.change)+"%"}</p>`).join("")||"<p>可判记录中没有命中。</p>"}</details>`).join("");
   }
-  box.innerHTML=`<h2>历史研究／当前复算 · 命中后的相邻收盘</h2>
+  box.innerHTML=`<p>截至 ${esc(day)} · 当前复算，不能据此认定收益、漏选或因子稳定性。</p>${coverage(scan,true)}<h2>扶摇样本 · 命中后的相邻收盘</h2>
     <p>截至 ${esc(day)} · ${rows.length} 只 · ${entries.length} 条逐日复盘。只用当日及更早观测判断，下一根只核对方向。</p>
     <p class="warning">未复权样本，命中可重叠。无原判、成交与可比全样本，无法确认漏选、净收益或因子稳定性，不调整权重。</p>
-    ${table("rules","研究规则")}${table("plays","战法模板")}`;
+    ${table("rules","研究规则")}${table("plays","战法模板")}
+    <p>选股池只核对单项条件，重叠条件分别列示，不能据此认定正式入池。</p>
+    ${table("conditions","选股池分项回看")}`;
 }
 function renderReceipts(box,page,m,studies,batch,prefs){
   const researchWatch=new Set(prefs?.codes||[]);
@@ -89,12 +108,26 @@ function renderReceipts(box,page,m,studies,batch,prefs){
     <h2>${esc(i.close)} 点</h2><b>${i.pct==null?"缺前次收盘":esc(i.change)+" 点（"+esc(i.pct)+"%）"}</b>
     ${indexTrace(i.series)}<p>量 ${receiptMoney(i.volume_shares)} 股 · 额 ${receiptMoney(i.amount_cny==null?null:Number(i.amount_cny)/1e8)} 亿元</p>
     <small>前次 ${esc(i.prior_day||"待核")} · 源时 ${i.source_time?esc(stamp(i.source_time)):"缺证"} · 实收 ${esc(stamp(i.received))}（北京）</small></article>`).join("");
+  const comparable=m.indexes.filter(i=>i.prior_day&&i.pct!=null&&i.series?.at(-2)?.[1]!=null);
+  const indexDays=[...new Set(comparable.map(i=>i.prior_day))];
+  const direction=i=>Number(i.close)-Number(i.series.at(-2)[1]);
+  const marketFacts=indexDays.length===1?`<p>指数同向性 · 对比 ${esc(indexDays[0])} 收盘，${comparable.length} 个可比指数中
+    上涨 ${comparable.filter(i=>direction(i)>0).length} · 持平 ${comparable.filter(i=>direction(i)===0).length} · 下跌 ${comparable.filter(i=>direction(i)<0).length}。指数成分重叠，不折算市场情绪分。</p>`:"";
+  const changes=valid.flatMap(r=>{
+    const h=history.get(r.code);
+    const prior=h?h.points.at(-1)?.previous:r.window?.previous;
+    const last=h?h.points.at(-1)?.close:r.close;
+    return prior>0&&last>0?[Number(last)-Number(prior)]:[];
+  });
   const summary=`<div class="section-head"><h2>市场数据 · ${esc(m.day)}</h2><b>历史观察 · 非实时</b></div>
     ${index?`<p>同花顺扶摇 · 指数日线，涨跌对比前次收盘</p><div class="index-grid">${index}</div>`:
       `<p class="warning">上证指数、深证成指、创业板指等 · ${s.index_error?"指数原件核对失败":"未取得同日指数日线"}，不以个股替代。</p>`}
     ${m.local_history?`<p>通达信本机 · ${esc(m.local_history.start)} 起 103 日完整窗口 ${m.local_history.count} 只 · 已有扶摇 ${history.size} 只。展开候选查看日 K、策略及逐日复盘。历史成交额按浮点近似值观察。</p>`:""}
     ${m.status_evidence?`<p>BaoStock 同日名册 · ${Object.entries(m.status_evidence.counts).map(([k,v])=>esc(k)+" "+v).join(" · ")} · 实收 ${esc(stamp(m.status_evidence.received))}（北京）</p>`:""}
     ${m.field_evidence?`<p>通达信同日扩展 · ${Object.entries(m.field_evidence.counts).map(([k,v])=>esc(k)+" "+v).join(" · ")} · 显示值仅供历史核对，资金零值不代表无流入。</p>`:""}
+    ${marketFacts}
+    ${changes.length?`<p>情绪观察 · ${changes.length} 只相邻未复权收盘比较，涨 ${changes.filter(n=>n>0).length} · 平 ${changes.filter(n=>n===0).length} · 跌 ${changes.filter(n=>n<0).length}。权益变动未核，不能代表全市场。</p>`:""}
+    ${m.sectors?.length?`<p>行业指数 ${m.sectors.length} 个 · ${[1,5,20,60].map(n=>n+" 日收高 "+m.sectors.filter(i=>i.returns[n]>0).length+" 个").join(" · ")}</p>`:s.sector_error?"<p>行业指数窗口待核</p>":""}
     <div class="receipt-summary">
       <span>通达信候选 <b>${universe.length} 只</b>${s.pages} 批日线 · ${s.profiles} 只资料</span>
       <span>可汇总 <b>${s.accepted} 只</b>${industries.size} 个行业样本</span>
@@ -114,13 +147,31 @@ function renderReceipts(box,page,m,studies,batch,prefs){
     <p>按近 5 日收盘变化排序。走势以首日为 100，按指数自身收盘计算，非资金流。行业归属时点待核。</p>
     <details class="check"><summary>展开近 1、5、20、60 日变化与走势</summary>
     ${sectors.map(i=>`<details class="check" data-sector-index><summary>${esc(i.name)} · ${esc(i.code)}　${[1,5,20,60].map(n=>n+" 日 "+esc(i.returns[n])+"%").join("　")}</summary>
-      ${indexTrace(i.series)}<p>通达信本机日线 · 截至 ${esc(m.day)} · 实收时刻缺失</p></details>`).join("")}</details>`:"";
+      ${indexTrace(i.series)}<p>通达信本机日线 · 截至 ${esc(m.day)} · 实收时刻缺失</p><button data-linked="${esc(i.name)}">查看关联股票</button></details>`).join("")}</details>`:"";
+  const sectorIndex=new Map(sectors.map(i=>[i.name,i]));
+  function sectorLink(r){
+    const i=sectorIndex.get(r.industry);
+    if(!i)return "行业指数缺证";
+    return esc(i.name)+"指数 · "+[1,5,20,60].map(n=>n+" 日 "+esc(i.returns[n])+"%").join(" · ");
+  }
   const groups=[...industries].map(([name,rs])=>({name,n:rs.length,
     move:rs.reduce((v,r)=>v+pct(r),0)/rs.length,wan:rs.reduce((v,r)=>v+Number(r.wan),0)}))
     .sort((a,b)=>b.move-a.move);
-  box.innerHTML=(["overview","market"].includes(page)?summary:
-    `<h2>${page==="tracking"?"我的研究自选":page==="lookup"?"候选名册搜索":page==="review"?"行业与个股日内回看":page==="pools"?"十四条件 · 单日股价核对":"日线候选核对"} · ${esc(m.day)}</h2>
+  const byIndustry=new Map(groups.map(g=>[g.name,g]));
+  function peerMove(r){
+    const g=byIndustry.get(r.industry);
+    if(!usable(r)||!g||g.n<2)return "缺可比同行样本";
+    const others=(g.n*g.move-pct(r))/(g.n-1);
+    return "同行其余 "+(g.n-1)+" 只等权开收变化 "+others.toFixed(2)+"%，本股相差 "+(pct(r)-others).toFixed(2)+" 个百分点";
+  }
+  const scan=m.scan;
+  const conditionOptions=scan?Object.entries(scan.stats).filter(([,t])=>t.known).map(([k,t])=>
+    `<option value="${esc(k)}">${esc(k)} · 满足 ${t.hits||0} / 可判 ${t.known}</option>`).join(""):"";
+  box.innerHTML=(m.scan_error?'<p class="warning">扩围统计核对失败，仍可逐股查看日线。</p>':"")+
+    (["overview","market"].includes(page)?summary:
+    `<h2>${page==="tracking"?"我的研究自选":page==="lookup"?"候选名册搜索":page==="review"?"行业与个股日内回看":page==="pools"?"选股池分项筛选":"日线候选核对"} · ${esc(m.day)}</h2>
     <p>通达信 · ${universe.length} 只候选 · 仅日线原件，发布与实收时间待核。历史研究，不作正式推荐。</p>`)+
+    coverage(scan)+
     (lists?`${sectorPanel}${sector?`<h3>行业样本 · 等权日内开收变化</h3>
       <p>按组内个股从开盘到收盘的变化均值排列。行业归属时间未核，不能判定跨日强弱、持续性、资金方向或龙头。</p>
       <details class="check"><summary>查看全部 ${groups.length} 组及关联股票</summary>
@@ -131,8 +182,9 @@ function renderReceipts(box,page,m,studies,batch,prefs){
       <select aria-label="筛选范围" id="receipt-scope">
       <option value="all">全部候选</option><option value="price">股价分项满足</option><option value="study">有多日研究</option><option value="watch">研究自选</option>
       <option value="risk">资料标记风险</option><option value="except">异常及缺失</option></select>
+      ${scan?`<select id="receipt-condition" aria-label="历史分项筛选"><option value="">不限研究分项</option>${conditionOptions}</select>`:""}
       <select id="receipt-sort" aria-label="候选排序"><option value="code">代码顺序</option><option value="amount">原报成交额从高到低</option><option value="move">日内开收变化从高到低</option></select></div>
-      <small>自选仅在当前网页内保留，刷新清空，不写入持仓或触发提醒。开收变化不等于日涨跌幅。量为股，额为万元，均不含盘后分项。</small>
+      <small>开收变化不等于日涨跌幅。量为股，额为万元，均不含盘后分项。</small>
       <p id="watch-status" role="status">${!prefs?"自选读取失败，请刷新重试。":prefs.editable?"研究自选保存在本机，跨重启保留，不触发交易或提醒。":"研究自选仅可在本机电脑修改。"}</p>
       <p id="receipt-total" role="status"></p><div id="receipt-list"></div><div class="receipt-tools">
       <button id="receipt-prev">上一页</button><button id="receipt-next">下一页</button></div>`:
@@ -155,7 +207,9 @@ function renderReceipts(box,page,m,studies,batch,prefs){
   }
   const field=$(page==="lookup"?"query":"receipt-find"),scope=$("receipt-scope"),sort=$("receipt-sort");
   if(page==="tracking"&&prefs)scope.value="watch";
-  if(page==="pools")scope.value="price";
+  const condition=$("receipt-condition");
+  if(page==="pools")scope.value=scan?"study":"price";
+  if(scan&&["home","review"].includes(page))scope.value="study";
   if(page==="review")sort.value="move";
   let start=0,industry=null;
   const size=page==="pools"?5:30, list=$("receipt-list");
@@ -163,6 +217,7 @@ function renderReceipts(box,page,m,studies,batch,prefs){
   function show(){
     const q=normalize(field.value);
     const rows=universe.filter(r=>{
+      if(condition?.value&&!r.observed?.includes(condition.value))return false;
       if(scope.value==="price"&&r.price_check!==true)return false;
       if(industry&&(!usable(r)||r.industry!==industry))return false;
       if(scope.value==="watch"&&!researchWatch.has(r.code)||scope.value==="study"&&!history.has(r.code)&&!r.window||
@@ -181,10 +236,13 @@ function renderReceipts(box,page,m,studies,batch,prefs){
     list.innerHTML=rows.slice(start,start+size).map((r,j)=>{
       const h=history.get(r.code);
       const move=usable(r)?"开收 "+pct(r).toFixed(2)+"%":esc(r.state);
+      const adjacent=h?Number(h.points.at(-1).pct_display):r.window?100*(Number(r.close)/Number(r.window.previous)-1):NaN;
+      const daily=Number.isFinite(adjacent)&&(!h||h.points.at(-1).pct_display!=null)?" · 较前次收盘 "+adjacent.toFixed(2)+"%":"";
       const flags=r.st?" · 通达信风险标记，时点待核":"";
-      return `<details class="check"><summary><strong>${esc(r.name)} · ${esc(r.code)}</strong>　${esc(r.industry||"行业待核")}　收 ${receiptPrice(r.close)}　${move}${flags}</summary>
+      return `<details class="check"><summary><strong>${esc(r.name)} · ${esc(r.code)}</strong>　${esc(r.industry||"行业待核")}　收 ${receiptPrice(r.close)}　${move}${esc(daily)}${flags}</summary>
+        ${r.observed?`<p>末日满足 · ${esc(r.observed.join("、")||"无已知满足项")}。仅研究分项。</p>`:""}
         ${candle(r)}${usable(r)?`<p>最高价至收盘回落 ${esc(r.drawdown_pct)}% · 股价分项${r.price_check?"满足":"未达"} · 原报折合 ${receiptMoney(r.amount_display_cny)} 元，精度以万元显示值为限。</p>`:""}<p>开 ${receiptPrice(r.opening)}　高 ${receiptPrice(r.high)}　低 ${receiptPrice(r.low)}　收 ${receiptPrice(r.close)} 元 · ${receiptMoney(r.shares)} 股 · ${receiptMoney(r.wan)} 万元</p>
-        <p>原页 ${r.page??"待核"} · ${esc(r.state)} · ${h?"扶摇相邻收盘变化 "+researchChange(h.points.at(-1)):r.window?"通达信 103 日 · 前次收盘 "+esc(r.window.previous)+" 元 · MA20 "+esc(r.window.ma20)+" 元 · 20 日高点回撤 "+esc(r.window.drawdown)+"%":"缺适用前收和多日走势，无法判定趋势或涨跌幅"}。同日名册状态 ${esc(r.roster_status||"待核")} · 独立核价、新闻及公告风险待核。</p>
+        <p>${sectorLink(r)}</p><p>行业联动 · ${peerMove(r)}。行业归属时点待核，仅对比同日开收。</p><p>原页 ${r.page??"待核"} · ${esc(r.state)} · ${h?"扶摇相邻收盘变化 "+researchChange(h.points.at(-1)):r.window?"通达信 103 日 · 前次收盘 "+esc(r.window.previous)+" 元 · MA20 "+esc(r.window.ma20)+" 元 · 20 日高点回撤 "+esc(r.window.drawdown)+"%":"缺适用前收和多日走势，无法判定趋势或涨跌幅"}。同日名册状态 ${esc(r.roster_status||"待核")} · 独立核价、新闻及公告风险待核。</p>
         ${r.extra?`<p>通达信扩展页 ${r.extra.page} · 流通市值 ${receiptMoney(r.extra.float_cap_cny/1e8)} 亿元 · 总市值 ${receiptMoney(r.extra.total_cap_cny/1e8)} 亿元 · 换手 ${esc(r.extra.turnover_pct)}%</p>`:""}
         ${h?`<p>同日量价对照 · ${esc(h.comparison)}。金额显示精度及成交范围未统一，不构成独立核价。</p>`:""}
         <div class="receipt-tools"><button data-watch="${j}" ${prefs?.editable?"":"disabled"}>${researchWatch.has(r.code)?"移出研究自选":"加入研究自选"}</button>
@@ -212,12 +270,20 @@ function renderReceipts(box,page,m,studies,batch,prefs){
       const code=rows[start+Number(b.dataset.open)].code;
       const r=history.get(code);
       studyPosition=r?{batch,query:"",window:0,entity:r.entity,from:page}:{localCode:code,from:page};
+      studyPosition.selection={page,code,start,industry,query:field.value,scope:scope.value,
+        sort:sort.value,condition:condition?.value};
       navigate("research");
     });
   }
   const resetList=()=>{start=0;show()};
   field.addEventListener("input",()=>{industry=null;resetList()});
   scope.onchange=sort.onchange=resetList;
+  if(condition)condition.onchange=resetList;
+  box.querySelectorAll("[data-linked]").forEach(b=>b.onclick=()=>{
+    field.value=industry=b.dataset.linked;
+    scope.value="all";if(condition)condition.value="";
+    resetList();field.scrollIntoView({block:"center"});
+  });
   box.querySelectorAll("[data-ind]").forEach(b=>b.onclick=()=>{
     field.value=industry=groups[Number(b.dataset.ind)].name;
     scope.value="all";resetList();field.scrollIntoView({block:"center"});
@@ -225,5 +291,16 @@ function renderReceipts(box,page,m,studies,batch,prefs){
   for(const [id,delta] of [["receipt-prev",-size],["receipt-next",size]])$(id).onclick=()=>{
     start+=delta;show();$("receipt-total").scrollIntoView({block:"center"});
   };
+  const saved=receiptReturn;
+  receiptReturn=null;
+  if(saved?.page===page){
+    start=saved.start;industry=saved.industry;field.value=saved.query;
+    scope.value=saved.scope;sort.value=saved.sort;
+    if(condition)condition.value=saved.condition||"";
+  }
   show();
+  if(saved?.page===page){
+    const item=[...list.querySelectorAll("details")].find(el=>el.querySelector("summary").textContent.includes(saved.code));
+    if(item){item.open=true;item.scrollIntoView({block:"center"});}
+  }
 }

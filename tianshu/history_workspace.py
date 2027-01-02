@@ -38,7 +38,7 @@ def industries(rows, pages, sources):
             row["industry"] = dict(code=key, name=name)
 
 
-def components(items):
+def components(items, extra=None):
     bars = []
     for item in reversed(items[-61:]):
         bar = {k: dp._positive(item[k+"_cny"]) for k in ("open", "high", "low")}
@@ -53,7 +53,7 @@ def components(items):
         return {}
     price = bars[-1]["close"]
     row = dict(price=items[-1]["close_cny_unadjusted"], name="", prior=None)
-    checks = dp._fourteen(row, bars, {}, dp._averages(bars), dp._left_peak(bars), {}, (None, ""))
+    checks = dp._fourteen(row, bars, extra or {}, dp._averages(bars), dp._left_peak(bars), {}, (None, ""))
     result = {"十四条件": checks}
     if len(bars) >= 21:
         quant = dp._volume_breakout(bars, price)
@@ -79,4 +79,7 @@ def components(items):
             dp._result("十日振幅", amplitude <= 25, f"振幅 {amplitude}%，须不超过 25%"),
             dp._result("成交额放大", multiple >= dp.F(6, 5), f"相对前五日均额 {multiple} 倍，分档 1.2、1.5"),
         ]
+    from .wash_pool import research_setups
+    if setups := research_setups(bars):
+        result["洗盘观察"] = setups
     return result

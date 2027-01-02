@@ -102,13 +102,7 @@ def enrich(market, spec, windows):
                 market["stats"][key+"_error"] = True
 
 
-def detail(window, market, research):
-    from .history_research import analyze, chart_points, study_fields
-    from .history_workspace import components
-    raw, row, original, digest = window
-    code = row["code"]
-    series = next(i["series"] for i in market["indexes"] if i["code"] == "000001.SH")
-    series = [(day, Decimal(value) if value is not None else None) for day, value in series]
+def window_items(raw, code):
     items = []
     for d, o, h, low, c, amount, shares, _ in _RECORD.iter_unpack(raw):
         items.append(dict(entity_id=code[-2:]+":stock:"+code[:6],
@@ -116,17 +110,34 @@ def detail(window, market, research):
                           open_cny=Decimal(o)/100, high_cny=Decimal(h)/100, low_cny=Decimal(low)/100,
                           close_cny_unadjusted=Decimal(c)/100, volume_shares=shares,
                           amount_cny=Decimal(str(round(amount, 2))), source_time=None, received_time=None))
+    return items
+
+
+def detail(window, market, research):
+    from .history_research import analyze, chart_points, study_fields, review_fields
+    from .history_workspace import components
+    raw, row, original, digest = window
+    code = row["code"]
+    series = next(i["series"] for i in market["indexes"] if i["code"] == "000001.SH")
+    series = [(day, Decimal(value) if value is not None else None) for day, value in series]
+    items = window_items(raw, code)
+    extra = row.get("extra")
     result = analyze(items, market["day"])
     result.update(name=row["name"], industry=dict(name=row.get("industry")), points=chart_points(items),
                   comparison="同源末日四价、股数一致，金额近似，不含盘后固定价格交易",
-                  study=study_fields(items, series), pool_checks=components(items))
+                  extra=extra, study=study_fields(items, series, extra), pool_checks=components(items, extra))
     for point in result["points"]:
         point["source"] = "通达信本机日线"
     for i, review in enumerate(result["review"], len(items)-len(result["review"])-1):
-        review["study"] = study_fields(items[:i+1], series)
+        review_fields(review, items[:i+1], series)
     sources = [dict(source=label, sha256=sha, received=None) for label, sha in
                (("通达信本机原文件", original), ("103 日切片", digest),
                 ("同源末日页", market["pages"][row["page"]-1]))]
+    sources.append(dict(source="通达信本机读取（非发布时刻）", received=market["local_history"]["read_at"],
+                        sha256=market["local_history"]["digest"]))
+    if extra:
+        sources.append(dict(source="通达信同日市值换手", received=None,
+                            sha256=market["field_evidence"]["pages"][extra["page"]-1]))
     data = dict(mode="current_research", day=market["day"], rows=[result], sources=sources,
                 batch=digest[:16], created=datetime.now(CHINA).isoformat(), local=True,
                 pool_requirements=research["pool_requirements"], missing_extensions=research["missing_extensions"])

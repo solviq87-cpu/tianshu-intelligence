@@ -736,11 +736,13 @@ def _evaluate_rules(data, cutoff, opening, late, frames, comparisons, industry_c
     return results
 
 
-def current_observations(bars, day, *, shanghai=None):
+def current_observations(bars, day, *, shanghai=None, turnover=None):
     """Observed unadjusted series only. No timestamps or outside scores inferred."""
     technical = _technical(bars)
     playbooks = _playbooks({}, bars, technical, [], day, None)
     technical.update(_prior_setup(bars))
+    if turnover is not None:
+        technical["turnover_pct"] = turnover
     comparisons = {}
     if shanghai:
         # Keep an index gap local to the affected horizon. No forward fill.

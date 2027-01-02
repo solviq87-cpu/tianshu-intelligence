@@ -25,6 +25,24 @@ class HistoricalResearchTests(TestCase):
         self.assertIsNone(gap["相对强弱RS"])
         self.assertEqual(gap, observed(None))
 
+    def test_dated_fields_stay_out_of_earlier_reviews(self):
+        from tianshu.history_research import review_fields, study_fields
+        from tianshu.history_workspace import components
+        bars = history()
+        bars[-1].update(high_cny=11, close_cny_unadjusted=11)
+        extra = dict(turnover_pct="5.20", float_cap_cny="6000000000", total_cap_cny="9000000000")
+        last = study_fields(bars, extra=extra)
+        previous = {}
+        review_fields(previous, bars[:-1], None)
+        def turnover(study):
+            return next(r["hit"] for r in study["rules"] if r["name"] == "换手承接")
+        self.assertIs(turnover(last), True)
+        self.assertIsNone(turnover(previous["study"]))
+        self.assertTrue(components(bars, extra)["十四条件"][0]["hit"])
+        self.assertIsNone(previous["pool_checks"]["十四条件"][0]["hit"])
+        self.assertEqual(len(previous["pool_checks"]["洗盘观察"]), 4)
+        self.assertEqual(previous["drawdown"], 0)
+
     def test_future_bar_only_changes_outcome(self):
         data = history()
         day = data[-1]["trade_date"]
