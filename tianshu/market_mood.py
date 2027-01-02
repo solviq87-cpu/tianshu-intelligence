@@ -41,7 +41,7 @@ def _stats(returns):
 
 
 def history(market, research, windows):
-    from .history_local import _RECORD
+    from .collection_state import _RECORD
     days = next(i["series"] for i in market["indexes"] if i["code"] == "000001.SH")
     dates = [d for d, _ in days][-42:]
     if len(dates) != 42 or dates[-1] != market["day"] or sorted(set(dates)) != dates:
@@ -185,7 +185,7 @@ def recap(market, research, windows):
     mood = market.get("mood")
     if not mood or mood["day"] != market["day"]:
         return
-    from .history_local import _RECORD
+    from .collection_state import _RECORD
     rows = {r["code"]: r for r in market["rows"]}
     history = {}
     recent = {}

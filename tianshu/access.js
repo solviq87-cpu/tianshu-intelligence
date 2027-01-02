@@ -117,7 +117,30 @@ document.addEventListener("DOMContentLoaded",()=>{
     $("channel-tools").hidden=accessState?.state!=="paired";
     if(!$("channel-tools").hidden)sourceHealth();
   };
-  $("channel-tools").querySelectorAll("button").forEach((b,i)=>b.onclick=()=>{
+  const draft=$("private-draft"),note=$("draft-note"),out=$("draft-text");
+  draft.hidden=location.origin!=="http://127.0.0.1:18347";
+  draft.oninput=()=>{
+    out.hidden=true;out.value="";
+    const other=$("draft-host").value!=="local";
+    $("draft-local").hidden=other;
+    note.textContent=other?"未切换。须查明旧端停发、在途回执及防重记录，核准新端后方可迁移。本机不提供远端接管。":"";
+  };
+  $("draft-build").onclick=()=>{
+    draft.oninput();
+    if(draft.hidden||$("draft-local").hidden||accessState?.state!=="paired")return;
+    const end=$("draft-end").value,limit=$("draft-limit").value;
+    const quiet=$("draft-quiet").value.trim().split(/\s+/).filter(Boolean);
+    const topics=Array.from(draft.querySelectorAll("input:checked"),e=>e.value);
+    if(!end||!(Date.parse(end+":00+08:00")>Date.now())||!/^[1-9]\d*$/.test(limit)||!Number.isSafeInteger(Number(limit))||
+       quiet.some(q=>!/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(q)||q.slice(0,5)===q.slice(6))){
+      note.textContent="请核对北京到期时间、正整数上限及静默时段。";return;
+    }
+    out.value=["TS1",end,limit,quiet.join(","),topics.join(",")].join("/");
+    out.hidden=false;out.select();
+    note.textContent="复制上方草稿，在 TS-Feishu.cmd 选 1，经本人核验后粘贴到到期时间栏。尚未更改绑定或启用发送。";
+  };
+  $("channel-tools").querySelectorAll(":scope > button").forEach((b,i)=>b.onclick=()=>{
+    if(i<2&&!draft.hidden)draft.open=true;
     $("channel-guide").textContent="本人电脑打开 TS-Feishu.cmd，"+[
       "选择 1 配置，逐项核对转发许可、限额、静默与到期时间。",
       "先选择 2 单独撤销，成功后重新打开并选择 1 重新授权。撤销后旧授权立即失效。",

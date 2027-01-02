@@ -16,15 +16,14 @@ from urllib.request import getproxies_environment, proxy_bypass_environment
 from contracts.observation import parse_timestamp
 from tools.verify_daily import CHINA, OBSERVATION_ONLY_FEEDS, _source_id, feed_host
 from .facts import _canonical, _check, _fingerprint, _simulated_source, _text, _utc
+from .quote_rows import _DAY, _CLOSE, _tq_request, _tq_result
 from .collection_state import (BASIC, HINTS, HINT_TIMEOUT_SECONDS, HINT_DIRECT_MAX_SECONDS, TQ_MORE,
                                RequestPending, TQMethodUnavailable, _replace, decode, private_read, runtime)
 
 
 _TQ_URL = "http://127.0.0.1:17709/"
 _SPOT = {"eastmoney-clist": "eastmoney", "tencent-quote": "tencent", "sina-quote": "sina", **BASIC}
-_DAY = {"tdx-tq-day": "tdx", "akshare-day-em": "eastmoney"}
 _TQ = {"tdx-tq-pricevol", "tdx-tq-day", "tdx-tq-more"}
-_CLOSE = {"sse-close": "sse", "szse-close": "szse", "baostock-day": "baostock", **_DAY}
 _RAW = {"tencent-quote": "text/plain", "sina-quote": "text/plain", "baostock-day": "text/csv",
         "eastmoney-clist": "application/json", "akshare-day-em": "application/json", "tdx-tq-day": "application/json",
         "tdx-tq-more": "application/json"}
@@ -252,51 +251,6 @@ def _response_body(res, limit, content_type, allow_error):
     _check(0 < len(raw) <= limit and (not lengths or len(raw) == int(lengths[0])),
            "采集响应超限或截断")
     return raw
-
-
-def _tq_request(wire, entities, request_id, day, fields=None):
-    # Only enumerated local read operations. No free-form client commands.
-    _check(isinstance(entities, list) and entities and len(entities) == len(set(entities))
-           and all(re.fullmatch(r"(?:SH:stock:(?:60[0-9]|688)|SZ:stock:(?:00|30)[0-9])[0-9]{3}", e)
-                   for e in entities), "通达信请求须为已核实的沪深 A 股")
-    codes = [e[-6:]+"."+e[:2] for e in entities]
-    if wire == "tdx-tq-more":
-        _check(len(codes) <= 100 and fields and set(fields) <= TQ_MORE.keys(),
-               "通达信扩展字段或数量超过本机可核验范围")
-        return dict(id=request_id, method="get_more_info_batch", params=dict(
-            stock_list=codes, field_list=["HqDate", *fields], return_df=False))
-    if wire == "tdx-tq-day":
-        _check(len(codes) <= 100, "日线单批超过本机可核验范围")
-        return dict(id=request_id, method="get_market_data", params=dict(
-            stock_list=codes, count=1, period="1d", end_time=day.replace("-", ""),
-            dividend_type="none", fill_data=False))
-    _check(wire == "tdx-tq-pricevol", "未核准的通达信本机取数类型")
-    return dict(id=request_id, method="get_pricevol", params=dict(stock_list=codes))
-
-
-def _tq_result(data, expected, route):
-    from .quote_rows import tq_success
-    _check(isinstance(data, dict) and data.get("id") == expected and type(data["id"]) is int,
-           "通达信本机请求与返回不匹配")
-    error = data.get("error")
-    # A JSON-RPC error can arrive over HTTP 200. Only the exact unsupported
-    # method response, with no payload of any kind, can drop this supplement.
-    if (route.get("format") == "tdx-tq-more" and data.keys() - {"jsonrpc"} == {"id", "error"}
-            and data.get("jsonrpc", "2.0") == "2.0" and isinstance(error, dict)
-            and error.keys() - {"data"} == {"code", "message"} and error.get("data") is None
-            and type(error["code"]) is int and error["code"] == -32601 and _text(error["message"])):
-        raise TQMethodUnavailable("通达信未提供可选补数接口")
-    _check(not error and isinstance(data.get("result"), dict), "通达信本机请求与返回不匹配")
-    result = data["result"]
-    if (route.get("format") == "tdx-tq-more" and isinstance(result.get("ErrorId"), str)
-            and result["ErrorId"] not in ("", "0") and result.get("Value") in (None, {})
-            and result.keys() <= {"ErrorId", "ErrorInfo", "ErrorMsg", "Value"}):
-        # This optional operation returned only a client error. A malformed
-        # or contradictory data-bearing response must still fail validation.
-        raise ConnectionRefusedError("通达信未提供本次扩展字段")
-    _check(tq_success(result, route) and result.get("has_more", False) is False,
-           "通达信本机返回失败或仍有分页")
-    return result.get("Value", result)
 
 
 def _hint_retry(value):

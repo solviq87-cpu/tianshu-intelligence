@@ -66,6 +66,15 @@ class AutomaticEvents(TestCase):
         self.source.items = [wire(e) for e in events]
         return collect_events(self.source, self.db, 0)
 
+    def test_independent_news_never_repolled_after_event_commit(self):
+        from unittest.mock import patch
+        self.source.plan["events"]["market_observation"] = True
+        self.source.items = [wire(self.first)]
+        with patch("tianshu.market_news.poll") as poll:
+            result = collect_events(self.source,self.db,0,independent=True)
+            self.assertEqual(result["accepted"],1)
+            poll.assert_not_called()
+
     def test_overnight_hold_and_cross_day_corrections_keep_original_receipt(self):
         reader = self.source
         job = self.collect(self.first)

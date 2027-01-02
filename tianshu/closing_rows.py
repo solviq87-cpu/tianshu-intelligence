@@ -62,7 +62,7 @@ def _dated_rows(data, wire, day, pending, *, request_id=None):
     table = {}
     if wire == "tdx-tq-day":
         if request_id is not None:
-            from .collection import _tq_result
+            from .quote_rows import _tq_result
             _tq_result(raw, request_id, {"format": wire})
         result = raw["result"]
         values = result["Value"]
@@ -215,7 +215,7 @@ def _bind(route, ev, bar, publication, at):
 
 def offline_day(inputs, reference, permit, original):
     """Bind a single private receipt to an independently scoped run, without a Reader or requests."""
-    from .collection import _CLOSE, _tq_request
+    from .quote_rows import _CLOSE, _tq_request
 
     try:
         supplemental = private_read(inputs)

@@ -85,7 +85,7 @@ def read(path):
 
 def themes(up, groups, names, windows, quotes, day, index, previous, partial):
     """Exact attribution labels, never infer constituent membership or aggregate flows."""
-    from .history_local import _RECORD
+    from .collection_state import _RECORD
     from .pool_receipt import sector_roles
     tags, amounts = defaultdict(set), {}
     for code, row in up.items():
@@ -383,7 +383,7 @@ def details(market, windows, date, group, query, start, order="梯队优先", wh
         amount = candidate.get("amount_display_cny") if latest else None
         shares = candidate.get("shares") if latest else None
         if not latest and line and records and code in windows:
-            from .history_local import _RECORD
+            from .collection_state import _RECORD
             raw = _RECORD.unpack_from(windows[code][0],i*_RECORD.size)
             if raw[0]==int(date.replace("-","")):
                 amount,shares = round(raw[5],2),raw[6]

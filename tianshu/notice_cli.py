@@ -139,6 +139,24 @@ def authorize_window(db, path, plan, clock, active, *, fresh=None):
             worker.join()
 
 
+def _draft(value):
+    """Only non-sensitive preferences. No identity, permission, sender or command."""
+    from datetime import datetime
+    import re
+    _check(len(value) <= 256 and value.isascii(), "草稿格式无效")
+    version, end, limit, quiet, topics = value.split("/")
+    _check(version == "TS1" and re.fullmatch(r"[1-9]\d{0,15}",limit)
+           and int(limit) < 2**53 and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d",end),
+           "草稿时间或限额无效")
+    datetime.fromisoformat(end)
+    ranges = [item.split("-") for item in quiet.split(",")] if quiet else []
+    names = topics.split(",") if topics else []
+    _check(all(len(pair)==2 and pair[0]!=pair[1] and
+               all(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", t) for t in pair) for pair in ranges)
+           and len(set(names))==len(names) and set(names)<=set(TOPICS), "静默时段或订阅不符")
+    return dict(valid_until=end+":00+08:00", daily_limit=int(limit), quiet_hours=ranges, topics=names)
+
+
 def _interactive_terms():
     print("只配置本人新建应用，不需要应用密钥，不发送消息。编辑前须单独撤销旧绑定。")
     flags = {"new_owner_only_app": "应用为全新且仅限本人私聊",
@@ -147,7 +165,9 @@ def _interactive_terms():
     for label in flags.values():
         _check(input(label + "，确认请输入 是　") == "是", "未确认，已取消")
     evidence = read_secret("许可依据编号（隐藏，不要输入密钥）　")
-    until = input("有效期截止，含时区，如 年-月-日T时:分:秒+08:00　").strip()
+    until = input("粘贴网页草稿，或输入截止时间 年-月-日T时:分:秒+08:00　").strip()
+    if until.startswith("TS1/"):
+        return dict.fromkeys(flags, True) | dict(evidence_ref=evidence) | _draft(until)
     limit = input("每日上限（正整数）　").strip()
     _check(limit.isdecimal() and len(limit) <= 16, "每日上限无效")
     quiet = [s.split("-") for s in input("静默时段，如 22:00-08:00，多段用空格隔开，无则回车　").split()]

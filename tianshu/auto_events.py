@@ -9,31 +9,8 @@ from tools.verify_daily import CHINA
 from .journal import _transaction, _utc
 from .events import _has_events, _scope, _validate, _write_events
 from .operations import _read, writer
+from .market_news import next_events, validate_settings
 from .facts import _check, _fingerprint
-
-
-def validate_settings(plan):
-    opts, source = plan["events"], plan["routes"]["daily" if plan.get("observation_only") else "events"]
-    start, end = (time.fromisoformat(opts[k]) for k in ("start_at", "end_at"))
-    official = opts["official_sources"]
-    _check(type(opts.get("market_observation", False)) is bool
-           and opts.keys() - {"market_observation"} == {"start_at", "end_at", "interval_seconds", "official_sources", "start_date"}
-           and start.tzinfo is None and end.tzinfo is None and start < end
-           and type(opts["interval_seconds"]) is int and 0 < opts["interval_seconds"] <= 86400
-           and date.fromisoformat(opts["start_date"]).isoformat() == opts["start_date"]
-           and opts["start_date"] <= parse_timestamp(plan["valid_until"]).astimezone(CHINA).date().isoformat()
-           and {source["source"], source["upstream"]} <= set(plan["sources"])
-           and official in ([], [source["source"]]), "须明确公告时段、增量起日、来源及官方权限")
-
-
-def next_events(plan, now, job):
-    """Return the next Beijing polling instant, honouring the shared retry deadline."""
-    opts = plan["events"]
-    today = now.astimezone(CHINA).date()
-    start, end = (datetime.combine(today, time.fromisoformat(opts[k]), CHINA) for k in ("start_at", "end_at"))
-    earliest = max(start, datetime.combine(date.fromisoformat(opts["start_date"]), start.time(), CHINA))
-    due = max(now, earliest, parse_timestamp(job["next"]) if "next" in job else now)
-    return due if due < end else max(start + timedelta(days=1), due)
 
 
 def _has_scope(con, batch, now, anchor):
@@ -158,7 +135,7 @@ def collect_events(reader, db, required_bytes, *, independent=False):
         else:
             reader.state.pop("event_cursor")
         raise
-    if opts.get("market_observation"):
+    if opts.get("market_observation") and not independent:
         from .market_news import poll
         received = poll(reader, db, reader.checked_time())
     # Even an empty response is not evidence of complete announcement coverage.

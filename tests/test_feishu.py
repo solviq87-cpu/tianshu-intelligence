@@ -161,3 +161,22 @@ class FeishuTests(TestCase):
             self.assertEqual(feishu.send_text(TOKEN, USER, TEXT, UNIQUE),
                              dict(operation="failed", code=code, message_ref=None, response_digest=digest))
         self.assertEqual(len(self.wire.calls), 4)
+
+
+class PrivateDraft(TestCase):
+    def test_terminal_only(self):
+        from tianshu.notice_cli import _interactive_terms, _draft
+        value = "TS1/2028-01-01T14:00/2/22:00-08:00/plan,closing"
+        with patch("builtins.input", side_effect=["是"]*3+[value]), patch(
+                "tianshu.notice_cli.read_secret", return_value="fixture"):
+            terms = _interactive_terms()
+        self.assertEqual(terms["topics"], ["plan","closing"])
+        self.assertEqual(terms["quiet_hours"], [["22:00","08:00"]])
+        self.assertEqual(terms["valid_until"], "2028-01-01T14:00:00+08:00")
+        self.assertEqual(_draft("TS1/2028-01-01T14:00/2//")["topics"], [])
+        with patch("builtins.input",return_value=value), self.assertRaises(ValueError):
+            _interactive_terms()
+        for bad in (value+"/remote",value+",plan",value+"/secret",value+",send",
+                    value.replace("22:", "25:"),value.replace("/2/", "/0/")):
+            with self.assertRaises(ValueError):
+                _draft(bad)
