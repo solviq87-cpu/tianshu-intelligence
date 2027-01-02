@@ -188,7 +188,9 @@ def _comparisons(bars):
     if size >= 13 and v is not None:
         out["GT134"] = (c/closes[-13]-1)*v
     if size >= 20:
-        out["GT38"] = highs[-3]-h if fmean(highs[-20:]) < h else 0
+        # Same 20-session mean comparison as WQ23. Use integer-scaled
+        # decimal comparison above so ties never flip due to binary rounding.
+        out["GT38"] = out["WQ23"]
         den = sum(a-b for a, b in zip(opens[-20:], lows[-20:]))
         if den:
             out["GT118"] = 100*sum(a-b for a, b in zip(highs[-20:], opens[-20:]))/den

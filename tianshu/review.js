@@ -490,7 +490,7 @@ function renderHistoryResearch(area,data){
       ${r.validation?`<details class="check"><summary>样本质量 · 仅供研究，未通过样本外验证</summary>
       <p>本股已对齐上证的起点按日期计数，首尾共用一天也剔除。不同股票的同日窗口不能相加。</p>
       ${r.validation.windows.map(w=>`<p>后 ${esc(w.bars)} 根 · ${esc(w.dates)} 个起点日 · ${esc(w.disjoint)} 个不重叠窗口</p>`).join("")}
-      <p>公开对照按已知同义式合并后剩 ${esc(r.validation.unique)} 项。WQ6 与 GT139、GT126 与 TA_TYPPRICE 各计一次。相关性不证明有效。</p>
+      <p>公开对照按已知同义式合并后剩 ${esc(r.validation.unique)} 项。WQ6 与 GT139、WQ23 与 GT38、GT126 与 TA_TYPPRICE 分别合并。十日 ROC、ROCP、ROCR 和 ROCR100 仅为同一价格比的不同表达，按一项计。相关性不证明有效。</p>
       <p>历史留档已查看，缺未见留出段、点时名册、退市停牌、复权、成交限制及同口径费用。相对原策略净增益与稳定性未判定。</p></details>`:""}<p>仅使用截至所列日期的观测。后一根涨跌仅作对照，末日后续缺失。</p>
       ${r.review.map(v=>`<details class="check study-day"><summary>${esc(v.day)} · ${esc(v.hits.join("、")||(v.known===5?"未命中":"缺证"))} → ${esc(v.next_day)}　${v.change==null?"缺失":esc(v.change)+"%"}</summary>${observationPath(v)}${rules(v.rules)}
         <p>当日收盘距近 20 根最高价回撤 ${v.drawdown==null?"缺证":esc(v.drawdown)+"%"} · 正式风险待核</p>

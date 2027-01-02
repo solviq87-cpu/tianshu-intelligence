@@ -27,6 +27,18 @@ class Validation(unittest.TestCase):
         self.assertEqual(out["adjusted_sign_p"], 1)
         self.assertTrue(out["research_only"])
 
+    def test_equivalent_windows_and_missing_loser(self):
+        self.assertEqual(evidence(dict(GT38=-2,WQ23=-2,TA_ROC=-10,TA_ROCP=-.1,
+                                       TA_ROCR=.9,TA_ROCR100=90)),2)
+        with self.assertRaises(ValueError):
+            evidence(dict(TA_ROC=10,TA_ROCR=.9))
+        roster = {r["day"]:["A","B"] for r in self.rows}
+        plan = self.plan | dict(daily_members=roster)
+        self.assertTrue(_evaluate(plan,self.rows,1)["roster_verified"])
+        with self.assertRaises(ValueError):
+            _evaluate(plan,self.rows[:-1],1)
+        self.assertFalse(_evaluate(self.plan,self.rows[:-1],1)["roster_verified"])
+
     def test_counterexamples(self):
         for change in [dict(params={}), dict(cost=None), dict(end="2026-01-04"),
                        *[{k: False} for k in CHECKS]]:
