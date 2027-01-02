@@ -1,6 +1,7 @@
 """Current research on saved bars. No access to signals, orders or delivery."""
 from collections import defaultdict
 from datetime import datetime
+from fractions import Fraction
 from hashlib import sha256
 import json
 
@@ -172,11 +173,16 @@ def chart_points(items):
         point = dict(time=item["trade_date"], open=item["open_cny"], high=item["high_cny"],
                      low=item["low_cny"], close=close, volume=item["volume_shares"],
                      amount=item["amount_cny"], source="同花顺扶摇", source_time=item["source_time"],
-                     received_time=item["received_time"], previous=previous, change=None, pct=None)
+                     received_time=item["received_time"], previous=previous, change=None, pct=None, pct_display=None)
         point["complete"] = all(point[field] is not None for field in ("open","high","low","close"))
         if previous and close is not None:
             point["change"] = close - previous
-            point["pct"] = round(float(100 * dp._number(point["change"]) / dp._number(previous)), 3)
+            # Keep the review field and round the display directly from raw closes.
+            ratio = 100 * (Fraction(close) / Fraction(previous) - 1)
+            point["pct"] = round(float(ratio), 3)
+            cents = int(abs(ratio) * 100 + Fraction(1, 2))
+            sign = "-" if ratio < 0 and cents else ""
+            point["pct_display"] = f"{sign}{cents // 100}.{cents % 100:02d}"
         closes.append(close)
         for n in (5, 10, 20):
             point[f"ma{n}"] = (round(float(sum(closes[-n:]) / n), 3)
