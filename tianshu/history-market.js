@@ -99,7 +99,11 @@ async function receiptPanel(page){
         </details>
         <small>各组独立，平盘计入正窗率分母。样本最大回撤按不重叠窗口均涨跌幅从 1 起依次复合，取峰值至后续低点的最大跌幅。未复权、事后样本，缺冻结原判、成交与费用，无法判定实盘胜率和扣费效果。</small>`);
     }
+    if(page==="learning"&&m?.cycle?.lessons)box.insertAdjacentHTML("afterbegin",`<details class="check"><summary>每日技术复核 · 阳线、突破与失败样本</summary>
+      <p>末日名册，最近 10 个成熟交易日及末日待验。比较相邻未复权收盘，非适用前收或可成交收益。原突破沿用均线与 1.3 倍量门槛，触高未稳同量门槛，跌破前低看超过五日均量。</p>
+      ${Object.entries(m.cycle.lessons).map(([name,t])=>`<p>${esc(name)} · 次收涨 ${t.up||0} 平 ${t.flat||0} 跌 ${t.down||0} · 末日待验 ${t.pending||0}</p>`).join("")}</details>`);
     if(page==="learning")box.insertAdjacentHTML("afterbegin",bollReview(m));
+    if(["overview","pools","studyHits","home","review"].includes(page))relayPanel(box,m,page!=="pools"&&page!=="studyHits");
     if(m?.generation)box.insertAdjacentHTML("afterbegin",`<small>历史版本 ${esc(m.generation.slice(0,12))} · ${esc(m.day)} · ${m.stale?"更新失败，保留上一版，可能过期":"本机清单版本"}</small>`);
     host.hidden=false;
   }catch{

@@ -314,3 +314,60 @@ function cycleBoard(root,source,historical){
   };
   draw();
 }
+
+function relayPanel(box,m,home){
+  const d=m?.relay_review;
+  if(!d||!d.items.length)return;
+  const pane=document.createElement("section");
+  pane.className="check";
+  const amt=n=>n==null?"待核":(Number(n)/10000).toFixed(1)+" 万元";
+  const yes=x=>x==null?"待核":x?"是":"否";
+  const ranked=d.items.filter(x=>x.verify);
+  pane.innerHTML=`<h3>接力优选观察 · ${esc(d.day)} 收盘复算</h3>
+    <p>优先关注 ${ranked.length} / 3 · 等待确认 ${d.counts["等待确认"]||0} · 风险或偏好排除 ${d.counts["风险或偏好排除"]||0}</p>
+    <p>${ranked.length?ranked.map(x=>esc(x.name)+" · "+esc(x.lane)).join(" ／ "):"没有同时通过偏好、题材角色和压力复核的对象。"} 收涨与晋级概率暂不可估。专题实收 ${esc(stamp(d.received))}</p>
+    <details ${home?"":"open"}><summary>上涨概率精选 · 查看两档筛选与排除依据</summary>
+    <p>全市场历史样本 ${esc(d.level||"待核")} · ${esc(d.phase||"方向待核")} · 量变 ${moodPct(d.volume)} · 原报最高 ${d.height??"待核"} 板。
+    ${Object.entries(d.rates||{}).map(([n,x])=>"昨"+n+"板延续 "+x.promoted+"/"+x.total+"，未延续 "+(x.total-x.promoted)).join(" ／ ")}。延续率不代表个股概率。</p>
+    <p>沪深主板 50–150 亿，30 至不足 50 亿只查活跃备选。优先核验还需同归因组龙头或中军、收盘不低于此前 20 日高点、有效封单与换手。按同组持续天数、封单额占峰值依次核验，最多三只。归因来自原报，不证明消息、补涨或净流入。</p>
+    <p>收涨需适用前收，晋级需两日合法限价与母榜，收益、下行和盈亏比需可成交价、隔日退出约束及费用。目前缺冻结预测与独立验证，模型未启用，区间与概率排序停用。</p>
+    <div class="periods"><select aria-label="接力分档"><option value="">全部母榜</option><option>一进二</option><option>二进三</option></select>
+    <select aria-label="接力状态"><option value="">全部状态</option><option>优先关注</option><option>等待确认</option><option>风险或偏好排除</option><option>小市值活跃备选</option></select>
+    <input aria-label="接力证券" placeholder="名称、代码、题材" type="search"></div>
+    <div data-list></div><div class="periods"><button>上页</button><button>下页</button></div></details>`;
+  box.prepend(pane);
+  const [lane,state]=pane.querySelectorAll("select"),q=pane.querySelector("input");
+  const [prev,next]=pane.querySelectorAll("button"), list=pane.querySelector("[data-list]");
+  let start=0;
+  function draw(){
+    const found=d.items.filter(x=>(!lane.value||x.lane===lane.value)&&(!state.value||x.state===state.value||
+      (state.value==="小市值活跃备选"&&!x.excluded.length&&x.pending.includes(state.value)))&&
+      (x.code+x.name+(x.topic||"")).toLowerCase().includes(q.value.trim().toLowerCase()));
+    prev.disabled=!start;next.disabled=start+10>=found.length;
+    list.innerHTML=`<p>匹配 ${found.length} 只 · ${found.length?start+1:0}–${Math.min(start+10,found.length)}</p>`;
+    for(const x of found.slice(start,start+10)){
+      const el=document.createElement("details"),t=x.tech;
+      el.innerHTML=`<summary>${esc(x.lane+" · "+x.name+" "+x.code)} · ${esc(x.price)} 元 · ${esc(x.state)} · ${esc(x.excluded[0]||x.pending[0]||"仅供核验")}</summary>
+        <p>${esc([...x.excluded,...x.pending].join(" ／ ")||"符合收盘观察条件，风险未核清")}</p>
+        <p>市值 ${x.cap==null?"待核":x.cap.toFixed(2)+" 亿"} · 换手 ${x.turnover??"待核"}% · ${x.shares??"待核"} 股 · ${amt(x.amount)}</p>
+        <p>同组 ${esc(x.tags.map(a=>a.name+" 样本"+a.role+"，"+a.count+" 股，连续 "+a.days+" 日").join(" ／ ")||"角色待核")} · 原研究命中 ${esc(x.labels.join("、")||"未见记录")}</p>
+        <p>三日收盘逐步抬高 ${yes(t.step)} · 三阳 ${yes(t.three)} · 三日原价变化 ${moodPct(t.raw3)}，适用前收待核，不套用趋势涨幅限制。此前区间变化 ${moodPct(t.pre20)} · 前高 ${t.peak??"待核"} 元 · 较前五日均量 ${t.ratio??"待核"} 倍 · 原放量突破 ${yes(t.breakout)}</p>
+        <p>次日收涨、晋级概率及可成交收益均暂不可估。公告风险、首末封轨迹和可成交性待核。09:25 核实际撮合价额与同期量，09:30 后核价量承接；风险拦截或承接失败即撤回，失效价待原判。下一交易日结果未到。</p><div></div>`;
+      el.ontoggle=async()=>{
+        const view=el.querySelector("div");
+        if(!el.open||view.textContent)return;
+        view.textContent="核对同批日线…";
+        try{
+          const params=new URLSearchParams({day:d.day,group:"topic/"+x.lane+"观察",query:x.code,start:"0"});
+          const res=await apiFetch("/api/history-cycle?"+params,{cache:"no-store"});
+          const data=await res.json();
+          if(!res.ok||data.generation!==m.generation||data.day!==d.day||data.rows[0]?.code!==x.code)throw Error();
+          view.innerHTML=providerDetail(data.rows[0]);
+        }catch{view.textContent="批次变化或日线不可读，请刷新核对。"}
+      };
+      list.append(el);
+    }
+  }
+  lane.onchange=state.onchange=q.oninput=()=>{start=0;draw()};
+  prev.onclick=()=>{start-=10;draw()};next.onclick=()=>{start+=10;draw()};draw();
+}

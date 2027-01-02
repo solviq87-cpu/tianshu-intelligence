@@ -242,6 +242,10 @@ def attach(market,sample,windows,book):
             point["plan"] = {k:len(v) for k,v in plan.items()}
         point["groups"] = {k:len(v) for k,v in groups.items()}
         frame["topics"] = point
+        if date == market["day"] and "limit-up-pool" in batch:
+            from .relay_observation import screen
+            market["relay_review"] = screen(market,frame,groups,names,up,quotes,daily_roles[date],
+                                             tracks[date],batch["limit-up-pool"]["received"])
         evidence[date] = dict(groups)
     windows.topics = (book, evidence, quotes, days, daily_roles)
     market["cycle"]["relay_follow"] = relay_follow(market["cycle"]["series"], book, quotes, days, names)

@@ -55,8 +55,9 @@ function renderCombined(batch,data){
     <div class="receipt-tools"><input id="comb-text" type="search" aria-label="综合池证券" placeholder="名称或代码">
     <select id="comb-state" aria-label="综合状态"><option value="">全部状态</option>${choices(states)}</select>
     <select id="comb-tag" aria-label="命中策略与池"><option value="">全部命中标签</option>${choices(names)}</select></div>
-    <div id="comb-rows"></div><div class="receipt-tools"><button id="comb-prev">上一页</button>
+    <button id="jump-probability">上涨概率精选 · 历史核验</button><div id="comb-rows"></div><div class="receipt-tools"><button id="comb-prev">上一页</button>
     <span id="comb-count"></span><button id="comb-next">下一页</button></div>`;
+  $("jump-probability").onclick=()=>navigate("studyHits");
   $("jump-history").onclick=()=>navigate("studyHits");
   const input=$("comb-text"),state=$("comb-state"),tag=$("comb-tag");
   input.value=combinedFilter;
